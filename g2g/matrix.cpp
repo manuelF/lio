@@ -17,12 +17,12 @@ template<class T> Matrix<T>::Matrix(void) noexcept : data(NULL), width(0), heigh
 
 template<class T> Matrix<T>::~Matrix(void) noexcept { }
 
-template<class T> unsigned int Matrix<T>::bytes(void) const {
+template<class T> size_t Matrix<T>::bytes(void) const {
 	return elements() * sizeof(T);
 }
 
-template<class T> unsigned int Matrix<T>::elements(void) const {
-	return width * height /* * components */;
+template<class T> size_t Matrix<T>::elements(void) const {
+	return static_cast<size_t>(width) * height /* * components */;
 }
 
 template<class T> bool Matrix<T>::is_allocated(void) const {
@@ -33,7 +33,7 @@ template<class T> bool Matrix<T>::is_allocated(void) const {
  * HostMatrix
  ***************************/
 template<class T> void HostMatrix<T>::alloc_data(void) noexcept {
-  unsigned int nbytes = alloc_bytes();
+  size_t nbytes = alloc_bytes();
   assert(nbytes != 0);
   int posix_return = 0;
 
@@ -106,6 +106,22 @@ template<class T> HostMatrix<T>::HostMatrix(const HostMatrix<T>& m) noexcept : M
 	}
 }
 
+template<class T> HostMatrix<T>::HostMatrix(HostMatrix<T>&& m) noexcept : Matrix<T>() {
+	this->data = m.data; this->width = m.width; this->height = m.height;
+	stride = m.stride; pinned = m.pinned;
+	m.data = NULL; m.width = m.height = 0; m.stride = 0;
+}
+
+template<class T> HostMatrix<T>& HostMatrix<T>::operator=(HostMatrix<T>&& m) noexcept {
+	if (this != &m) {
+		if (this->data) dealloc_data();
+		this->data = m.data; this->width = m.width; this->height = m.height;
+		stride = m.stride; pinned = m.pinned;
+		m.data = NULL; m.width = m.height = 0; m.stride = 0;
+	}
+	return *this;
+}
+
 template<class T> HostMatrix<T>::~HostMatrix(void) noexcept {
 	deallocate();
 }
@@ -118,18 +134,6 @@ template<class T> HostMatrix<T>& HostMatrix<T>::resize(unsigned int _width, unsi
     this->width = _width; this->height = _height;
     stride = compute_stride(_width);
     alloc_data();
-  }
-
-	return *this;
-}
-
-template<class T> HostMatrix<T>& HostMatrix<T>::shrink(unsigned int _width, unsigned int _height) noexcept {
-  assert((_width != 0 && _height != 0) && "HostMatrix::shrink: dimensions cannot be 0");
-  if (_width != this->width || _height != this->height) {
-    HostMatrix<T> temp_matrix(_width, _height);
-    temp_matrix.copy_submatrix(temp_matrix, _width * _height);
-    resize(_width, _height);
-    *this = temp_matrix;
   }
 
 	return *this;
@@ -198,13 +202,13 @@ template <class T> HostMatrix<T>& HostMatrix<T>::operator=(const CudaMatrix<T>& 
 }
 
 template<class T> void HostMatrix<T>::copy_submatrix(const HostMatrix<T>& c, unsigned int _elements) noexcept {
-	unsigned int _bytes = (_elements == 0 ? this->alloc_bytes() : _elements * sizeof(T));
+	size_t _bytes = (_elements == 0 ? this->alloc_bytes() : (size_t)_elements * sizeof(T));
 	assert(_bytes <= c.alloc_bytes() && "HostMatrix::copy_submatrix: source too small");
 	memcpy(this->data, c.data, _bytes);
 }
 
 template<class T> void HostMatrix<T>::copy_submatrix(const CudaMatrix<T>& c, unsigned int _elements) noexcept {
-	unsigned int _bytes = (_elements == 0 ? this->bytes() : _elements * sizeof(T));
+	size_t _bytes = (_elements == 0 ? this->bytes() : (size_t)_elements * sizeof(T));
 	//cout << "bytes: " << _bytes << ", c.bytes: " << c.bytes() << endl;
 	assert(_bytes <= c.bytes() && "HostMatrix::copy_submatrix: source too small");
 
@@ -218,7 +222,7 @@ template<class T> void HostMatrix<T>::copy_submatrix(const CudaMatrix<T>& c, uns
 
 #if GPU_KERNELS
 template<class T> void HostMatrix<T>::copy_submatrix_async(const CudaMatrix<T>& c, cudaStream_t stream, unsigned int _elements) noexcept {
-	unsigned int _bytes = (_elements == 0 ? this->bytes() : _elements * sizeof(T));
+	size_t _bytes = (_elements == 0 ? this->bytes() : (size_t)_elements * sizeof(T));
 	assert(_bytes <= c.bytes() && "HostMatrix::copy_submatrix_async: source too small");
 
 	cudaMemcpyAsync(this->data, c.data, _bytes, cudaMemcpyDeviceToHost, stream);
@@ -280,7 +284,7 @@ template<class T> CudaMatrix<T>& CudaMatrix<T>::resize(unsigned int _width, unsi
     if (this->data) cudaFreeAsync(this->data, 0);
     this->width = _width; this->height = _height;
     void* ptr = nullptr;
-    cudaMallocAsync(&ptr, this->bytes(), 0);
+    cudaAssertAlloc(cudaMallocAsync(&ptr, this->bytes(), 0), "CudaMatrix alloc", this->bytes());
     this->data = static_cast<T*>(ptr);
     cudaAssertNoError("CudaMatrix::resize");
   }
@@ -299,6 +303,22 @@ template<class T> CudaMatrix<T>& CudaMatrix<T>::zero(void) noexcept {
 
 template<class T> CudaMatrix<T>::CudaMatrix(const CudaMatrix<T>& c) noexcept : Matrix<T>() {
 	*this = c;
+}
+
+template<class T> CudaMatrix<T>::CudaMatrix(CudaMatrix<T>&& c) noexcept : Matrix<T>() {
+	this->data = c.data; this->width = c.width; this->height = c.height;
+	c.data = NULL; c.width = c.height = 0;
+}
+
+template<class T> CudaMatrix<T>& CudaMatrix<T>::operator=(CudaMatrix<T>&& c) noexcept {
+	if (this != &c) {
+	  #if GPU_KERNELS
+		if (this->data) cudaFreeAsync(this->data, 0);
+	  #endif
+		this->data = c.data; this->width = c.width; this->height = c.height;
+		c.data = NULL; c.width = c.height = 0;
+	}
+	return *this;
 }
 
 template<class T> CudaMatrix<T>::CudaMatrix(const HostMatrix<T>& c) noexcept : Matrix<T>() {
@@ -322,7 +342,7 @@ template<class T> void CudaMatrix<T>::deallocate(void) noexcept {
 }
 
 template<class T> void CudaMatrix<T>::copy_submatrix(const HostMatrix<T>& c, unsigned int _elements) noexcept {
-	unsigned int _bytes = (_elements == 0 ? this->bytes() : _elements * sizeof(T));
+	size_t _bytes = (_elements == 0 ? this->bytes() : (size_t)_elements * sizeof(T));
 	//cout << "bytes: " << _bytes << ", c.bytes: " << c.bytes() << endl;
 	assert(_bytes <= c.bytes() && "CudaMatrix::copy_submatrix: source too small");
 
@@ -333,7 +353,7 @@ template<class T> void CudaMatrix<T>::copy_submatrix(const HostMatrix<T>& c, uns
 }
 
 template<class T> void CudaMatrix<T>::copy_submatrix(const CudaMatrix<T>& c, unsigned int _elements) noexcept {
-	unsigned int _bytes = (_elements == 0 ? this->bytes() : _elements * sizeof(T));
+	size_t _bytes = (_elements == 0 ? this->bytes() : (size_t)_elements * sizeof(T));
 	assert(_bytes <= c.bytes() && "CudaMatrix::copy_submatrix: source too small");
 
   #if GPU_KERNELS
@@ -343,7 +363,7 @@ template<class T> void CudaMatrix<T>::copy_submatrix(const CudaMatrix<T>& c, uns
 }
 
 template<class T> void CudaMatrix<T>::copy_submatrix(const std::vector<T>& v, unsigned int _elements) noexcept {
-	unsigned int _bytes = (_elements == 0 ? this->bytes() : _elements * sizeof(T));
+	size_t _bytes = (_elements == 0 ? this->bytes() : (size_t)_elements * sizeof(T));
 	assert(_bytes <= v.size() * sizeof(T) && "CudaMatrix::copy_submatrix: source too small");
 
   #if GPU_KERNELS
@@ -363,13 +383,13 @@ template<class T> CudaMatrix<T>& CudaMatrix<T>::operator=(const HostMatrix<T>& c
 			if (this->bytes() != c.bytes()) {
 				cudaFreeAsync(this->data, 0);
 				this->width = c.width; this->height = c.height;
-				cudaMallocAsync(&ptr, this->bytes(), 0);
+				cudaAssertAlloc(cudaMallocAsync(&ptr, this->bytes(), 0), "CudaMatrix alloc", this->bytes());
 				this->data = static_cast<T*>(ptr);
 			}
 		}
 		else {
 			this->width = c.width; this->height = c.height;
-			cudaMallocAsync(&ptr, this->bytes(), 0);
+			cudaAssertAlloc(cudaMallocAsync(&ptr, this->bytes(), 0), "CudaMatrix alloc", this->bytes());
 			this->data = static_cast<T*>(ptr);
 		}
 		cudaAssertNoError("CudaMatrix::operator=");
@@ -390,13 +410,13 @@ template<class T> CudaMatrix<T>& CudaMatrix<T>::operator=(const std::vector<T>& 
 			if (this->elements() != v.size()) {
 				cudaFreeAsync(this->data, 0);
 				this->width = static_cast<unsigned int>(v.size()); this->height = 1;
-				cudaMallocAsync(&ptr, this->bytes(), 0);
+				cudaAssertAlloc(cudaMallocAsync(&ptr, this->bytes(), 0), "CudaMatrix alloc", this->bytes());
 				this->data = static_cast<T*>(ptr);
 			}
 		}
 		else {
 			this->width = static_cast<unsigned int>(v.size()); this->height = 1;
-			cudaMallocAsync(&ptr, this->bytes(), 0);
+			cudaAssertAlloc(cudaMallocAsync(&ptr, this->bytes(), 0), "CudaMatrix alloc", this->bytes());
 			this->data = static_cast<T*>(ptr);
 		}
     cudaAssertNoError("CudaMatrix::operator=");
@@ -418,13 +438,13 @@ template<class T> CudaMatrix<T>& CudaMatrix<T>::operator=(const CudaMatrix<T>& c
 			if (this->bytes() != c.bytes()) {
 				cudaFreeAsync(this->data, 0);
 				this->width = c.width; this->height = c.height;
-				cudaMallocAsync(&ptr, this->bytes(), 0);
+				cudaAssertAlloc(cudaMallocAsync(&ptr, this->bytes(), 0), "CudaMatrix alloc", this->bytes());
 				this->data = static_cast<T*>(ptr);
 			}
 		}
 		else {
 			this->width = c.width; this->height = c.height;
-			cudaMallocAsync(&ptr, this->bytes(), 0);
+			cudaAssertAlloc(cudaMallocAsync(&ptr, this->bytes(), 0), "CudaMatrix alloc", this->bytes());
 			this->data = static_cast<T*>(ptr);
     }
 		cudaMemcpy(this->data, c.data, this->bytes(), cudaMemcpyDeviceToDevice);

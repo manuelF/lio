@@ -7,6 +7,7 @@
 #include <iostream>
 #include <omp.h>
 #include <cstdio>
+#include <utility>
 
 #include "scalar_vector_types.h"
 #include "timer.h"
@@ -28,14 +29,15 @@ std::ostream& operator<<(std::ostream& io, const Timers& t);
  * Point information
  ********************/
 struct Point {
+  // atom_weights is a by-value sink: callers std::move a local in.
   Point(uint _atom, uint _shell, uint _point, double3 _position, double _weight,
-        G2G::HostMatrix<double>& _atom_weights)
+        G2G::HostMatrix<double> _atom_weights)
       : atom(_atom),
         shell(_shell),
         point(_point),
         position(_position),
         weight(_weight),
-        atom_weights(_atom_weights) {}
+        atom_weights(std::move(_atom_weights)) {}
 
   uint atom, shell, point;
   double3 position;

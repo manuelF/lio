@@ -151,9 +151,11 @@ void PointGroup<scalar_type>::compute_indexes() {
           uint big_index =
               (big_i * fortran_vars.m - (big_i * (big_i - 1)) / 2) +
               (big_j - big_i);
-          if (ii > jj) swap(ii, jj);
-          rmm_rows.push_back(ii);
-          rmm_cols.push_back(jj);
+          // Order into locals; ii/jj are live loop counters, don't swap them.
+          uint row = ii, col = jj;
+          if (row > col) swap(row, col);
+          rmm_rows.push_back(row);
+          rmm_cols.push_back(col);
           rmm_bigs.push_back(big_index);
         }
       }
@@ -551,9 +553,16 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
       if (fortran_vars.OPEN) becke_spin[i].zero();
     }
 
+    // Skip the critical-section deep-copy when CDFT is off; consumers only
+    // read past these two flags when one is set.
     CDFTVars cdft_vars_local;
-    #pragma omp critical 
-    this->cdft_copy_to_local(cdft_vars_local);
+    if (cdft_vars.do_chrg || cdft_vars.do_spin) {
+      #pragma omp critical
+      this->cdft_copy_to_local(cdft_vars_local);
+    } else {
+      cdft_vars_local.do_chrg = false;
+      cdft_vars_local.do_spin = false;
+    }
 
     for (uint j = 0; j < work[i].size(); j++) {
       int ind = work[i][j];

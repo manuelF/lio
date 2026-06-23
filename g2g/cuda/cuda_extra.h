@@ -406,6 +406,20 @@ inline void cudaAssertNoError(const char* msg = NULL) {
 #define cudaAssertNoError(s)
 #endif
 
+// Always-on allocation-failure check (cudaAssertNoError is elided outside
+// _DEBUG). Off the hot path, so the check is free. GPU_KERNELS-guarded because
+// cudaError_t only exists with the CUDA runtime; all call sites are too.
+#if GPU_KERNELS
+inline void cudaAssertAlloc(cudaError_t err, const char* msg, size_t nbytes) {
+  if (err != cudaSuccess) {
+    std::cerr << "CUDA ALLOC ERROR: " << cudaGetErrorString(err) << " ("
+              << nbytes << " bytes) [" << (msg ? msg : "??") << "]"
+              << std::endl;
+    abort();
+  }
+}
+#endif
+
 inline int cudaGetGPUCount() {
   int devices = 0;
 #if GPU_KERNELS

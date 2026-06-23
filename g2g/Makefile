@@ -37,6 +37,14 @@ ifneq ($(cuda),0)
   NVCCFLAGS    += -DGPU_KERNELS=1
 endif
 
+# libxc (both modes) pulls libxcproxy.h, which uses the CUDA runtime
+# unconditionally, into CPU translation units -- so it cannot build with cuda=0.
+ifneq ($(libxc),0)
+ifeq ($(cuda),0)
+  $(error libxc=$(libxc) requires cuda != 0: the libxc integration needs the CUDA runtime and cannot be built CPU-only. Rebuild with e.g. 'make cuda=1 libxc=$(libxc)')
+endif
+endif
+
 ifeq ($(libxc),1)
   LIBXC_LIBRARIES := -L$(LIBXC_CPU_LIBS) -lxc
 #LIBXC CPU MODE

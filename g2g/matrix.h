@@ -22,8 +22,8 @@ namespace G2G {
       unsigned int width;
       unsigned int height;
 
-      unsigned int bytes(void) const;
-      unsigned int elements(void) const;
+      size_t bytes(void) const;
+      size_t elements(void) const;
 
       bool is_allocated(void) const;
 
@@ -40,10 +40,12 @@ namespace G2G {
       HostMatrix(unsigned int width, unsigned int height = 1, PinnedFlag pinned = NonPinned) noexcept;
       HostMatrix(const CudaMatrix<T>& c) noexcept;
       HostMatrix(const HostMatrix<T>& c) noexcept;
+      HostMatrix(HostMatrix<T>&& c) noexcept;
       ~HostMatrix(void) noexcept;
 
       HostMatrix<T>& operator=(const CudaMatrix<T>& c) noexcept;
       HostMatrix<T>& operator=(const HostMatrix<T>& c) noexcept;
+      HostMatrix<T>& operator=(HostMatrix<T>&& c) noexcept;
 
       inline const T& operator()(unsigned int i = 0, unsigned int j = 0) const {
         assert(i < this->width);
@@ -72,8 +74,8 @@ namespace G2G {
       }
 
       // Total allocated bytes (stride * height, accounts for row padding).
-      inline unsigned int alloc_bytes() const {
-        return stride * this->height * sizeof(T);
+      inline size_t alloc_bytes() const {
+        return static_cast<size_t>(stride) * this->height * sizeof(T);
       }
 
       void copy_to_tmp(T *) const noexcept;
@@ -87,7 +89,6 @@ namespace G2G {
       void transpose(HostMatrix<T>& out) const noexcept;
 
       HostMatrix<T>& resize(unsigned int width, unsigned int height = 1) noexcept;
-      HostMatrix<T>& shrink(unsigned int width, unsigned int height = 1) noexcept;
       HostMatrix<T>& zero(void) noexcept;
       HostMatrix<T>& fill(T value) noexcept;
 
@@ -119,6 +120,7 @@ namespace G2G {
     public:
       CudaMatrix(void) noexcept;
       CudaMatrix(const CudaMatrix<T>& c) noexcept;
+      CudaMatrix(CudaMatrix<T>&& c) noexcept;
       CudaMatrix(const HostMatrix<T>& c) noexcept;
       CudaMatrix(const std::vector<T>& v) noexcept;
 
@@ -130,6 +132,7 @@ namespace G2G {
 
       CudaMatrix& operator=(const HostMatrix<T>& c) noexcept;
       CudaMatrix& operator=(const CudaMatrix<T>& c) noexcept;
+      CudaMatrix& operator=(CudaMatrix<T>&& c) noexcept;
       CudaMatrix& operator=(const std::vector<T>& v) noexcept;
 
       void copy_submatrix(const HostMatrix<T>& c, unsigned int elements = 0) noexcept;

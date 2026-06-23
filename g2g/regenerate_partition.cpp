@@ -496,14 +496,14 @@ void Partition::regenerate(void) {
           }
           
           Point point_object(atom, shell, point, point_position,
-                             point_weight, atom_weights);
+                             point_weight, std::move(atom_weights));
           uint included_shells = (uint)ceil(sphere_radius * atom_shells);
 
           // Si esta capa esta muy lejos del nucleo, la modelamos como esfera,
-          // sino como cubo.
+          // sino como cubo. point_object is consumed once, so move it.
           if (shell >= (atom_shells - included_shells)) {
             // Asignamos este punto a la esfera de este atomo.
-            sphere_points[atom].push_back(point_object);
+            sphere_points[atom].push_back(std::move(point_object));
           } else {
             // Insertamos este punto en el cubo correspondiente.
             uint3 cube_coord =
@@ -512,7 +512,7 @@ void Partition::regenerate(void) {
                 cube_coord.z >= prism_size.z)
               throw std::runtime_error("Se accedio a un cubo invalido");
             prism[cube_coord.x][cube_coord.y][cube_coord.z].push_back(
-                point_object);
+                std::move(point_object));
           }
         }
       }
