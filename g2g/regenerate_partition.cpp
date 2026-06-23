@@ -207,30 +207,32 @@ int compute_becke_w(HostMatrix<double>& becke_w, double3 p_pos,
   return 0;
 } // compute_becke_w
 
+// First-Fit Decreasing packing against a soft makespan `capacity`. Items
+// (`costs`, pre-sorted descending) go to the first bin whose running load
+// leaves room; an item that fits in no existing bin opens a new one -- so an
+// item larger than `capacity` simply lands alone in its own over-target bin.
+// Returns the number of bins used. Bin loads are tracked incrementally instead
+// of re-summing a bin's whole contents for every (item, bin) pair.
 int split_bins(const vector<pair<long long, int> >& costs,
                vector<vector<int> >& workloads, long long capacity) {
-  // Bin Packing heuristic
   workloads.clear();
+  vector<long long> bin_load;  // running cost sum per bin, parallel to workloads
   for (uint i = 0; i < costs.size(); i++) {
+    const long long item = costs[i].first;
     int next_bin = -1;
     for (uint j = 0; j < workloads.size(); j++) {
-      long long slack = capacity;
-      for (uint k = 0; k < workloads[j].size(); k++) {
-        slack -= costs[workloads[j][k]].first;
-      }
-      if (slack >= costs[i].first && next_bin == -1) {
+      if (capacity - bin_load[j] >= item) {
         next_bin = j;
         break;
       }
     }
     if (next_bin == -1) {
-      if (capacity < costs[i].second) {
-        return INT_MAX;
-      }
       next_bin = workloads.size();
       workloads.push_back(vector<int>());
+      bin_load.push_back(0);
     }
     workloads[next_bin].push_back(i);
+    bin_load[next_bin] += item;
   }
   return workloads.size();
 }
@@ -252,7 +254,13 @@ void Partition::compute_work_partition() {
   sort(costs.begin(), costs.end());
   reverse(costs.begin(), costs.end());
 
-  long long min_cost = costs.front().second - 1,
+  // Binary-search the smallest makespan `capacity` for which FFD packs the
+  // small (CPU) groups into <= cpu_threads bins. The lower bound only needs to
+  // sit at/below the true threshold (any capacity below the smallest group
+  // cost packs every group into its own bin -> bins == #groups), so 0 is a safe
+  // and exact lower bound; the upper bound (sum of all costs) trivially fits in
+  // one bin.
+  long long min_cost = 0,
             max_cost = total_costs(cubes) + total_costs(spheres) + 1;
 
   while (max_cost - min_cost > 1) {
