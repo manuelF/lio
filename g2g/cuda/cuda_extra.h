@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <iostream>
 #include <string>
+#include <cassert>
 
 #include <cmath>
 
@@ -199,6 +200,7 @@ inline double& elem(double3& a, uint i) {
     case 2:
       return a.z;
     default:
+      assert(false && "elem(double3): index out of range");
       return a.x;
   }
 }
@@ -212,6 +214,7 @@ inline const double& elem(const double3& a, uint i) {
     case 2:
       return a.z;
     default:
+      assert(false && "elem(double3): index out of range");
       return a.x;
   }
 }

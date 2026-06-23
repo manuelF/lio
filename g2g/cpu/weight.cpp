@@ -31,11 +31,17 @@ void PointGroupCPU<scalar_type>::compute_weights(void) {
     for (uint k = 0; k < total_atoms; ++k)
       adists[j * total_atoms + k] = fortran_vars.atom_atom_dists(j, k);
 
+  // O(1) home-atom membership instead of has_nucleii()'s linear std::find per
+  // point: flag the group's local nuclei once.
+  vector<char> atom_is_local(total_atoms, 0);
+  for (uint n = 0; n < this->total_nucleii(); n++)
+    atom_is_local[this->local2global_nuc[n]] = 1;
+
 #pragma omp parallel for
   for (int point = 0; point < (int)this->points.size(); point++) {
     uint atom = this->points[point].atom;
     const double3& pp = this->points[point].position;
-    bool home_in_local = this->has_nucleii(atom);
+    bool home_in_local = atom_is_local[atom];
 
     double atom_weight = cpu_becke_weight_for_point(
         pp.x, pp.y, pp.z,

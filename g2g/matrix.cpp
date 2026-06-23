@@ -145,8 +145,7 @@ template<class T> HostMatrix<T>& HostMatrix<T>::zero(void) noexcept {
 }
 
 template<class T> HostMatrix<T>& HostMatrix<T>::fill(T value) noexcept {
-  unsigned int total = stride * this->height;
-  for (uint i = 0; i < total; i++) { this->data[i] = value; }
+  std::fill(this->data, this->data + stride * this->height, value);
   return *this;
 }
 

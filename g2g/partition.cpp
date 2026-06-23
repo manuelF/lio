@@ -263,12 +263,15 @@ bool PointGroup<scalar_type>::is_significative(FunctionType type,
       double factor = pow((2.0 * exponent / M_PI), 3);
       factor = sqrt(factor * 4.0 * exponent);
       double norm = (type == FUNCTION_P ? sqrt(factor) : abs(factor));
+      int iters = 0;
       do {
         double div = (type == FUNCTION_P ? log(x) : 2 * log(x));
         double x1 = sqrt((max_function_exponent - log(norm) + div) / exponent);
         delta = abs(x - x1);
         x = x1;
-      } while (delta > e);
+        // Cap iterations: the fixed-point normally converges in a few steps;
+        // the bound only guards a pathological non-converging input.
+      } while (delta > e && ++iters < 1000);
       return (sqrt(d2) < x);
     } break;
   }
@@ -407,8 +410,12 @@ void Partition::clear() {
 }
 
 void Partition::rebalance(vector<double>& times, vector<double>& finishes) {
-  for (int device = 0; device < 2; device++) {
-    for (int rondas = 0; rondas < 5; rondas++) {
+  // device 0 = CPU bins, device 1 = GPU bins.
+  const int kDeviceClasses = 2;
+  const int kRebalanceRounds = 5;
+  const double kImbalanceTolerance = 0.02;  // stop when skew < 2% of finish time
+  for (int device = 0; device < kDeviceClasses; device++) {
+    for (int rondas = 0; rondas < kRebalanceRounds; rondas++) {
       int largest = 0;
       int smallest = 0;
 
@@ -433,7 +440,7 @@ void Partition::rebalance(vector<double>& times, vector<double>& finishes) {
       if (largest != smallest && work[largest].size() > 1) {
         double lt = finishes[largest];
         double moved = 0;
-        while (diff / lt >= 0.02) {
+        while (diff / lt >= kImbalanceTolerance) {
           int mini = -1;
           double currentmini = diff;
           for (uint i = 0; i < work[largest].size(); i++) {
