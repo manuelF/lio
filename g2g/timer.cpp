@@ -117,6 +117,9 @@ void Timer::print(void) {
 }
 
 /**** to be used by fortran ****/
+// NOT thread-safe: the state below is process-global with no locking. The
+// g2g_timer_* entry points are only ever called from the single-threaded
+// Fortran driver -- never from inside the OpenMP solve region.
 Timer global_timer;
 string current_timer;
 // Return-address stack for cumulative (sum) timers. Each entry is the
@@ -149,7 +152,6 @@ extern "C" void g2g_timer_start_(const char* timer_name,
                                  unsigned int length_arg) {
   if (G2G::timers_gpu_exact()) {
     string tname(timer_name, length_arg);
-    tname.append("\0");
 
     if (fortran_timers.find(tname) == fortran_timers.end()) {
       fortran_timers[tname] = Timer();
@@ -163,11 +165,11 @@ extern "C" void g2g_timer_stop_(const char* timer_name,
                                 unsigned int length_arg) {
   if (G2G::timers_gpu_exact()) {
     string tname(timer_name, length_arg);
-    tname.append("\0");
 
     Timer::sync();
     if (fortran_timers.find(tname) == fortran_timers.end()) {
       cout << "no existe timer! (" << tname << ")" << endl;
+      return;
     }
     fortran_timers[tname].stop();
 
@@ -179,11 +181,11 @@ extern "C" void g2g_timer_pause_(const char* timer_name,
                                  unsigned int length_arg) {
   if (G2G::timers_gpu_exact()) {
     string tname(timer_name, length_arg);
-    tname.append("\0");
 
     Timer::sync();
     if (fortran_timers.find(tname) == fortran_timers.end()) {
       cout << "no existe timer! (" << tname << ")" << endl;
+      return;
     }
     fortran_timers[tname].pause();
 
@@ -202,7 +204,6 @@ extern "C" void g2g_timer_sum_start_(const char* timer_name,
     const int node_depth = timer_depth++;
     if (!timer_node_recorded(node_depth)) return;
     string tname(timer_name, length_arg);
-    tname.append("\0");
     if (timer_children.find(tname) == timer_children.end()) {
       timer_children[tname] = set<string>();
     }
@@ -252,7 +253,6 @@ extern "C" void g2g_timer_sum_stop_(const char* timer_name,
     const int node_depth = --timer_depth;
     if (!timer_node_recorded(node_depth)) return;
     string tname(timer_name, length_arg);
-    tname.append("\0");
     Timer::sync();
     if (current_timer.compare(tname) != 0) {
       cout << "Error: not the current timer: (" << tname << "," << current_timer
@@ -275,7 +275,6 @@ extern "C" void g2g_timer_sum_pause_(const char* timer_name,
     const int node_depth = --timer_depth;  // see sum_stop
     if (!timer_node_recorded(node_depth)) return;
     string tname(timer_name, length_arg);
-    tname.append("\0");
     Timer::sync();
     if (current_timer.compare(tname) != 0) {
       cout << "Error: not the current timer: (" << tname << ")" << endl;

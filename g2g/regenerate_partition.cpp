@@ -784,16 +784,20 @@ void Partition::regenerate(void) {
   for (int i = work.size(); i < G2G::cpu_threads + G2G::gpu_threads; i++)
     work.push_back(vector<int>());
 
-  for (uint i = 0; i < cubes.size(); i++)
-    if (cubes[i]->is_big_group()) {
-      work[G2G::cpu_threads + current_gpu].push_back(i);
-      current_gpu = (current_gpu + 1) % G2G::gpu_threads;
-    }
+  // Only round-robin big groups across GPU bins when GPUs exist; no group is
+  // ever big_group() with gpu_threads==0, but guard the modulo explicitly.
+  if (G2G::gpu_threads > 0) {
+    for (uint i = 0; i < cubes.size(); i++)
+      if (cubes[i]->is_big_group()) {
+        work[G2G::cpu_threads + current_gpu].push_back(i);
+        current_gpu = (current_gpu + 1) % G2G::gpu_threads;
+      }
 
-  for (uint i = 0; i < spheres.size(); i++)
-    if (spheres[i]->is_big_group()) {
-      work[G2G::cpu_threads + current_gpu].push_back(i + cubes.size());
-      current_gpu = (current_gpu + 1) % G2G::gpu_threads;
-    }
+    for (uint i = 0; i < spheres.size(); i++)
+      if (spheres[i]->is_big_group()) {
+        work[G2G::cpu_threads + current_gpu].push_back(i + cubes.size());
+        current_gpu = (current_gpu + 1) % G2G::gpu_threads;
+      }
+  }
   if (verbose > 4) diagnostic();
 }

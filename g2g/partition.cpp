@@ -721,8 +721,8 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
   }*/
 
   *fort_energy_ptr = energy;
-  if (*fort_energy_ptr != *fort_energy_ptr) {
-    std::cout << "I see dead peaple " << std::endl;
+  if (std::isnan(*fort_energy_ptr)) {
+    std::cerr << "ERROR: g2g energy diverged to NaN; aborting." << std::endl;
 #if GPU_KERNELS
     cudaDeviceReset();
 #endif
