@@ -94,8 +94,6 @@ namespace G2G {
 
       void deallocate(void) noexcept;
 
-      void to_constant(const char* constant);
-
       // Row stride in elements (>= width).  Padded to 64-byte boundary so
       // that every row(j) pointer is 64-byte aligned when the base is.
       unsigned int stride;
@@ -104,6 +102,9 @@ namespace G2G {
       bool pinned;
       void alloc_data(void) noexcept;
       void dealloc_data(void) noexcept;
+      // (Re)allocate for width*height of T, reusing the current buffer if the
+      // shape matches. Shared by the copy-assignment paths.
+      void ensure_storage(unsigned int width, unsigned int height) noexcept;
 
       // Compute stride: round width up to the next multiple of 64/sizeof(T)
       // so that consecutive rows are cache-line aligned.
@@ -113,8 +114,6 @@ namespace G2G {
         return (w + elems_per_line - 1) / elems_per_line * elems_per_line;
       }
   };
-
-  template<class T> void to_constant(const char* constant, const T& value);
 
   template <class T> class CudaMatrix : public Matrix<T> {
     public:
@@ -140,6 +139,11 @@ namespace G2G {
       void copy_submatrix(const std::vector<T>& v, unsigned int elements = 0) noexcept;
 
       void deallocate(void) noexcept;
+
+    private:
+      // (Re)allocate device storage for width*height of T, reusing the current
+      // buffer if the byte size matches. Shared by the copy-assignment overloads.
+      void ensure_storage(unsigned int width, unsigned int height) noexcept;
   };
 
   template <class T> class FortranMatrix : public Matrix<T> {

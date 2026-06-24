@@ -8,6 +8,8 @@
 #include "partition.h"
 
 using namespace G2G;
+using std::cout;
+using std::endl;
 
 
 #if USE_LIBXC

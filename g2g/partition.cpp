@@ -40,7 +40,8 @@ void gpu_release_group_rmm_texture(unsigned long long& tex, void*& tex_src);
 ostream& operator<<(ostream& io, const Timers& t) {
   ostringstream ss;
   ss << "density = " << t.density << " rmm = " << t.rmm
-     << " forces = " << t.forces << " functions = " << t.functions;
+     << " forces = " << t.forces << " functions = " << t.functions
+     << " density_derivs = " << t.density_derivs;
   io << ss.str() << endl;
   return io;
 }
@@ -66,35 +67,7 @@ bool PointGroupGPU<scalar_type>::is_big_group() const {
 }
 
 template <class scalar_type>
-void PointGroupGPU<scalar_type>::get_rmm_input(
-    HostMatrix<scalar_type>& rmm_input, FortranMatrix<double>& source) const {
-  rmm_input.zero();
-  for (uint i = 0, ii = 0; i < this->total_functions_simple(); i++) {
-    uint inc_i = this->small_function_type(i);
-
-    for (uint k = 0; k < inc_i; k++, ii++) {
-      uint big_i = this->local2global_func[i] + k;
-      for (uint j = 0, jj = 0; j < this->total_functions_simple(); j++) {
-        uint inc_j = this->small_function_type(j);
-
-        for (uint l = 0; l < inc_j; l++, jj++) {
-          uint big_j = this->local2global_func[j] + l;
-          if (big_i > big_j) continue;
-          uint big_index =
-              (big_i * fortran_vars.m - (big_i * (big_i - 1)) / 2) +
-              (big_j - big_i);
-
-          rmm_input(ii, jj) = (scalar_type)source.data[big_index];
-
-          rmm_input(jj, ii) = rmm_input(ii, jj);
-        }
-      }
-    }
-  }
-}
-
-template <class scalar_type>
-void PointGroupCPU<scalar_type>::get_rmm_input(
+void PointGroup<scalar_type>::get_rmm_input(
     HostMatrix<scalar_type>& rmm_input, FortranMatrix<double>& source) const {
   rmm_input.zero();
   const int indexes = this->rmm_bigs.size();
@@ -105,27 +78,13 @@ void PointGroupCPU<scalar_type>::get_rmm_input(
 }
 
 template <class scalar_type>
-void PointGroupCPU<scalar_type>::get_rmm_input(
+void PointGroup<scalar_type>::get_rmm_input(
     HostMatrix<scalar_type>& rmm_input) const {
   get_rmm_input(rmm_input, fortran_vars.rmm_input_ndens1);
 }
 
 template <class scalar_type>
-void PointGroupGPU<scalar_type>::get_rmm_input(
-    HostMatrix<scalar_type>& rmm_input) const {
-  get_rmm_input(rmm_input, fortran_vars.rmm_input_ndens1);
-}
-
-template <class scalar_type>
-void PointGroupCPU<scalar_type>::get_rmm_input(
-    HostMatrix<scalar_type>& rmm_input_a,
-    HostMatrix<scalar_type>& rmm_input_b) const {
-  get_rmm_input(rmm_input_a, fortran_vars.rmm_dens_a);
-  get_rmm_input(rmm_input_b, fortran_vars.rmm_dens_b);
-}
-
-template <class scalar_type>
-void PointGroupGPU<scalar_type>::get_rmm_input(
+void PointGroup<scalar_type>::get_rmm_input(
     HostMatrix<scalar_type>& rmm_input_a,
     HostMatrix<scalar_type>& rmm_input_b) const {
   get_rmm_input(rmm_input_a, fortran_vars.rmm_dens_a);
@@ -490,12 +449,6 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
                       bool OPEN) {
   double energy = 0.0;
 
-  double cubes_energy = 0, spheres_energy = 0;
-  double cubes_energy_i = 0, spheres_energy_i = 0;
-  double cubes_energy_c = 0, spheres_energy_c = 0;
-  double cubes_energy_c1 = 0, spheres_energy_c1 = 0;
-  double cubes_energy_c2 = 0, spheres_energy_c2 = 0;
-
   Timer smallgroups, biggroups;
 
 #if GPU_KERNELS
@@ -579,15 +532,13 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
         if (ind >= cubes.size()) {
           spheres[ind - cubes.size()]->solve_opened(
               ts, compute_rmm, lda, compute_forces, compute_energy,
-              local_energy, spheres_energy_i, spheres_energy_c,
-              spheres_energy_c1, spheres_energy_c2, fort_forces_ms[i],
+              local_energy, fort_forces_ms[i],
               rmm_outputs_a[i], rmm_outputs_b[i], becke_dens[i],
               becke_spin[i], cdft_vars_local);
         } else {
           cubes[ind]->solve_opened(
               ts, compute_rmm, lda, compute_forces, compute_energy,
-              local_energy, spheres_energy_i, spheres_energy_c,
-              spheres_energy_c1, spheres_energy_c2, fort_forces_ms[i],
+              local_energy, fort_forces_ms[i],
               rmm_outputs_a[i], rmm_outputs_b[i], becke_dens[i],
               becke_spin[i], cdft_vars_local);
         }
@@ -719,13 +670,6 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
       } 
     }
   }
-
-  /*  if (OPEN && compute_energy) {
-    std::cout << " Ei:  " << cubes_energy_i + spheres_energy_i << std::endl;
-    std::cout << " Ec:  " << cubes_energy_c + spheres_energy_c << std::endl;
-    std::cout << " Ec1: " << cubes_energy_c1 + spheres_energy_c1 << std::endl;
-    std::cout << " Ec2: " << cubes_energy_c2 + spheres_energy_c2 << std::endl;
-  }*/
 
   *fort_energy_ptr = energy;
   if (std::isnan(*fort_energy_ptr)) {

@@ -14,10 +14,6 @@
 
 #include "global_memory_pool.h"
 
-using std::cout;
-using std::endl;
-using std::pair;
-
 namespace G2G {
 struct Timers {
   Timer rmm, density, forces, functions, density_derivs;
@@ -95,12 +91,13 @@ class PointGroup {
             local2global_nuc.end());
   }
 
-  virtual void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input,
-                             FortranMatrix<double>& source) const = 0;
-  virtual void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input) const = 0;
-  virtual void get_rmm_input(
-      G2G::HostMatrix<scalar_type>& rmm_input_a,
-      G2G::HostMatrix<scalar_type>& rmm_input_b) const = 0;
+  // Build the per-group local RMM submatrix from the packed-triangular global
+  // source via the precomputed compute_indexes() lists. Shared by CPU and GPU.
+  void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input,
+                     FortranMatrix<double>& source) const;
+  void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input) const;
+  void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input_a,
+                     G2G::HostMatrix<scalar_type>& rmm_input_b) const;
 
   void add_rmm_output(const G2G::HostMatrix<scalar_type>& rmm_output,
                       FortranMatrix<double>& target) const;
@@ -128,7 +125,7 @@ class PointGroup {
 
   virtual void solve_opened(Timers& timers, bool compute_rmm, bool lda,
                             bool compute_forces, bool compute_energy,
-                            double& energy, double&, double&, double&, double&,
+                            double& energy,
                             HostMatrix<double>&, HostMatrix<double>&,
                             HostMatrix<double>&, HostMatrix<double>&,
                             HostMatrix<double>&, CDFTVars&) = 0;
@@ -137,11 +134,6 @@ class PointGroup {
                             bool compute_forces, bool compute_energy,
                             double& energy, HostMatrix<double>&, int,
                             HostMatrix<double>&, HostMatrix<double>&, CDFTVars&) = 0;
-
-  virtual void solve(Timers& timers, bool compute_rmm, bool lda,
-                     bool compute_forces, bool compute_energy, double& energy,
-                     double&, double&, double&, double&, HostMatrix<double>&,
-                     int, HostMatrix<double>&, bool) = 0;
 
   virtual void lr_closed_init() = 0;
   virtual void solve_closed_lr(double* T, HostMatrix<double>& Fock) = 0;
@@ -174,14 +166,11 @@ class PointGroupCPU : public PointGroup<scalar_type> {
   virtual void compute_weights(void);
   void output_cost() const;
   bool is_big_group() const;
-  virtual void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input,
-                             FortranMatrix<double>& source) const;
-  virtual void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input) const;
-  virtual void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input_a,
-                             G2G::HostMatrix<scalar_type>& rmm_input_b) const;
+  // Pull the base get_rmm_input into scope for unqualified calls (dependent base).
+  using PointGroup<scalar_type>::get_rmm_input;
   virtual void solve_opened(Timers& timers, bool compute_rmm, bool lda,
                             bool compute_forces, bool compute_energy,
-                            double& energy, double&, double&, double&, double&,
+                            double& energy,
                             HostMatrix<double>&, HostMatrix<double>&,
                             HostMatrix<double>&, HostMatrix<double>&,
                             HostMatrix<double>&, CDFTVars&);
@@ -190,11 +179,6 @@ class PointGroupCPU : public PointGroup<scalar_type> {
                             bool compute_forces, bool compute_energy,
                             double& energy, HostMatrix<double>&, int,
                             HostMatrix<double>&, HostMatrix<double>&, CDFTVars&);
-
-  virtual void solve(Timers& timers, bool compute_rmm, bool lda,
-                     bool compute_forces, bool compute_energy, double& energy,
-                     double&, double&, double&, double&, HostMatrix<double>&,
-                     int, HostMatrix<double>&, bool);
 
   virtual void get_tred_input(G2G::HostMatrix<scalar_type>& tre_input,G2G::HostMatrix<double>& source) const;
   virtual void lr_closed_init();
@@ -238,20 +222,15 @@ class PointGroupGPU: public PointGroup<scalar_type> {
     virtual void compute_functions(bool, bool);
     virtual void compute_weights(void);
     bool is_big_group() const;
-    virtual void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input, FortranMatrix<double>& source) const;
-    virtual void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input) const;
-    virtual void get_rmm_input(G2G::HostMatrix<scalar_type>& rmm_input_a, G2G::HostMatrix<scalar_type>& rmm_input_b) const;
+    // Pull the base get_rmm_input into scope for unqualified calls (dependent base).
+    using PointGroup<scalar_type>::get_rmm_input;
     virtual void solve_opened(Timers& timers, bool compute_rmm, bool lda, bool compute_forces,
-                              bool compute_energy, double& energy, double &, double &, double &, double &,
+                              bool compute_energy, double& energy,
                               HostMatrix<double> &, HostMatrix<double> &, HostMatrix<double> &,
                               HostMatrix<double>&, HostMatrix<double>&, CDFTVars&);
     virtual void solve_closed(Timers& timers, bool compute_rmm, bool lda, bool compute_forces,
                               bool compute_energy, double& energy, HostMatrix<double> &, int,
                               HostMatrix<double> &, HostMatrix<double>&, CDFTVars& );
-
-    virtual void solve(Timers& timers, bool compute_rmm, bool lda, bool compute_forces,
-        bool compute_energy, double& energy, double &, double &, double &, double &,
-        HostMatrix<double> &, int, HostMatrix<double> &, bool);
 
     virtual void get_tred_input(G2G::HostMatrix<scalar_type>& tre_input,G2G::HostMatrix<double>& source) const;
     virtual void lr_closed_init();

@@ -315,27 +315,6 @@ template void gpu_set_atom_positions<float3>(const HostMatrix<float3>& m);
 #endif
 
 template<class scalar_type>
-void PointGroupGPU<scalar_type>::solve(
-    Timers& timers, bool compute_rmm, bool lda, bool compute_forces,
-    bool compute_energy, double& energy,double& energy_i, double& energy_c,
-    double& energy_c1, double& energy_c2,  HostMatrix<double>& fort_forces_ms,
-    int inner_threads, HostMatrix<double>& rmm_output_local, bool open){
-/*
-  if ( open ) {
-      solve_opened( timers, compute_rmm, lda, compute_forces, compute_energy,
-                    energy, energy_i, energy_c, energy_c1, energy_c2,
-                    fort_forces_ms );
-  }
-  else {
-      solve_closed( timers, compute_rmm, lda, compute_forces, compute_energy,
-                    energy, fort_forces_ms, inner_threads, rmm_output_local );
-  }
-*/
-//  counter_iter++;                                                            // For Debug FF
-//  std::cout << "Grupo " << counter_iter << " Energia : " << energy << " \n"; // For Debug FF
-}
-
-template<class scalar_type>
 void PointGroupGPU<scalar_type>::solve_closed(
     Timers& timers,
     bool compute_rmm, bool lda, bool compute_forces, bool compute_energy,
@@ -883,8 +862,7 @@ void PointGroupGPU<scalar_type>::solve_closed(
 template<class scalar_type>
 void PointGroupGPU<scalar_type>::solve_opened(
     Timers& timers, bool compute_rmm, bool lda, bool compute_forces,
-    bool compute_energy, double& energy, double& energy_i,
-    double& energy_c, double& energy_c1, double& energy_c2,
+    bool compute_energy, double& energy,
     HostMatrix<double>& fort_forces_ms, HostMatrix<double>& rmm_output_local_a,
     HostMatrix<double>& rmm_output_local_b, HostMatrix<double>& becke_dens,
     HostMatrix<double>& becke_spin, CDFTVars& my_cdft_vars){

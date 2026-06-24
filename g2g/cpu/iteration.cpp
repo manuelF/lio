@@ -31,13 +31,6 @@ using std::vector;
 namespace G2G {
 
 template <class scalar_type>
-void PointGroupCPU<scalar_type>::solve(
-    Timers& timers, bool compute_rmm, bool lda, bool compute_forces,
-    bool compute_energy, double& energy, double& energy_i, double& energy_c,
-    double& energy_c1, double& energy_c2, HostMatrix<double>& fort_forces,
-    int inner_threads, HostMatrix<double>& rmm_global_output, bool OPEN) {}
-
-template <class scalar_type>
 void PointGroupCPU<scalar_type>::solve_closed(
     Timers& timers, bool compute_rmm, bool lda, bool compute_forces,
     bool compute_energy, double& energy, HostMatrix<double>& fort_forces,
@@ -292,8 +285,7 @@ void PointGroupCPU<scalar_type>::solve_closed(
 template <class scalar_type>
 void PointGroupCPU<scalar_type>::solve_opened(
     Timers& timers, bool compute_rmm, bool lda, bool compute_forces,
-    bool compute_energy, double& energy, double& energy_i, double& energy_c,
-    double& energy_c1, double& energy_c2, HostMatrix<double>& fort_forces,
+    bool compute_energy, double& energy, HostMatrix<double>& fort_forces,
     HostMatrix<double>& rmm_output_local_a,
     HostMatrix<double>& rmm_output_local_b, HostMatrix<double>& becke_dens,
     HostMatrix<double>& becke_spin, CDFTVars& my_cdft_vars) {

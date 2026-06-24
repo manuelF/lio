@@ -1,6 +1,8 @@
 #include "global_memory_pool.h"
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
+#include <iostream>
 
 // Only include it to cudaGetMemoryInfo to accurately measure the device memory.
 #include "cuda_includes.h"
@@ -19,7 +21,20 @@ int GlobalMemoryPool::tryAlloc(size_t size) {
 
 void GlobalMemoryPool::dealloc(size_t size, int device) {
   if (!_init) init();
+  if (device < 0 || device >= static_cast<int>(_freeGlobalMemory.size())) {
+    std::cerr << "GlobalMemoryPool::dealloc: device " << device
+              << " out of range (have " << _freeGlobalMemory.size() << ")\n";
+    abort();
+  }
   _freeGlobalMemory[device] += size;
+  // Freed budget must never exceed the device total (alloc/dealloc drift).
+  if (_totalGlobalMemory[device] > 0 &&
+      _freeGlobalMemory[device] > _totalGlobalMemory[device]) {
+    std::cerr << "GlobalMemoryPool::dealloc: budget overflow on device "
+              << device << " (" << _freeGlobalMemory[device] << " > "
+              << _totalGlobalMemory[device] << ")\n";
+    abort();
+  }
 }
 
 void GlobalMemoryPool::dealloc(size_t size) {
@@ -28,8 +43,7 @@ void GlobalMemoryPool::dealloc(size_t size) {
 #if GPU_KERNELS
   cudaGetDevice(&current_device);
 #endif
-  assert(_freeGlobalMemory[current_device] > size);
-  _freeGlobalMemory[current_device] += size;
+  dealloc(size, current_device);
 }
 
 void GlobalMemoryPool::init(double free_global_memory) {

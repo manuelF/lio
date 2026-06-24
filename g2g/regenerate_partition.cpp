@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <climits>
 #include <cassert>
+#include <cerrno>
 
 #include "common.h"
 #include "init.h"
@@ -294,10 +295,20 @@ void Partition::compute_work_partition() {
 }
 
 int getintenv(const char* str, int default_value) {
-  char* v = getenv(str);
-  if (v == NULL) return default_value;
-  int ret = strtol(v, NULL, 10);
-  return ret;
+  const char* v = getenv(str);
+  if (v == NULL || v[0] == '\0') return default_value;
+  char* end = NULL;
+  errno = 0;
+  long ret = strtol(v, &end, 10);
+  // Reject trailing garbage, overflow and negatives (consumers are counts;
+  // a silent 0 from bad input would flip every group onto the GPU).
+  if (*end != '\0' || errno != 0 || ret < 0 ||
+      ret > std::numeric_limits<int>::max()) {
+    std::cerr << "g2g: ignoring invalid value \"" << v << "\" for " << str
+              << "; using default " << default_value << std::endl;
+    return default_value;
+  }
+  return static_cast<int>(ret);
 }
 
 void diagnostic() {
