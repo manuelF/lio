@@ -43,34 +43,61 @@ subroutine dipole(uDip, Pmat_v, nElec, at_pos, at_dists, atom_z, mm_charges, &
    LIODBLE, intent(inout)        :: uDip(3)
    logical, intent(in)           :: dipNUC
 
-   LIODBLE, allocatable :: dip_mat(:,:), uDipAt(:), uDip_reg(:,:), &
-                           dip_mat_unpacked(:,:)
-   LIODBLE :: Qc, factor
-   integer :: iCount, iFunct, jFunct, iReg, iatom, tIndex, Msize
-   
-   allocate(dip_mat(3, size(Pmat_v,1)), uDipAt(3))
-   dip_mat = 0.0D0
+   LIODBLE, allocatable :: dip_mat(:,:), uDip_reg(:,:), dip_mat_unpacked(:,:)
+   LIODBLE :: uDipAt(3), Qc, factor, pval
+   integer :: iCount, iFunct, jFunct, iReg, iatom, tIndex, Msize, MM, natom_qm
+   logical :: rebuild_ao
 
-   call intdip(dip_mat, at_pos, at_dists, Pmat_v)
+   ! Cache the pure AO dipole integrals <mu|r|nu> across fixed-geometry calls
+   ! (e.g. RT-TDDFT steps), invalidating whenever basis size, QM atom count,
+   ! nuclear charges, or QM atom positions change.
+   LIODBLE, allocatable, save :: cached_dip_ao(:,:), cached_pos(:,:)
+   integer, allocatable, save :: cached_z(:)
+   integer, save :: cached_MM = 0, cached_natom = 0
+
+   MM       = size(Pmat_v, 1)
+   natom_qm = size(atom_z, 1)
+
+   rebuild_ao = (cached_MM /= MM) .or. (cached_natom /= natom_qm)
+   if (.not. rebuild_ao) then
+      if (any(cached_z /= atom_z)) then
+         rebuild_ao = .true.
+      else if (any(abs(cached_pos - at_pos(1:natom_qm, 1:3)) > 0.0D0)) then
+         rebuild_ao = .true.
+      endif
+   endif
+
+   if (rebuild_ao) then
+      if (allocated(cached_dip_ao)) deallocate(cached_dip_ao)
+      if (allocated(cached_pos))    deallocate(cached_pos)
+      if (allocated(cached_z))      deallocate(cached_z)
+      allocate(cached_dip_ao(3, MM), cached_pos(natom_qm, 3), cached_z(natom_qm))
+      call intdip(cached_dip_ao, at_pos, at_dists)
+      cached_pos   = at_pos(1:natom_qm, 1:3)
+      cached_z     = atom_z
+      cached_MM    = MM
+      cached_natom = natom_qm
+   endif
 
    uDip = 0.0D0
-   do iCount = 1, size(Pmat_v,1)
-      uDip(1) = uDip(1) + dip_mat(1, iCount) 
-      uDip(2) = uDip(2) + dip_mat(2, iCount) 
-      uDip(3) = uDip(3) + dip_mat(3, iCount) 
+   do iCount = 1, MM
+      pval    = Pmat_v(iCount)
+      uDip(1) = uDip(1) + cached_dip_ao(1, iCount) * pval
+      uDip(2) = uDip(2) + cached_dip_ao(2, iCount) * pval
+      uDip(3) = uDip(3) + cached_dip_ao(3, iCount) * pval
    enddo
 
    uDipAt = 0.0D0
    Qc     = 0.0D0
-   do iCount = 1, size(atom_z,1)
+   do iCount = 1, natom_qm
       Qc  = Qc  + atom_z(iCount)
       uDipAt(1) = uDipAt(1) + atom_z(iCount) * at_pos(iCount,1)
       uDipAt(2) = uDipAt(2) + atom_z(iCount) * at_pos(iCount,2)
       uDipAt(3) = uDipAt(3) + atom_z(iCount) * at_pos(iCount,3)
    enddo
 
-   if (size(mm_charges,1) > size(atom_z,1)) then
-      do iCount = size(atom_z,1)+1, size(mm_charges,1)
+   if (size(mm_charges,1) > natom_qm) then
+      do iCount = natom_qm+1, size(mm_charges,1)
          Qc = Qc + mm_charges(iCount)
       enddo
    endif
@@ -92,11 +119,18 @@ subroutine dipole(uDip, Pmat_v, nElec, at_pos, at_dists, atom_z, mm_charges, &
 
    ! Now separates dipole contributions by region.
    if (prop_regions%n_regions < 1) then
-      deallocate(dip_mat, uDipAt)
       return
    endif
 
-   Msize = int(sqrt(2.0D0 * size(Pmat_v,1)))
+   allocate(dip_mat(3, MM))
+   do iCount = 1, MM
+      pval = Pmat_v(iCount)
+      dip_mat(1, iCount) = cached_dip_ao(1, iCount) * pval
+      dip_mat(2, iCount) = cached_dip_ao(2, iCount) * pval
+      dip_mat(3, iCount) = cached_dip_ao(3, iCount) * pval
+   enddo
+
+   Msize = int(sqrt(2.0D0 * MM))
    allocate(uDip_reg(3,prop_regions%n_regions))
 
    allocate(dip_mat_unpacked(Msize,Msize))
@@ -136,7 +170,7 @@ subroutine dipole(uDip, Pmat_v, nElec, at_pos, at_dists, atom_z, mm_charges, &
       if (print_dip == 2) call region_write_dipole_td(uDip_reg, td_time)
    endif
   
-   deallocate(dip_mat, uDipAt, uDip_reg, dip_mat_unpacked)
+   deallocate(dip_mat, uDip_reg, dip_mat_unpacked)
 end subroutine dipole
 
 ! Prints the dipole moment to output, where dipxyz is the dipole moment vector.!
