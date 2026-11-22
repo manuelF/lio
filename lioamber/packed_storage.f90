@@ -39,7 +39,8 @@ subroutine spunpack(UPLO, NM, Vector, Matrix)
     integer,intent(in)  :: NM
     LIODBLE ,intent(in)  :: Vector(NM*(NM+1)/2)
     LIODBLE ,intent(out) :: Matrix(NM,NM)
-    integer             :: ii, jj, idx
+    integer, parameter  :: TILE = 32
+    integer             :: ii, jj, idx, base, ib, jb, iend, jend
 
     if (UPLO.eq.'U') then
         do jj = 1, NM
@@ -51,13 +52,48 @@ subroutine spunpack(UPLO, NM, Vector, Matrix)
         enddo
 
     else if (UPLO.eq.'L') then
-        do ii = 1, NM
-        do jj = 1, ii
-            idx = ii + (2*NM-jj)*(jj-1)/2
-            Matrix(ii,jj) = Vector(idx)
-            Matrix(jj,ii) = Vector(idx)
-        enddo
-        enddo
+        if (NM < 128) then
+            do jj = 1, NM
+                base = (2*NM - jj) * (jj - 1) / 2
+                Matrix(jj, jj) = Vector(base + jj)
+                do ii = jj + 1, NM
+                    Matrix(ii, jj) = Vector(base + ii)
+                    Matrix(jj, ii) = Vector(base + ii)
+                enddo
+            enddo
+        else
+            ! Pass 1: stride-1 read of Vector and stride-1 write of lower triangle.
+            !$omp parallel do default(none) shared(NM, Vector, Matrix) &
+            !$omp private(jj, ii, base) schedule(guided)
+            do jj = 1, NM
+                base = (2*NM - jj) * (jj - 1) / 2
+                do ii = jj, NM
+                    Matrix(ii, jj) = Vector(base + ii)
+                enddo
+            enddo
+            !$omp end parallel do
+
+            ! Pass 2: cache-tiled mirror of lower triangle into upper triangle.
+            !$omp parallel do default(none) shared(NM, Matrix) &
+            !$omp private(jb, ib, jend, iend, jj, ii) schedule(guided)
+            do jb = 1, NM, TILE
+                jend = min(jb + TILE - 1, NM)
+                do ib = 1, jb - 1, TILE
+                    iend = min(ib + TILE - 1, NM)
+                    do jj = jb, jend
+                        do ii = ib, iend
+                            Matrix(ii, jj) = Matrix(jj, ii)
+                        enddo
+                    enddo
+                enddo
+                do jj = jb, jend
+                    do ii = jb, jj - 1
+                        Matrix(ii, jj) = Matrix(jj, ii)
+                    enddo
+                enddo
+            enddo
+            !$omp end parallel do
+        endif
 
     else
         write(*,*) 'spunpack: Wrong value in UPLO.'
@@ -73,7 +109,8 @@ subroutine spunpack_rho(UPLO, NM, Vector, Matrix)
     integer, intent(in)  :: NM
     LIODBLE , intent(in)  :: Vector(NM*(NM+1)/2)
     LIODBLE , intent(out) :: Matrix(NM,NM)
-    integer              :: ii, jj, idx
+    integer, parameter   :: TILE = 32
+    integer              :: ii, jj, idx, base, ib, jb, iend, jend
 
     if (UPLO.eq.'U') then
         do jj = 1, NM
@@ -86,15 +123,49 @@ subroutine spunpack_rho(UPLO, NM, Vector, Matrix)
                Matrix(jj,jj) = Vector(idx)
         enddo
     else if (UPLO.eq.'L') then
-        do ii = 1, NM
-            do jj = 1, ii - 1
-                idx = ii+(2*NM-jj)*(jj-1)/2
-                Matrix(ii,jj) = Vector(idx)/2
-                Matrix(jj,ii) = Vector(idx)/2
+        if (NM < 128) then
+            do jj = 1, NM
+                base = (2*NM - jj) * (jj - 1) / 2
+                Matrix(jj, jj) = Vector(base + jj)
+                do ii = jj + 1, NM
+                    Matrix(ii, jj) = Vector(base + ii) * 0.5D0
+                    Matrix(jj, ii) = Matrix(ii, jj)
+                enddo
             enddo
-            idx = jj + (2*NM-jj)*(jj-1)/2
-            Matrix(jj,jj) = Vector(idx)
-        enddo
+        else
+            ! Pass 1: stride-1 unpack of lower triangle (off-diagonals halved).
+            !$omp parallel do default(none) shared(NM, Vector, Matrix) &
+            !$omp private(jj, ii, base) schedule(guided)
+            do jj = 1, NM
+                base = (2*NM - jj) * (jj - 1) / 2
+                Matrix(jj, jj) = Vector(base + jj)
+                do ii = jj + 1, NM
+                    Matrix(ii, jj) = Vector(base + ii) * 0.5D0
+                enddo
+            enddo
+            !$omp end parallel do
+
+            ! Pass 2: cache-tiled mirror of lower triangle into upper triangle.
+            !$omp parallel do default(none) shared(NM, Matrix) &
+            !$omp private(jb, ib, jend, iend, jj, ii) schedule(guided)
+            do jb = 1, NM, TILE
+                jend = min(jb + TILE - 1, NM)
+                do ib = 1, jb - 1, TILE
+                    iend = min(ib + TILE - 1, NM)
+                    do jj = jb, jend
+                        do ii = ib, iend
+                            Matrix(ii, jj) = Matrix(jj, ii)
+                        enddo
+                    enddo
+                enddo
+                do jj = jb, jend
+                    do ii = jb, jj - 1
+                        Matrix(ii, jj) = Matrix(jj, ii)
+                    enddo
+                enddo
+            enddo
+            !$omp end parallel do
+        endif
     else
         write(*,*) 'spunpack_rho: Wrong value in UPLO.'
     endif
@@ -109,7 +180,7 @@ subroutine sprepack(UPLO, NM, Vector, Matrix)
     integer,intent(in)  :: NM
     LIODBLE ,intent(in)  :: Matrix(NM, NM)
     LIODBLE ,intent(out) :: Vector(NM*(NM+1)/2)
-    integer             :: ii, jj, idx
+    integer             :: ii, jj, idx, base
 
     if (UPLO.eq.'U') then
         do jj = 1, NM
@@ -119,12 +190,24 @@ subroutine sprepack(UPLO, NM, Vector, Matrix)
         enddo
         enddo
     else if (UPLO.eq.'L') then
-        do ii = 1, NM
-        do jj = 1, ii
-           idx = ii + (2*NM-jj)*(jj-1)/2
-           Vector(idx) = Matrix(ii,jj)
-        enddo
-        enddo
+        if (NM < 128) then
+            do jj = 1, NM
+                base = (2*NM - jj) * (jj - 1) / 2
+                do ii = jj, NM
+                    Vector(base + ii) = Matrix(ii, jj)
+                enddo
+            enddo
+        else
+            !$omp parallel do default(none) shared(NM, Vector, Matrix) &
+            !$omp private(jj, ii, base) schedule(guided)
+            do jj = 1, NM
+                base = (2*NM - jj) * (jj - 1) / 2
+                do ii = jj, NM
+                    Vector(base + ii) = Matrix(ii, jj)
+                enddo
+            enddo
+            !$omp end parallel do
+        endif
     else
          write(*,*) 'sprepack: Wrong value in UPLO.'
     endif
@@ -139,7 +222,7 @@ subroutine spunpack_rtc(UPLO, NM, Vector, Matrix)
     integer   , intent(in)  :: NM
     LIODBLE    , intent(in)  :: Vector(NM*(NM+1)/2)
     TDCOMPLEX , intent(out) :: Matrix(NM,NM)
-    integer   :: ii, jj, idx
+    integer   :: ii, jj, idx, base
 
     if (UPLO.eq.'U') then
         do jj = 1, NM
@@ -153,18 +236,16 @@ subroutine spunpack_rtc(UPLO, NM, Vector, Matrix)
             Matrix(ii,ii) = liocmplx(Vector(idx),0.0D0)
         enddo
     else if (UPLO.eq.'L') then
-        do ii=1,NM
-            do jj = 1, ii - 1
-                idx = ii + (2*NM-jj)*(jj-1)/2
-                Matrix(ii,jj) = liocmplx(Vector(idx),0.0D0)
-                Matrix(ii,jj) = Matrix(ii,jj)*real(0.5D0,COMPLEX_SIZE/2)
+        do jj = 1, NM
+            base = (2*NM - jj) * (jj - 1) / 2
+            Matrix(jj, jj) = liocmplx(Vector(base + jj), 0.0D0)
+            do ii = jj + 1, NM
+                Matrix(ii, jj) = liocmplx(Vector(base + ii) * 0.5D0, 0.0D0)
             enddo
-            idx = ii + (2*NM-ii)*(ii-1)/2
-            Matrix(ii,ii) = liocmplx(Vector(idx),0.0D0)
-            do jj = ii + 1, NM
-                idx = jj + (2*NM-ii)*(ii-1)/2
-                Matrix(ii,jj) = liocmplx(Vector(idx),0.0D0)
-                Matrix(ii,jj) = Matrix(ii,jj)*real(0.5D0,COMPLEX_SIZE/2)
+        enddo
+        do jj = 1, NM
+            do ii = 1, jj - 1
+                Matrix(ii, jj) = Matrix(jj, ii)
             enddo
         enddo
     else
@@ -179,7 +260,7 @@ subroutine sprepack_ctr(UPLO,NM,Vector,Matrix)
     integer   ,intent(in)   :: NM
     LIODBLE    , intent(out) :: Vector(NM*(NM+1)/2)
     TDCOMPLEX , intent(in)  :: Matrix(NM,NM)
-    integer                 :: ii, jj, idx
+    integer                 :: ii, jj, idx, base
 
     if (UPLO.eq.'U') then
         do jj = 1, NM
@@ -194,17 +275,26 @@ subroutine sprepack_ctr(UPLO,NM,Vector,Matrix)
         enddo
         enddo
     else if (UPLO.eq.'L') then
-        do ii = 1, NM
-        do jj = 1, ii
-            idx = ii + (2*NM-jj)*(jj-1)/2
-            if(ii.eq.jj) then
-                Vector(idx) = real(Matrix(ii,jj))
-            else
-                Vector(idx) = real(Matrix(ii,jj))
-                Vector(idx) = Vector(idx)*2.0D0
-           endif
-        enddo
-        enddo
+        if (NM < 128) then
+            do jj = 1, NM
+                base = (2*NM - jj) * (jj - 1) / 2
+                Vector(base + jj) = real(Matrix(jj, jj))
+                do ii = jj + 1, NM
+                    Vector(base + ii) = real(Matrix(ii, jj)) * 2.0D0
+                enddo
+            enddo
+        else
+            !$omp parallel do default(none) shared(NM, Vector, Matrix) &
+            !$omp private(jj, ii, base) schedule(guided)
+            do jj = 1, NM
+                base = (2*NM - jj) * (jj - 1) / 2
+                Vector(base + jj) = real(Matrix(jj, jj))
+                do ii = jj + 1, NM
+                    Vector(base + ii) = real(Matrix(ii, jj)) * 2.0D0
+                enddo
+            enddo
+            !$omp end parallel do
+        endif
     else
         write(*,*) 'spunpack_rtc: Wrong value in UPLO.'
     endif
