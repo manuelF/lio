@@ -6,6 +6,7 @@
 module propagators
    use gpu_interface, only: g2g_solve_groups
    use lio_interface
+   use linalg_interface
    use packed_storage_interface
    use gpu_timers_interface
 
@@ -122,7 +123,9 @@ subroutine magnus(Fock, RhoOld, RhoNew, M, N, dt, factorial)
    ! Everything is calculated in the ortonormal basis.
    ! Input : Fock(t+(deltat/2)), rho(t)
    ! Output: rho6 = rho(t+deltat)
+#ifdef CUBLAS
    use typedef_cumat, only: cumat_x
+#endif
 
    implicit none
    integer     , intent(in)  :: M, N
@@ -131,12 +134,11 @@ subroutine magnus(Fock, RhoOld, RhoNew, M, N, dt, factorial)
    TDCOMPLEX   , intent(out) :: RhoNew(M,M)
 
    integer       :: icount, jcount
+
+#ifdef CUBLAS
    TDCOMPLEX     :: alpha, beta, ICMPLX
 
    ! Persistent scratch across TD steps. Sized on first call, reused.
-   ! Avoids per-call alloc/destroy of M*M complex buffers; combined with
-   ! move_alloc-based cumat_exchange this cuts ~10us per magnus call from
-   ! Fortran heap churn that dominated the inter-step CPU gap.
    type(cumat_x), save          :: omega, comm_prev, comm_next, rho_m
    TDCOMPLEX, allocatable, save :: Omega1(:,:)
    integer, save :: cached_M = 0
@@ -187,6 +189,70 @@ subroutine magnus(Fock, RhoOld, RhoNew, M, N, dt, factorial)
 
    ! Stores the new density.
    call rho_m%get(rhoNew)
+#else
+   ! Real-split Hermitian BCH propagator:
+   ! Fock is real symmetric (F^T = F) and every BCH term C_{k-1} = R + i*I is
+   ! Hermitian (R^T = R, I^T = -I). With Omega = -i*dt*F:
+   !   C_k = f_k * (C_{k-1}*Omega - Omega*C_{k-1})
+   !       = i * (f_k * dt) * (F*C_{k-1} - C_{k-1}*F)
+   !       = -(A_I + A_I^T) + i * (A_R - A_R^T),
+   ! where [A_R | A_I] = f_k * (dt*F) * [R | I] is a single real GEMM of shape
+   ! (M, M) * (M, 2*M) — 4x fewer FLOPs and 2x fewer BLAS calls than two
+   ! complex GEMMs per BCH order, while preserving exact Hermiticity.
+   ! Matches TDCOMPLEX component precision (FP32 under TD_SIMPLE, FP64 otherwise).
+   integer, parameter :: RK = COMPLEX_SIZE / 2
+   integer :: kcount
+   real(kind=RK) :: scale, r_val, i_val
+   real(kind=RK), allocatable, save :: F_dt(:,:), C_prev(:,:), A_buf(:,:), &
+                                       Rho_re(:,:), Rho_im(:,:)
+   integer, save :: cached_M = 0
+
+   if (cached_M /= M) then
+      if (cached_M /= 0) deallocate(F_dt, C_prev, A_buf, Rho_re, Rho_im)
+      allocate(F_dt(M, M), C_prev(M, 2*M), A_buf(M, 2*M), &
+               Rho_re(M, M), Rho_im(M, M))
+      cached_M = M
+   endif
+
+   do jcount = 1, M
+      do icount = 1, M
+         F_dt(icount, jcount)     = real(Fock(icount, jcount) * dt, RK)
+         r_val                    = real(RhoOld(icount, jcount), RK)
+         i_val                    = aimag(RhoOld(icount, jcount))
+         Rho_re(icount, jcount)   = r_val
+         Rho_im(icount, jcount)   = i_val
+         C_prev(icount, jcount)   = r_val
+         C_prev(icount, M+jcount) = i_val
+      enddo
+   enddo
+
+   do kcount = 1, N
+      scale = real(factorial(kcount), RK)
+#ifdef TD_SIMPLE
+      call sgemm('N', 'N', M, 2*M, M, scale, F_dt, M, C_prev, M, 0.0E0, A_buf, M)
+#else
+      call dgemm('N', 'N', M, 2*M, M, scale, F_dt, M, C_prev, M, 0.0D0, A_buf, M)
+#endif
+
+      do jcount = 1, M
+         do icount = 1, M
+            r_val = -(A_buf(icount, M+jcount) + A_buf(jcount, M+icount))
+            i_val =   A_buf(icount, jcount)   - A_buf(jcount, icount)
+            C_prev(icount, jcount)   = r_val
+            C_prev(icount, M+jcount) = i_val
+            Rho_re(icount, jcount)   = Rho_re(icount, jcount) + r_val
+            Rho_im(icount, jcount)   = Rho_im(icount, jcount) + i_val
+         enddo
+      enddo
+   enddo
+
+   do jcount = 1, M
+      do icount = 1, M
+         RhoNew(icount, jcount) = cmplx(Rho_re(icount, jcount), &
+                                        Rho_im(icount, jcount), kind=RK)
+      enddo
+   enddo
+#endif
 end subroutine magnus
 
 subroutine do_TDexactExchange(Fmat,Fmat2,Eexact,MM,M,open_shell)

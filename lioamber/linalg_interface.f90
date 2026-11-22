@@ -52,6 +52,14 @@ module linalg_interface
       end subroutine dspmv
 
       ! ---- BLAS level 3 ----
+      subroutine sgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, &
+                       c, ldc)
+         character :: transa, transb
+         integer :: m, n, k, lda, ldb, ldc
+         real(kind=4) :: alpha, beta, a(lda, *), b(ldb, *)
+         real(kind=4) :: c(ldc, *)
+      end subroutine sgemm
+
       subroutine dgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, &
                        c, ldc)
          character :: transa, transb
@@ -59,6 +67,12 @@ module linalg_interface
          double precision :: alpha, beta, a(lda, *), b(ldb, *)
          double precision :: c(ldc, *)
       end subroutine dgemm
+
+      subroutine dsyrk(uplo, trans, n, k, alpha, a, lda, beta, c, ldc)
+         character :: uplo, trans
+         integer :: n, k, lda, ldc
+         double precision :: alpha, beta, a(lda, *), c(ldc, *)
+      end subroutine dsyrk
 
       subroutine cgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, &
                        c, ldc)
