@@ -1335,24 +1335,6 @@ void PointGroupGPU<scalar_type>::solve_opened(
   /* compute RMM */
   timers.rmm.start_and_sync();
   if (compute_rmm) {
-    threadBlock = dim3(RMM_BLOCK_SIZE_XY, RMM_BLOCK_SIZE_XY);
-    uint blocksPerRow = divUp(group_m, RMM_BLOCK_SIZE_XY);
-
-    // Only use enough blocks for lower triangle
-    threadGrid = dim3(blocksPerRow*(blocksPerRow+1)/2);
-
-    // Combined alpha+beta output: columns [0..group_m) hold rmm_a,
-    // columns [group_m..2*group_m) hold rmm_b. Letting one allocation cover
-    // both spins lets us run a single fused GEMM (cuBLAS path), single fused
-    // scatter, and skip the per-iter pre-zero — gpu_update_rmm and the GEMM
-    // both fully write every entry the scatter ever reads (lower triangle).
-    const unsigned int ldc_out = COALESCED_DIMENSION(group_m);
-    CudaMatrix<scalar_type>& rmm_output_ab_gpu = this->rmm_output_ab_cached;
-    rmm_output_ab_gpu.resize(ldc_out, 2 * group_m);
-    scalar_type* const rmm_out_a_ptr = rmm_output_ab_gpu.data;
-    scalar_type* const rmm_out_b_ptr =
-        rmm_output_ab_gpu.data + (size_t)ldc_out * group_m;
-
     // Adds CDFT terms to RMM factors.
     CudaMatrix<scalar_type> cdft_Vc;
     CudaMatrix<scalar_type> cdft_Vs_a;
@@ -1394,53 +1376,90 @@ void PointGroupGPU<scalar_type>::solve_opened(
                                                   my_cdft_vars.regions, cdft_Vs_b.data, factors_b_gpu.data);
     }
 
-    // For calls with a single block (pretty common with cubes) don't bother doing the arithmetic to get block position in the matrix
-    if (blocksPerRow > 1) {
-      static const char* off = getenv("LIO_RMM_CUBLAS");
-      if (off && off[0] == '0') {
-        // Hand-kernel path retained for the env-var escape hatch. One fused
-        // launch produces both alpha and beta into halves of the combined
-        // buffer, sharing Fi/Fj loads.
-        gpu_update_rmm_open<scalar_type,true><<<threadGrid, threadBlock>>>(
-            factors_a_gpu.data, factors_b_gpu.data, this->number_of_points,
-            rmm_out_a_ptr, rmm_out_b_ptr, function_values.data, group_m);
-      } else {
-        // Fused alpha+beta cuBLAS path: two dgmms + one larger GEMM, replacing
-        // the four prior cuBLAS launches and giving the GEMM 2x the tile
-        // count at our small group_m.
-        gpu_update_rmm_cublas_open<scalar_type>(
-            factors_a_gpu.data, factors_b_gpu.data, this->number_of_points,
-            rmm_out_a_ptr, function_values.data,
-            group_m, COALESCED_DIMENSION(this->number_of_points), ldc_out,
-            this->rmm_scaled_scratch);
+    if (group_m <= (uint)WARP_SIZE && n_indexes > 0) {
+      // Lazily build and upload the 32x32 (local_r, local_c) -> global_big
+      // lookup table once per group (4 KB).
+      if (!this->rmm_local_to_big_gpu.is_allocated()) {
+        std::vector<unsigned int> tbl(32 * 32, 0xffffffffu);
+        for (unsigned int k = 0; k < n_indexes; k++) {
+          tbl[this->rmm_rows[k] * 32 + this->rmm_cols[k]] = this->rmm_bigs[k];
+        }
+        this->rmm_local_to_big_gpu.resize(32 * 32, 1);
+        cudaMemcpy(this->rmm_local_to_big_gpu.data, tbl.data(),
+                   32 * 32 * sizeof(unsigned int), cudaMemcpyHostToDevice);
       }
-    } else {
-      // Single-block path (group_m <= RMM_BLOCK_SIZE_XY): too small for cuBLAS
-      // launch overhead. Fused open kernel halves launches vs the prior
-      // alpha+beta pair, which dominates TDDFT for small molecules where most
-      // groups are cubes with group_m <= 16.
-      gpu_update_rmm_open<scalar_type,false><<<threadGrid, threadBlock>>>(
-          factors_a_gpu.data, factors_b_gpu.data, this->number_of_points,
-          rmm_out_a_ptr, rmm_out_b_ptr, function_values.data, group_m);
-    }
 
-    cudaAssertNoError("update_rmm");
+      // 4x4 output-tiled + light split-K fused RMM + global Fock scatter:
+      // replaces 2x dgmm + sgemm + splitKreduce + scatter with ONE launch,
+      // zero intermediate buffers, and only split_k (<= 16) atomics per entry.
+      const unsigned int lda_f = COALESCED_DIMENSION(this->number_of_points);
+      const unsigned int n_tile_rows = divUp(group_m, 4u);
+      const unsigned int n_tri_tiles = n_tile_rows * (n_tile_rows + 1) / 2;
+      unsigned int split_k = divUp(240u, n_tri_tiles);
+      const unsigned int max_k_by_pts =
+          (this->number_of_points >= 512u) ? (this->number_of_points / 256u) : 1u;
+      if (split_k > 16u) split_k = 16u;
+      if (split_k > max_k_by_pts) split_k = max_k_by_pts;
+      if (split_k < 1u) split_k = 1u;
 
-    /*** Scatter local Fock (alpha+beta) to global packed Fock on GPU. Index
-     *** tables (bigs/rows/cols) were already uploaded by the gather block
-     *** above. Fused scatter: one launch writes both global_fock_a and _b,
-     *** sharing index loads across alpha+beta. */
-    if (n_indexes > 0) {
-      dim3 scatter_block(256);
-      dim3 scatter_grid((n_indexes + 255) / 256);
-      gpu_scatter_rmm_open<scalar_type><<<scatter_grid, scatter_block>>>(
-          rmm_out_a_ptr, rmm_out_b_ptr,
-          this->rmm_bigs_gpu.data,
-          this->rmm_rows_gpu.data, this->rmm_cols_gpu.data,
+      const dim3 tiled_grid(n_tri_tiles, split_k, 1);
+      const dim3 tiled_block(128, 1, 1);
+      gpu_update_rmm_scatter_open_tiled<scalar_type><<<tiled_grid, tiled_block>>>(
+          factors_a_gpu.data, factors_b_gpu.data, function_values.data,
+          this->rmm_local_to_big_gpu.data,
           s_global_fock_ab_dev.data,
           s_global_fock_ab_dev.data + rmm_global_size,
-          n_indexes, ldc_out);
-      cudaAssertNoError("gpu_scatter_rmm_open");
+          this->number_of_points, lda_f, group_m, split_k);
+      cudaAssertNoError("gpu_update_rmm_scatter_open_tiled");
+    } else {
+      threadBlock = dim3(RMM_BLOCK_SIZE_XY, RMM_BLOCK_SIZE_XY);
+      uint blocksPerRow = divUp(group_m, RMM_BLOCK_SIZE_XY);
+
+      // Only use enough blocks for lower triangle
+      threadGrid = dim3(blocksPerRow*(blocksPerRow+1)/2);
+
+      // Combined alpha+beta output: columns [0..group_m) hold rmm_a,
+      // columns [group_m..2*group_m) hold rmm_b.
+      const unsigned int ldc_out = COALESCED_DIMENSION(group_m);
+      CudaMatrix<scalar_type>& rmm_output_ab_gpu = this->rmm_output_ab_cached;
+      rmm_output_ab_gpu.resize(ldc_out, 2 * group_m);
+      scalar_type* const rmm_out_a_ptr = rmm_output_ab_gpu.data;
+      scalar_type* const rmm_out_b_ptr =
+          rmm_output_ab_gpu.data + (size_t)ldc_out * group_m;
+
+      if (blocksPerRow > 1) {
+        static const char* off = getenv("LIO_RMM_CUBLAS");
+        if (off && off[0] == '0') {
+          gpu_update_rmm_open<scalar_type,true><<<threadGrid, threadBlock>>>(
+              factors_a_gpu.data, factors_b_gpu.data, this->number_of_points,
+              rmm_out_a_ptr, rmm_out_b_ptr, function_values.data, group_m);
+        } else {
+          gpu_update_rmm_cublas_open<scalar_type>(
+              factors_a_gpu.data, factors_b_gpu.data, this->number_of_points,
+              rmm_out_a_ptr, function_values.data,
+              group_m, COALESCED_DIMENSION(this->number_of_points), ldc_out,
+              this->rmm_scaled_scratch);
+        }
+      } else {
+        gpu_update_rmm_open<scalar_type,false><<<threadGrid, threadBlock>>>(
+            factors_a_gpu.data, factors_b_gpu.data, this->number_of_points,
+            rmm_out_a_ptr, rmm_out_b_ptr, function_values.data, group_m);
+      }
+
+      cudaAssertNoError("update_rmm");
+
+      if (n_indexes > 0) {
+        dim3 scatter_block(256);
+        dim3 scatter_grid((n_indexes + 255) / 256);
+        gpu_scatter_rmm_open<scalar_type><<<scatter_grid, scatter_block>>>(
+            rmm_out_a_ptr, rmm_out_b_ptr,
+            this->rmm_bigs_gpu.data,
+            this->rmm_rows_gpu.data, this->rmm_cols_gpu.data,
+            s_global_fock_ab_dev.data,
+            s_global_fock_ab_dev.data + rmm_global_size,
+            n_indexes, ldc_out);
+        cudaAssertNoError("gpu_scatter_rmm_open");
+      }
     }
   }
   timers.rmm.pause_and_sync();

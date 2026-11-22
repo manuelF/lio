@@ -270,6 +270,10 @@ class PointGroupGPU: public PointGroup<scalar_type> {
     G2G::CudaMatrix<unsigned int> rmm_bigs_gpu;
     G2G::CudaMatrix<unsigned int> rmm_rows_gpu;
     G2G::CudaMatrix<unsigned int> rmm_cols_gpu;
+    // Dense 32x32 lookup table mapping (local_r, local_c) -> global packed
+    // Fock index (or 0xffffffffu if absent), lazily uploaded once for small
+    // groups (group_m <= 32) used by the tiled RMM+scatter kernel.
+    G2G::CudaMatrix<unsigned int> rmm_local_to_big_gpu;
 
     // Cached cudaArray + cudaTextureObject_t for the RMM-as-texture binding.
     // A cudaTextureObject_t bound directly to the gather output buffer via
