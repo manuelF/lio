@@ -31,6 +31,12 @@ void gpu_scatter_download_and_add_global_fock_open(
 bool gpu_prepare_fused_open_step(const double* h_rdm_a, const double* h_rdm_b,
                                  unsigned int rmm_global_size);
 void gpu_clear_fused_open_step();
+void gpu_invalidate_td_graph();
+bool gpu_try_solve_opened_single_graph(
+    PointGroupGPU<base_scalar_type>* grp,
+    const double* h_rdm_a, const double* h_rdm_b,
+    double* dst_fock_a, double* dst_fock_b,
+    unsigned int rmm_global_size, bool lda);
 void gpu_upload_global_rdm(const double* h_rdm,
                            const double* h_rdm_a,
                            const double* h_rdm_b,
@@ -307,6 +313,7 @@ void PointGroupCPU<scalar_type>::deallocate() {
 
 template <class scalar_type>
 void PointGroupGPU<scalar_type>::deallocate() {
+  gpu_invalidate_td_graph();
   if (this->inGlobal) {
     GlobalMemoryPool::dealloc(this->size_in_gpu(), current_device);
     function_values.deallocate();
@@ -480,8 +487,18 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
       bool fused_entry = false;
       if (work[gpu_slot].size() == 1 && rmm_global_size <= 1024) {
         const int ind0 = work[gpu_slot][0];
-        const PointGroup<base_scalar_type>* g0 =
+        PointGroup<base_scalar_type>* g0 =
             (ind0 >= (int)ncubes) ? spheres[ind0 - ncubes] : cubes[ind0];
+        PointGroupGPU<base_scalar_type>* g0_gpu =
+            static_cast<PointGroupGPU<base_scalar_type>*>(g0);
+        if (gpu_try_solve_opened_single_graph(
+                g0_gpu,
+                fortran_vars.rmm_dens_a.data, fortran_vars.rmm_dens_b.data,
+                fortran_vars.rmm_output_a.data, fortran_vars.rmm_output_b.data,
+                rmm_global_size, lda)) {
+          *fort_energy_ptr = 0.0;
+          return;
+        }
         if (g0->total_functions() <= 32 && !g0->rmm_bigs.empty()) {
           fused_entry = gpu_prepare_fused_open_step(
               fortran_vars.rmm_dens_a.data, fortran_vars.rmm_dens_b.data,

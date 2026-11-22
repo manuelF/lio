@@ -129,6 +129,246 @@ void gpu_clear_fused_open_step() {
   s_fused_zero_and_mapped_rdm = false;
 }
 
+// CUDA Graph cache for the single-GPU-bin small-m open-shell fast path
+// (e.g. RT-TDDFT merged cube): captures the 4-kernel sequence
+//   gpu_gather_rdm_open_vec2<true> -> gpu_compute_density_opened_warp ->
+//   gpu_accumulate_point_open -> gpu_update_rmm_scatter_open_tiled
+// plus the D2H cudaMemcpyAsync into s_pinned_fock_ab_host as one executable
+// graph on a dedicated non-blocking stream, eliminating per-step host launch
+// and D2H enqueue overhead across tens of thousands of steps.
+struct TdOpenGraphCache {
+  cudaStream_t stream = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  const void* group_ptr = nullptr;
+  const void* func_t_ptr = nullptr;
+  const void* grad_t_ptr = nullptr;
+  const void* hess_t_ptr = nullptr;
+  const void* rdm_dev_ptr = nullptr;
+  const void* fock_dev_ptr = nullptr;
+  const void* fock_host_ptr = nullptr;
+  unsigned int rmm_global_size = 0;
+  unsigned int npoints = 0;
+  unsigned int group_m = 0;
+  double fexc = 0.0;
+
+  void invalidate() {
+    if (exec) {
+      cudaGraphExecDestroy(exec);
+      exec = nullptr;
+    }
+    group_ptr = nullptr;
+    func_t_ptr = nullptr;
+    grad_t_ptr = nullptr;
+    hess_t_ptr = nullptr;
+    rdm_dev_ptr = nullptr;
+    fock_dev_ptr = nullptr;
+    fock_host_ptr = nullptr;
+    rmm_global_size = 0;
+    npoints = 0;
+    group_m = 0;
+  }
+
+  void destroy() {
+    invalidate();
+    if (stream) {
+      cudaStreamDestroy(stream);
+      stream = nullptr;
+    }
+  }
+};
+static TdOpenGraphCache s_td_open_graph;
+
+void gpu_invalidate_td_graph() {
+  s_td_open_graph.invalidate();
+}
+
+bool gpu_try_solve_opened_single_graph(
+    PointGroupGPU<base_scalar_type>* grp,
+    const double* h_rdm_a, const double* h_rdm_b,
+    double* dst_fock_a, double* dst_fock_b,
+    unsigned int rmm_global_size, bool lda) {
+  typedef base_scalar_type scalar_type;
+  if (!grp || lda || rmm_global_size == 0 || rmm_global_size > 1024u)
+    return false;
+  const unsigned int group_m = grp->total_functions();
+  const unsigned int n_indexes = grp->rmm_bigs.size();
+  if (group_m == 0 || group_m > (unsigned int)WARP_SIZE || n_indexes == 0)
+    return false;
+
+  // Require all per-group caches to be initialized (step 1 populates them via
+  // the standard solve_opened path; step 2+ captures and replays the graph).
+  if (!grp->inGlobal ||
+      grp->function_values.data == nullptr ||
+      grp->function_values_transposed_cached.data == nullptr ||
+      grp->gradient_values_transposed_cached.data == nullptr ||
+      grp->hessian_values_transposed.data == nullptr ||
+      grp->point_weights_gpu_cached.data == nullptr ||
+      grp->point_weights_gpu_cached.width != grp->number_of_points ||
+      grp->rmm_bigs_gpu.data == nullptr ||
+      grp->rmm_local_to_big_gpu.data == nullptr ||
+      grp->rdm_local_dev_ab_cached.data == nullptr ||
+      grp->rdm_local_dev_ab_cached.width != (unsigned int)WARP_SIZE ||
+      grp->rdm_local_dev_ab_cached.height != group_m ||
+      grp->partial_densities_a_cached.data == nullptr ||
+      grp->factors_a_cached.data == nullptr) {
+    return false;
+  }
+
+  const unsigned int total = 2u * rmm_global_size;
+  if (!s_mapped_rdm_ab.ensure(total)) return false;
+  if (!s_global_fock_ab_dev.is_allocated() ||
+      s_global_fock_ab_dev.width != total) {
+    s_global_fock_ab_dev.resize(total, 1);
+  }
+  if (!s_pinned_fock_ab_host.is_allocated() ||
+      s_pinned_fock_ab_host.width != total) {
+    s_pinned_fock_ab_host.resize(total, 1);
+  }
+
+  const size_t half_bytes = (size_t)rmm_global_size * sizeof(double);
+  const void* func_t_ptr = grp->function_values_transposed_cached.data;
+  const void* grad_t_ptr = grp->gradient_values_transposed_cached.data;
+  const void* hess_t_ptr = grp->hessian_values_transposed.data;
+  const void* rdm_dev_ptr = s_mapped_rdm_ab.dev_ptr;
+  const void* fock_dev_ptr = s_global_fock_ab_dev.data;
+  const void* fock_host_ptr = s_pinned_fock_ab_host.data;
+
+  const bool cache_hit =
+      (s_td_open_graph.exec != nullptr &&
+       s_td_open_graph.group_ptr == grp &&
+       s_td_open_graph.func_t_ptr == func_t_ptr &&
+       s_td_open_graph.grad_t_ptr == grad_t_ptr &&
+       s_td_open_graph.hess_t_ptr == hess_t_ptr &&
+       s_td_open_graph.rdm_dev_ptr == rdm_dev_ptr &&
+       s_td_open_graph.fock_dev_ptr == fock_dev_ptr &&
+       s_td_open_graph.fock_host_ptr == fock_host_ptr &&
+       s_td_open_graph.rmm_global_size == rmm_global_size &&
+       s_td_open_graph.npoints == grp->number_of_points &&
+       s_td_open_graph.group_m == group_m &&
+       s_td_open_graph.fexc == fortran_vars.fexc);
+
+  if (!cache_hit) {
+    s_td_open_graph.invalidate();
+    if (!s_td_open_graph.stream) {
+      if (cudaStreamCreateWithFlags(&s_td_open_graph.stream,
+                                    cudaStreamNonBlocking) != cudaSuccess) {
+        return false;
+      }
+    }
+    // Establish happens-before between any stream-0 cudaMallocAsync pool
+    // allocations (grp caches, s_global_fock_ab_dev) and our non-blocking
+    // graph stream (one-time cost on graph capture).
+    cudaDeviceSynchronize();
+    cudaStream_t st = s_td_open_graph.stream;
+    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) !=
+        cudaSuccess) {
+      return false;
+    }
+
+    const unsigned int max_work =
+        (rmm_global_size > n_indexes) ? rmm_global_size : n_indexes;
+    const dim3 gather_block(256);
+    const dim3 gather_grid((max_work + 255u) / 256u);
+    gpu_gather_rdm_open_vec2<scalar_type, true><<<gather_grid, gather_block, 0, st>>>(
+        s_mapped_rdm_ab.dev_ptr,
+        s_mapped_rdm_ab.dev_ptr + rmm_global_size,
+        grp->rmm_bigs_gpu.data, grp->rmm_rows_gpu.data, grp->rmm_cols_gpu.data,
+        grp->rdm_local_dev_ab_cached.data,
+        n_indexes, WARP_SIZE,
+        s_global_fock_ab_dev.data,
+        s_global_fock_ab_dev.data + rmm_global_size,
+        rmm_global_size);
+
+    const dim3 warp_block(DENSITY_OPEN_WARPS_PER_BLOCK * WARP_SIZE, 1, 1);
+    const dim3 warp_grid(divUp(grp->number_of_points, (uint)DENSITY_OPEN_WARPS_PER_BLOCK), 1, 1);
+    gpu_compute_density_opened_warp<scalar_type, false><<<warp_grid, warp_block, 0, st>>>(
+        grp->rdm_local_dev_ab_cached.data,
+        grp->number_of_points,
+        grp->function_values_transposed_cached.data,
+        grp->gradient_values_transposed_cached.data,
+        grp->hessian_values_transposed.data,
+        group_m,
+        grp->partial_densities_a_cached.data, grp->dxyz_a_cached.data,
+        grp->dd1_a_cached.data, grp->dd2_a_cached.data,
+        grp->partial_densities_b_cached.data, grp->dxyz_b_cached.data,
+        grp->dd1_b_cached.data, grp->dd2_b_cached.data);
+
+    const dim3 accum_block(DENSITY_ACCUM_BLOCK_SIZE, 1, 1);
+    const dim3 accum_grid(divUp(grp->number_of_points, DENSITY_ACCUM_BLOCK_SIZE), 1, 1);
+    gpu_accumulate_point_open<scalar_type, false, true, false><<<accum_grid, accum_block, 0, st>>>(
+        NULL,
+        grp->factors_a_cached.data, grp->factors_b_cached.data,
+        grp->point_weights_gpu_cached.data, grp->number_of_points, 1,
+        grp->partial_densities_a_cached.data, grp->dxyz_a_cached.data,
+        grp->dd1_a_cached.data, grp->dd2_a_cached.data,
+        grp->partial_densities_b_cached.data, grp->dxyz_b_cached.data,
+        grp->dd1_b_cached.data, grp->dd2_b_cached.data,
+        fortran_vars.fexc);
+
+    const unsigned int lda_f = COALESCED_DIMENSION(grp->number_of_points);
+    const unsigned int n_tile_rows = divUp(group_m, 4u);
+    const unsigned int n_tri_tiles = n_tile_rows * (n_tile_rows + 1u) / 2u;
+    unsigned int split_k = divUp(240u, n_tri_tiles);
+    const unsigned int max_k_by_pts =
+        (grp->number_of_points >= 512u) ? (grp->number_of_points / 256u) : 1u;
+    if (split_k > 16u) split_k = 16u;
+    if (split_k > max_k_by_pts) split_k = max_k_by_pts;
+    if (split_k < 1u) split_k = 1u;
+    const dim3 tiled_grid(n_tri_tiles, split_k, 1);
+    const dim3 tiled_block(128, 1, 1);
+    gpu_update_rmm_scatter_open_tiled<scalar_type><<<tiled_grid, tiled_block, 0, st>>>(
+        grp->factors_a_cached.data, grp->factors_b_cached.data,
+        grp->function_values.data, grp->rmm_local_to_big_gpu.data,
+        s_global_fock_ab_dev.data,
+        s_global_fock_ab_dev.data + rmm_global_size,
+        grp->number_of_points, lda_f, group_m, split_k);
+
+    cudaMemcpyAsync(s_pinned_fock_ab_host.data, s_global_fock_ab_dev.data,
+                    2u * half_bytes, cudaMemcpyDeviceToHost, st);
+
+    cudaGraph_t graph = nullptr;
+    if (cudaStreamEndCapture(st, &graph) != cudaSuccess || !graph) {
+      return false;
+    }
+#if CUDART_VERSION >= 12000
+    cudaError_t inst_err = cudaGraphInstantiate(&s_td_open_graph.exec, graph, 0);
+#else
+    cudaError_t inst_err =
+        cudaGraphInstantiate(&s_td_open_graph.exec, graph, nullptr, nullptr, 0);
+#endif
+    cudaGraphDestroy(graph);
+    if (inst_err != cudaSuccess) {
+      s_td_open_graph.exec = nullptr;
+      return false;
+    }
+
+    s_td_open_graph.group_ptr = grp;
+    s_td_open_graph.func_t_ptr = func_t_ptr;
+    s_td_open_graph.grad_t_ptr = grad_t_ptr;
+    s_td_open_graph.hess_t_ptr = hess_t_ptr;
+    s_td_open_graph.rdm_dev_ptr = rdm_dev_ptr;
+    s_td_open_graph.fock_dev_ptr = fock_dev_ptr;
+    s_td_open_graph.fock_host_ptr = fock_host_ptr;
+    s_td_open_graph.rmm_global_size = rmm_global_size;
+    s_td_open_graph.npoints = grp->number_of_points;
+    s_td_open_graph.group_m = group_m;
+    s_td_open_graph.fexc = fortran_vars.fexc;
+  }
+
+  memcpy(s_mapped_rdm_ab.host_ptr, h_rdm_a, half_bytes);
+  memcpy(s_mapped_rdm_ab.host_ptr + rmm_global_size, h_rdm_b, half_bytes);
+  cudaGraphLaunch(s_td_open_graph.exec, s_td_open_graph.stream);
+  cudaStreamSynchronize(s_td_open_graph.stream);
+
+  const double* src_a = s_pinned_fock_ab_host.data;
+  const double* src_b = s_pinned_fock_ab_host.data + rmm_global_size;
+  for (unsigned int i = 0; i < rmm_global_size; i++) {
+    dst_fock_a[i] += src_a[i];
+    dst_fock_b[i] += src_b[i];
+  }
+  return true;
+}
+
 // cuBLAS handle used for the GEMM path that replaces the gpu_update_rmm
 // kernel on multi-block (larger group_m) groups. The kernel computes
 // rmm[i,j] = sum_p factors[p] * f[i,p] * f[j,p] which is A^T * diag(d) * A.
@@ -149,6 +389,7 @@ static cublasHandle_t get_cublas_handle() {
   return s_cublas_handle;
 }
 extern "C" void g2g_destroy_cublas() {
+  s_td_open_graph.destroy();
   if (s_cublas_handle) {
     cublasDestroy(s_cublas_handle);
     s_cublas_handle = nullptr;
