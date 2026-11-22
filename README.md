@@ -135,7 +135,45 @@ Bare in mind that only the GGA functional's family are supported in this version
 TESTS
 -----
 
-The test suite can be ran from the tests directory, each subfolder contains a "correr.sh" script which performs the test.
+To run the end-to-end test suite against the compiled `liosolo` binary:
+
+```bash
+source liohome.sh
+make check                                    # Runs all e2e cases in test/LIO_test/
+cd test && ./new_tests.py --filter_rx "agua"  # Filter by regex on test folder name
+cd test && ./run_travis_test.py               # Curated CPU-only CI subset
+```
+
+
+JAX / PYTHON PORT (`py/`)
+-------------------------
+
+A complete Phase 1–4 hybrid CPU + GPU JAX/Python implementation of LIO (`lio_jax`, with drop-in standalone CLI `py/liosolo_jax`) lives in [`py/`](py/README.md), with architecture notes and `OMP={1,4,6,8}` benchmark comparisons in [`research/py/`](research/py/INDEX.md).
+
+### Running the Python/JAX Tests & Profiler
+
+```bash
+# 1. Full 23-test unit + Phase 1–4 e2e validation suite
+PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
+  py/.venv/bin/pytest -v py/tests/
+
+# 2. Isolated regex e2e runner (parallel-safe temporary directories)
+PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
+  py/.venv/bin/python py/run_tests.py --filter_rx "00_agua|02_Fe3H2O6|03_fosfatoQMMM|04_ECP|09_TBDFT|13_Heme"
+
+# 3. Drop-in LIOBIN override with LIO's legacy test runner
+cd test && LIOBIN="$(pwd)/../py/liosolo_jax" ./new_tests.py --filter_rx "00_agua|02_Fe3H2O6|04_ECP|15_TrpDFTD"
+
+# 4. Head-to-head section-timing & SCF iteration-count profiler (liosolo vs liosolo_jax)
+py/.venv/bin/python py/compare_benchmarks.py --cases 02_Fe3H2O6 03_fosfatoQMMM 13_Heme
+```
+
+### Navigating `py/`
+
+* **`py/liosolo_jax` & `py/lio_jax/cli.py`**: Standalone CLI entry point, mode dispatch (CubeGen / TD-restart / TBDFT / CDFT / RKS-UKS SCF), and LIO-compatible output/timing formatter.
+* **Core Integrals, Grid & XC**: `integrals.py` (hybrid CPU C/NumPy + GPU Hermite 1e, 2c metric `G`, 3c `(ij|k)`, Dunlap RI-J), `grid.py` (Chebyshev-Lebedev `PointGroup` partitioner & unified Becke weights), `xc.py` (Tier-1 Eager L2 + Tier-2 `PointGroup`-pruned Sparse/Core White-Bird PBE), `forces.py` (closed-form Hermite shift QM + QM/MM analytical gradients).
+* **Solvers & Extensions**: `scf.py` (3-tier `dsyevd`/`cuBLAS`/`cuSolver` RKS/UKS, DIIS, damping, `Rho_LS`), `tddft.py` (fused GPU `jax.lax.scan` Verlet/Magnus RT-TDDFT, shaped fields, Fock bias, McWeeny purification), `properties.py` & `cubegen.py` (Mulliken, Löwdin, Fukui, dipole, `.cube` movies), `dftd3.py` (Grimme DFT-D3 + `jax.grad`), `ecp.py` (shell-batched SBKJC ECP + forces), `cdft.py` (Slater-Bragg Becke & Newton-Raphson CDFT), `tbdft.py` (Chimera Tight-Binding SCF & Magnus/DLVN TD).
+* Full module map, data structures, and Fortran/C++/CUDA cross-reference: see [`py/README.md`](py/README.md).
 
 
 CONTRIBUTING

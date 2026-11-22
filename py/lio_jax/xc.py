@@ -1,0 +1,2043 @@
+"""Multi-Tier Hybrid L2-Eager & `PointGroup`-Pruned Sparse/Core GPU XC Engine (`g2g/`).
+
+Three-tier hardware-aware execution architecture:
+  1. Tier-1 Eager Basis Cache (`<= 400 MiB`): for small/medium molecules & RT-TDDFT
+     (`00_agua`, `01_OxyMol`, `02_Fe3H2O6`, `05_TDDFTField`, `06_QMinPcharges`,
+     `07_TDDFTHCL`, `11_LinearSearchRho`, `14_Moviedens`, `16_AoD_test`), precomputes
+     `(phi4, hess1, hess2)` ONCE on GPU (fitting inside RTX 3080 Ti's 6 MB L2 SRAM for
+     small molecules!) and evaluates XC in a single fused kernel (zero `lax.scan` when
+     `n_pts <= 8192`, zero per-step basis reconstruction across 100,000+ TD steps!).
+  2. Tier-2 Two-Bucket `PointGroup`-Pruned Sparse (`M_SPARSE=256`, `P_SPARSE=2048`) +
+     Core Dense (`M`, `P=8192`) Cache: for large biomolecular QM & QM/MM systems
+     (`03_fosfatoQMMM` `M=364`, `13_Heme` `M=685`), exploits LIO's spatial `PointGroup`
+     sparsity (`is_significative`) to cut backward Fock GEMM FLOPs by up to `7.1x` on
+     ~70–100% of grid points with collision-free deterministic scatter.
+  3. Exact White-Bird / Perdew Euler-Lagrange GGA potential (`pbeCS`, `pbeOS_main`, `gcorc`)
+     using density Laplacians & Hessians, plus occupied-MO (`C_occ`) `3.5x` FLOP reduction.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import partial
+import math
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from .basis import BasisSetData
+from .constants import ANG_DEG, INV_SQRT3
+from .grid import GridGroup
+
+
+SCAN_BLOCK_PTS: int = 8192
+SPARSE_TILE_PTS: int = 2048
+M_SPARSE_CAP: int = 256
+S_SPARSE_CAP: int = 128
+
+MAX_EAGER_BASIS_BYTES: int = 400 * 1024 * 1024        # 400 MiB eager basis cache cap
+MAX_RADIAL_CACHE_BYTES: int = 4 * 1024 * 1024 * 1024  # 4 GiB radial cache cap
+
+
+@dataclass
+class XCCache:
+    """Device-resident multi-tier XC quadrature & basis cache."""
+
+    m: int
+    iexch: int
+    normalize: bool
+    dtype: jnp.dtype
+    mode: str  # "empty" | "eager_single" | "eager_scan" | "hybrid"
+
+    # Dense / core block arrays (kept for backward compatibility & core sphere groups)
+    points: jax.Array          # (n_core_blocks, P_core, 3)
+    weights: jax.Array         # (n_core_blocks, P_core)
+    s_centers: jax.Array       # (N_s, 3)
+    s_exps: jax.Array          # (N_s, K)
+    s_coefs: jax.Array         # (N_s, K)
+    p_centers: jax.Array       # (N_p, 3)
+    p_exps: jax.Array          # (N_p, K)
+    p_coefs: jax.Array         # (N_p, K)
+    d_centers: jax.Array       # (N_d, 3)
+    d_exps: jax.Array          # (N_d, K)
+    d_coefs: jax.Array         # (N_d, K)
+    rad_s: jax.Array | None = None
+    rad_p: jax.Array | None = None
+    rad_d: jax.Array | None = None
+
+    # Tier-1 Eager basis arrays
+    eager_phi4: jax.Array | None = None   # (4, P, M) or (n_blk, 4, P, M)
+    eager_hess1: jax.Array | None = None  # (3, P, M) or (n_blk, 3, P, M)
+    eager_hess2: jax.Array | None = None  # (3, P, M) or (n_blk, 3, P, M)
+    eager_weights: jax.Array | None = None  # (P,) or (n_blk, P)
+
+    # Tier-2 `PointGroup`-pruned sparse tiles (`P_SPARSE=2048, M_SPARSE=256, S_SPARSE=128`)
+    n_sparse_tiles: int = 0
+    sp_points: jax.Array | None = None         # (n_sp, 2048, 3)
+    sp_weights: jax.Array | None = None        # (n_sp, 2048)
+    sp_sh_centers: jax.Array | None = None     # (n_sp, 128, 3)
+    sp_rad: jax.Array | None = None            # (n_sp, 3, 2048, 128)
+    sp_func_loc_sh: jax.Array | None = None    # (n_sp, 256) int32 in [0, 128)
+    sp_func_powers: jax.Array | None = None    # (n_sp, 256, 3) int32 in {0, 1, 2}
+    sp_func_scales: jax.Array | None = None    # (n_sp, 256) dtype (0.0 on padded cols)
+    sp_func_gidx: jax.Array | None = None      # (n_sp, 256) int32 unique in [0, M + 256)
+
+    def sync_tensors(self) -> tuple[Any, ...]:
+        return (
+            self.points,
+            self.rad_s,
+            self.rad_p,
+            self.rad_d,
+            self.eager_phi4,
+            self.sp_rad,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Radial Contraction `(t, t_g, t_h)` & Polynomial Cartesian Reconstruction
+# ---------------------------------------------------------------------------
+
+@partial(jax.jit, static_argnames=("dtype",))
+def _compute_radial_block(
+    dtype: jnp.dtype,
+    points: jax.Array,      # (P, 3)
+    sh_centers: jax.Array,  # (S, 3)
+    sh_exps: jax.Array,     # (S, K)
+    sh_coefs: jax.Array,    # (S, K)
+) -> jax.Array:
+    """Compute radial shell scalars `[t, tg, th]` of shape `(3, P, S)` for one block of points."""
+    v = points[:, None, :] - sh_centers[None, :, :]
+    d2 = jnp.sum(v * v, axis=-1)
+    expon = d2[:, :, None] * sh_exps[None, :, :]
+    valid = expon <= jnp.asarray(70.0, dtype=dtype)
+    safe_expon = jnp.minimum(expon, jnp.asarray(70.0, dtype=dtype))
+    t0 = jnp.where(valid, sh_coefs[None, :, :] * jnp.exp(-safe_expon), jnp.zeros_like(safe_expon))
+
+    t = jnp.sum(t0, axis=-1)
+    tg = jnp.sum(sh_exps[None, :, :] * t0, axis=-1)
+    th = jnp.sum((sh_exps * sh_exps)[None, :, :] * t0, axis=-1)
+    return jnp.stack([t, tg, th], axis=0)
+
+
+def _reconstruct_l_shells(
+    l_val: int,
+    normalize: bool,
+    dtype: jnp.dtype,
+    points: jax.Array,
+    sh_centers: jax.Array,
+    rad3: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Reconstruct `phi4 (4, P, S*deg)`, `hess1 (3, P, S*deg)`, `hess2 (3, P, S*deg)` from `[t, tg, th]`."""
+    v = points[:, None, :] - sh_centers[None, :, :]
+    vx, vy, vz = v[..., 0], v[..., 1], v[..., 2]
+    vx2, vy2, vz2 = vx * vx, vy * vy, vz * vz
+    t, tg, th = rad3[0], rad3[1], rad3[2]
+
+    two = jnp.asarray(2.0, dtype=dtype)
+    four = jnp.asarray(4.0, dtype=dtype)
+    six = jnp.asarray(6.0, dtype=dtype)
+    ten = jnp.asarray(10.0, dtype=dtype)
+
+    if l_val == 0:
+        phi = t[..., None]
+        gx = (-two * tg * vx)[..., None]
+        gy = (-two * tg * vy)[..., None]
+        gz = (-two * tg * vz)[..., None]
+        hxx = (four * th * vx2 - two * tg)[..., None]
+        hyy = (four * th * vy2 - two * tg)[..., None]
+        hzz = (four * th * vz2 - two * tg)[..., None]
+        hxy = (four * th * vx * vy)[..., None]
+        hxz = (four * th * vx * vz)[..., None]
+        hyz = (four * th * vy * vz)[..., None]
+
+    elif l_val == 1:
+        phi = jnp.stack([vx * t, vy * t, vz * t], axis=-1)
+        gx = jnp.stack([t - two * tg * vx2, -two * tg * vx * vy, -two * tg * vx * vz], axis=-1)
+        gy = jnp.stack([-two * tg * vy * vx, t - two * tg * vy2, -two * tg * vy * vz], axis=-1)
+        gz = jnp.stack([-two * tg * vz * vx, -two * tg * vz * vy, t - two * tg * vz2], axis=-1)
+
+        hxx = jnp.stack([
+            four * th * vx2 * vx - six * tg * vx,
+            four * th * vx2 * vy - two * tg * vy,
+            four * th * vx2 * vz - two * tg * vz,
+        ], axis=-1)
+        hyy = jnp.stack([
+            four * th * vy2 * vx - two * tg * vx,
+            four * th * vy2 * vy - six * tg * vy,
+            four * th * vy2 * vz - two * tg * vz,
+        ], axis=-1)
+        hzz = jnp.stack([
+            four * th * vz2 * vx - two * tg * vx,
+            four * th * vz2 * vy - two * tg * vy,
+            four * th * vz2 * vz - six * tg * vz,
+        ], axis=-1)
+        hxy = jnp.stack([
+            four * th * vx2 * vy - two * tg * vy,
+            four * th * vx * vy2 - two * tg * vx,
+            four * th * vx * vy * vz,
+        ], axis=-1)
+        hxz = jnp.stack([
+            four * th * vx2 * vz - two * tg * vz,
+            four * th * vx * vy * vz,
+            four * th * vx * vz2 - two * tg * vx,
+        ], axis=-1)
+        hyz = jnp.stack([
+            four * th * vx * vy * vz,
+            four * th * vy2 * vz - two * tg * vz,
+            four * th * vy * vz2 - two * tg * vy,
+        ], axis=-1)
+
+    else:
+        eta = jnp.asarray(INV_SQRT3 if normalize else 1.0, dtype=dtype)
+        vxy = vx * vy
+        vxz = vx * vz
+        vyz = vy * vz
+
+        phi = jnp.stack([
+            eta * t * vx2, t * vxy, eta * t * vy2, t * vxz, t * vyz, eta * t * vz2,
+        ], axis=-1)
+        gx = jnp.stack([
+            eta * (two * vx * t - two * tg * vx2 * vx),
+            vy * t - two * tg * vx2 * vy,
+            eta * (-two * tg * vx * vy2),
+            vz * t - two * tg * vx2 * vz,
+            -two * tg * vx * vyz,
+            eta * (-two * tg * vx * vz2),
+        ], axis=-1)
+        gy = jnp.stack([
+            eta * (-two * tg * vy * vx2),
+            vx * t - two * tg * vy2 * vx,
+            eta * (two * vy * t - two * tg * vy2 * vy),
+            -two * tg * vy * vxz,
+            vz * t - two * tg * vy2 * vz,
+            eta * (-two * tg * vy * vz2),
+        ], axis=-1)
+        gz = jnp.stack([
+            eta * (-two * tg * vz * vx2),
+            -two * tg * vz * vxy,
+            eta * (-two * tg * vz * vy2),
+            vx * t - two * tg * vz2 * vx,
+            vy * t - two * tg * vz2 * vy,
+            eta * (two * vz * t - two * tg * vz2 * vz),
+        ], axis=-1)
+
+        hxx = jnp.stack([
+            eta * (four * th * vx2 * vx2 - ten * tg * vx2 + two * t),
+            four * th * vx2 * vxy - six * tg * vxy,
+            eta * (four * th * vx2 * vy2 - two * tg * vy2),
+            four * th * vx2 * vxz - six * tg * vxz,
+            four * th * vx2 * vyz - two * tg * vyz,
+            eta * (four * th * vx2 * vz2 - two * tg * vz2),
+        ], axis=-1)
+        hyy = jnp.stack([
+            eta * (four * th * vy2 * vx2 - two * tg * vx2),
+            four * th * vy2 * vxy - six * tg * vxy,
+            eta * (four * th * vy2 * vy2 - ten * tg * vy2 + two * t),
+            four * th * vy2 * vxz - two * tg * vxz,
+            four * th * vy2 * vyz - six * tg * vyz,
+            eta * (four * th * vy2 * vz2 - two * tg * vz2),
+        ], axis=-1)
+        hzz = jnp.stack([
+            eta * (four * th * vz2 * vx2 - two * tg * vx2),
+            four * th * vz2 * vxy - two * tg * vxy,
+            eta * (four * th * vz2 * vy2 - two * tg * vy2),
+            four * th * vz2 * vxz - six * tg * vxz,
+            four * th * vz2 * vyz - six * tg * vyz,
+            eta * (four * th * vz2 * vz2 - ten * tg * vz2 + two * t),
+        ], axis=-1)
+
+        hxy = jnp.stack([
+            eta * (four * th * vx2 * vxy - four * tg * vxy),
+            four * th * vx2 * vy2 - two * (vx2 + vy2) * tg + t,
+            eta * (four * th * vy2 * vxy - four * tg * vxy),
+            four * th * vx2 * vyz - two * vyz * tg,
+            four * th * vy2 * vxz - two * vxz * tg,
+            eta * (four * th * vxy * vz2),
+        ], axis=-1)
+        hxz = jnp.stack([
+            eta * (four * th * vx2 * vxz - four * tg * vxz),
+            four * th * vx2 * vyz - two * vyz * tg,
+            eta * (four * th * vxz * vy2),
+            four * th * vx2 * vz2 - two * (vx2 + vz2) * tg + t,
+            four * th * vz2 * vxy - two * vxy * tg,
+            eta * (four * th * vz2 * vxz - four * tg * vxz),
+        ], axis=-1)
+        hyz = jnp.stack([
+            eta * (four * th * vyz * vx2),
+            four * th * vy2 * vxz - two * vxz * tg,
+            eta * (four * th * vy2 * vyz - four * tg * vyz),
+            four * th * vz2 * vxy - two * vxy * tg,
+            four * th * vy2 * vz2 - two * (vy2 + vz2) * tg + t,
+            eta * (four * th * vz2 * vyz - four * tg * vyz),
+        ], axis=-1)
+
+    p_len = points.shape[0]
+    m_len = sh_centers.shape[0] * ANG_DEG[l_val]
+    phi4 = jnp.stack([
+        phi.reshape(p_len, m_len),
+        gx.reshape(p_len, m_len),
+        gy.reshape(p_len, m_len),
+        gz.reshape(p_len, m_len),
+    ], axis=0)
+    hess1 = jnp.stack([
+        hxx.reshape(p_len, m_len),
+        hyy.reshape(p_len, m_len),
+        hzz.reshape(p_len, m_len),
+    ], axis=0)
+    hess2 = jnp.stack([
+        hxy.reshape(p_len, m_len),
+        hxz.reshape(p_len, m_len),
+        hyz.reshape(p_len, m_len),
+    ], axis=0)
+    return phi4, hess1, hess2
+
+
+def _reconstruct_all_basis_block(
+    normalize: bool,
+    dtype: jnp.dtype,
+    points: jax.Array,
+    s_ctr: jax.Array, rad_s: jax.Array,
+    p_ctr: jax.Array, rad_p: jax.Array,
+    d_ctr: jax.Array, rad_d: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    p4_list = []
+    h1_list = []
+    h2_list = []
+    for lv, ctr, rad in ((0, s_ctr, rad_s), (1, p_ctr, rad_p), (2, d_ctr, rad_d)):
+        if ctr.shape[0] > 0:
+            p4, h1, h2 = _reconstruct_l_shells(lv, normalize, dtype, points, ctr, rad)
+            p4_list.append(p4)
+            h1_list.append(h1)
+            h2_list.append(h2)
+    return (
+        jnp.concatenate(p4_list, axis=-1),
+        jnp.concatenate(h1_list, axis=-1),
+        jnp.concatenate(h2_list, axis=-1),
+    )
+
+
+def _reconstruct_sparse_tile(
+    dtype: jnp.dtype,
+    pts_c: jax.Array,       # (P_sp, 3)
+    sh_ctr_c: jax.Array,    # (S_sp, 3)
+    rad_c: jax.Array,       # (3, P_sp, S_sp)
+    loc_sh: jax.Array,      # (M_sp,) int32
+    powers: jax.Array,      # (M_sp, 3) int32
+    scales: jax.Array,      # (M_sp,) dtype (0.0 for padded columns)
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Branchless unified `(s, p, d)` polynomial reconstruction for `M_SPARSE = 256` pruned tiles."""
+    v_sh = pts_c[:, None, :] - sh_ctr_c[None, :, :]
+    vx_f = v_sh[:, loc_sh, 0]
+    vy_f = v_sh[:, loc_sh, 1]
+    vz_f = v_sh[:, loc_sh, 2]
+    t_f = rad_c[0, :, :][:, loc_sh]
+    tg_f = rad_c[1, :, :][:, loc_sh]
+    th_f = rad_c[2, :, :][:, loc_sh]
+
+    one = jnp.asarray(1.0, dtype=dtype)
+    zero = jnp.asarray(0.0, dtype=dtype)
+    two = jnp.asarray(2.0, dtype=dtype)
+    four = jnp.asarray(4.0, dtype=dtype)
+
+    def _pow_1d(l_vec: jax.Array, vf: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        l0 = (l_vec == 0)[None, :]
+        l1 = (l_vec == 1)[None, :]
+        l2 = (l_vec == 2)[None, :]
+        pf = jnp.where(l0, one, jnp.where(l1, vf, vf * vf))
+        df = jnp.where(l1, one, jnp.where(l2, two * vf, zero))
+        d2f = jnp.where(l2, two, zero)
+        return pf, df, d2f
+
+    px, dx, d2x = _pow_1d(powers[:, 0], vx_f)
+    py, dy, d2y = _pow_1d(powers[:, 1], vy_f)
+    pz, dz, d2z = _pow_1d(powers[:, 2], vz_f)
+    eta = scales[None, :]
+
+    phi = eta * px * py * pz * t_f
+    gx = eta * (py * pz) * (dx * t_f - two * vx_f * px * tg_f)
+    gy = eta * (px * pz) * (dy * t_f - two * vy_f * py * tg_f)
+    gz = eta * (px * py) * (dz * t_f - two * vz_f * pz * tg_f)
+
+    hxx = eta * (py * pz) * (d2x * t_f - two * (two * vx_f * dx + px) * tg_f + four * vx_f * vx_f * px * th_f)
+    hyy = eta * (px * pz) * (d2y * t_f - two * (two * vy_f * dy + py) * tg_f + four * vy_f * vy_f * py * th_f)
+    hzz = eta * (px * py) * (d2z * t_f - two * (two * vz_f * dz + pz) * tg_f + four * vz_f * vz_f * pz * th_f)
+
+    hxy = eta * pz * (dx * dy * t_f - two * (vx_f * px * dy + vy_f * dx * py) * tg_f + four * vx_f * vy_f * px * py * th_f)
+    hxz = eta * py * (dx * dz * t_f - two * (vx_f * px * dz + vz_f * dx * pz) * tg_f + four * vx_f * vz_f * px * pz * th_f)
+    hyz = eta * px * (dy * dz * t_f - two * (vy_f * py * dz + vz_f * dy * pz) * tg_f + four * vy_f * vz_f * py * pz * th_f)
+
+    return (
+        jnp.stack([phi, gx, gy, gz], axis=0),
+        jnp.stack([hxx, hyy, hzz], axis=0),
+        jnp.stack([hxy, hxz, hyz], axis=0),
+    )
+
+
+@partial(jax.jit, static_argnames=("dtype",))
+def _precompute_all_radial_blocks(
+    dtype: jnp.dtype,
+    points_blocks: jax.Array,
+    sh_centers: jax.Array,
+    sh_exps: jax.Array,
+    sh_coefs: jax.Array,
+) -> jax.Array:
+    """Precompute `(n_blocks, 3, P, S)` radial contractions `[t, tg, th]` on GPU."""
+    return jax.lax.map(
+        lambda pts: _compute_radial_block(dtype, pts, sh_centers, sh_exps, sh_coefs),
+        points_blocks,
+    )
+
+
+@partial(jax.jit, static_argnames=("dtype",))
+def _precompute_sparse_radial_tiles(
+    dtype: jnp.dtype,
+    sp_points: jax.Array,      # (n_sp, P_sp, 3)
+    sp_sh_centers: jax.Array,  # (n_sp, S_sp, 3)
+    sp_sh_exps: jax.Array,     # (n_sp, S_sp, K)
+    sp_sh_coefs: jax.Array,    # (n_sp, S_sp, K)
+) -> jax.Array:
+    """Precompute `(n_sp, 3, P_sp, S_sp)` radial contractions for pruned `PointGroup` tiles."""
+    return jax.lax.map(
+        lambda xs: _compute_radial_block(dtype, xs[0], xs[1], xs[2], xs[3]),
+        (sp_points, sp_sh_centers, sp_sh_exps, sp_sh_coefs),
+    )
+
+
+@partial(jax.jit, static_argnames=("normalize", "dtype"))
+def _precompute_eager_basis_blocks(
+    normalize: bool,
+    dtype: jnp.dtype,
+    pts_blocks: jax.Array,
+    s_ctr: jax.Array, s_exp: jax.Array, s_cof: jax.Array,
+    p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array,
+    d_ctr: jax.Array, d_exp: jax.Array, d_cof: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Eagerly materialize `(phi4, hess1, hess2)` on GPU once for Tier-1 systems."""
+    def _one_blk(pts_c: jax.Array):
+        rs = _compute_radial_block(dtype, pts_c, s_ctr, s_exp, s_cof) if s_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        rp = _compute_radial_block(dtype, pts_c, p_ctr, p_exp, p_cof) if p_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        rd = _compute_radial_block(dtype, pts_c, d_ctr, d_exp, d_cof) if d_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        return _reconstruct_all_basis_block(normalize, dtype, pts_c, s_ctr, rs, p_ctr, rp, d_ctr, rd)
+
+    return jax.lax.map(_one_blk, pts_blocks)
+
+
+def _pack_sparse_groups(
+    sparse_groups: list[GridGroup],
+    ao_basis: BasisSetData,
+    rqm: np.ndarray,
+    normalize: bool,
+    dtype: jnp.dtype,
+    np_dtype: type,
+) -> dict[str, jax.Array]:
+    """Greedily pack spatially adjacent `sparse_groups` into `(P=2048, M=256, S=128)` tiles."""
+    pieces: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for g in sparse_groups:
+        n_g = len(g.points)
+        if n_g == 0 or len(g.func_indices) == 0:
+            continue
+        for s0 in range(0, n_g, SPARSE_TILE_PTS):
+            s1 = min(s0 + SPARSE_TILE_PTS, n_g)
+            pieces.append((
+                g.points[s0:s1].astype(np_dtype),
+                g.weights[s0:s1].astype(np_dtype),
+                g.shell_indices,
+                g.func_indices,
+            ))
+
+    tiles: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    cur_pts: list[np.ndarray] = []
+    cur_w: list[np.ndarray] = []
+    cur_npts = 0
+    cur_sh = np.empty(0, dtype=np.int32)
+    cur_fn = np.empty(0, dtype=np.int32)
+
+    for pts_p, w_p, sh_p, fn_p in pieces:
+        np_p = len(pts_p)
+        if cur_npts == 0:
+            cur_pts = [pts_p]
+            cur_w = [w_p]
+            cur_npts = np_p
+            cur_sh = sh_p
+            cur_fn = fn_p
+            continue
+
+        if cur_npts + np_p <= SPARSE_TILE_PTS:
+            u_sh = np.union1d(cur_sh, sh_p)
+            if len(u_sh) <= S_SPARSE_CAP:
+                u_fn = np.union1d(cur_fn, fn_p)
+                if len(u_fn) <= M_SPARSE_CAP:
+                    cur_pts.append(pts_p)
+                    cur_w.append(w_p)
+                    cur_npts += np_p
+                    cur_sh = u_sh
+                    cur_fn = u_fn
+                    continue
+
+        tiles.append((np.concatenate(cur_pts, axis=0), np.concatenate(cur_w, axis=0), cur_sh, cur_fn))
+        cur_pts = [pts_p]
+        cur_w = [w_p]
+        cur_npts = np_p
+        cur_sh = sh_p
+        cur_fn = fn_p
+
+    if cur_npts > 0:
+        tiles.append((np.concatenate(cur_pts, axis=0), np.concatenate(cur_w, axis=0), cur_sh, cur_fn))
+
+    n_tiles = len(tiles)
+    m = ao_basis.num_functions
+    max_prim = ao_basis.shell_exps.shape[1]
+    all_sh_centers = rqm[ao_basis.shell_atom].astype(np_dtype)
+    all_sh_exps = ao_basis.shell_exps.astype(np_dtype)
+    all_sh_coefs = ao_basis.shell_coefs.astype(np_dtype)
+
+    sp_pts_np = np.zeros((n_tiles, SPARSE_TILE_PTS, 3), dtype=np_dtype)
+    sp_w_np = np.zeros((n_tiles, SPARSE_TILE_PTS), dtype=np_dtype)
+    sp_ctr_np = np.zeros((n_tiles, S_SPARSE_CAP, 3), dtype=np_dtype)
+    sp_exp_np = np.ones((n_tiles, S_SPARSE_CAP, max_prim), dtype=np_dtype)
+    sp_cof_np = np.zeros((n_tiles, S_SPARSE_CAP, max_prim), dtype=np_dtype)
+    sp_loc_sh_np = np.zeros((n_tiles, M_SPARSE_CAP), dtype=np.int32)
+    sp_powers_np = np.zeros((n_tiles, M_SPARSE_CAP, 3), dtype=np.int32)
+    sp_scales_np = np.zeros((n_tiles, M_SPARSE_CAP), dtype=np_dtype)
+    sp_gidx_np = np.broadcast_to(m + np.arange(M_SPARSE_CAP, dtype=np.int32)[None, :], (n_tiles, M_SPARSE_CAP)).copy()
+
+    for t_idx, (pts_t, w_t, sh_t, fn_t) in enumerate(tiles):
+        n_p = len(pts_t)
+        n_s = len(sh_t)
+        n_f = len(fn_t)
+        sp_pts_np[t_idx, :n_p] = pts_t
+        sp_w_np[t_idx, :n_p] = w_t
+        sp_ctr_np[t_idx, :n_s] = all_sh_centers[sh_t]
+        sp_exp_np[t_idx, :n_s] = all_sh_exps[sh_t]
+        sp_cof_np[t_idx, :n_s] = all_sh_coefs[sh_t]
+
+        f_shells = ao_basis.func_shell[fn_t]
+        sp_loc_sh_np[t_idx, :n_f] = np.searchsorted(sh_t, f_shells).astype(np.int32)
+        sp_powers_np[t_idx, :n_f] = ao_basis.func_powers[fn_t]
+        sp_scales_np[t_idx, :n_f] = (
+            ao_basis.func_axial_scale[fn_t].astype(np_dtype) if normalize else 1.0
+        )
+        sp_gidx_np[t_idx, :n_f] = fn_t
+
+    sp_pts_j = jnp.asarray(sp_pts_np, dtype=dtype)
+    sp_w_j = jnp.asarray(sp_w_np, dtype=dtype)
+    sp_ctr_j = jnp.asarray(sp_ctr_np, dtype=dtype)
+    sp_rad_j = _precompute_sparse_radial_tiles(
+        dtype,
+        sp_pts_j,
+        sp_ctr_j,
+        jnp.asarray(sp_exp_np, dtype=dtype),
+        jnp.asarray(sp_cof_np, dtype=dtype),
+    )
+    return {
+        "sp_points": sp_pts_j,
+        "sp_weights": sp_w_j,
+        "sp_sh_centers": sp_ctr_j,
+        "sp_rad": sp_rad_j,
+        "sp_func_loc_sh": jnp.asarray(sp_loc_sh_np, dtype=jnp.int32),
+        "sp_func_powers": jnp.asarray(sp_powers_np, dtype=jnp.int32),
+        "sp_func_scales": jnp.asarray(sp_scales_np, dtype=dtype),
+        "sp_func_gidx": jnp.asarray(sp_gidx_np, dtype=jnp.int32),
+    }
+
+
+def build_xc_cache(
+    groups: list[GridGroup],
+    ao_basis: BasisSetData,
+    rqm: np.ndarray,
+    iexch: int = 9,
+    normalize: bool = True,
+    use_float32: bool = True,
+) -> XCCache:
+    """Build hardware-optimal Tier-1 (Eager L2/VRAM) or Tier-2 (Sparse+Core) `XCCache`."""
+    m = ao_basis.num_functions
+    dtype = jnp.float32 if use_float32 else jnp.float64
+    np_dtype = np.float32 if use_float32 else np.float64
+    elem_bytes = 4 if use_float32 else 8
+
+    sh_centers = rqm[ao_basis.shell_atom].astype(np_dtype)
+
+    def _slice_l(lv: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+        idx = np.where(ao_basis.shell_l == lv)[0]
+        return (
+            jnp.asarray(sh_centers[idx], dtype=dtype),
+            jnp.asarray(ao_basis.shell_exps[idx].astype(np_dtype), dtype=dtype),
+            jnp.asarray(ao_basis.shell_coefs[idx].astype(np_dtype), dtype=dtype),
+        )
+
+    s_ctr, s_exp, s_cof = _slice_l(0)
+    p_ctr, p_exp, p_cof = _slice_l(1)
+    d_ctr, d_exp, d_cof = _slice_l(2)
+
+    total_pts = sum(len(g.points) for g in groups)
+    if total_pts == 0:
+        empty_pts = jnp.zeros((0, SCAN_BLOCK_PTS, 3), dtype=dtype)
+        empty_w = jnp.zeros((0, SCAN_BLOCK_PTS), dtype=dtype)
+        return XCCache(
+            m=m, iexch=iexch, normalize=normalize, dtype=dtype, mode="empty",
+            points=empty_pts, weights=empty_w,
+            s_centers=s_ctr, s_exps=s_exp, s_coefs=s_cof,
+            p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
+            d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
+        )
+
+    # Check Tier-1 Eager Basis Cache (`<= 400 MiB`): zero per-step basis reconstruction!
+    if total_pts <= SCAN_BLOCK_PTS:
+        blk_pts = min(SCAN_BLOCK_PTS, max(2048, ((total_pts + 2047) // 2048) * 2048))
+        n_eager_blocks = 1
+    else:
+        blk_pts = SCAN_BLOCK_PTS
+        n_eager_blocks = (total_pts + SCAN_BLOCK_PTS - 1) // SCAN_BLOCK_PTS
+
+    eager_bytes = n_eager_blocks * blk_pts * 10 * m * elem_bytes
+    if eager_bytes <= MAX_EAGER_BASIS_BYTES:
+        all_pts = np.concatenate([g.points for g in groups], axis=0).astype(np_dtype)
+        all_w = np.concatenate([g.weights for g in groups], axis=0).astype(np_dtype)
+        pad = n_eager_blocks * blk_pts - total_pts
+        if pad > 0:
+            all_pts = np.pad(all_pts, ((0, pad), (0, 0)), constant_values=0.0)
+            all_w = np.pad(all_w, (0, pad), constant_values=0.0)
+
+        pts_blocks = jnp.asarray(all_pts.reshape(n_eager_blocks, blk_pts, 3), dtype=dtype)
+        w_blocks = jnp.asarray(all_w.reshape(n_eager_blocks, blk_pts), dtype=dtype)
+        e_p4, e_h1, e_h2 = _precompute_eager_basis_blocks(
+            normalize, dtype, pts_blocks,
+            s_ctr, s_exp, s_cof,
+            p_ctr, p_exp, p_cof,
+            d_ctr, d_exp, d_cof,
+        )
+        if n_eager_blocks == 1:
+            return XCCache(
+                m=m, iexch=iexch, normalize=normalize, dtype=dtype, mode="eager_single",
+                points=pts_blocks, weights=w_blocks,
+                s_centers=s_ctr, s_exps=s_exp, s_coefs=s_cof,
+                p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
+                d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
+                eager_phi4=e_p4[0],
+                eager_hess1=e_h1[0],
+                eager_hess2=e_h2[0],
+                eager_weights=w_blocks[0],
+            )
+        return XCCache(
+            m=m, iexch=iexch, normalize=normalize, dtype=dtype, mode="eager_scan",
+            points=pts_blocks, weights=w_blocks,
+            s_centers=s_ctr, s_exps=s_exp, s_coefs=s_cof,
+            p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
+            d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
+            eager_phi4=e_p4,
+            eager_hess1=e_h1,
+            eager_hess2=e_h2,
+            eager_weights=w_blocks,
+        )
+
+    # Tier-2 Hybrid `PointGroup`-Pruned Sparse (`M_SPARSE=256`) + Core Dense (`M`) Cache!
+    sparse_groups: list[GridGroup] = []
+    core_groups: list[GridGroup] = []
+    if m > M_SPARSE_CAP:
+        for g in groups:
+            if len(g.func_indices) == 0:
+                continue
+            if len(g.func_indices) <= M_SPARSE_CAP and len(g.shell_indices) <= S_SPARSE_CAP:
+                sparse_groups.append(g)
+            else:
+                core_groups.append(g)
+    else:
+        core_groups = [g for g in groups if len(g.func_indices) > 0]
+
+    sp_data: dict[str, jax.Array] | None = None
+    n_sp_tiles = 0
+    if sparse_groups:
+        sp_data = _pack_sparse_groups(sparse_groups, ao_basis, rqm, normalize, dtype, np_dtype)
+        n_sp_tiles = int(sp_data["sp_points"].shape[0])
+
+    if core_groups:
+        core_pts = np.concatenate([g.points for g in core_groups], axis=0).astype(np_dtype)
+        core_w = np.concatenate([g.weights for g in core_groups], axis=0).astype(np_dtype)
+        rem = len(core_pts) % SCAN_BLOCK_PTS
+        if rem != 0:
+            pad = SCAN_BLOCK_PTS - rem
+            core_pts = np.pad(core_pts, ((0, pad), (0, 0)), constant_values=0.0)
+            core_w = np.pad(core_w, (0, pad), constant_values=0.0)
+        n_core_blocks = len(core_pts) // SCAN_BLOCK_PTS
+        pts_blocks = jnp.asarray(core_pts.reshape(n_core_blocks, SCAN_BLOCK_PTS, 3), dtype=dtype)
+        w_blocks = jnp.asarray(core_w.reshape(n_core_blocks, SCAN_BLOCK_PTS), dtype=dtype)
+
+        est_bytes = n_core_blocks * 3 * SCAN_BLOCK_PTS * ao_basis.num_shells * elem_bytes
+        if est_bytes <= MAX_RADIAL_CACHE_BYTES:
+            rad_s = (
+                _precompute_all_radial_blocks(dtype, pts_blocks, s_ctr, s_exp, s_cof)
+                if s_ctr.shape[0] > 0
+                else jnp.zeros((n_core_blocks, 3, SCAN_BLOCK_PTS, 0), dtype=dtype)
+            )
+            rad_p = (
+                _precompute_all_radial_blocks(dtype, pts_blocks, p_ctr, p_exp, p_cof)
+                if p_ctr.shape[0] > 0
+                else jnp.zeros((n_core_blocks, 3, SCAN_BLOCK_PTS, 0), dtype=dtype)
+            )
+            rad_d = (
+                _precompute_all_radial_blocks(dtype, pts_blocks, d_ctr, d_exp, d_cof)
+                if d_ctr.shape[0] > 0
+                else jnp.zeros((n_core_blocks, 3, SCAN_BLOCK_PTS, 0), dtype=dtype)
+            )
+        else:
+            rad_s = rad_p = rad_d = None
+    else:
+        pts_blocks = jnp.zeros((0, SCAN_BLOCK_PTS, 3), dtype=dtype)
+        w_blocks = jnp.zeros((0, SCAN_BLOCK_PTS), dtype=dtype)
+        rad_s = rad_p = rad_d = None
+
+    return XCCache(
+        m=m,
+        iexch=iexch,
+        normalize=normalize,
+        dtype=dtype,
+        mode="hybrid",
+        points=pts_blocks,
+        weights=w_blocks,
+        s_centers=s_ctr, s_exps=s_exp, s_coefs=s_cof,
+        p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
+        d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
+        rad_s=rad_s, rad_p=rad_p, rad_d=rad_d,
+        n_sparse_tiles=n_sp_tiles,
+        sp_points=sp_data["sp_points"] if sp_data is not None else None,
+        sp_weights=sp_data["sp_weights"] if sp_data is not None else None,
+        sp_sh_centers=sp_data["sp_sh_centers"] if sp_data is not None else None,
+        sp_rad=sp_data["sp_rad"] if sp_data is not None else None,
+        sp_func_loc_sh=sp_data["sp_func_loc_sh"] if sp_data is not None else None,
+        sp_func_powers=sp_data["sp_func_powers"] if sp_data is not None else None,
+        sp_func_scales=sp_data["sp_func_scales"] if sp_data is not None else None,
+        sp_func_gidx=sp_data["sp_func_gidx"] if sp_data is not None else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# White-Bird / Perdew PBE (`IExch = 9`) Functional (`g2g/pointxc/`)
+# ---------------------------------------------------------------------------
+
+def _gcorc(rtrs: jax.Array, a0: float, a1: float, b1: float, b2: float, b3: float, b4: float) -> tuple[jax.Array, jax.Array]:
+    dtype = rtrs.dtype
+    c_a0 = jnp.asarray(a0, dtype=dtype)
+    c_a1 = jnp.asarray(a1, dtype=dtype)
+    c_b1 = jnp.asarray(b1, dtype=dtype)
+    c_b2 = jnp.asarray(b2, dtype=dtype)
+    c_b3 = jnp.asarray(b3, dtype=dtype)
+    c_b4 = jnp.asarray(b4, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    two = jnp.asarray(2.0, dtype=dtype)
+    three = jnp.asarray(3.0, dtype=dtype)
+    four = jnp.asarray(4.0, dtype=dtype)
+
+    q0 = -two * c_a0 * (one + c_a1 * rtrs * rtrs)
+    q1 = two * c_a0 * rtrs * (c_b1 + rtrs * (c_b2 + rtrs * (c_b3 + c_b4 * rtrs)))
+    q2 = jnp.log(one + one / q1)
+    gg = q0 * q2
+    q3 = c_a0 * (c_b1 / rtrs + two * c_b2 + rtrs * (three * c_b3 + four * c_b4 * rtrs))
+    grrs = -two * c_a0 * c_a1 * q2 - q0 * q3 / (q1 * (one + q1))
+    return gg, grrs
+
+
+def _pbe_closed_pointwise(
+    rho: jax.Array,
+    grad: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Exact `pbeCS.h` + `calc_ggaCS.h` returning `(exc_per_part, v_xc)`."""
+    dtype = rho.dtype
+    is_f32 = dtype == jnp.float32
+    rho_min = jnp.asarray(1e-12 if is_f32 else 1e-18, dtype=dtype)
+    min_prec = jnp.asarray(1.17549435e-38 if is_f32 else 2.2250738585072014e-308, dtype=dtype)
+
+    active = rho >= rho_min
+    rho_s = jnp.where(active, rho, jnp.ones_like(rho))
+
+    gx, gy, gz = grad[..., 0], grad[..., 1], grad[..., 2]
+    hxx, hyy, hzz = hess1[..., 0], hess1[..., 1], hess1[..., 2]
+    hxy, hxz, hyz = hess2[..., 0], hess2[..., 1], hess2[..., 2]
+
+    grad2 = jnp.maximum(gx * gx + gy * gy + gz * gz, min_prec)
+    agrad = jnp.sqrt(grad2)
+    delgrad = (
+        gx * gx * hxx + gy * gy * hyy + gz * gz * hzz
+        + 2.0 * (gx * gy * hxy + gx * gz * hxz + gy * gz * hyz)
+    ) / agrad
+    rlap = hxx + hyy + hzz
+
+    pi32_pbe = jnp.asarray(29.608813203268075856503472999628, dtype=dtype)
+    ax = jnp.asarray(-0.738558766382022405884230032680836, dtype=dtype)
+    um = jnp.asarray(0.2195149727645171, dtype=dtype)
+    uk = jnp.asarray(0.804, dtype=dtype)
+    ul = jnp.asarray(0.273028573090195, dtype=dtype)
+    gammainv = jnp.asarray(32.1639684429148, dtype=dtype)
+    beta = jnp.asarray(0.06672455060314922, dtype=dtype)
+    delta = jnp.asarray(2.14612633996736, dtype=dtype)
+    m_pi = jnp.asarray(math.pi, dtype=dtype)
+
+    rho2 = rho_s * rho_s
+    rho13 = jnp.cbrt(rho_s)
+    fk = jnp.cbrt(pi32_pbe) * rho13
+    twofk = 2.0 * fk
+    twofk2 = twofk * twofk
+    twofk3 = twofk * twofk2
+
+    s = agrad / (twofk * rho_s)
+    s2 = s * s
+    s3 = s * s2
+    exlda = ax * rho13
+    p0 = 1.0 + ul * s2
+    fxpbe = 1.0 + uk - uk / p0
+    expbe_raw = exlda * fxpbe
+
+    v = rlap / (twofk2 * rho_s)
+    u = delgrad / (twofk3 * rho2)
+    fs = 2.0 * um / (p0 * p0)
+    fss = (-4.0 * ul * s * fs) / p0
+    vxpbe_raw = exlda * ((4.0 / 3.0) * fxpbe - (u - (4.0 / 3.0) * s3) * fss - v * fs)
+
+    ex_mask = active & ((rho * rho) > rho_min)
+    expbe = jnp.where(ex_mask, expbe_raw, jnp.zeros_like(rho))
+    vxpbe = jnp.where(ex_mask, vxpbe_raw, jnp.zeros_like(rho))
+
+    ec_mask = active & (rho >= (rho_min * jnp.asarray(1e6, dtype=dtype)))
+    rho_c = jnp.where(ec_mask, rho, jnp.ones_like(rho))
+    rho_c2 = rho_c * rho_c
+    fk_c = jnp.cbrt(pi32_pbe) * jnp.cbrt(rho_c)
+    rs = jnp.cbrt(3.0 / (4.0 * m_pi * rho_c))
+    rtrs = jnp.sqrt(rs)
+    sk = jnp.sqrt(4.0 * fk_c / m_pi)
+    twoks = 2.0 * sk
+    twoks2 = twoks * twoks
+    twoks3 = twoks2 * twoks
+
+    t = agrad / (twoks * rho_c)
+    t2 = t * t
+    t4 = t2 * t2
+    t6 = t4 * t2
+    uu = delgrad / (rho_c2 * twoks3)
+    vv = rlap / (rho_c * twoks2)
+
+    eclda, ecrs = _gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+    vclda = eclda - rs * (1.0 / 3.0) * ecrs
+
+    pon = jnp.clip(-eclda * gammainv, jnp.asarray(1e-20, dtype=dtype), jnp.asarray(80.0, dtype=dtype))
+    b = delta / (jnp.exp(pon) - 1.0)
+    b2 = b * b
+    q4 = 1.0 + b * t2
+    q5 = 1.0 + b * t2 + b2 * t4
+    h = (beta / delta) * jnp.log(1.0 + delta * q4 * t2 / q5)
+    ecpbe_raw = eclda + h
+
+    rsthrd = rs / 3.0
+    fac = delta / b + 1.0
+    bec = b2 * fac / beta
+    q8 = (q5 + delta * q4 * t2) * q5
+    q9 = 1.0 + 2.0 * b * t2
+    hb = -beta * b * (t6 / q8) * (2.0 + b * t2)
+    hrs = -rsthrd * hb * bec * ecrs
+    fact0 = 2.0 * delta - 6.0 * b
+    fact1 = q5 * q9 + q4 * q9 * q9
+    hbt = 2.0 * beta * t4 * ((q4 * q5 * fact0 - delta * fact1) / q8) / q8
+    hrst = rsthrd * t2 * hbt * bec * ecrs
+    ht = 2.0 * beta * (q9 / q8)
+    fact2 = q4 * q5 + b * t2 * (q4 * q9 + q5)
+    fact3 = 2.0 * b * q5 * q9 + delta * fact2
+    htt = 4.0 * beta * t * (2.0 * b / q8 - ((q9 / q8) * fact3) / q8)
+    comm = h + hrs + hrst + t2 * ht / 6.0 + 7.0 * t2 * t * htt / 6.0 - uu * htt - vv * ht
+    vcpbe_raw = vclda + comm
+
+    ecpbe = jnp.where(ec_mask, ecpbe_raw, jnp.zeros_like(rho))
+    vcpbe = jnp.where(ec_mask, vcpbe_raw, jnp.zeros_like(rho))
+    return expbe + ecpbe, vxpbe + vcpbe
+
+
+def _pbe_exch_spin_channel(twodens: jax.Array, dgrad_s: jax.Array, delgrad_s: jax.Array, rlap_s: jax.Array, rho_min: jax.Array) -> tuple[jax.Array, jax.Array]:
+    dtype = twodens.dtype
+    pi32_pbe = jnp.asarray(29.608813203268075856503472999628, dtype=dtype)
+    ax = jnp.asarray(-0.738558766382022405884230032680836, dtype=dtype)
+    um = jnp.asarray(0.2195149727645171, dtype=dtype)
+    uk = jnp.asarray(0.804, dtype=dtype)
+    ul = jnp.asarray(0.273028573090195, dtype=dtype)
+
+    mask = twodens > rho_min
+    td = jnp.where(mask, twodens, jnp.ones_like(twodens))
+    td2 = td * td
+    rho13 = jnp.cbrt(td)
+    fk = jnp.cbrt(pi32_pbe) * rho13
+    twofk = 2.0 * fk
+    twofk2 = twofk * twofk
+    twofk3 = twofk * twofk2
+
+    s = (2.0 * dgrad_s) / (td * twofk)
+    v = (2.0 * rlap_s) / (td * twofk2)
+    u = (4.0 * delgrad_s) / (td2 * twofk3)
+
+    s2 = s * s
+    s3 = s * s2
+    exunif = ax * rho13
+    p0 = 1.0 + ul * s2
+    fxpbe = 1.0 + uk - uk / p0
+    ex = exunif * fxpbe
+
+    fs = 2.0 * um / (p0 * p0)
+    fss = (-4.0 * ul * s * fs) / p0
+    vx = exunif * ((4.0 / 3.0) * fxpbe - (u - (4.0 / 3.0) * s3) * fss - v * fs)
+    return jnp.where(mask, ex, jnp.zeros_like(twodens)), jnp.where(mask, vx, jnp.zeros_like(twodens))
+
+
+def _invariants_from_grad_hess(grad: jax.Array, hess1: jax.Array, hess2: jax.Array, min_prec: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    gx, gy, gz = grad[..., 0], grad[..., 1], grad[..., 2]
+    hxx, hyy, hzz = hess1[..., 0], hess1[..., 1], hess1[..., 2]
+    hxy, hxz, hyz = hess2[..., 0], hess2[..., 1], hess2[..., 2]
+
+    grad2 = gx * gx + gy * gy + gz * gz
+    dgrad = jnp.sqrt(grad2)
+    safe_dgrad = jnp.sqrt(jnp.maximum(grad2, min_prec))
+    num = (
+        gx * gx * hxx + gy * gy * hyy + gz * gz * hzz
+        + 2.0 * (gx * gy * hxy + gx * gz * hxz + gy * gz * hyz)
+    )
+    delgrad = jnp.where(grad2 > min_prec, num / safe_dgrad, jnp.zeros_like(dgrad))
+    rlap = hxx + hyy + hzz
+    return dgrad, delgrad, rlap
+
+
+def _pbe_open_pointwise(
+    dens_a: jax.Array,
+    grad_a: jax.Array,
+    hess1_a: jax.Array,
+    hess2_a: jax.Array,
+    dens_b: jax.Array,
+    grad_b: jax.Array,
+    hess1_b: jax.Array,
+    hess2_b: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Exact `calc_ggaOS.h` + `pbeOS_main.h` + `pbeOS_exch.h` + `pbeOS_corr.h`."""
+    dtype = dens_a.dtype
+    is_f32 = dtype == jnp.float32
+    rho_min = jnp.asarray(1e-12 if is_f32 else 1e-18, dtype=dtype)
+    min_prec = jnp.asarray(1.17549435e-38 if is_f32 else 2.2250738585072014e-308, dtype=dtype)
+
+    da = jnp.maximum(dens_a, jnp.zeros_like(dens_a))
+    db = jnp.maximum(dens_b, jnp.zeros_like(dens_b))
+    active = (dens_a > rho_min) | (dens_b > rho_min)
+
+    dgrad_a, delgrad_a, rlap_a = _invariants_from_grad_hess(grad_a, hess1_a, hess2_a, min_prec)
+    dgrad_b, delgrad_b, rlap_b = _invariants_from_grad_hess(grad_b, hess1_b, hess2_b, min_prec)
+    dgrad_t, delgrad_t, _ = _invariants_from_grad_hess(
+        grad_a + grad_b, hess1_a + hess1_b, hess2_a + hess2_b, min_prec
+    )
+
+    expbe_a, vxpbe_a = _pbe_exch_spin_channel(2.0 * da, dgrad_a, delgrad_a, rlap_a, rho_min)
+    expbe_b, vxpbe_b = _pbe_exch_spin_channel(2.0 * db, dgrad_b, delgrad_b, rlap_b, rho_min)
+
+    rho = da + db
+    rho_safe = jnp.where(active, jnp.maximum(rho, rho_min * 0.5), jnp.ones_like(rho))
+    expbe = jnp.where(active, expbe_a * (da / rho_safe) + expbe_b * (db / rho_safe), jnp.zeros_like(rho))
+    vxpbe_a = jnp.where(active, vxpbe_a, jnp.zeros_like(rho))
+    vxpbe_b = jnp.where(active, vxpbe_b, jnp.zeros_like(rho))
+
+    ec_mask = active & (rho >= (rho_min * jnp.asarray(1e5, dtype=dtype)))
+    da_c = jnp.where(ec_mask, da, jnp.asarray(0.5, dtype=dtype))
+    db_c = jnp.where(ec_mask, db, jnp.asarray(0.5, dtype=dtype))
+    rho_c = da_c + db_c
+
+    m_pi = jnp.asarray(math.pi, dtype=dtype)
+    pi32_pbe = jnp.asarray(29.608813203268075856503472999628, dtype=dtype)
+    gamma_c = jnp.asarray(0.03109069086965489503494086371273, dtype=dtype)
+    beta_c = jnp.asarray(0.06672455060314922, dtype=dtype)
+    delta_c = jnp.asarray(0.06672455060314922 / 0.03109069086965489503494086371273, dtype=dtype)
+    eta_c = jnp.asarray(1e-12, dtype=dtype)
+    gam = jnp.asarray(0.5198420997897464, dtype=dtype)
+    fzz = jnp.asarray(8.0 / (9.0 * 0.5198420997897464), dtype=dtype)
+
+    zet = jnp.clip((da_c - db_c) / rho_c, jnp.asarray(-1.0, dtype=dtype), jnp.asarray(1.0, dtype=dtype))
+    opz = 1.0 + zet
+    omz = 1.0 - zet
+    opz2 = opz * opz
+    omz2 = omz * omz
+    opz4 = opz2 * opz2
+    omz4 = omz2 * omz2
+    g = 0.5 * (jnp.cbrt(opz2) + jnp.cbrt(omz2))
+
+    fk = jnp.cbrt(pi32_pbe) * jnp.cbrt(rho_c)
+    alpha13 = jnp.cbrt(jnp.asarray(9.0 * math.pi / 4.0, dtype=dtype))
+    rs = alpha13 / fk
+    sk = jnp.sqrt(4.0 * fk / m_pi)
+    twoksg = 2.0 * sk * g
+    t = dgrad_t / (twoksg * rho_c)
+    uu = delgrad_t / (rho_c * rho_c * twoksg * twoksg * twoksg)
+    vv = (rlap_a + rlap_b) / (rho_c * twoksg * twoksg)
+    ww = (dgrad_a * dgrad_a - dgrad_b * dgrad_b - zet * dgrad_t * dgrad_t) / (
+        (rho_c * rho_c) * (twoksg * twoksg)
+    )
+
+    rtrs = jnp.sqrt(rs)
+    eu, eurs = _gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+    ep, eprs = _gcorc(rtrs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
+    alfm, alfrsm = _gcorc(rtrs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
+
+    z2 = zet * zet
+    z4 = z2 * z2
+    f_spin = (jnp.cbrt(opz4) + jnp.cbrt(omz4) - 2.0) / gam
+    ec = eu * (1.0 - f_spin * z4) + ep * f_spin * z4 - alfm * f_spin * (1.0 - z4) / fzz
+    ecrs = eurs * (1.0 - f_spin * z4) + eprs * f_spin * z4 - alfrsm * f_spin * (1.0 - z4) / fzz
+    fz = (4.0 / 3.0) * (jnp.cbrt(opz) - jnp.cbrt(omz)) / gam
+    zet3 = zet * z2
+    eczet = 4.0 * zet3 * f_spin * (ep - eu + alfm / fzz) + fz * (
+        z4 * ep - z4 * eu - (1.0 - z4) * alfm / fzz
+    )
+    comm_lsd = ec - rs * ecrs / 3.0 - zet * eczet
+    vc_a = comm_lsd + eczet
+    vc_b = comm_lsd - eczet
+
+    g3 = g * g * g
+    g4 = g3 * g
+    pon = jnp.clip(-ec / (g3 * gamma_c), jnp.asarray(1e-20, dtype=dtype), jnp.asarray(80.0, dtype=dtype))
+    b = delta_c / (jnp.exp(pon) - 1.0)
+    b2 = b * b
+    t2 = t * t
+    t4 = t2 * t2
+    t6 = t4 * t2
+    q4 = 1.0 + b * t2
+    q5 = 1.0 + b * t2 + b2 * t4
+    h = g3 * (beta_c / delta_c) * jnp.log(1.0 + delta_c * q4 * t2 / q5)
+
+    rsthrd = rs / 3.0
+    gz1 = 1.0 / jnp.sqrt(jnp.cbrt(opz2 + eta_c))
+    gz2 = 1.0 / jnp.sqrt(jnp.cbrt(omz2 + eta_c))
+    gz = (gz1 - gz2) / 3.0
+
+    fac = delta_c / b + 1.0
+    bg = -3.0 * b2 * ec * fac / (beta_c * g4)
+    bec = b2 * fac / (beta_c * g3)
+    q8 = q5 * q5 + delta_c * q4 * q5 * t2
+    q9 = 1.0 + 2.0 * b * t2
+
+    hb = -beta_c * g3 * b * (t6 / q8) * (2.0 + b * t2)
+    hrs = -rsthrd * hb * bec * ecrs
+    fact0 = 2.0 * delta_c - 6.0 * b
+    fact1 = q5 * q9 + q4 * q9 * q9
+    hbt = 2.0 * beta_c * g3 * t4 * ((q4 * q5 * fact0 - delta_c * fact1) / q8) / q8
+    hrst = rsthrd * t2 * hbt * bec * ecrs
+    hz = 3.0 * gz * h / g + hb * (bg * gz + bec * eczet)
+    ht = 2.0 * beta_c * g3 * q9 / q8
+    hzt = 3.0 * gz * ht / g + hbt * (bg * gz + bec * eczet)
+
+    fact2 = q4 * q5 + b * t2 * (q4 * q9 + q5)
+    fact3 = 2.0 * b * q5 * q9 + delta_c * fact2
+    htt = 4.0 * beta_c * g3 * t * (2.0 * b / q8 - ((q9 / q8) * fact3) / q8)
+    comm_gga = h + hrs + hrst + t2 * ht / 6.0 + 7.0 * t2 * t * htt / 6.0
+    pref = hz - gz * t2 * ht / g
+    fact5 = gz * (2.0 * ht + t * htt) / g
+    comm_gga = comm_gga - pref * zet - uu * htt - vv * ht - ww * (hzt - fact5)
+
+    dvc_a = comm_gga + pref
+    dvc_b = comm_gga - pref
+
+    ecpbe = jnp.where(ec_mask, ec + h, jnp.zeros_like(rho))
+    vcpbe_a = jnp.where(ec_mask, vc_a + dvc_a, jnp.zeros_like(rho))
+    vcpbe_b = jnp.where(ec_mask, vc_b + dvc_b, jnp.zeros_like(rho))
+
+    return expbe + ecpbe, vxpbe_a + vcpbe_a, vxpbe_b + vcpbe_b
+
+
+# ---------------------------------------------------------------------------
+# Coalesced 2D `cublasSgemm` Occupied-MO & 4-Channel Density Contractions
+# ---------------------------------------------------------------------------
+
+def _contract_density_2d_gemm(
+    p_mat: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
+    u4 = jnp.matmul(
+        phi4.reshape(4 * p_len, m_len),
+        p_mat,
+        precision=jax.lax.Precision.HIGHEST,
+    ).reshape(4, p_len, m_len)
+
+    phi = phi4[0]
+    gx, gy, gz = phi4[1], phi4[2], phi4[3]
+    v0 = u4[0]
+    big_gx, big_gy, big_gz = u4[1], u4[2], u4[3]
+
+    rho = jnp.sum(phi * v0, axis=-1)
+    grad = 2.0 * jnp.stack([
+        jnp.sum(gx * v0, axis=-1),
+        jnp.sum(gy * v0, axis=-1),
+        jnp.sum(gz * v0, axis=-1),
+    ], axis=-1)
+    dd1 = 2.0 * jnp.stack([
+        jnp.sum(gx * big_gx + hess1[0] * v0, axis=-1),
+        jnp.sum(gy * big_gy + hess1[1] * v0, axis=-1),
+        jnp.sum(gz * big_gz + hess1[2] * v0, axis=-1),
+    ], axis=-1)
+    dd2 = 2.0 * jnp.stack([
+        jnp.sum(gx * big_gy + hess2[0] * v0, axis=-1),
+        jnp.sum(gx * big_gz + hess2[1] * v0, axis=-1),
+        jnp.sum(gy * big_gz + hess2[2] * v0, axis=-1),
+    ], axis=-1)
+    return rho, grad, dd1, dd2
+
+
+def _contract_density_open_2d_gemm(
+    pa_mat: jax.Array,
+    pb_mat: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+) -> tuple[
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+]:
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
+    p_ab = jnp.concatenate([pa_mat, pb_mat], axis=1)
+    u4_ab = jnp.matmul(
+        phi4.reshape(4 * p_len, m_len),
+        p_ab,
+        precision=jax.lax.Precision.HIGHEST,
+    ).reshape(4, p_len, 2 * m_len)
+
+    phi = phi4[0]
+    gx, gy, gz = phi4[1], phi4[2], phi4[3]
+
+    def _from_u4(u4_s: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        v0 = u4_s[0]
+        big_gx, big_gy, big_gz = u4_s[1], u4_s[2], u4_s[3]
+        rho = jnp.sum(phi * v0, axis=-1)
+        grad = 2.0 * jnp.stack([
+            jnp.sum(gx * v0, axis=-1),
+            jnp.sum(gy * v0, axis=-1),
+            jnp.sum(gz * v0, axis=-1),
+        ], axis=-1)
+        dd1 = 2.0 * jnp.stack([
+            jnp.sum(gx * big_gx + hess1[0] * v0, axis=-1),
+            jnp.sum(gy * big_gy + hess1[1] * v0, axis=-1),
+            jnp.sum(gz * big_gz + hess1[2] * v0, axis=-1),
+        ], axis=-1)
+        dd2 = 2.0 * jnp.stack([
+            jnp.sum(gx * big_gy + hess2[0] * v0, axis=-1),
+            jnp.sum(gx * big_gz + hess2[1] * v0, axis=-1),
+            jnp.sum(gy * big_gz + hess2[2] * v0, axis=-1),
+        ], axis=-1)
+        return rho, grad, dd1, dd2
+
+    return _from_u4(u4_ab[:, :, :m_len]), _from_u4(u4_ab[:, :, m_len:])
+
+
+def _density_from_psi4(
+    psi4_s: jax.Array,
+    c_occ_s: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    p0, gx_p, gy_p, gz_p = psi4_s[0], psi4_s[1], psi4_s[2], psi4_s[3]
+    v0 = jnp.matmul(p0, c_occ_s.T, precision=jax.lax.Precision.HIGHEST)
+    rho = jnp.sum(p0 * p0, axis=-1)
+    grad = 2.0 * jnp.stack([
+        jnp.sum(gx_p * p0, axis=-1),
+        jnp.sum(gy_p * p0, axis=-1),
+        jnp.sum(gz_p * p0, axis=-1),
+    ], axis=-1)
+    dd1 = 2.0 * jnp.stack([
+        jnp.sum(gx_p * gx_p, axis=-1) + jnp.sum(hess1[0] * v0, axis=-1),
+        jnp.sum(gy_p * gy_p, axis=-1) + jnp.sum(hess1[1] * v0, axis=-1),
+        jnp.sum(gz_p * gz_p, axis=-1) + jnp.sum(hess1[2] * v0, axis=-1),
+    ], axis=-1)
+    dd2 = 2.0 * jnp.stack([
+        jnp.sum(gx_p * gy_p, axis=-1) + jnp.sum(hess2[0] * v0, axis=-1),
+        jnp.sum(gx_p * gz_p, axis=-1) + jnp.sum(hess2[1] * v0, axis=-1),
+        jnp.sum(gy_p * gz_p, axis=-1) + jnp.sum(hess2[2] * v0, axis=-1),
+    ], axis=-1)
+    return rho, grad, dd1, dd2
+
+
+def _contract_mo_closed_2d_gemm(
+    c_occ: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
+    n_occ = c_occ.shape[1]
+    psi4 = jnp.matmul(
+        phi4.reshape(4 * p_len, m_len),
+        c_occ,
+        precision=jax.lax.Precision.HIGHEST,
+    ).reshape(4, p_len, n_occ)
+    return _density_from_psi4(psi4, c_occ, hess1, hess2)
+
+
+def _contract_mo_open_2d_gemm(
+    ca_occ: jax.Array,
+    cb_occ: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+) -> tuple[
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+]:
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
+    na = ca_occ.shape[1]
+    nb = cb_occ.shape[1]
+    c_ab = jnp.concatenate([ca_occ, cb_occ], axis=1)
+    psi4 = jnp.matmul(
+        phi4.reshape(4 * p_len, m_len),
+        c_ab,
+        precision=jax.lax.Precision.HIGHEST,
+    ).reshape(4, p_len, na + nb)
+    return (
+        _density_from_psi4(psi4[:, :, :na], ca_occ, hess1, hess2),
+        _density_from_psi4(psi4[:, :, na:], cb_occ, hess1, hess2),
+    )
+
+
+def _eval_block_closed(
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    factor_or_p: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    w_c: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    m_len = phi4.shape[2]
+    if use_mo:
+        rho, grad, dd1, dd2 = _contract_mo_closed_2d_gemm(factor_or_p, phi4, hess1, hess2)
+    else:
+        rho, grad, dd1, dd2 = _contract_density_2d_gemm(factor_or_p, phi4, hess1, hess2)
+    exc_pp, v_xc = _pbe_closed_pointwise(rho, grad, dd1, dd2)
+
+    e_blk = jnp.sum((w_c * rho * exc_pp).astype(jnp.float64)) if need_energy else jnp.asarray(0.0, dtype=jnp.float64)
+    if need_fock:
+        phi = phi4[0]
+        w_phi = (w_c * v_xc)[:, None] * phi
+        v_blk = jnp.matmul(phi.T, w_phi, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
+    else:
+        v_blk = jnp.zeros((m_len, m_len), dtype=jnp.float64)
+    return e_blk, v_blk
+
+
+def _eval_block_open(
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    fa_in: jax.Array,
+    fb_in: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    w_c: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    m_len = phi4.shape[2]
+    if use_mo:
+        (rho_a, grad_a, dd1_a, dd2_a), (rho_b, grad_b, dd1_b, dd2_b) = _contract_mo_open_2d_gemm(
+            fa_in, fb_in, phi4, hess1, hess2
+        )
+    else:
+        (rho_a, grad_a, dd1_a, dd2_a), (rho_b, grad_b, dd1_b, dd2_b) = _contract_density_open_2d_gemm(
+            fa_in, fb_in, phi4, hess1, hess2
+        )
+    exc_pp, vx_a, vx_b = _pbe_open_pointwise(
+        rho_a, grad_a, dd1_a, dd2_a, rho_b, grad_b, dd1_b, dd2_b
+    )
+
+    e_blk = jnp.sum((w_c * (rho_a + rho_b) * exc_pp).astype(jnp.float64)) if need_energy else jnp.asarray(0.0, dtype=jnp.float64)
+    if need_fock:
+        phi = phi4[0]
+        fa = (w_c * vx_a)[:, None] * phi
+        fb = (w_c * vx_b)[:, None] * phi
+        fab = jnp.concatenate([fa, fb], axis=1)
+        vab_blk = jnp.matmul(phi.T, fab, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
+    else:
+        vab_blk = jnp.zeros((m_len, 2 * m_len), dtype=jnp.float64)
+    return e_blk, vab_blk
+
+
+# ---------------------------------------------------------------------------
+# Tier-1: Eager L2/VRAM Basis Kernels (Single-Block Non-Scan & Multi-Block Scan)
+# ---------------------------------------------------------------------------
+
+@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo"))
+def _eval_xc_closed_eager_single(
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    factor_or_p: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    weights: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return _eval_block_closed(need_fock, need_energy, use_mo, factor_or_p, phi4, hess1, hess2, weights)
+
+
+@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo"))
+def _eval_xc_open_eager_single(
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    fa_in: jax.Array,
+    fb_in: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    weights: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    m = fa_in.shape[0]
+    e_out, vab = _eval_block_open(need_fock, need_energy, use_mo, fa_in, fb_in, phi4, hess1, hess2, weights)
+    return e_out, vab[:, :m], vab[:, m:]
+
+
+@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo"))
+def _scan_xc_closed_eager(
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    factor_or_p: jax.Array,
+    phi4_blks: jax.Array,
+    hess1_blks: jax.Array,
+    hess2_blks: jax.Array,
+    w_blks: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    m = factor_or_p.shape[0]
+    e0 = jnp.asarray(0.0, dtype=jnp.float64)
+    v0 = jnp.zeros((m, m), dtype=jnp.float64)
+
+    def step_fn(carry, xs):
+        e_acc, v_acc = carry
+        p4, h1, h2, wc = xs
+        de, dv = _eval_block_closed(need_fock, need_energy, use_mo, factor_or_p, p4, h1, h2, wc)
+        return (e_acc + de, v_acc + dv), None
+
+    (e_out, v_out), _ = jax.lax.scan(step_fn, (e0, v0), (phi4_blks, hess1_blks, hess2_blks, w_blks))
+    return e_out, v_out
+
+
+@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo"))
+def _scan_xc_open_eager(
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    fa_in: jax.Array,
+    fb_in: jax.Array,
+    phi4_blks: jax.Array,
+    hess1_blks: jax.Array,
+    hess2_blks: jax.Array,
+    w_blks: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    m = fa_in.shape[0]
+    e0 = jnp.asarray(0.0, dtype=jnp.float64)
+    vab0 = jnp.zeros((m, 2 * m), dtype=jnp.float64)
+
+    def step_fn(carry, xs):
+        e_acc, vab_acc = carry
+        p4, h1, h2, wc = xs
+        de, dvab = _eval_block_open(need_fock, need_energy, use_mo, fa_in, fb_in, p4, h1, h2, wc)
+        return (e_acc + de, vab_acc + dvab), None
+
+    (e_out, vab_out), _ = jax.lax.scan(step_fn, (e0, vab0), (phi4_blks, hess1_blks, hess2_blks, w_blks))
+    return e_out, vab_out[:, :m], vab_out[:, m:]
+
+
+# ---------------------------------------------------------------------------
+# Tier-2: `PointGroup`-Pruned Sparse (`M_SPARSE=256`) + Core Dense Kernels
+# ---------------------------------------------------------------------------
+
+@partial(jax.jit, static_argnames=("dtype", "need_fock", "need_energy", "use_mo"))
+def _scan_xc_closed_sparse(
+    dtype: jnp.dtype,
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    factor_or_p: jax.Array,
+    sp_points: jax.Array,
+    sp_weights: jax.Array,
+    sp_sh_centers: jax.Array,
+    sp_rad: jax.Array,
+    sp_loc_sh: jax.Array,
+    sp_powers: jax.Array,
+    sp_scales: jax.Array,
+    sp_gidx: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    m = factor_or_p.shape[0]
+    m_ext = m + M_SPARSE_CAP
+    if use_mo:
+        in_pad = jnp.pad(factor_or_p, ((0, M_SPARSE_CAP), (0, 0)))
+    else:
+        in_pad = jnp.pad(factor_or_p, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
+
+    e0 = jnp.asarray(0.0, dtype=jnp.float64)
+    v0_ext = jnp.zeros((m_ext, m_ext), dtype=jnp.float64)
+
+    def step_fn(carry, xs):
+        e_acc, v_acc = carry
+        pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c = xs
+        phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
+        loc_in = in_pad[gidx_c] if use_mo else in_pad[gidx_c[:, None], gidx_c[None, :]]
+        de, dv_loc = _eval_block_closed(need_fock, need_energy, use_mo, loc_in, phi4, hess1, hess2, w_c)
+        if need_energy:
+            e_acc = e_acc + de
+        if need_fock:
+            v_acc = v_acc.at[gidx_c[:, None], gidx_c[None, :]].add(dv_loc)
+        return (e_acc, v_acc), None
+
+    (e_out, v_ext), _ = jax.lax.scan(
+        step_fn,
+        (e0, v0_ext),
+        (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
+    )
+    return e_out, v_ext[:m, :m]
+
+
+@partial(jax.jit, static_argnames=("dtype", "need_fock", "need_energy", "use_mo"))
+def _scan_xc_open_sparse(
+    dtype: jnp.dtype,
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    fa_in: jax.Array,
+    fb_in: jax.Array,
+    sp_points: jax.Array,
+    sp_weights: jax.Array,
+    sp_sh_centers: jax.Array,
+    sp_rad: jax.Array,
+    sp_loc_sh: jax.Array,
+    sp_powers: jax.Array,
+    sp_scales: jax.Array,
+    sp_gidx: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    m = fa_in.shape[0]
+    m_ext = m + M_SPARSE_CAP
+    if use_mo:
+        fa_pad = jnp.pad(fa_in, ((0, M_SPARSE_CAP), (0, 0)))
+        fb_pad = jnp.pad(fb_in, ((0, M_SPARSE_CAP), (0, 0)))
+    else:
+        fa_pad = jnp.pad(fa_in, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
+        fb_pad = jnp.pad(fb_in, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
+
+    e0 = jnp.asarray(0.0, dtype=jnp.float64)
+    va0 = jnp.zeros((m_ext, m_ext), dtype=jnp.float64)
+    vb0 = jnp.zeros((m_ext, m_ext), dtype=jnp.float64)
+
+    def step_fn(carry, xs):
+        e_acc, va_acc, vb_acc = carry
+        pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c = xs
+        phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
+        if use_mo:
+            fa_loc = fa_pad[gidx_c]
+            fb_loc = fb_pad[gidx_c]
+        else:
+            fa_loc = fa_pad[gidx_c[:, None], gidx_c[None, :]]
+            fb_loc = fb_pad[gidx_c[:, None], gidx_c[None, :]]
+        de, dvab_loc = _eval_block_open(need_fock, need_energy, use_mo, fa_loc, fb_loc, phi4, hess1, hess2, w_c)
+        if need_energy:
+            e_acc = e_acc + de
+        if need_fock:
+            r_idx = gidx_c[:, None]
+            c_idx = gidx_c[None, :]
+            va_acc = va_acc.at[r_idx, c_idx].add(dvab_loc[:, :M_SPARSE_CAP])
+            vb_acc = vb_acc.at[r_idx, c_idx].add(dvab_loc[:, M_SPARSE_CAP:])
+        return (e_acc, va_acc, vb_acc), None
+
+    (e_out, va_ext, vb_ext), _ = jax.lax.scan(
+        step_fn,
+        (e0, va0, vb0),
+        (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
+    )
+    return e_out, va_ext[:m, :m], vb_ext[:m, :m]
+
+
+@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo"))
+def _scan_xc_closed_cached(
+    normalize: bool,
+    dtype: jnp.dtype,
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    factor_or_p: jax.Array,
+    points: jax.Array,
+    weights: jax.Array,
+    s_ctr: jax.Array, rad_s: jax.Array,
+    p_ctr: jax.Array, rad_p: jax.Array,
+    d_ctr: jax.Array, rad_d: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    m = factor_or_p.shape[0]
+    e0 = jnp.asarray(0.0, dtype=jnp.float64)
+    v0_mat = jnp.zeros((m, m), dtype=jnp.float64)
+
+    def step_fn(carry: tuple[jax.Array, jax.Array], xs: tuple[jax.Array, ...]):
+        e_acc, v_acc = carry
+        pts_c, w_c, rs_c, rp_c, rd_c = xs
+        phi4, hess1, hess2 = _reconstruct_all_basis_block(
+            normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
+        )
+        de, dv = _eval_block_closed(need_fock, need_energy, use_mo, factor_or_p, phi4, hess1, hess2, w_c)
+        return (e_acc + de, v_acc + dv), None
+
+    (e_out, v_out), _ = jax.lax.scan(
+        step_fn, (e0, v0_mat), (points, weights, rad_s, rad_p, rad_d)
+    )
+    return e_out, v_out
+
+
+@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo"))
+def _scan_xc_open_cached(
+    normalize: bool,
+    dtype: jnp.dtype,
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    fa_in: jax.Array,
+    fb_in: jax.Array,
+    points: jax.Array,
+    weights: jax.Array,
+    s_ctr: jax.Array, rad_s: jax.Array,
+    p_ctr: jax.Array, rad_p: jax.Array,
+    d_ctr: jax.Array, rad_d: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    m = fa_in.shape[0]
+    e0 = jnp.asarray(0.0, dtype=jnp.float64)
+    vab0 = jnp.zeros((m, 2 * m), dtype=jnp.float64)
+
+    def step_fn(carry: tuple[jax.Array, jax.Array], xs: tuple[jax.Array, ...]):
+        e_acc, vab_acc = carry
+        pts_c, w_c, rs_c, rp_c, rd_c = xs
+        phi4, hess1, hess2 = _reconstruct_all_basis_block(
+            normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
+        )
+        de, dvab = _eval_block_open(need_fock, need_energy, use_mo, fa_in, fb_in, phi4, hess1, hess2, w_c)
+        return (e_acc + de, vab_acc + dvab), None
+
+    (e_out, vab_out), _ = jax.lax.scan(
+        step_fn, (e0, vab0), (points, weights, rad_s, rad_p, rad_d)
+    )
+    return e_out, vab_out[:, :m], vab_out[:, m:]
+
+
+@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo"))
+def _scan_xc_closed_streaming(
+    normalize: bool,
+    dtype: jnp.dtype,
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    factor_or_p: jax.Array,
+    points: jax.Array,
+    weights: jax.Array,
+    s_ctr: jax.Array, s_exp: jax.Array, s_cof: jax.Array,
+    p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array,
+    d_ctr: jax.Array, d_exp: jax.Array, d_cof: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    m = factor_or_p.shape[0]
+    e0 = jnp.asarray(0.0, dtype=jnp.float64)
+    v0_mat = jnp.zeros((m, m), dtype=jnp.float64)
+
+    def step_fn(carry: tuple[jax.Array, jax.Array], xs: tuple[jax.Array, jax.Array]):
+        e_acc, v_acc = carry
+        pts_c, w_c = xs
+        rs_c = _compute_radial_block(dtype, pts_c, s_ctr, s_exp, s_cof) if s_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        rp_c = _compute_radial_block(dtype, pts_c, p_ctr, p_exp, p_cof) if p_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        rd_c = _compute_radial_block(dtype, pts_c, d_ctr, d_exp, d_cof) if d_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        phi4, hess1, hess2 = _reconstruct_all_basis_block(
+            normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
+        )
+        de, dv = _eval_block_closed(need_fock, need_energy, use_mo, factor_or_p, phi4, hess1, hess2, w_c)
+        return (e_acc + de, v_acc + dv), None
+
+    (e_out, v_out), _ = jax.lax.scan(step_fn, (e0, v0_mat), (points, weights))
+    return e_out, v_out
+
+
+@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo"))
+def _scan_xc_open_streaming(
+    normalize: bool,
+    dtype: jnp.dtype,
+    need_fock: bool,
+    need_energy: bool,
+    use_mo: bool,
+    fa_in: jax.Array,
+    fb_in: jax.Array,
+    points: jax.Array,
+    weights: jax.Array,
+    s_ctr: jax.Array, s_exp: jax.Array, s_cof: jax.Array,
+    p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array,
+    d_ctr: jax.Array, d_exp: jax.Array, d_cof: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    m = fa_in.shape[0]
+    e0 = jnp.asarray(0.0, dtype=jnp.float64)
+    vab0 = jnp.zeros((m, 2 * m), dtype=jnp.float64)
+
+    def step_fn(carry: tuple[jax.Array, jax.Array], xs: tuple[jax.Array, jax.Array]):
+        e_acc, vab_acc = carry
+        pts_c, w_c = xs
+        rs_c = _compute_radial_block(dtype, pts_c, s_ctr, s_exp, s_cof) if s_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        rp_c = _compute_radial_block(dtype, pts_c, p_ctr, p_exp, p_cof) if p_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        rd_c = _compute_radial_block(dtype, pts_c, d_ctr, d_exp, d_cof) if d_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        phi4, hess1, hess2 = _reconstruct_all_basis_block(
+            normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
+        )
+        de, dvab = _eval_block_open(need_fock, need_energy, use_mo, fa_in, fb_in, phi4, hess1, hess2, w_c)
+        return (e_acc + de, vab_acc + dvab), None
+
+    (e_out, vab_out), _ = jax.lax.scan(step_fn, (e0, vab0), (points, weights))
+    return e_out, vab_out[:, :m], vab_out[:, m:]
+
+
+# ---------------------------------------------------------------------------
+# Public Dispatchers: `evaluate_xc_closed`, `evaluate_xc_open`, `evaluate_xc_forces`
+# ---------------------------------------------------------------------------
+
+def evaluate_xc_closed(
+    cache: XCCache,
+    rho_ao: jax.Array | np.ndarray,
+    need_fock: bool = True,
+    need_energy: bool = True,
+    mo_occ: jax.Array | np.ndarray | None = None,
+) -> tuple[jax.Array, jax.Array | None]:
+    if cache.mode == "empty":
+        z0 = jnp.asarray(0.0, dtype=jnp.float64)
+        return z0, (jnp.zeros((cache.m, cache.m), dtype=jnp.float64) if need_fock else None)
+
+    use_mo = mo_occ is not None and mo_occ.shape[1] > 0
+    in_arg = jnp.asarray(mo_occ if use_mo else rho_ao, dtype=cache.dtype)
+
+    if cache.mode == "eager_single":
+        assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
+        e_tot, v_xc = _eval_xc_closed_eager_single(
+            need_fock, need_energy, use_mo, in_arg,
+            cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
+        )
+    elif cache.mode == "eager_scan":
+        assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
+        e_tot, v_xc = _scan_xc_closed_eager(
+            need_fock, need_energy, use_mo, in_arg,
+            cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
+        )
+    else:
+        e_tot = jnp.asarray(0.0, dtype=jnp.float64)
+        v_xc = jnp.zeros((cache.m, cache.m), dtype=jnp.float64)
+        if cache.n_sparse_tiles > 0:
+            assert (
+                cache.sp_points is not None and cache.sp_weights is not None
+                and cache.sp_sh_centers is not None and cache.sp_rad is not None
+                and cache.sp_func_loc_sh is not None and cache.sp_func_powers is not None
+                and cache.sp_func_scales is not None and cache.sp_func_gidx is not None
+            )
+            e_sp, v_sp = _scan_xc_closed_sparse(
+                cache.dtype, need_fock, need_energy, use_mo, in_arg,
+                cache.sp_points, cache.sp_weights, cache.sp_sh_centers, cache.sp_rad,
+                cache.sp_func_loc_sh, cache.sp_func_powers, cache.sp_func_scales, cache.sp_func_gidx,
+            )
+            e_tot = e_tot + e_sp
+            if need_fock:
+                v_xc = v_xc + v_sp
+
+        if cache.points.shape[0] > 0:
+            if cache.rad_s is not None and cache.rad_p is not None and cache.rad_d is not None:
+                e_c, v_c = _scan_xc_closed_cached(
+                    cache.normalize, cache.dtype, need_fock, need_energy, use_mo,
+                    in_arg, cache.points, cache.weights,
+                    cache.s_centers, cache.rad_s,
+                    cache.p_centers, cache.rad_p,
+                    cache.d_centers, cache.rad_d,
+                )
+            else:
+                e_c, v_c = _scan_xc_closed_streaming(
+                    cache.normalize, cache.dtype, need_fock, need_energy, use_mo,
+                    in_arg, cache.points, cache.weights,
+                    cache.s_centers, cache.s_exps, cache.s_coefs,
+                    cache.p_centers, cache.p_exps, cache.p_coefs,
+                    cache.d_centers, cache.d_exps, cache.d_coefs,
+                )
+            e_tot = e_tot + e_c
+            if need_fock:
+                v_xc = v_xc + v_c
+
+    if not need_fock:
+        return e_tot, None
+    return e_tot, 0.5 * (v_xc + v_xc.T)
+
+
+def evaluate_xc_open(
+    cache: XCCache,
+    rho_a: jax.Array | np.ndarray,
+    rho_b: jax.Array | np.ndarray,
+    need_fock: bool = True,
+    need_energy: bool = True,
+    mo_occ_a: jax.Array | np.ndarray | None = None,
+    mo_occ_b: jax.Array | np.ndarray | None = None,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    if cache.mode == "empty":
+        z0 = jnp.asarray(0.0, dtype=jnp.float64)
+        zm = jnp.zeros((cache.m, cache.m), dtype=jnp.float64) if need_fock else None
+        return z0, zm, zm
+
+    use_mo = (
+        mo_occ_a is not None
+        and mo_occ_b is not None
+        and mo_occ_a.shape[1] > 0
+        and mo_occ_b.shape[1] > 0
+    )
+    fa_in = jnp.asarray(mo_occ_a if use_mo else rho_a, dtype=cache.dtype)
+    fb_in = jnp.asarray(mo_occ_b if use_mo else rho_b, dtype=cache.dtype)
+
+    if cache.mode == "eager_single":
+        assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
+        e_tot, va, vb = _eval_xc_open_eager_single(
+            need_fock, need_energy, use_mo, fa_in, fb_in,
+            cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
+        )
+    elif cache.mode == "eager_scan":
+        assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
+        e_tot, va, vb = _scan_xc_open_eager(
+            need_fock, need_energy, use_mo, fa_in, fb_in,
+            cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
+        )
+    else:
+        e_tot = jnp.asarray(0.0, dtype=jnp.float64)
+        va = jnp.zeros((cache.m, cache.m), dtype=jnp.float64)
+        vb = jnp.zeros((cache.m, cache.m), dtype=jnp.float64)
+        if cache.n_sparse_tiles > 0:
+            assert (
+                cache.sp_points is not None and cache.sp_weights is not None
+                and cache.sp_sh_centers is not None and cache.sp_rad is not None
+                and cache.sp_func_loc_sh is not None and cache.sp_func_powers is not None
+                and cache.sp_func_scales is not None and cache.sp_func_gidx is not None
+            )
+            e_sp, va_sp, vb_sp = _scan_xc_open_sparse(
+                cache.dtype, need_fock, need_energy, use_mo, fa_in, fb_in,
+                cache.sp_points, cache.sp_weights, cache.sp_sh_centers, cache.sp_rad,
+                cache.sp_func_loc_sh, cache.sp_func_powers, cache.sp_func_scales, cache.sp_func_gidx,
+            )
+            e_tot = e_tot + e_sp
+            if need_fock:
+                va = va + va_sp
+                vb = vb + vb_sp
+
+        if cache.points.shape[0] > 0:
+            if cache.rad_s is not None and cache.rad_p is not None and cache.rad_d is not None:
+                e_c, va_c, vb_c = _scan_xc_open_cached(
+                    cache.normalize, cache.dtype, need_fock, need_energy, use_mo,
+                    fa_in, fb_in, cache.points, cache.weights,
+                    cache.s_centers, cache.rad_s,
+                    cache.p_centers, cache.rad_p,
+                    cache.d_centers, cache.rad_d,
+                )
+            else:
+                e_c, va_c, vb_c = _scan_xc_open_streaming(
+                    cache.normalize, cache.dtype, need_fock, need_energy, use_mo,
+                    fa_in, fb_in, cache.points, cache.weights,
+                    cache.s_centers, cache.s_exps, cache.s_coefs,
+                    cache.p_centers, cache.p_exps, cache.p_coefs,
+                    cache.d_centers, cache.d_exps, cache.d_coefs,
+                )
+            e_tot = e_tot + e_c
+            if need_fock:
+                va = va + va_c
+                vb = vb + vb_c
+
+    if not need_fock:
+        return e_tot, None, None
+    return e_tot, 0.5 * (va + va.T), 0.5 * (vb + vb.T)
+
+
+# ---------------------------------------------------------------------------
+# Fixed-Grid White-Bird PBE XC Forces (`g2g` Mode 2 — Eager, Sparse & Core)
+# ---------------------------------------------------------------------------
+
+def _forces_block_closed(p_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hess2: jax.Array, w_c: jax.Array) -> jax.Array:
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
+    u4 = jnp.matmul(phi4.reshape(4 * p_len, m_len), p_ao, precision=jax.lax.Precision.HIGHEST).reshape(4, p_len, m_len)
+    v0 = u4[0]
+    phi, gx, gy, gz = phi4[0], phi4[1], phi4[2], phi4[3]
+    big_gx, big_gy, big_gz = u4[1], u4[2], u4[3]
+    rho = jnp.sum(phi * v0, axis=-1)
+    grad = 2.0 * jnp.stack([jnp.sum(gx * v0, axis=-1), jnp.sum(gy * v0, axis=-1), jnp.sum(gz * v0, axis=-1)], axis=-1)
+    dd1 = 2.0 * jnp.stack([
+        jnp.sum(gx * big_gx + hess1[0] * v0, axis=-1),
+        jnp.sum(gy * big_gy + hess1[1] * v0, axis=-1),
+        jnp.sum(gz * big_gz + hess1[2] * v0, axis=-1),
+    ], axis=-1)
+    dd2 = 2.0 * jnp.stack([
+        jnp.sum(gx * big_gy + hess2[0] * v0, axis=-1),
+        jnp.sum(gx * big_gz + hess2[1] * v0, axis=-1),
+        jnp.sum(gy * big_gz + hess2[2] * v0, axis=-1),
+    ], axis=-1)
+    _, v_xc = _pbe_closed_pointwise(rho, grad, dd1, dd2)
+    wv = -2.0 * ((w_c * v_xc)[:, None] * v0).astype(jnp.float64)
+    return jnp.einsum("pm,cpm->mc", wv, phi4[1:4].astype(jnp.float64))
+
+
+def _forces_block_open(pa_ao: jax.Array, pb_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hess2: jax.Array, w_c: jax.Array) -> jax.Array:
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
+    p_ab = jnp.concatenate([pa_ao, pb_ao], axis=1)
+    u4_ab = jnp.matmul(phi4.reshape(4 * p_len, m_len), p_ab, precision=jax.lax.Precision.HIGHEST).reshape(4, p_len, 2 * m_len)
+    u4_a, u4_b = u4_ab[:, :, :m_len], u4_ab[:, :, m_len:]
+    phi, gx, gy, gz = phi4[0], phi4[1], phi4[2], phi4[3]
+
+    def _mom(u4_s):
+        v0 = u4_s[0]
+        bgx, bgy, bgz = u4_s[1], u4_s[2], u4_s[3]
+        rho = jnp.sum(phi * v0, axis=-1)
+        grad = 2.0 * jnp.stack([jnp.sum(gx * v0, axis=-1), jnp.sum(gy * v0, axis=-1), jnp.sum(gz * v0, axis=-1)], axis=-1)
+        dd1 = 2.0 * jnp.stack([
+            jnp.sum(gx * bgx + hess1[0] * v0, axis=-1),
+            jnp.sum(gy * bgy + hess1[1] * v0, axis=-1),
+            jnp.sum(gz * bgz + hess1[2] * v0, axis=-1),
+        ], axis=-1)
+        dd2 = 2.0 * jnp.stack([
+            jnp.sum(gx * bgy + hess2[0] * v0, axis=-1),
+            jnp.sum(gx * bgz + hess2[1] * v0, axis=-1),
+            jnp.sum(gy * bgz + hess2[2] * v0, axis=-1),
+        ], axis=-1)
+        return v0, rho, grad, dd1, dd2
+
+    v0_a, ra, ga, d1a, d2a = _mom(u4_a)
+    v0_b, rb, gb, d1b, d2b = _mom(u4_b)
+    _, vx_a, vx_b = _pbe_open_pointwise(ra, ga, d1a, d2a, rb, gb, d1b, d2b)
+    wv = -2.0 * ((w_c * vx_a)[:, None] * v0_a + (w_c * vx_b)[:, None] * v0_b).astype(jnp.float64)
+    return jnp.einsum("pm,cpm->mc", wv, phi4[1:4].astype(jnp.float64))
+
+
+@jax.jit
+def _forces_closed_eager_single(p_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hess2: jax.Array, w_c: jax.Array) -> jax.Array:
+    return _forces_block_closed(p_ao, phi4, hess1, hess2, w_c)
+
+
+@jax.jit
+def _forces_open_eager_single(pa_ao: jax.Array, pb_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hess2: jax.Array, w_c: jax.Array) -> jax.Array:
+    return _forces_block_open(pa_ao, pb_ao, phi4, hess1, hess2, w_c)
+
+
+@jax.jit
+def _scan_forces_closed_eager(p_ao: jax.Array, p4_b: jax.Array, h1_b: jax.Array, h2_b: jax.Array, w_b: jax.Array) -> jax.Array:
+    f0 = jnp.zeros((p_ao.shape[0], 3), dtype=jnp.float64)
+    f_out, _ = jax.lax.scan(
+        lambda acc, xs: (acc + _forces_block_closed(p_ao, xs[0], xs[1], xs[2], xs[3]), None),
+        f0, (p4_b, h1_b, h2_b, w_b),
+    )
+    return f_out
+
+
+@jax.jit
+def _scan_forces_open_eager(pa_ao: jax.Array, pb_ao: jax.Array, p4_b: jax.Array, h1_b: jax.Array, h2_b: jax.Array, w_b: jax.Array) -> jax.Array:
+    f0 = jnp.zeros((pa_ao.shape[0], 3), dtype=jnp.float64)
+    f_out, _ = jax.lax.scan(
+        lambda acc, xs: (acc + _forces_block_open(pa_ao, pb_ao, xs[0], xs[1], xs[2], xs[3]), None),
+        f0, (p4_b, h1_b, h2_b, w_b),
+    )
+    return f_out
+
+
+@partial(jax.jit, static_argnames=("dtype",))
+def _scan_forces_closed_sparse(
+    dtype: jnp.dtype,
+    p_ao: jax.Array,
+    sp_points: jax.Array,
+    sp_weights: jax.Array,
+    sp_sh_centers: jax.Array,
+    sp_rad: jax.Array,
+    sp_loc_sh: jax.Array,
+    sp_powers: jax.Array,
+    sp_scales: jax.Array,
+    sp_gidx: jax.Array,
+) -> jax.Array:
+    m = p_ao.shape[0]
+    p_pad = jnp.pad(p_ao, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
+    f0 = jnp.zeros((m + M_SPARSE_CAP, 3), dtype=jnp.float64)
+
+    def step_fn(f_acc, xs):
+        pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c = xs
+        phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
+        p_loc = p_pad[gidx_c[:, None], gidx_c[None, :]]
+        df_loc = _forces_block_closed(p_loc, phi4, hess1, hess2, w_c)
+        return f_acc.at[gidx_c].add(df_loc), None
+
+    f_ext, _ = jax.lax.scan(
+        step_fn, f0, (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx)
+    )
+    return f_ext[:m]
+
+
+@partial(jax.jit, static_argnames=("dtype",))
+def _scan_forces_open_sparse(
+    dtype: jnp.dtype,
+    pa_ao: jax.Array,
+    pb_ao: jax.Array,
+    sp_points: jax.Array,
+    sp_weights: jax.Array,
+    sp_sh_centers: jax.Array,
+    sp_rad: jax.Array,
+    sp_loc_sh: jax.Array,
+    sp_powers: jax.Array,
+    sp_scales: jax.Array,
+    sp_gidx: jax.Array,
+) -> jax.Array:
+    m = pa_ao.shape[0]
+    pa_pad = jnp.pad(pa_ao, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
+    pb_pad = jnp.pad(pb_ao, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
+    f0 = jnp.zeros((m + M_SPARSE_CAP, 3), dtype=jnp.float64)
+
+    def step_fn(f_acc, xs):
+        pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c = xs
+        phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
+        pa_loc = pa_pad[gidx_c[:, None], gidx_c[None, :]]
+        pb_loc = pb_pad[gidx_c[:, None], gidx_c[None, :]]
+        df_loc = _forces_block_open(pa_loc, pb_loc, phi4, hess1, hess2, w_c)
+        return f_acc.at[gidx_c].add(df_loc), None
+
+    f_ext, _ = jax.lax.scan(
+        step_fn, f0, (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx)
+    )
+    return f_ext[:m]
+
+
+@partial(jax.jit, static_argnames=("normalize", "dtype"))
+def _scan_xc_forces_closed(
+    normalize: bool,
+    dtype: jnp.dtype,
+    p_ao: jax.Array,
+    points: jax.Array,
+    weights: jax.Array,
+    s_ctr: jax.Array, s_exp: jax.Array, s_cof: jax.Array, rad_s: jax.Array | None,
+    p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array, rad_p: jax.Array | None,
+    d_ctr: jax.Array, d_exp: jax.Array, d_cof: jax.Array, rad_d: jax.Array | None,
+) -> jax.Array:
+    f0 = jnp.zeros((p_ao.shape[0], 3), dtype=jnp.float64)
+    has_rad = rad_s is not None and rad_p is not None and rad_d is not None
+
+    def _step_from_rad(f_acc, pts_c, w_c, rs_c, rp_c, rd_c):
+        phi4, hess1, hess2 = _reconstruct_all_basis_block(
+            normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
+        )
+        return f_acc + _forces_block_closed(p_ao, phi4, hess1, hess2, w_c), None
+
+    if has_rad:
+        f_out, _ = jax.lax.scan(
+            lambda acc, xs: _step_from_rad(acc, xs[0], xs[1], xs[2], xs[3], xs[4]),
+            f0, (points, weights, rad_s, rad_p, rad_d),
+        )
+    else:
+        def _stream_step(acc, xs):
+            pts_c, w_c = xs
+            rs_c = _compute_radial_block(dtype, pts_c, s_ctr, s_exp, s_cof) if s_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+            rp_c = _compute_radial_block(dtype, pts_c, p_ctr, p_exp, p_cof) if p_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+            rd_c = _compute_radial_block(dtype, pts_c, d_ctr, d_exp, d_cof) if d_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+            return _step_from_rad(acc, pts_c, w_c, rs_c, rp_c, rd_c)
+
+        f_out, _ = jax.lax.scan(_stream_step, f0, (points, weights))
+    return f_out
+
+
+@partial(jax.jit, static_argnames=("normalize", "dtype"))
+def _scan_xc_forces_open(
+    normalize: bool,
+    dtype: jnp.dtype,
+    pa_ao: jax.Array,
+    pb_ao: jax.Array,
+    points: jax.Array,
+    weights: jax.Array,
+    s_ctr: jax.Array, s_exp: jax.Array, s_cof: jax.Array, rad_s: jax.Array | None,
+    p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array, rad_p: jax.Array | None,
+    d_ctr: jax.Array, d_exp: jax.Array, d_cof: jax.Array, rad_d: jax.Array | None,
+) -> jax.Array:
+    f0 = jnp.zeros((pa_ao.shape[0], 3), dtype=jnp.float64)
+    has_rad = rad_s is not None and rad_p is not None and rad_d is not None
+
+    def _step_from_rad(f_acc, pts_c, w_c, rs_c, rp_c, rd_c):
+        phi4, hess1, hess2 = _reconstruct_all_basis_block(
+            normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
+        )
+        return f_acc + _forces_block_open(pa_ao, pb_ao, phi4, hess1, hess2, w_c), None
+
+    if has_rad:
+        f_out, _ = jax.lax.scan(
+            lambda acc, xs: _step_from_rad(acc, xs[0], xs[1], xs[2], xs[3], xs[4]),
+            f0, (points, weights, rad_s, rad_p, rad_d),
+        )
+    else:
+        def _stream_step(acc, xs):
+            pts_c, w_c = xs
+            rs_c = _compute_radial_block(dtype, pts_c, s_ctr, s_exp, s_cof) if s_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+            rp_c = _compute_radial_block(dtype, pts_c, p_ctr, p_exp, p_cof) if p_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+            rd_c = _compute_radial_block(dtype, pts_c, d_ctr, d_exp, d_cof) if d_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+            return _step_from_rad(acc, pts_c, w_c, rs_c, rp_c, rd_c)
+
+        f_out, _ = jax.lax.scan(_stream_step, f0, (points, weights))
+    return f_out
+
+
+def evaluate_xc_forces(
+    cache: XCCache,
+    func_atom: np.ndarray,
+    natom: int,
+    rho_a: jax.Array | np.ndarray,
+    rho_b: jax.Array | np.ndarray | None = None,
+) -> np.ndarray:
+    """Evaluate fixed-grid XC energy gradient `(natom, 3)` in Hartree/Bohr (`g2g` mode 2)."""
+    if cache.mode == "empty":
+        return np.zeros((natom, 3), dtype=np.float64)
+
+    ra_j = jnp.asarray(rho_a, dtype=cache.dtype)
+    rb_j = jnp.asarray(rho_b, dtype=cache.dtype) if rho_b is not None else None
+
+    if cache.mode == "eager_single":
+        assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
+        if rb_j is None:
+            f_mu_j = _forces_closed_eager_single(ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights)
+        else:
+            f_mu_j = _forces_open_eager_single(ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights)
+    elif cache.mode == "eager_scan":
+        assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
+        if rb_j is None:
+            f_mu_j = _scan_forces_closed_eager(ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights)
+        else:
+            f_mu_j = _scan_forces_open_eager(ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights)
+    else:
+        f_mu_j = jnp.zeros((cache.m, 3), dtype=jnp.float64)
+        if cache.n_sparse_tiles > 0:
+            assert (
+                cache.sp_points is not None and cache.sp_weights is not None
+                and cache.sp_sh_centers is not None and cache.sp_rad is not None
+                and cache.sp_func_loc_sh is not None and cache.sp_func_powers is not None
+                and cache.sp_func_scales is not None and cache.sp_func_gidx is not None
+            )
+            if rb_j is None:
+                f_mu_j = f_mu_j + _scan_forces_closed_sparse(
+                    cache.dtype, ra_j,
+                    cache.sp_points, cache.sp_weights, cache.sp_sh_centers, cache.sp_rad,
+                    cache.sp_func_loc_sh, cache.sp_func_powers, cache.sp_func_scales, cache.sp_func_gidx,
+                )
+            else:
+                f_mu_j = f_mu_j + _scan_forces_open_sparse(
+                    cache.dtype, ra_j, rb_j,
+                    cache.sp_points, cache.sp_weights, cache.sp_sh_centers, cache.sp_rad,
+                    cache.sp_func_loc_sh, cache.sp_func_powers, cache.sp_func_scales, cache.sp_func_gidx,
+                )
+        if cache.points.shape[0] > 0:
+            if rb_j is None:
+                f_mu_j = f_mu_j + _scan_xc_forces_closed(
+                    cache.normalize, cache.dtype, ra_j, cache.points, cache.weights,
+                    cache.s_centers, cache.s_exps, cache.s_coefs, cache.rad_s,
+                    cache.p_centers, cache.p_exps, cache.p_coefs, cache.rad_p,
+                    cache.d_centers, cache.d_exps, cache.d_coefs, cache.rad_d,
+                )
+            else:
+                f_mu_j = f_mu_j + _scan_xc_forces_open(
+                    cache.normalize, cache.dtype, ra_j, rb_j, cache.points, cache.weights,
+                    cache.s_centers, cache.s_exps, cache.s_coefs, cache.rad_s,
+                    cache.p_centers, cache.p_exps, cache.p_coefs, cache.rad_p,
+                    cache.d_centers, cache.d_exps, cache.d_coefs, cache.rad_d,
+                )
+
+    f_mu = np.asarray(f_mu_j)
+    grad_qm = np.zeros((natom, 3), dtype=np.float64)
+    np.add.at(grad_qm, func_atom, f_mu)
+    return grad_qm

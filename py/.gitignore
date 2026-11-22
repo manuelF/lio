@@ -1,0 +1,8 @@
+.venv/
+.uv-cache/
+.jax-cache/
+.pytest_cache/
+__pycache__/
+*.egg-info/
+dist/
+build/

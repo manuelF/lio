@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lio-jax"
+version = "0.1.0"
+description = "JAX/Python GPU-accelerated DFT and QM/MM engine compatible with LIO"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "jax>=0.4.30",
+    "numpy>=1.26",
+    "scipy>=1.12",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+liosolo-jax = "lio_jax.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lio_jax*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

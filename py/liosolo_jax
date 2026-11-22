@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="${SCRIPT_DIR}:${PYTHONPATH:-}"
+export LIOHOME="${LIOHOME:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
+export JAX_COMPILATION_CACHE_DIR="${JAX_COMPILATION_CACHE_DIR:-${SCRIPT_DIR}/.jax-cache}"
+exec "${SCRIPT_DIR}/.venv/bin/python" -m lio_jax.cli "$@"
