@@ -697,11 +697,12 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 !     EXACT EXCHANGE TERMS ( FULL, SHORT, LONG )
       call exact_exchange(rho_a0,rho_b0,fock_a0,fock_b0,M)
 
+      ! Stores matrices in operators, and sets up matrices in convergence
+      ! acceleration algorithms (DIIS/EDIIS). When TBDFT is off, pass rho_a0/
+      ! fock_a0/rho_b0/fock_b0 directly to avoid 4 redundant M*M copies/iter.
       if (tbdft_calc == 0) then
-         fock_a = fock_a0
-         rho_a  = rho_a0
-         if (OPEN) fock_b = fock_b0
-         if (OPEN) rho_b  = rho_b0
+         call rho_aop%Sets_data_AO(rho_a0)
+         call fock_aop%Sets_data_AO(fock_a0)
       else
          ! TBDFT: We extract rho and fock before convergence acceleration
          ! routines. Then, Fock and Rho for TBDFT are builded.
@@ -711,19 +712,21 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
             call build_chimera_TBDFT(M, fock_b0, fock_b)
             call construct_rhoTBDFT(M, rho_b, rho_b0 ,rhob_tbdft,niter, OPEN)
          end if
+         call rho_aop%Sets_data_AO(rho_a)
+         call fock_aop%Sets_data_AO(fock_a)
       endif
-
-      ! Stores matrices in operators, and sets up matrices in convergence
-      ! acceleration algorithms (DIIS/EDIIS).
-      call rho_aop%Sets_data_AO(rho_a)
-      call fock_aop%Sets_data_AO(fock_a)
       call g2g_timer_sum_pause('Fock matrix build')
       t_build_w = omp_get_wtime() - t_iter0 - t_fock_w
 
       call g2g_timer_sum_start('SCF acceleration setup')
       if (OPEN) then
-         call rho_bop%Sets_data_AO(rho_b)
-         call fock_bop%Sets_data_AO(fock_b)
+         if (tbdft_calc == 0) then
+            call rho_bop%Sets_data_AO(rho_b0)
+            call fock_bop%Sets_data_AO(fock_b0)
+         else
+            call rho_bop%Sets_data_AO(rho_b)
+            call fock_bop%Sets_data_AO(fock_b)
+         endif
          call converger_setup(niter, M_f, rho_aop, fock_aop, E,  Xmat, Ymat, &
                               rho_bop, fock_bop)
       else

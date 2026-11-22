@@ -90,13 +90,25 @@ use extern_functional_data, only: HF, HF_fac, FockHF_a0, FockHF_b0
    LIODBLE, intent(in) :: rho_a0(M,M), rho_b0(:,:)
    LIODBLE, intent(inout) :: fock_a0(M,M), fock_b0(:,:)
 
-   if ( allocated(FockHF_a0) ) deallocate(FockHF_a0)
-   allocate(FockHF_a0(3,M,M)); FockHF_a0 = 0.0d0
+   if (HF(1) /= 1 .and. HF(2) /= 1 .and. HF(3) /= 1) return
 
    call g2g_timer_sum_start('All Exact Exchange Fock')
-   if ( OPEN ) then 
-      if ( allocated(FockHF_b0) ) deallocate(FockHF_b0)
-      allocate(FockHF_b0(3,M,M)); FockHF_b0 = 0.0d0
+   if (.not. allocated(FockHF_a0)) then
+      allocate(FockHF_a0(3,M,M))
+   else if (size(FockHF_a0,2) /= M) then
+      deallocate(FockHF_a0)
+      allocate(FockHF_a0(3,M,M))
+   endif
+   FockHF_a0 = 0.0d0
+
+   if ( OPEN ) then
+      if (.not. allocated(FockHF_b0)) then
+         allocate(FockHF_b0(3,M,M))
+      else if (size(FockHF_b0,2) /= M) then
+         deallocate(FockHF_b0)
+         allocate(FockHF_b0(3,M,M))
+      endif
+      FockHF_b0 = 0.0d0
 
       ! Exact Exchange Hartree Fock
       if ( HF(1)==1 ) then
@@ -147,7 +159,7 @@ end subroutine exact_exchange
 
 subroutine exact_energies(rho_a0,rho_b0,E1,E2,E3,M)
 use garcha_mod, only: OPEN
-use extern_functional_data, only: FockHF_a0, FockHF_b0, HF_fac
+use extern_functional_data, only: HF, FockHF_a0, FockHF_b0, HF_fac
    implicit none
 
    integer, intent(in) :: M
@@ -156,8 +168,10 @@ use extern_functional_data, only: FockHF_a0, FockHF_b0, HF_fac
 
    integer :: ii, jj
 
-   call g2g_timer_sum_start("All Exact Exchange Energy")
    E1 = 0.0d0; E2 = 0.0d0; E3 = 0.0d0
+   if (HF(1) /= 1 .and. HF(2) /= 1 .and. HF(3) /= 1) return
+
+   call g2g_timer_sum_start("All Exact Exchange Energy")
    do ii=1,M
      E1 = E1 + 0.5D0 * rho_a0(ii,ii) * FockHF_a0(1,ii,ii)
      E2 = E2 + 0.5D0 * rho_a0(ii,ii) * FockHF_a0(2,ii,ii)
