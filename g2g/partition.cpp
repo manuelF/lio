@@ -452,11 +452,20 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
   Timer smallgroups, biggroups;
 
 #if GPU_KERNELS
+  bool has_gpu_work = false;
+  if (gpu_threads > 0) {
+    for (uint i = cpu_threads; i < work.size(); i++) {
+      if (!work[i].empty()) {
+        has_gpu_work = true;
+        break;
+      }
+    }
+  }
   // Zero the GPU-side packed Fock buffer(s) once before the parallel region.
   // Each PointGroupGPU::solve_* will atomicAdd its local Fock contribution
   // into this shared buffer via gpu_scatter_rmm; we download it after the
   // parallel region.
-  if (compute_rmm && gpu_threads > 0) {
+  if (compute_rmm && has_gpu_work) {
     const unsigned int rmm_global_size =
         fortran_vars.m * (fortran_vars.m + 1) / 2;
     gpu_scatter_zero_global_fock(rmm_global_size, OPEN);
@@ -465,7 +474,7 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
   // PointGroupGPU::solve_* then runs an on-GPU gather to build its per-group
   // local_rdm scratch, eliminating the per-group CPU pack + Host→Array
   // round-trip.
-  if (gpu_threads > 0) {
+  if (has_gpu_work) {
     const unsigned int rmm_global_size =
         fortran_vars.m * (fortran_vars.m + 1) / 2;
     if (OPEN) {
@@ -481,16 +490,30 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
   }
 #endif
 
-// Verificar si anda reduction (+:energy) FF
-#pragma omp parallel for num_threads(cpu_threads + gpu_threads) schedule( \
-    static) reduction(+ : energy)
+  // Collect non-empty work bins. When only a single bin has work (e.g.
+  // TD-merged single-cube GPU partition, or any GPU-only partition), bypass
+  // OpenMP entirely: running directly on the calling thread avoids spawning/
+  // waking idle worker threads and prevents libgomp from calling
+  // pthread_create/exit every step when omp_set_num_threads() < work.size()
+  // (which previously forced per-step CUDA TLS init on a fresh GPU thread).
+  vector<uint> active_bins;
+  active_bins.reserve(work.size());
   for (uint i = 0; i < work.size(); i++) {
+    if (!work[i].empty()) {
+      active_bins.push_back(i);
+    } else {
+      next[i] = 0.0;
+    }
+  }
+
+  auto run_bin = [&](uint i) -> double {
 #if GPU_KERNELS
-    bool gpu_thread = false;
-    if (i >= cpu_threads) {
-      gpu_thread = true;
+    const bool gpu_thread = (i >= (uint)cpu_threads);
+    if (gpu_thread && gpu_threads > 1) {
       cudaSetDevice(i - cpu_threads);
     }
+#else
+    const bool gpu_thread = false;
 #endif
     double local_energy = 0;
 
@@ -499,7 +522,9 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
     t.start_and_sync();
 
     if (compute_forces) fort_forces_ms[i].zero();
-    if (compute_rmm) {
+    // GPU groups scatter directly into s_global_fock[_a/_b]_dev and never
+    // touch host rmm_outputs[i]; only CPU bins need host accumulators zeroed.
+    if (compute_rmm && !gpu_thread) {
       if (OPEN) {
         rmm_outputs_a[i].zero();
         rmm_outputs_b[i].zero();
@@ -562,17 +587,27 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
     t.stop_and_sync();
 
     next[i] = t.getTotal();
+    return local_energy;
+  };
 
-    energy += local_energy;
+  if (active_bins.size() == 1) {
+    energy = run_bin(active_bins[0]);
+  } else if (active_bins.size() > 1) {
+#pragma omp parallel for num_threads(static_cast<int>(active_bins.size())) \
+    schedule(static) reduction(+ : energy)
+    for (uint a = 0; a < active_bins.size(); a++) {
+      energy += run_bin(active_bins[a]);
+    }
   }
 
   Timer enditer;
   enditer.start();
-  if (work.size() > 1) rebalance(timeforgroup, next);
+  if (active_bins.size() > 1) rebalance(timeforgroup, next);
   if (compute_forces) {
     FortranMatrix<double> fort_forces_out(fort_forces_ptr, fortran_vars.atoms,
                                           3, fortran_vars.max_atoms);
-    for (uint k = 0; k < fort_forces_ms.size(); k++) {
+    for (uint a = 0; a < active_bins.size(); a++) {
+      const uint k = active_bins[a];
       for (int i = 0; i < fortran_vars.atoms; i++) {
         for (int j = 0; j < 3; j++) {
           fort_forces_out(i, j) += fort_forces_ms[k](i, j);
@@ -583,16 +618,13 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
 
   if (compute_rmm) {
 #if GPU_KERNELS
-    // Download per-iteration GPU-side packed Fock into the GPU-thread slot of
-    // rmm_outputs (which was zeroed above). The existing accumulation loop
-    // then sums it into fortran_vars.rmm_output[_a/_b] like any CPU bin.
-    // Note: when cpu_threads >= 1 and gpu_threads >= 1 there is exactly one
-    // GPU thread at index `cpu_threads`. When gpu_threads == 0 we skip
-    // entirely. When cpu_threads == 0 the GPU thread sits at index 0.
-    if (gpu_threads > 0) {
+    // Download per-iteration GPU-side packed Fock into the first GPU-thread
+    // slot of rmm_outputs. The accumulation loop below sums only active CPU
+    // bins plus this GPU slot into fortran_vars.rmm_output[_a/_b].
+    const uint gpu_slot = static_cast<uint>(cpu_threads);
+    if (has_gpu_work) {
       const unsigned int rmm_global_size =
           fortran_vars.m * (fortran_vars.m + 1) / 2;
-      const uint gpu_slot = cpu_threads;  // first GPU bin index
       if (fortran_vars.OPEN) {
         gpu_scatter_download_global_fock_open(rmm_outputs_a[gpu_slot].data,
                                               rmm_outputs_b[gpu_slot].data,
@@ -621,7 +653,11 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
                      "and B.\n";
       }
 
-      for (uint k = 0; k < rmm_outputs_a.size(); k++) {
+      for (uint a = 0; a < active_bins.size(); a++) {
+        const uint k = active_bins[a];
+#if GPU_KERNELS
+        if (k > gpu_slot) continue;
+#endif
         const double* src_a = rmm_outputs_a[k].asArray();
         const double* src_b = rmm_outputs_b[k].asArray();
 #if INTEL_COMP
@@ -633,11 +669,27 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
           dst_b[i] += src_b[i];
         }
       }
+#if GPU_KERNELS
+      // Multi-GPU edge case: if gpu_slot itself had no work while a higher GPU
+      // bin did, still accumulate the downloaded global GPU Fock at gpu_slot.
+      if (has_gpu_work && work[gpu_slot].empty()) {
+        const double* src_a = rmm_outputs_a[gpu_slot].asArray();
+        const double* src_b = rmm_outputs_b[gpu_slot].asArray();
+        for (int i = 0; i < elements; i++) {
+          dst_a[i] += src_a[i];
+          dst_b[i] += src_b[i];
+        }
+      }
+#endif
     } else {
       double* dst = fortran_vars.rmm_output.data;
       const int elements =
           fortran_vars.rmm_output.width * fortran_vars.rmm_output.height;
-      for (uint k = 0; k < rmm_outputs.size(); k++) {
+      for (uint a = 0; a < active_bins.size(); a++) {
+        const uint k = active_bins[a];
+#if GPU_KERNELS
+        if (k > gpu_slot) continue;
+#endif
         const double* src = rmm_outputs[k].asArray();
 #if INTEL_COMP
 #pragma ivdep
@@ -647,6 +699,14 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
           dst[i] += src[i];
         }
       }
+#if GPU_KERNELS
+      if (has_gpu_work && work[gpu_slot].empty()) {
+        const double* src = rmm_outputs[gpu_slot].asArray();
+        for (int i = 0; i < elements; i++) {
+          dst[i] += src[i];
+        }
+      }
+#endif
     }
   }
 
@@ -655,8 +715,8 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
     fortran_vars.becke_atom_dens.resize(fortran_vars.atoms);
     fortran_vars.becke_atom_dens.zero();
     for (int j = 0; j < fortran_vars.atoms; j++) {
-      for (int i = 0; i < becke_dens.size(); i++) {
-        fortran_vars.becke_atom_dens(j) += becke_dens[i](j);
+      for (uint a = 0; a < active_bins.size(); a++) {
+        fortran_vars.becke_atom_dens(j) += becke_dens[active_bins[a]](j);
       }
     }
 
@@ -664,10 +724,10 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
       fortran_vars.becke_atom_spin.resize(fortran_vars.atoms);
       fortran_vars.becke_atom_spin.zero();
       for (int j = 0; j < fortran_vars.atoms; j++) {
-        for (int i = 0; i < becke_spin.size(); i++) {
-          fortran_vars.becke_atom_spin(j) += becke_spin[i](j);
+        for (uint a = 0; a < active_bins.size(); a++) {
+          fortran_vars.becke_atom_spin(j) += becke_spin[active_bins[a]](j);
         }
-      } 
+      }
     }
   }
 
