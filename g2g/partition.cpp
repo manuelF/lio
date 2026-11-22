@@ -316,6 +316,7 @@ void PointGroupGPU<scalar_type>::deallocate() {
     gradient_values_transposed_cached.deallocate();
     this->inGlobal = false;
   }
+  this->open_gemm_layout = false;
   rmm_accum_gpu.deallocate();
   dxyz_accum_gpu.deallocate();
   point_weights_gpu_cached.deallocate();

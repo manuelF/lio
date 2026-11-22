@@ -599,3 +599,131 @@ __global__ void gpu_compute_density_opened_warp(
     }
   }
 }
+
+// Packs function_values[i * lda_p + p] into the unused .w lane of
+// gradient_values[i * lda_p + p] once in compute_functions(). This makes
+// gradient_values directly usable as the column-major (4*points x group_m)
+// matrix B = [gx, gy, gz, F] for the cuBLAS GEMM open-shell density path with
+// zero extra memory and zero transpose kernels.
+template <class scalar_type>
+__global__ void gpu_pack_f_into_grad_w(
+    vec_type<scalar_type, 4>* __restrict__ gradient_values,
+    const scalar_type* __restrict__ function_values,
+    size_t total_elems) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < total_elems) {
+    gradient_values[idx].w = function_values[idx];
+  }
+}
+
+// Coalesced O(M * P) contraction epilogue for the cuBLAS GEMM open-shell
+// density path (group_m > WARP_SIZE, !compute_forces, GGA).
+//
+// cuBLAS computes C = B * [S_a | S_b] for a chunk of `chunk_pts` points
+// starting at `p_start`:
+//   - B (gradient_values) has column-major shape (4*points x group_m) with
+//     vec4 elements {gx, gy, gz, F}(p, i) at index [i * lda_p + p].
+//   - C_a (columns [0..group_m)) has vec4 elements {G_ax, G_ay, G_az, V_a}
+//     at index [i * ldc_pts + t], where t = p - p_start.
+//   - C_b (columns [group_m..2*group_m)) has vec4 elements {G_bx, G_by, G_bz, V_b}
+//     at index [(group_m + i) * ldc_pts + t].
+//   - hessian_values is kept un-transposed: h1 at [(2*i+0)*lda_p + p],
+//     h2 at [(2*i+1)*lda_p + p].
+//
+// Every load across a warp of 32 consecutive points is a 100% coalesced
+// LDG.128. When `split_m > 1`, blockIdx.y splits the basis loop [0..m) into
+// `split_m` disjoint slices writing to rows [0..split_m) of the output arrays,
+// which gpu_accumulate_point_open sums for free with zero atomics and full SM
+// saturation even for small point chunks.
+template <class scalar_type>
+__global__ void gpu_contract_density_opened_gemm(
+    const vec_type<scalar_type, 4>* __restrict__ grad_f,
+    const vec_type<scalar_type, 4>* __restrict__ hessian_untransposed,
+    const vec_type<scalar_type, 4>* __restrict__ gemm_c,
+    uint points, uint p_start, uint chunk_pts, uint lda_p, uint ldc_pts,
+    uint m, uint split_m,
+    scalar_type* __restrict__ out_partial_density_a,
+    vec_type<scalar_type, 4>* __restrict__ out_dxyz_a,
+    vec_type<scalar_type, 4>* __restrict__ out_dd1_a,
+    vec_type<scalar_type, 4>* __restrict__ out_dd2_a,
+    scalar_type* __restrict__ out_partial_density_b,
+    vec_type<scalar_type, 4>* __restrict__ out_dxyz_b,
+    vec_type<scalar_type, 4>* __restrict__ out_dd1_b,
+    vec_type<scalar_type, 4>* __restrict__ out_dd2_b) {
+  const uint t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= chunk_pts) return;
+  const uint p = p_start + t;
+  const uint by = blockIdx.y;
+
+  const uint slice = (m + split_m - 1u) / split_m;
+  const uint i_begin = by * slice;
+  uint i_end = i_begin + slice;
+  if (i_end > m) i_end = m;
+
+  scalar_type rho_a(0.0f), rho_b(0.0f);
+  vec_type<scalar_type, 3> dxyz_a(0.0f, 0.0f, 0.0f), dxyz_b(0.0f, 0.0f, 0.0f);
+  vec_type<scalar_type, 3> dd1_a(0.0f, 0.0f, 0.0f), dd1_b(0.0f, 0.0f, 0.0f);
+  vec_type<scalar_type, 3> dd2_a(0.0f, 0.0f, 0.0f), dd2_b(0.0f, 0.0f, 0.0f);
+
+  const vec_type<scalar_type, 4>* __restrict__ c_a = gemm_c;
+  const vec_type<scalar_type, 4>* __restrict__ c_b = gemm_c + (size_t)m * ldc_pts;
+
+  for (uint i = i_begin; i < i_end; ++i) {
+    const size_t idx_p = (size_t)i * lda_p + p;
+    const size_t idx_c = (size_t)i * ldc_pts + t;
+    const vec_type<scalar_type, 4> g4 = grad_f[idx_p];
+    const vec_type<scalar_type, 4> ca = c_a[idx_c];
+    const vec_type<scalar_type, 4> cb = c_b[idx_c];
+    const vec_type<scalar_type, 4> h1 =
+        hessian_untransposed[(size_t)(2u * i + 0u) * lda_p + p];
+    const vec_type<scalar_type, 4> h2 =
+        hessian_untransposed[(size_t)(2u * i + 1u) * lda_p + p];
+
+    rho_a += g4.w * ca.w;
+    rho_b += g4.w * cb.w;
+
+    dxyz_a.x += g4.x * ca.w;
+    dxyz_a.y += g4.y * ca.w;
+    dxyz_a.z += g4.z * ca.w;
+    dxyz_b.x += g4.x * cb.w;
+    dxyz_b.y += g4.y * cb.w;
+    dxyz_b.z += g4.z * cb.w;
+
+    dd1_a.x += g4.x * ca.x + h1.x * ca.w;
+    dd1_a.y += g4.y * ca.y + h1.y * ca.w;
+    dd1_a.z += g4.z * ca.z + h1.z * ca.w;
+    dd1_b.x += g4.x * cb.x + h1.x * cb.w;
+    dd1_b.y += g4.y * cb.y + h1.y * cb.w;
+    dd1_b.z += g4.z * cb.z + h1.z * cb.w;
+
+    dd2_a.x += g4.x * ca.y + h2.x * ca.w;
+    dd2_a.y += g4.x * ca.z + h2.y * ca.w;
+    dd2_a.z += g4.y * ca.z + h2.z * ca.w;
+    dd2_b.x += g4.x * cb.y + h2.x * cb.w;
+    dd2_b.y += g4.x * cb.z + h2.y * cb.w;
+    dd2_b.z += g4.y * cb.z + h2.z * cb.w;
+  }
+
+  const scalar_type two = (scalar_type)2.0;
+  const size_t myPoint = (size_t)by * points + p;
+  out_partial_density_a[myPoint] = rho_a;
+  out_partial_density_b[myPoint] = rho_b;
+  out_dxyz_a[myPoint] =
+      vec_type<scalar_type, 4>(two * dxyz_a.x, two * dxyz_a.y, two * dxyz_a.z,
+                               scalar_type(0.0f));
+  out_dd1_a[myPoint] =
+      vec_type<scalar_type, 4>(two * dd1_a.x, two * dd1_a.y, two * dd1_a.z,
+                               scalar_type(0.0f));
+  out_dd2_a[myPoint] =
+      vec_type<scalar_type, 4>(two * dd2_a.x, two * dd2_a.y, two * dd2_a.z,
+                               scalar_type(0.0f));
+  out_dxyz_b[myPoint] =
+      vec_type<scalar_type, 4>(two * dxyz_b.x, two * dxyz_b.y, two * dxyz_b.z,
+                               scalar_type(0.0f));
+  out_dd1_b[myPoint] =
+      vec_type<scalar_type, 4>(two * dd1_b.x, two * dd1_b.y, two * dd1_b.z,
+                               scalar_type(0.0f));
+  out_dd2_b[myPoint] =
+      vec_type<scalar_type, 4>(two * dd2_b.x, two * dd2_b.y, two * dd2_b.z,
+                               scalar_type(0.0f));
+}

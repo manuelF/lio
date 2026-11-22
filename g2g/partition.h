@@ -245,6 +245,12 @@ class PointGroupGPU: public PointGroup<scalar_type> {
     G2G::CudaMatrix<scalar_type> function_values;
     G2G::CudaMatrix<vec_type4> gradient_values;
     G2G::CudaMatrix<vec_type4> hessian_values_transposed;
+    // When true (open-shell, GGA, !do_forces, group_m > WARP_SIZE),
+    // compute_functions() keeps hessian_values_transposed in un-transposed
+    // (COALESCED_DIM(points) x 2*group_m) layout, packs function_values into
+    // gradient_values.w, and skips all three transposes — feeding the
+    // cuBLAS-GEMM open-shell density path directly.
+    bool open_gemm_layout = false;
     // Transposed views of function_values and gradient_values used by
     // gpu_compute_density (layout [m, coalesced_pts] instead of [coalesced_pts, m]).
     // Populated once in compute_functions() and reused across all subsequent

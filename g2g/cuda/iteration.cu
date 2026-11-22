@@ -138,6 +138,9 @@ void gpu_clear_fused_open_step() {
 // wins by ~3x on the heuristic search.
 static cublasHandle_t s_cublas_handle = nullptr;
 static std::once_flag s_cublas_init_flag;
+// Shared scratch buffer for the cuBLAS GEMM open-shell density path
+// (holds C = B * [S_a | S_b] for one chunk of points, capped at ~32 MB).
+static CudaMatrix<base_scalar_type> s_density_gemm_scratch;
 static cublasHandle_t get_cublas_handle() {
   std::call_once(s_cublas_init_flag, []() {
     cublasCreate(&s_cublas_handle);
@@ -151,6 +154,7 @@ extern "C" void g2g_destroy_cublas() {
     s_cublas_handle = nullptr;
   }
   s_mapped_rdm_ab.deallocate();
+  if (s_density_gemm_scratch.is_allocated()) s_density_gemm_scratch.deallocate();
   if (s_pinned_fock_host.is_allocated()) s_pinned_fock_host.deallocate();
   if (s_pinned_fock_ab_host.is_allocated()) s_pinned_fock_ab_host.deallocate();
   if (s_pinned_rdm_ab_host.is_allocated()) s_pinned_rdm_ab_host.deallocate();
@@ -990,6 +994,7 @@ void PointGroupGPU<scalar_type>::solve_closed(
     function_values.deallocate();
     gradient_values.deallocate();
     hessian_values_transposed.deallocate();
+    this->open_gemm_layout = false;
   }
   // cuArray + textureObject are now cached on the group; freed in dtor.
 }
@@ -1055,46 +1060,74 @@ void PointGroupGPU<scalar_type>::solve_opened(
   CudaMatrix<vec_type<scalar_type,4> >& dd1_b_gpu               = this->dd1_b_cached;
   CudaMatrix<vec_type<scalar_type,4> >& dd2_b_gpu               = this->dd2_b_cached;
 
-  // Matrix transpose is needed for better coalescence in density. Reuse the
-  // per-group cached transposed buffers populated once in compute_functions()
-  // when inGlobal. Otherwise allocate locally and transpose each iteration.
+  const bool use_gemm_density = (this->open_gemm_layout && !compute_forces);
+  const bool use_warp_density = (!use_gemm_density && group_m <= (uint)WARP_SIZE && !compute_forces);
+
+  // Matrix transpose is only needed by the warp / legacy density kernels; the
+  // cuBLAS GEMM open-shell density path consumes un-transposed gradient_values
+  // (with F packed into .w) and un-transposed hessian_values directly.
   CudaMatrix<scalar_type> function_values_transposed_local;
   CudaMatrix<vec_type<scalar_type,4> > gradient_values_transposed_local;
-  scalar_type*   function_values_transposed_ptr;
+  scalar_type*   function_values_transposed_ptr = NULL;
   vec_type<scalar_type,4>* gradient_values_transposed_ptr = NULL;
 
-  int transposed_width = COALESCED_DIMENSION(this->number_of_points);
-  #ifndef BLOCK_DIM
-  #define BLOCK_DIM 16
-  #endif
-  dim3 transpose_grid(transposed_width / BLOCK_DIM, divUp((group_m),BLOCK_DIM));
-  dim3 transpose_threads(BLOCK_DIM, BLOCK_DIM, 1);
+  const unsigned int lda_p = COALESCED_DIMENSION(this->number_of_points);
+  if (!use_gemm_density) {
+    int transposed_width = (int)lda_p;
+    #ifndef BLOCK_DIM
+    #define BLOCK_DIM 16
+    #endif
+    dim3 transpose_grid(transposed_width / BLOCK_DIM, divUp((group_m),BLOCK_DIM));
+    dim3 transpose_threads(BLOCK_DIM, BLOCK_DIM, 1);
 
-  if (this->inGlobal && this->function_values_transposed_cached.is_allocated()) {
-    function_values_transposed_ptr = this->function_values_transposed_cached.data;
-    if (fortran_vars.do_forces || fortran_vars.gga) {
-      gradient_values_transposed_ptr = this->gradient_values_transposed_cached.data;
-    }
-  } else {
-    function_values_transposed_local.resize(group_m, COALESCED_DIMENSION(this->number_of_points));
-    transpose<<<transpose_grid, transpose_threads>>> (function_values_transposed_local.data, function_values.data, COALESCED_DIMENSION(this->number_of_points), group_m);
-    function_values_transposed_ptr = function_values_transposed_local.data;
-    if (fortran_vars.do_forces || fortran_vars.gga) {
-      gradient_values_transposed_local.resize(group_m, COALESCED_DIMENSION(this->number_of_points));
-      transpose<<<transpose_grid, transpose_threads>>> (gradient_values_transposed_local.data, gradient_values.data, COALESCED_DIMENSION(this->number_of_points), group_m);
-      gradient_values_transposed_ptr = gradient_values_transposed_local.data;
+    if (this->inGlobal && this->function_values_transposed_cached.is_allocated()) {
+      function_values_transposed_ptr = this->function_values_transposed_cached.data;
+      if (fortran_vars.do_forces || fortran_vars.gga) {
+        gradient_values_transposed_ptr = this->gradient_values_transposed_cached.data;
+      }
+    } else {
+      function_values_transposed_local.resize(group_m, lda_p);
+      transpose<<<transpose_grid, transpose_threads>>> (function_values_transposed_local.data, function_values.data, lda_p, group_m);
+      function_values_transposed_ptr = function_values_transposed_local.data;
+      if (fortran_vars.do_forces || fortran_vars.gga) {
+        gradient_values_transposed_local.resize(group_m, lda_p);
+        transpose<<<transpose_grid, transpose_threads>>> (gradient_values_transposed_local.data, gradient_values.data, lda_p, group_m);
+        gradient_values_transposed_ptr = gradient_values_transposed_local.data;
+      }
     }
   }
 
-  partial_densities_a_gpu.resize(COALESCED_DIMENSION(this->number_of_points), block_height);
-  dxyz_a_gpu.resize(COALESCED_DIMENSION(this->number_of_points),block_height);
-  dd1_a_gpu.resize(COALESCED_DIMENSION(this->number_of_points),block_height );
-  dd2_a_gpu.resize(COALESCED_DIMENSION(this->number_of_points),block_height );
+  // For the GEMM density path, chunk over points to bound scratch to ~32 MB,
+  // and split the basis contraction loop across `eff_block_height` rows so
+  // small chunks still saturate all SMs (gpu_accumulate_point_open sums them
+  // for free).
+  unsigned int gemm_p_chunk = this->number_of_points;
+  int eff_block_height = block_height;
+  if (use_gemm_density) {
+    const unsigned int max_scratch_bytes = 32u * 1024u * 1024u;
+    unsigned int p_cap = max_scratch_bytes / (8u * group_m * (unsigned int)sizeof(scalar_type));
+    p_cap &= ~31u;
+    if (p_cap < 128u) p_cap = 128u;
+    gemm_p_chunk = p_cap;
+    const unsigned int p_nom =
+        (this->number_of_points < gemm_p_chunk) ? this->number_of_points : gemm_p_chunk;
+    unsigned int split_m = divUp(240u, divUp(p_nom, 64u));
+    const unsigned int max_split_m = divUp(group_m, 32u);
+    if (split_m > 8u) split_m = 8u;
+    if (split_m > max_split_m) split_m = max_split_m;
+    if (split_m < 1u) split_m = 1u;
+    eff_block_height = (int)split_m;
+  }
 
-  partial_densities_b_gpu.resize(COALESCED_DIMENSION(this->number_of_points), block_height);
-  dxyz_b_gpu.resize(COALESCED_DIMENSION(this->number_of_points),block_height);
-  dd1_b_gpu.resize(COALESCED_DIMENSION(this->number_of_points),block_height );
-  dd2_b_gpu.resize(COALESCED_DIMENSION(this->number_of_points),block_height );
+  partial_densities_a_gpu.resize(lda_p, eff_block_height);
+  dxyz_a_gpu.resize(lda_p, eff_block_height);
+  dd1_a_gpu.resize(lda_p, eff_block_height);
+  dd2_a_gpu.resize(lda_p, eff_block_height);
+
+  partial_densities_b_gpu.resize(lda_p, eff_block_height);
+  dxyz_b_gpu.resize(lda_p, eff_block_height);
+  dd1_b_gpu.resize(lda_p, eff_block_height);
+  dd2_b_gpu.resize(lda_p, eff_block_height);
 
   const dim3 threadGrid_accumulate(divUp(this->number_of_points,DENSITY_ACCUM_BLOCK_SIZE),1,1);
   const dim3 threadBlock_accumulate(DENSITY_ACCUM_BLOCK_SIZE,1,1);
@@ -1107,12 +1140,10 @@ void PointGroupGPU<scalar_type>::solve_opened(
   }
 
   // GPU-side fused alpha+beta gather from the once-per-solve global P
-  // buffers (see s_global_rdm_ab_dev). When group_m <= WARP_SIZE and we don't
-  // need texture bindings for density_derivs (forces), gather straight into an
-  // interleaved symmetric vec2 buffer with stride WARP_SIZE for the
-  // warp-per-point density kernel — skipping separate spin buffers and texture
-  // setup.
-  const bool use_warp_density = (group_m <= (uint)WARP_SIZE && !compute_forces);
+  // buffers (see s_global_rdm_ab_dev):
+  //  - use_warp_density (m <= 32, !forces): interleaved symmetric vec2
+  //  - use_gemm_density (m >  32, !forces, GGA): column-major [S_a | S_b]
+  //  - else (forces / LDA): separate buffers + texture objects
   const unsigned int rmm_width = COALESCED_DIMENSION(group_m);
   const unsigned int rmm_height = group_m + DENSITY_BLOCK_SIZE;
   const unsigned int n_indexes = this->rmm_bigs.size();
@@ -1130,6 +1161,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
 
   CudaMatrix< vec_type<scalar_type, 2> >& rdm_local_dev_ab =
       this->rdm_local_dev_ab_cached;
+  CudaMatrix<scalar_type>& rdm_local_dev_a = this->rdm_local_dev_a_cached;
   cudaTextureObject_t rmm_input_gpu_tex = 0;
   cudaTextureObject_t rmm_input_gpu_tex2 = 0;
   const unsigned int rmm_global_size =
@@ -1172,8 +1204,29 @@ void PointGroupGPU<scalar_type>::solve_opened(
       }
       cudaAssertNoError("gpu_gather_rdm_open_vec2");
     }
+  } else if (use_gemm_density) {
+    // Reuse rdm_local_dev_a_cached to hold column-major [S_a | S_b] of shape
+    // (rmm_width x 2*group_m).
+    if (!rdm_local_dev_a.is_allocated() ||
+        rdm_local_dev_a.width != rmm_width ||
+        rdm_local_dev_a.height != 2 * group_m) {
+      rdm_local_dev_a.resize(rmm_width, 2 * group_m);
+      cudaMemsetAsync(rdm_local_dev_a.data, 0,
+                      sizeof(scalar_type) * (size_t)rmm_width * 2 * group_m, 0);
+    }
+    if (n_indexes > 0) {
+      dim3 gather_block(256);
+      dim3 gather_grid((n_indexes + 255) / 256);
+      gpu_gather_rdm_open_sym<scalar_type><<<gather_grid, gather_block>>>(
+          s_global_rdm_ab_dev.data,
+          s_global_rdm_ab_dev.data + rmm_global_size,
+          this->rmm_bigs_gpu.data, this->rmm_rows_gpu.data,
+          this->rmm_cols_gpu.data,
+          rdm_local_dev_a.data,
+          n_indexes, rmm_width, group_m);
+      cudaAssertNoError("gpu_gather_rdm_open_sym");
+    }
   } else {
-    CudaMatrix<scalar_type>& rdm_local_dev_a = this->rdm_local_dev_a_cached;
     CudaMatrix<scalar_type>& rdm_local_dev_b = this->rdm_local_dev_b_cached;
     if (!rdm_local_dev_a.is_allocated() ||
         rdm_local_dev_a.width != rmm_width || rdm_local_dev_a.height != rmm_height) {
@@ -1283,6 +1336,41 @@ void PointGroupGPU<scalar_type>::solve_opened(
           gradient_values_transposed_ptr, hessian_values_transposed.data, group_m,
           partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
           partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
+    } else if (use_gemm_density) {
+      cublasHandle_t h = get_cublas_handle();
+      const scalar_type alpha = (scalar_type)1.0;
+      const scalar_type beta = (scalar_type)0.0;
+      const scalar_type* B_base =
+          reinterpret_cast<const scalar_type*>(gradient_values.data);
+      const unsigned int ldb = 4u * lda_p;
+      for (unsigned int p_start = 0; p_start < this->number_of_points;
+           p_start += gemm_p_chunk) {
+        unsigned int chunk_pts = this->number_of_points - p_start;
+        if (chunk_pts > gemm_p_chunk) chunk_pts = gemm_p_chunk;
+        const unsigned int ldc_pts = COALESCED_DIMENSION(chunk_pts);
+        const size_t need_elems = (size_t)4u * ldc_pts * 2u * group_m;
+        if (!s_density_gemm_scratch.is_allocated() ||
+            s_density_gemm_scratch.elements() < need_elems) {
+          s_density_gemm_scratch.resize((unsigned int)need_elems, 1);
+        }
+        cublas_gemm(h, CUBLAS_OP_N, CUBLAS_OP_N,
+                    (int)(4u * chunk_pts), (int)(2u * group_m), (int)group_m,
+                    &alpha,
+                    B_base + (size_t)4u * p_start, (int)ldb,
+                    rdm_local_dev_a.data, (int)rmm_width,
+                    &beta,
+                    s_density_gemm_scratch.data, (int)(4u * ldc_pts));
+        const dim3 cblock(64, 1, 1);
+        const dim3 cgrid(divUp(chunk_pts, 64u), (unsigned int)eff_block_height, 1);
+        gpu_contract_density_opened_gemm<scalar_type><<<cgrid, cblock>>>(
+            gradient_values.data,
+            hessian_values_transposed.data,
+            reinterpret_cast<const vec_type<scalar_type, 4>*>(s_density_gemm_scratch.data),
+            this->number_of_points, p_start, chunk_pts, lda_p, ldc_pts,
+            group_m, (unsigned int)eff_block_height,
+            partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
+            partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
+      }
     } else if (group_m <= (uint)DENSITY_BLOCK_SIZE) {
       gpu_compute_density_opened<scalar_type, false, true><<<threadGrid, threadBlock>>>(
           rmm_input_gpu_tex, rmm_input_gpu_tex2,
@@ -1308,7 +1396,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
       launch_density_opened();
       gpu_accumulate_point_open<scalar_type, true, true, false><<<threadGrid_accumulate, threadBlock_accumulate>>> (
              energy_gpu.data,
-             factors_a_gpu.data, factors_b_gpu.data, point_weights_gpu.data,this->number_of_points,block_height,
+             factors_a_gpu.data, factors_b_gpu.data, point_weights_gpu.data,this->number_of_points,eff_block_height,
              partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
              partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data, fortran_vars.fexc);
       if (my_cdft_vars.do_chrg || my_cdft_vars.do_spin ) {        
@@ -1328,7 +1416,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
       launch_density_opened();
       gpu_accumulate_point_open<scalar_type, true, false, false><<<threadGrid_accumulate, threadBlock_accumulate>>> (
              energy_gpu.data, factors_a_gpu.data, factors_b_gpu.data, point_weights_gpu.data,
-             this->number_of_points, block_height,
+             this->number_of_points, eff_block_height,
              partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
              partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data, fortran_vars.fexc);
     }
@@ -1349,7 +1437,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
       gpu_compute_becke_os<scalar_type><<<threadGrid_accumulate, threadBlock_accumulate>>>
                           (becke_dens_gpu.data, becke_spin_gpu.data, partial_densities_a_gpu.data,
                            partial_densities_b_gpu.data, point_weights_gpu.data, becke_w_gpu.data,
-                           this->number_of_points, fortran_vars.atoms, block_height);
+                           this->number_of_points, fortran_vars.atoms, eff_block_height);
 
       HostMatrix<scalar_type> becke_dens_cpu(becke_dens_gpu);
       HostMatrix<scalar_type> becke_spin_cpu(becke_spin_gpu);
@@ -1364,7 +1452,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
     launch_density_opened();
     gpu_accumulate_point_open<scalar_type, false, true, false><<<threadGrid_accumulate, threadBlock_accumulate>>> (
            NULL,
-           factors_a_gpu.data, factors_b_gpu.data, point_weights_gpu.data,this->number_of_points,block_height,
+           factors_a_gpu.data, factors_b_gpu.data, point_weights_gpu.data,this->number_of_points,eff_block_height,
            partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
            partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data, fortran_vars.fexc);
 
@@ -1579,6 +1667,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
     function_values.deallocate();
     gradient_values.deallocate();
     hessian_values_transposed.deallocate();
+    this->open_gemm_layout = false;
   }
   // cuArrays + textureObjects are cached on the group; freed in dtor.
 
@@ -1645,17 +1734,34 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
   nuc_gpu = nuc_cpu;
   contractions_gpu = contractions_cpu;
 
+  const bool want_open_gemm =
+      (fortran_vars.OPEN && !fortran_vars.do_forces && fortran_vars.gga &&
+       group_m > (uint)WARP_SIZE);
+  this->open_gemm_layout = want_open_gemm;
+
   CudaMatrix<vec_type<scalar_type,4> > hessian_values;
+  vec_type<scalar_type,4>* hessian_out_ptr = NULL;
+  const unsigned int lda_p = COALESCED_DIMENSION(this->number_of_points);
   /** Compute Functions **/
-  function_values.resize(COALESCED_DIMENSION(this->number_of_points), group_functions.w);
+  function_values.resize(lda_p, group_functions.w);
   function_values.zero();
   if (fortran_vars.do_forces || fortran_vars.gga) {
-      gradient_values.resize(COALESCED_DIMENSION(this->number_of_points), group_functions.w);
+      gradient_values.resize(lda_p, group_functions.w);
       gradient_values.zero();
   }
   if (fortran_vars.gga) {
-      hessian_values.resize(COALESCED_DIMENSION(this->number_of_points), (group_functions.w) * 2);
+    if (want_open_gemm) {
+      // Keep Hessians in un-transposed (lda_p x 2*group_m) layout directly in
+      // hessian_values_transposed: avoids allocating a separate temporary and
+      // skips the 2*group_m transpose kernel completely.
+      hessian_values_transposed.resize(lda_p, (group_functions.w) * 2);
+      hessian_values_transposed.zero();
+      hessian_out_ptr = hessian_values_transposed.data;
+    } else {
+      hessian_values.resize(lda_p, (group_functions.w) * 2);
       hessian_values.zero();
+      hessian_out_ptr = hessian_values.data;
+    }
   }
   
   dim3 threads(this->number_of_points);
@@ -1663,7 +1769,7 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
   dim3 threadGrid = divUp(threads, threadBlock);
 
 #define compute_functions_parameters \
-  points_position_gpu.data,this->number_of_points,contractions_gpu.data,factor_ac_gpu.data,nuc_gpu.data,function_values.data,gradient_values.data,hessian_values.data,group_functions
+  points_position_gpu.data,this->number_of_points,contractions_gpu.data,factor_ac_gpu.data,nuc_gpu.data,function_values.data,gradient_values.data,hessian_out_ptr,group_functions
   if (forces) {
     if (gga)
       gpu_compute_functions<scalar_type, true, true><<<threadGrid, threadBlock>>>(compute_functions_parameters);
@@ -1679,38 +1785,48 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
 
   cudaDeviceSynchronize();
 
-  if (fortran_vars.gga) {
-    int transposed_width = COALESCED_DIMENSION(this->number_of_points);
-    #define BLOCK_DIM 16
-    dim3 transpose_threads(BLOCK_DIM, BLOCK_DIM, 1);
-    dim3 transpose_grid=dim3(transposed_width / BLOCK_DIM, divUp((group_m)*2, BLOCK_DIM), 1);
-    hessian_values_transposed.resize((group_m) * 2, COALESCED_DIMENSION(this->number_of_points));
-    transpose<<<transpose_grid, transpose_threads>>> (hessian_values_transposed.data,
-        hessian_values.data, COALESCED_DIMENSION(this->number_of_points), (group_m)*2);
-  }
+  if (want_open_gemm) {
+    // Pack function_values into gradient_values.w so gradient_values serves
+    // directly as the column-major (4*points x group_m) B matrix for cuBLAS.
+    const size_t total_elems = (size_t)lda_p * group_m;
+    const dim3 pack_block(256, 1, 1);
+    const dim3 pack_grid((unsigned int)((total_elems + 255) / 256), 1, 1);
+    gpu_pack_f_into_grad_w<scalar_type><<<pack_grid, pack_block>>>(
+        gradient_values.data, function_values.data, total_elems);
+  } else {
+    if (fortran_vars.gga) {
+      int transposed_width = (int)lda_p;
+      #define BLOCK_DIM 16
+      dim3 transpose_threads(BLOCK_DIM, BLOCK_DIM, 1);
+      dim3 transpose_grid=dim3(transposed_width / BLOCK_DIM, divUp((group_m)*2, BLOCK_DIM), 1);
+      hessian_values_transposed.resize((group_m) * 2, lda_p);
+      transpose<<<transpose_grid, transpose_threads>>> (hessian_values_transposed.data,
+          hessian_values.data, lda_p, (group_m)*2);
+    }
 
-  // Populate cached transposes of function_values / gradient_values when this
-  // group's basis caches live across iterations. These outputs feed
-  // gpu_compute_density on every subsequent SCF iteration unchanged, so we
-  // pay the transpose cost once instead of every iter.
-  if (this->inGlobal) {
-    int transposed_width = COALESCED_DIMENSION(this->number_of_points);
-    #ifndef BLOCK_DIM
-    #define BLOCK_DIM 16
-    #endif
-    dim3 transpose_threads(BLOCK_DIM, BLOCK_DIM, 1);
-    dim3 transpose_grid_m(transposed_width / BLOCK_DIM, divUp(group_m, BLOCK_DIM), 1);
+    // Populate cached transposes of function_values / gradient_values when this
+    // group's basis caches live across iterations. These outputs feed
+    // gpu_compute_density on every subsequent SCF iteration unchanged, so we
+    // pay the transpose cost once instead of every iter.
+    if (this->inGlobal) {
+      int transposed_width = (int)lda_p;
+      #ifndef BLOCK_DIM
+      #define BLOCK_DIM 16
+      #endif
+      dim3 transpose_threads(BLOCK_DIM, BLOCK_DIM, 1);
+      dim3 transpose_grid_m(transposed_width / BLOCK_DIM, divUp(group_m, BLOCK_DIM), 1);
 
-    function_values_transposed_cached.resize(group_m, COALESCED_DIMENSION(this->number_of_points));
-    transpose<<<transpose_grid_m, transpose_threads>>>(
-        function_values_transposed_cached.data, function_values.data,
-        COALESCED_DIMENSION(this->number_of_points), group_m);
-
-    if (fortran_vars.do_forces || fortran_vars.gga) {
-      gradient_values_transposed_cached.resize(group_m, COALESCED_DIMENSION(this->number_of_points));
+      function_values_transposed_cached.resize(group_m, lda_p);
       transpose<<<transpose_grid_m, transpose_threads>>>(
-          gradient_values_transposed_cached.data, gradient_values.data,
-          COALESCED_DIMENSION(this->number_of_points), group_m);
+          function_values_transposed_cached.data, function_values.data,
+          lda_p, group_m);
+
+      if (fortran_vars.do_forces || fortran_vars.gga) {
+        gradient_values_transposed_cached.resize(group_m, lda_p);
+        transpose<<<transpose_grid_m, transpose_threads>>>(
+            gradient_values_transposed_cached.data, gradient_values.data,
+            lda_p, group_m);
+      }
     }
   }
 
