@@ -29,7 +29,7 @@ export JAX_COMPILATION_CACHE_DIR="$(pwd)/py/.jax-cache"
 
 ## 2. Running the Tests & Benchmarks
 
-### A. Full Automated `pytest` Suite (`23/23` Unit + Phase 1–4 E2E Tests)
+### A. Full Automated `pytest` Suite (`24/24` Unit + Phase 1–4 E2E Tests)
 Runs all core numerical unit tests, Phase 4 physical/GPU-parity tests (`08_CDFT`, `10_TB-DLVN`, `DFT-D3`, `ECP`), and all 15 `.ok`-validated `test/LIO_test/` cases in isolated temporary directories:
 
 ```bash
@@ -100,7 +100,8 @@ py/
 │   ├── boys.py               # Vectorized C/SciPy & differentiable FP64 JAX Boys F_n(T)
 │   ├── integrals.py          # Hybrid CPU/GPU 1e, 2c metric G, 3c (ij|k) & Dunlap RI-J
 │   ├── grid.py               # Chebyshev-Lebedev PointGroup partitioner & Becke weights
-│   ├── xc.py                 # Tier-1 Eager & Tier-2 Sparse+Core PBE XC (IExch=9) + forces
+│   ├── xc.py                 # Tier-1 Eager, Tier-2 Pallas & Sparse+Core PBE XC + forces
+│   ├── xc_pallas.py          # Unified Pallas Triton block-sparse GPU XC & force kernels
 │   ├── scf.py                # Cooperative CPU+GPU RKS/UKS SCF (DIIS, damping, Rho_LS)
 │   ├── forces.py             # Closed-form Hermite shift QM & QM/MM analytical gradients
 │   ├── properties.py         # Mulliken, Löwdin, condensed Fukui & permanent dipole (2.54 D)
@@ -127,7 +128,7 @@ py/
    - **Mode B (`timedep > 0, tdrestart = T`, skip SCF)** → `tddft.py:run_tddft`.
    - **Mode C (`tbdft_calc >= 1`)** → `tbdft.py:run_tbdft_scf` (`M_tot = MTB + M` Chimera SCF), followed by `tbdft.py:run_tbdft_td` (`tbdft_calc = 1` bias ramp or `3` DLVN).
    - **Mode D (`{CDFT}` block present)** → `cdft.py:run_cdft` (outer Newton-Raphson updating region potentials `(V_c, V_s)` around warm-started `scf.py:run_scf` sharing a single `SCFSharedInit`).
-   - **Mode E (Standard RKS/UKS SCF)** → `scf.py:run_scf` (overlaps CPU `grid.py:build_dft_grid` on a background thread with `integrals.py` 1e/2c/3c setup, builds Tier-1 Eager or Tier-2 Sparse+Core `XCCache` in `xc.py`, and dispatches `M <= 96` host LAPACK, `96 < M < 450` hybrid `cuBLAS` + `dsyevd`, or `M >= 450` full-GPU `cuSolver`), optionally followed by `tddft.py:run_tddft` (`timedep > 0`).
+   - **Mode E (Standard RKS/UKS SCF)** → `scf.py:run_scf` (overlaps CPU `grid.py:build_dft_grid` on a background thread with `integrals.py` 1e/2c/3c setup, builds Tier-1 Eager, Tier-2 Pallas block-sparse, or fallback Sparse+Core `XCCache` in `xc.py`/`xc_pallas.py`, and dispatches `M <= 96` host LAPACK, `96 < M < 450` hybrid `cuBLAS` + `dsyevd`, or `M >= 450` full-GPU `cuSolver`), optionally followed by `tddft.py:run_tddft` (`timedep > 0`).
 3. **Post-SCF Dispersion, Properties & Analytical Forces (`cli.py` → `dftd3.py`, `properties.py`, `cdft.py`, `forces.py`, `cubegen.py`)**:
    - Evaluates `dftd3.py:compute_dftd3` (`dftd3 = T`), writes Mulliken/Löwdin/Fukui/permanent dipole (`properties.py`) and Slater-Bragg `becke`/`becke_spin` (`cdft.py`), writes `.cube` files (`cubegen.py`), and computes `+dE/dR` QM + MM analytical forces (`forces.py:compute_forces` combining Hermite-shift 1e/2c/3c/QM-MM gradients, fixed-grid XC gradients, ECP forces, and `jax.grad` DFT-D3 gradients).
 

@@ -344,7 +344,6 @@ def _sum_point_charges_hermite_batched(
     # Large batch: use ONE fixed-shape `(B=4096, C_blk=1024)` GPU kernel!
     b_blk = 4096
     c_blk = 1024
-    out = np.zeros((n_pairs, 35), dtype=np.float64)
 
     # Pre-pad charge chunks
     c_chunks = []
@@ -357,6 +356,7 @@ def _sum_point_charges_hermite_batched(
         q_pad[:cur_c] = charges_np[c0:c1]
         c_chunks.append((jnp.asarray(rc_pad), jnp.asarray(q_pad)))
 
+    dev_chunks: list[jax.Array] = []
     for s0 in range(0, n_pairs, b_blk):
         s1 = min(s0 + b_blk, n_pairs)
         cur_b = s1 - s0
@@ -370,9 +370,10 @@ def _sum_point_charges_hermite_batched(
         acc_j = jnp.zeros((b_blk, 35), dtype=jnp.float64)
         for rc_j, q_j in c_chunks:
             acc_j = acc_j + _sum_point_charges_hermite_gpu(pos_j, exp_j, rc_j, q_j)
-        out[s0:s1] = np.asarray(acc_j[:cur_b])
+        dev_chunks.append(acc_j[:cur_b])
 
-    return out
+    all_j = dev_chunks[0] if len(dev_chunks) == 1 else jnp.concatenate(dev_chunks, axis=0)
+    return np.asarray(all_j, dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------
@@ -933,6 +934,7 @@ def _eval_3c_prim_chunk(
 @partial(
     jax.jit,
     static_argnames=("l_a", "l_b", "l_c", "normalize", "out_dtype", "c0", "num_sh_c", "all_single_prim"),
+    donate_argnames=("sp_3c",),
 )
 def _accum_3c_chunks_gpu(
     l_a: int,

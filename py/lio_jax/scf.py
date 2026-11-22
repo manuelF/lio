@@ -152,29 +152,35 @@ def get_electron_counts(iz: np.ndarray, charge: int, nunp: int, open_shell: bool
 @partial(jax.jit, static_argnames=("use_lowdin",))
 def _build_orthogonalizer_gpu(s_mat: jax.Array, use_lowdin: bool = False) -> tuple[jax.Array, jax.Array]:
     """Deterministic GPU `(X, Y)` orthogonalizer invariant to host `OMP_NUM_THREADS`."""
-    l_chol = jnp.linalg.cholesky(s_mat)
-    u, sigma, vt = jnp.linalg.svd(l_chol, full_matrices=False)
+    s_sym = 0.5 * (s_mat + s_mat.T)
     if use_lowdin:
-        x_mat = jnp.matmul(u / sigma[None, :], u.T)
-        y_mat = jnp.matmul(u * sigma[None, :], u.T)
+        evals, evecs = jnp.linalg.eigh(s_sym)
+        sigma = jnp.sqrt(jnp.maximum(evals, 1.0e-30))
+        x_mat = jnp.matmul(evecs / sigma[None, :], evecs.T)
+        y_mat = jnp.matmul(evecs * sigma[None, :], evecs.T)
     else:
-        x_mat = jnp.matmul(u / sigma[None, :], vt)
-        y_mat = jnp.matmul(u * sigma[None, :], vt)
+        l_chol = jnp.linalg.cholesky(s_sym)
+        eye = jnp.eye(s_mat.shape[0], dtype=jnp.float64)
+        x_mat = jax.scipy.linalg.solve_triangular(l_chol, eye, lower=True).T
+        y_mat = l_chol
     x_mat = jnp.where(jnp.abs(x_mat) < 1.0e-10, 0.0, x_mat)
     y_mat = jnp.where(jnp.abs(y_mat) < 1.0e-10, 0.0, y_mat)
     return x_mat, y_mat
 
 
 def _build_orthogonalizer_cpu(s_mat: np.ndarray, use_lowdin: bool = False) -> tuple[np.ndarray, np.ndarray]:
-    """Fast LAPACK Cholesky + SVD orthogonalizer (`< 1 ms` for small/medium `M < 450`)."""
-    l_chol = np.linalg.cholesky(s_mat)
-    u, sigma, vt = sp_linalg.svd(l_chol, full_matrices=False, check_finite=False)
+    """Fast LAPACK Cholesky / `dsyevd` orthogonalizer (`< 1 ms` for small/medium `M < 450`)."""
+    s_sym = 0.5 * (s_mat + s_mat.T)
     if use_lowdin:
-        x_mat = (u / sigma[None, :]) @ u.T
-        y_mat = (u * sigma[None, :]) @ u.T
+        evals, evecs = sp_linalg.eigh(s_sym, check_finite=False, driver="evd")
+        sigma = np.sqrt(np.maximum(evals, 1.0e-30))
+        x_mat = (evecs / sigma[None, :]) @ evecs.T
+        y_mat = (evecs * sigma[None, :]) @ evecs.T
     else:
-        x_mat = (u / sigma[None, :]) @ vt
-        y_mat = (u * sigma[None, :]) @ vt
+        l_chol = sp_linalg.cholesky(s_sym, lower=True, check_finite=False)
+        eye = np.eye(s_mat.shape[0], dtype=np.float64)
+        x_mat = sp_linalg.solve_triangular(l_chol, eye, lower=True, check_finite=False).T
+        y_mat = l_chol
     x_mat[np.abs(x_mat) < 1.0e-10] = 0.0
     y_mat[np.abs(y_mat) < 1.0e-10] = 0.0
     return x_mat, y_mat
@@ -275,6 +281,14 @@ def _diag_fock_on_gpu(f_on: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 @jax.jit
+def _diag_fock_on_gpu_f32(f_on: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Coarse-SCF FP32 `eigh` (~3.7x faster on RTX 3080 Ti) promoted back to FP64."""
+    f_sym = (0.5 * (f_on + f_on.T)).astype(jnp.float32)
+    evals, evecs = jnp.linalg.eigh(f_sym)
+    return evals.astype(jnp.float64), evecs.astype(jnp.float64)
+
+
+@jax.jit
 def _moc_basechange_gpu(x_mat: jax.Array, c_on: jax.Array) -> jax.Array:
     c_ao = jnp.matmul(x_mat, c_on)
     signs = jnp.where(c_ao[0, :] < 0.0, -1.0, 1.0)
@@ -295,6 +309,22 @@ def _pack_density_and_diff_gpu(
     iu: jax.Array,
     ju: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
+    return _pack_density_and_diff_impl(rho_tot_new, p_tot_old_packed, iu, ju)
+
+
+def _unpack_op_impl(vec: jax.Array, iu: jax.Array, ju: jax.Array, m: int) -> jax.Array:
+    mat = jnp.zeros((m, m), dtype=jnp.float64)
+    mat = mat.at[ju, iu].set(vec)
+    mat = mat.at[iu, ju].set(vec)
+    return mat
+
+
+def _pack_density_and_diff_impl(
+    rho_tot_new: jax.Array,
+    p_tot_old_packed: jax.Array,
+    iu: jax.Array,
+    ju: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
     m = rho_tot_new.shape[0]
     doubled = rho_tot_new * 2.0
     doubled = doubled.at[jnp.diag_indices(m)].set(jnp.diag(rho_tot_new))
@@ -302,6 +332,298 @@ def _pack_density_and_diff_gpu(
     delta = p_new_packed - p_tot_old_packed
     rho_diff = jnp.sqrt(2.0 * jnp.dot(delta, delta)) / float(m)
     return p_new_packed, rho_diff
+
+
+def _diis_commut_occ_impl(
+    f_ao: jax.Array,
+    c_on_occ: jax.Array,
+    occ_f: jax.Array,
+    x_mat: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    m = f_ao.shape[0]
+    f_on = jnp.matmul(x_mat.T, jnp.matmul(f_ao, x_mat))
+    fc = jnp.matmul(f_on, c_on_occ)
+    fp = occ_f * jnp.matmul(fc, c_on_occ.T)
+    comm = fp - fp.T
+    comm = comm.at[jnp.diag_indices(m)].set(0.0)
+    return f_on, comm, jnp.max(jnp.abs(comm)), jnp.sqrt(jnp.sum(comm * comm) / float(m))
+
+
+def _diis_commut_ao_impl(
+    f_ao: jax.Array,
+    rho_ao: jax.Array,
+    x_mat: jax.Array,
+    y_mat: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    m = f_ao.shape[0]
+    p_on = jnp.matmul(y_mat.T, jnp.matmul(rho_ao, y_mat))
+    f_on = jnp.matmul(x_mat.T, jnp.matmul(f_ao, x_mat))
+    fp = jnp.matmul(f_on, p_on)
+    comm = fp - fp.T
+    comm = comm.at[jnp.diag_indices(m)].set(0.0)
+    return f_on, comm, jnp.max(jnp.abs(comm)), jnp.sqrt(jnp.sum(comm * comm) / float(m))
+
+
+def _post_diag_spin_impl(
+    x_mat: jax.Array,
+    c_on: jax.Array,
+    nco: int,
+    occ_f: float,
+) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
+    m = x_mat.shape[0]
+    if nco <= 0:
+        return None, None, jnp.zeros((m, m), dtype=jnp.float64)
+    c_on_occ = c_on[:, :nco]
+    mo_occ = jnp.matmul(x_mat, c_on_occ)
+    signs = jnp.where(mo_occ[0, :] < 0.0, -1.0, 1.0)
+    mo_occ = mo_occ * signs[None, :]
+    rho_new = occ_f * jnp.matmul(mo_occ, mo_occ.T)
+    next_mo_occ = math.sqrt(occ_f) * mo_occ if occ_f != 1.0 else mo_occ
+    return c_on_occ, next_mo_occ, rho_new
+
+
+@partial(jax.jit, static_argnames=("m",))
+def _fock_build_closed_gpu(
+    f_hj_packed: jax.Array,
+    v_xc_a: jax.Array,
+    iu: jax.Array,
+    ju: jax.Array,
+    m: int,
+    v_bias_a: jax.Array | None = None,
+) -> jax.Array:
+    f_ao = _unpack_op_impl(f_hj_packed, iu, ju, m) + v_xc_a
+    return f_ao if v_bias_a is None else (f_ao + v_bias_a)
+
+
+@partial(jax.jit, static_argnames=("m",))
+def _fock_build_open_gpu(
+    f_hj_packed: jax.Array,
+    v_xc_a: jax.Array,
+    v_xc_b: jax.Array,
+    iu: jax.Array,
+    ju: jax.Array,
+    m: int,
+    v_bias_a: jax.Array | None = None,
+    v_bias_b: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    f_hj = _unpack_op_impl(f_hj_packed, iu, ju, m)
+    f_ao_a = f_hj + v_xc_a
+    f_ao_b = f_hj + v_xc_b
+    if v_bias_a is not None:
+        f_ao_a = f_ao_a + v_bias_a
+    if v_bias_b is not None:
+        f_ao_b = f_ao_b + v_bias_b
+    return f_ao_a, f_ao_b
+
+
+@partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a"))
+def _diis_setup_occ_closed_gpu(
+    f_ao_a: jax.Array,
+    c_on_occ_a: jax.Array,
+    occ_f: jax.Array,
+    x_mat: jax.Array,
+    diis_head: jax.Array,
+    fock_ring_a: jax.Array,
+    err_ring_a: jax.Array,
+    e1_j: jax.Array,
+    e2_j: jax.Array,
+    exc_j: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    f_on_a, comm_a, max_a, avg_a = _diis_commut_occ_impl(f_ao_a, c_on_occ_a, occ_f, x_mat)
+    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
+    err_ring_a = err_ring_a.at[diis_head].set(comm_a)
+    all_dots = -jnp.einsum("ijk,jk->i", err_ring_a, comm_a)
+    host_pack = jnp.concatenate([jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a]), all_dots])
+    return fock_ring_a, err_ring_a, host_pack
+
+
+@partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a"))
+def _diis_setup_ao_closed_gpu(
+    f_ao_a: jax.Array,
+    rho_a: jax.Array,
+    x_mat: jax.Array,
+    y_mat: jax.Array,
+    diis_head: jax.Array,
+    fock_ring_a: jax.Array,
+    err_ring_a: jax.Array,
+    e1_j: jax.Array,
+    e2_j: jax.Array,
+    exc_j: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    f_on_a, comm_a, max_a, avg_a = _diis_commut_ao_impl(f_ao_a, rho_a, x_mat, y_mat)
+    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
+    err_ring_a = err_ring_a.at[diis_head].set(comm_a)
+    all_dots = -jnp.einsum("ijk,jk->i", err_ring_a, comm_a)
+    host_pack = jnp.concatenate([jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a]), all_dots])
+    return fock_ring_a, err_ring_a, host_pack
+
+
+@partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a", "fock_ring_b", "err_ring_b"))
+def _diis_setup_occ_open_gpu(
+    f_ao_a: jax.Array,
+    f_ao_b: jax.Array,
+    c_on_occ_a: jax.Array,
+    c_on_occ_b: jax.Array,
+    x_mat: jax.Array,
+    diis_head: jax.Array,
+    fock_ring_a: jax.Array,
+    err_ring_a: jax.Array,
+    fock_ring_b: jax.Array,
+    err_ring_b: jax.Array,
+    e1_j: jax.Array,
+    e2_j: jax.Array,
+    exc_j: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    one = jnp.asarray(1.0, dtype=jnp.float64)
+    f_on_a, comm_a, max_a, avg_a = _diis_commut_occ_impl(f_ao_a, c_on_occ_a, one, x_mat)
+    f_on_b, comm_b, max_b, avg_b = _diis_commut_occ_impl(f_ao_b, c_on_occ_b, one, x_mat)
+    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
+    err_ring_a = err_ring_a.at[diis_head].set(comm_a)
+    fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b)
+    err_ring_b = err_ring_b.at[diis_head].set(comm_b)
+    all_dots = -(
+        jnp.einsum("ijk,jk->i", err_ring_a, comm_a)
+        + jnp.einsum("ijk,jk->i", err_ring_b, comm_b)
+    )
+    host_pack = jnp.concatenate([
+        jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b]),
+        all_dots,
+    ])
+    return fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack
+
+
+@partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a", "fock_ring_b", "err_ring_b"))
+def _diis_setup_ao_open_gpu(
+    f_ao_a: jax.Array,
+    f_ao_b: jax.Array,
+    rho_a: jax.Array,
+    rho_b: jax.Array,
+    x_mat: jax.Array,
+    y_mat: jax.Array,
+    diis_head: jax.Array,
+    fock_ring_a: jax.Array,
+    err_ring_a: jax.Array,
+    fock_ring_b: jax.Array,
+    err_ring_b: jax.Array,
+    e1_j: jax.Array,
+    e2_j: jax.Array,
+    exc_j: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    f_on_a, comm_a, max_a, avg_a = _diis_commut_ao_impl(f_ao_a, rho_a, x_mat, y_mat)
+    f_on_b, comm_b, max_b, avg_b = _diis_commut_ao_impl(f_ao_b, rho_b, x_mat, y_mat)
+    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
+    err_ring_a = err_ring_a.at[diis_head].set(comm_a)
+    fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b)
+    err_ring_b = err_ring_b.at[diis_head].set(comm_b)
+    all_dots = -(
+        jnp.einsum("ijk,jk->i", err_ring_a, comm_a)
+        + jnp.einsum("ijk,jk->i", err_ring_b, comm_b)
+    )
+    host_pack = jnp.concatenate([
+        jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b]),
+        all_dots,
+    ])
+    return fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack
+
+
+@jax.jit
+def _diis_extrapolate_fock_open_gpu(
+    w_ring: jax.Array,
+    fock_ring_a: jax.Array,
+    fock_ring_b: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    return (
+        jnp.einsum("k,kij->ij", w_ring, fock_ring_a),
+        jnp.einsum("k,kij->ij", w_ring, fock_ring_b),
+    )
+
+
+@jax.jit
+def _damp_fock_to_on_open_gpu(
+    f_ao_a: jax.Array,
+    f_damped_prev_a: jax.Array,
+    f_ao_b: jax.Array,
+    f_damped_prev_b: jax.Array,
+    damp_factor: float,
+    is_first: bool,
+    x_mat: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    f_damped_a = jnp.where(
+        is_first, f_ao_a, (f_ao_a + damp_factor * f_damped_prev_a) / (1.0 + damp_factor)
+    )
+    f_damped_b = jnp.where(
+        is_first, f_ao_b, (f_ao_b + damp_factor * f_damped_prev_b) / (1.0 + damp_factor)
+    )
+    f_on_a = jnp.matmul(x_mat.T, jnp.matmul(f_damped_a, x_mat))
+    f_on_b = jnp.matmul(x_mat.T, jnp.matmul(f_damped_b, x_mat))
+    return f_damped_a, f_on_a, f_damped_b, f_on_b
+
+
+@partial(jax.jit, static_argnames=("nco", "occ_f"))
+def _post_diag_closed_gpu(
+    x_mat: jax.Array,
+    c_on_a: jax.Array,
+    eorbs_a: jax.Array,
+    p_tot_old: jax.Array,
+    iu: jax.Array,
+    ju: jax.Array,
+    nco: int,
+    occ_f: float,
+) -> tuple[jax.Array | None, jax.Array | None, jax.Array, jax.Array, jax.Array]:
+    m = x_mat.shape[0]
+    c_on_occ_a, next_mo_occ_a, rho_a_new = _post_diag_spin_impl(x_mat, c_on_a, nco, occ_f)
+    p_tot_new, rho_diff = _pack_density_and_diff_impl(rho_a_new, p_tot_old, iu, ju)
+    hl_gap = (
+        jnp.abs(eorbs_a[nco] - eorbs_a[nco - 1])
+        if 0 < nco < m
+        else jnp.asarray(10.0, dtype=jnp.float64)
+    )
+    return c_on_occ_a, next_mo_occ_a, rho_a_new, p_tot_new, jnp.stack([rho_diff, hl_gap])
+
+
+@partial(jax.jit, static_argnames=("nco", "nco_b"))
+def _post_diag_open_gpu(
+    x_mat: jax.Array,
+    c_on_a: jax.Array,
+    c_on_b: jax.Array,
+    eorbs_a: jax.Array,
+    eorbs_b: jax.Array,
+    p_tot_old: jax.Array,
+    iu: jax.Array,
+    ju: jax.Array,
+    nco: int,
+    nco_b: int,
+) -> tuple[
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
+    m = x_mat.shape[0]
+    c_on_occ_a, next_mo_occ_a, rho_a_new = _post_diag_spin_impl(x_mat, c_on_a, nco, 1.0)
+    c_on_occ_b, next_mo_occ_b, rho_b_new = _post_diag_spin_impl(x_mat, c_on_b, nco_b, 1.0)
+    p_tot_new, rho_diff = _pack_density_and_diff_impl(rho_a_new + rho_b_new, p_tot_old, iu, ju)
+    if 0 < nco < m and 0 < nco_b < m:
+        hl_gap = jnp.abs(
+            jnp.minimum(eorbs_a[nco], eorbs_b[nco_b])
+            - jnp.maximum(eorbs_a[nco - 1], eorbs_b[nco_b - 1])
+        )
+    else:
+        hl_gap = jnp.asarray(10.0, dtype=jnp.float64)
+    return (
+        c_on_occ_a,
+        c_on_occ_b,
+        next_mo_occ_a,
+        next_mo_occ_b,
+        rho_a_new,
+        rho_b_new,
+        p_tot_new,
+        jnp.stack([rho_diff, hl_gap]),
+    )
 
 
 def _build_initial_density(
@@ -1164,6 +1486,13 @@ def run_scf(
         mo_a_j = jnp.zeros((m, m), dtype=jnp.float64)
         mo_b_j = jnp.zeros((m, m), dtype=jnp.float64) if cfg.open_shell else None
 
+        f64_eigh_latched = rho_ls_mode > 1
+        cur_c_on_occ_a: jax.Array | None = None
+        cur_c_on_occ_b: jax.Array | None = None
+        last_c_on_a: jax.Array | None = None
+        last_c_on_b: jax.Array | None = None
+        occ_f_j = jnp.asarray(1.0 if cfg.open_shell else 2.0, dtype=jnp.float64)
+
         # --- Main GPU / Hybrid SCF Loop (`M > 96`) ---
         while (not converged) and (niter <= nmax_cur):
             niter += 1
@@ -1207,10 +1536,6 @@ def run_scf(
             rec.xc_s = time.perf_counter() - t_xc0
 
             e1_j = jnp.dot(p_tot_j, h_tot_j)
-            e1_iter = float(e1_j)
-            e2_val = float(e2_j)
-            exc_iter = float(exc_iter_j) if need_exc_iter else 0.0
-            e_iter = e1_iter + e2_val + enuc + ens + exc_iter
 
             if sync_sections and not sync_sub:
                 sync_jax((v_xc_a, v_xc_b))
@@ -1219,17 +1544,15 @@ def run_scf(
 
             t_bld0 = time.perf_counter()
             tmr.start("Fock matrix build")
-            f_hj_dense = _unpack_op_gpu(f_hj_packed, iu_j, ju_j, m)
             assert v_xc_a is not None
-            f_ao_a = f_hj_dense + v_xc_a
-            if v_bias_a_j is not None:
-                f_ao_a = f_ao_a + v_bias_a_j
-            if cfg.open_shell and v_xc_b is not None:
-                f_ao_b = f_hj_dense + v_xc_b
-                if v_bias_b_j is not None:
-                    f_ao_b = f_ao_b + v_bias_b_j
-            else:
+            if not cfg.open_shell:
+                f_ao_a = _fock_build_closed_gpu(f_hj_packed, v_xc_a, iu_j, ju_j, m, v_bias_a_j)
                 f_ao_b = None
+            else:
+                assert v_xc_b is not None
+                f_ao_a, f_ao_b = _fock_build_open_gpu(
+                    f_hj_packed, v_xc_a, v_xc_b, iu_j, ju_j, m, v_bias_a_j, v_bias_b_j
+                )
             if sync_sections:
                 sync_jax((f_ao_a, f_ao_b))
             tmr.pause("Fock matrix build")
@@ -1241,62 +1564,59 @@ def run_scf(
             diis_error = 1.0e10
 
             if conver_method != 1:
-                t_sub = time.perf_counter()
-                tmr.start("Conv setup - BChange AOtoON")
-                p_on_a, f_on_a_raw = _bchange_ao_to_on_gpu(rho_a_j, f_ao_a, x_mat_j, y_mat_j)
-                if cfg.open_shell:
-                    assert rho_b_j is not None and f_ao_b is not None
-                    p_on_b, f_on_b_raw = _bchange_ao_to_on_gpu(rho_b_j, f_ao_b, x_mat_j, y_mat_j)
-                else:
-                    p_on_b = f_on_b_raw = None
-                if sync_sub:
-                    sync_jax((f_on_a_raw, f_on_b_raw))
-                tmr.pause("Conv setup - BChange AOtoON")
-                rec.bchange_s = time.perf_counter() - t_sub
-
-                t_sub = time.perf_counter()
-                tmr.start("Conv setup - DIIS commut")
-                comm_a, max_a_j, avg_a_j = _diis_commut_and_err_gpu(f_on_a_raw, p_on_a)
-                diis_max_a = float(max_a_j)
-                diis_avg_a = float(avg_a_j)
-                diis_error = diis_max_a
-
-                if cfg.open_shell:
-                    assert f_on_b_raw is not None and p_on_b is not None
-                    comm_b, max_b_j, avg_b_j = _diis_commut_and_err_gpu(f_on_b_raw, p_on_b)
-                    diis_max_b = float(max_b_j)
-                    diis_avg_b = float(avg_b_j)
-                    if diis_max_b > diis_error:
-                        diis_error = diis_max_b
-                else:
-                    comm_b = None
-
                 diis_head = (diis_head + 1) % ndiis
-                fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a_raw)
-                err_ring_a = err_ring_a.at[diis_head].set(comm_a)
-                if cfg.open_shell:
-                    assert fock_ring_b is not None and err_ring_b is not None and f_on_b_raw is not None and comm_b is not None
-                    fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b_raw)
-                    err_ring_b = err_ring_b.at[diis_head].set(comm_b)
+                diis_head_j = jnp.asarray(diis_head, dtype=jnp.int32)
+                if not cfg.open_shell:
+                    if cur_c_on_occ_a is not None:
+                        fock_ring_a, err_ring_a, host_pack = _diis_setup_occ_closed_gpu(
+                            f_ao_a, cur_c_on_occ_a, occ_f_j, x_mat_j, diis_head_j,
+                            fock_ring_a, err_ring_a, e1_j, e2_j, exc_iter_j,
+                        )
+                    else:
+                        fock_ring_a, err_ring_a, host_pack = _diis_setup_ao_closed_gpu(
+                            f_ao_a, rho_a_j, x_mat_j, y_mat_j, diis_head_j,
+                            fock_ring_a, err_ring_a, e1_j, e2_j, exc_iter_j,
+                        )
+                    hp = np.asarray(host_pack, dtype=np.float64)
+                    e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a = (
+                        float(hp[0]), float(hp[1]), float(hp[2]), float(hp[3]), float(hp[4]),
+                    )
+                    all_dots = hp[5:]
+                    diis_error = diis_max_a
+                else:
+                    assert (
+                        rho_b_j is not None
+                        and f_ao_b is not None
+                        and fock_ring_b is not None
+                        and err_ring_b is not None
+                    )
+                    if cur_c_on_occ_a is not None and cur_c_on_occ_b is not None:
+                        fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack = _diis_setup_occ_open_gpu(
+                            f_ao_a, f_ao_b, cur_c_on_occ_a, cur_c_on_occ_b, x_mat_j, diis_head_j,
+                            fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, e1_j, e2_j, exc_iter_j,
+                        )
+                    else:
+                        fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack = _diis_setup_ao_open_gpu(
+                            f_ao_a, f_ao_b, rho_a_j, rho_b_j, x_mat_j, y_mat_j, diis_head_j,
+                            fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, e1_j, e2_j, exc_iter_j,
+                        )
+                    hp = np.asarray(host_pack, dtype=np.float64)
+                    e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a, diis_max_b, diis_avg_b = (
+                        float(hp[0]), float(hp[1]), float(hp[2]),
+                        float(hp[3]), float(hp[4]), float(hp[5]), float(hp[6]),
+                    )
+                    all_dots = hp[7:]
+                    diis_error = max(diis_max_a, diis_max_b)
+
+                exc_iter = exc_raw if need_exc_iter else 0.0
+                e_iter = e1_iter + e2_val + enuc + ens + exc_iter
 
                 slot_order.append(diis_head)
                 if len(slot_order) > ndiis:
                     slot_order.pop(0)
                     emat_win = emat_win[1:, 1:].copy()
-                tmr.pause("Conv setup - DIIS commut")
-                rec.commut_s = time.perf_counter() - t_sub
 
-                t_sub = time.perf_counter()
-                tmr.start("Conv setup - DIIS update_emat")
                 ndiist = len(slot_order)
-                if not cfg.open_shell:
-                    all_dots = np.asarray(_diis_emat_row_closed_gpu(err_ring_a, comm_a), dtype=np.float64)
-                else:
-                    assert err_ring_b is not None and comm_b is not None
-                    all_dots = np.asarray(
-                        _diis_emat_row_open_gpu(err_ring_a, comm_a, err_ring_b, comm_b),
-                        dtype=np.float64,
-                    )
                 row_vals = all_dots[slot_order]
                 new_emat = np.zeros((ndiist, ndiist), dtype=np.float64)
                 if ndiist > 1:
@@ -1309,8 +1629,11 @@ def run_scf(
                     energy_hist.append(e_iter)
                     if len(energy_hist) > ndiis:
                         energy_hist.pop(0)
-                tmr.pause("Conv setup - DIIS update_emat")
-                rec.emat_s = time.perf_counter() - t_sub
+            else:
+                hp = np.asarray(jnp.stack([e1_j, e2_j, exc_iter_j]), dtype=np.float64)
+                e1_iter, e2_val, exc_raw = float(hp[0]), float(hp[1]), float(hp[2])
+                exc_iter = exc_raw if need_exc_iter else 0.0
+                e_iter = e1_iter + e2_val + enuc + ens + exc_iter
 
             tmr.pause("SCF acceleration setup")
             rec.accel_setup_s = time.perf_counter() - t_acc0
@@ -1356,23 +1679,23 @@ def run_scf(
                 for idx_w, sl in enumerate(slot_order):
                     w_ring_np[sl] = weights_c[idx_w]
                 w_ring_j = jnp.asarray(w_ring_np, dtype=jnp.float64)
-                f_on_a = _diis_extrapolate_fock_gpu(w_ring_j, fock_ring_a)
                 if cfg.open_shell:
                     assert fock_ring_b is not None
-                    f_on_b = _diis_extrapolate_fock_gpu(w_ring_j, fock_ring_b)
+                    f_on_a, f_on_b = _diis_extrapolate_fock_open_gpu(w_ring_j, fock_ring_a, fock_ring_b)
                 else:
+                    f_on_a = _diis_extrapolate_fock_gpu(w_ring_j, fock_ring_a)
                     f_on_b = None
             else:
                 is_first_damp = (niter == 1) or (not has_damped)
-                fock_damped_a, f_on_a = _damp_fock_to_on_gpu(
-                    f_ao_a, fock_damped_a, cfg.damping_factor, is_first_damp, x_mat_j
-                )
                 if cfg.open_shell:
                     assert f_ao_b is not None and fock_damped_b is not None
-                    fock_damped_b, f_on_b = _damp_fock_to_on_gpu(
-                        f_ao_b, fock_damped_b, cfg.damping_factor, is_first_damp, x_mat_j
+                    fock_damped_a, f_on_a, fock_damped_b, f_on_b = _damp_fock_to_on_open_gpu(
+                        f_ao_a, fock_damped_a, f_ao_b, fock_damped_b, cfg.damping_factor, is_first_damp, x_mat_j
                     )
                 else:
+                    fock_damped_a, f_on_a = _damp_fock_to_on_gpu(
+                        f_ao_a, fock_damped_a, cfg.damping_factor, is_first_damp, x_mat_j
+                    )
                     f_on_b = None
                 has_damped = True
 
@@ -1388,7 +1711,7 @@ def run_scf(
             tmr.pause("SCF acceleration")
             rec.accel_extrap_s = time.perf_counter() - t_ext0
 
-            # 6. Diagonalization (`SCF - Fock Diagonalization (sum)`): CPU LAPACK `dsyevd` for `M < 450`, GPU `eigh` for `M >= 450`!
+            # 6. Diagonalization (`SCF - Fock Diagonalization (sum)`): CPU LAPACK `dsyevd` for `M < 450`, adaptive FP32->FP64 GPU `eigh` for `M >= 450`!
             t_diag0 = time.perf_counter()
             tmr.start("SCF - Fock Diagonalization (sum)")
             if use_cpu_eigh:
@@ -1403,58 +1726,61 @@ def run_scf(
                 else:
                     c_on_b = None
             else:
-                eorbs_a_j, c_on_a = _diag_fock_on_gpu(f_on_a)
+                if not f64_eigh_latched:
+                    if (
+                        (conver_method != 1 and diis_error < 5.0e-3)
+                        or (conver_method == 1 and rho_diff < 5.0e-4)
+                        or (niter >= nmax_cur - 5)
+                    ):
+                        f64_eigh_latched = True
+                diag_fn = _diag_fock_on_gpu if f64_eigh_latched else _diag_fock_on_gpu_f32
+                eorbs_a_j, c_on_a = diag_fn(f_on_a)
                 if cfg.open_shell:
                     assert f_on_b is not None
-                    eorbs_b_j, c_on_b = _diag_fock_on_gpu(f_on_b)
+                    eorbs_b_j, c_on_b = diag_fn(f_on_b)
                 else:
                     c_on_b = None
+            last_c_on_a = c_on_a
+            last_c_on_b = c_on_b
             if sync_sections:
                 sync_jax((c_on_a, c_on_b))
             tmr.pause("SCF - Fock Diagonalization (sum)")
             rec.diag_s = time.perf_counter() - t_diag0
 
-            t_moc0 = time.perf_counter()
-            tmr.start("SCF - MOC base change (sum)")
-            mo_a_j = _moc_basechange_gpu(x_mat_j, c_on_a)
-            if cfg.open_shell:
-                assert c_on_b is not None
-                mo_b_j = _moc_basechange_gpu(x_mat_j, c_on_b)
-            if sync_sub:
-                sync_jax((mo_a_j, mo_b_j))
-            tmr.pause("SCF - MOC base change (sum)")
-            rec.moc_s = time.perf_counter() - t_moc0
-
+            # 7. Fused occupied-only MOC + Density + Pack + `rho_diff` (+ `hl_gap`)
             t_dens0 = time.perf_counter()
             tmr.start("Density build")
-            occ_f = 1.0 if cfg.open_shell else 2.0
-            rho_a_new_j = _density_build_gpu(mo_a_j, nco, occ_f)
-            next_mo_occ_a = (math.sqrt(occ_f) * mo_a_j[:, :nco]) if nco > 0 else None
-            if cfg.open_shell:
-                assert mo_b_j is not None
-                rho_b_new_j = _density_build_gpu(mo_b_j, nco_b, 1.0)
-                next_mo_occ_b = mo_b_j[:, :nco_b] if nco_b > 0 else None
-            else:
+            if not cfg.open_shell:
+                next_c_on_occ_a, next_mo_occ_a, rho_a_new_j, p_tot_new_j, stats_j = _post_diag_closed_gpu(
+                    x_mat_j, c_on_a, eorbs_a_j, p_tot_j, iu_j, ju_j, nco, 2.0
+                )
+                next_c_on_occ_b = None
                 rho_b_new_j = None
                 next_mo_occ_b = None
-            if sync_sub:
-                sync_jax((rho_a_new_j, rho_b_new_j))
+            else:
+                assert c_on_b is not None and eorbs_b_j is not None
+                (
+                    next_c_on_occ_a,
+                    next_c_on_occ_b,
+                    next_mo_occ_a,
+                    next_mo_occ_b,
+                    rho_a_new_j,
+                    rho_b_new_j,
+                    p_tot_new_j,
+                    stats_j,
+                ) = _post_diag_open_gpu(
+                    x_mat_j, c_on_a, c_on_b, eorbs_a_j, eorbs_b_j, p_tot_j, iu_j, ju_j, nco, nco_b
+                )
+
+            stats_np = np.asarray(stats_j, dtype=np.float64)
+            rho_diff = float(stats_np[0])
+            if cfg.level_shift:
+                hl_gap = float(stats_np[1])
             tmr.pause("Density build")
             rec.dens_s = time.perf_counter() - t_dens0
 
-            if cfg.level_shift:
-                ea_np = np.asarray(eorbs_a_j)
-                if not cfg.open_shell and 0 < nco < m:
-                    hl_gap = abs(float(ea_np[nco] - ea_np[nco - 1]))
-                elif cfg.open_shell and eorbs_b_j is not None and 0 < nco < m and 0 < nco_b < m:
-                    eb_np = np.asarray(eorbs_b_j)
-                    hl_gap = abs(min(float(ea_np[nco]), float(eb_np[nco_b])) - max(float(ea_np[nco - 1]), float(eb_np[nco_b - 1])))
-
             t_chk0 = time.perf_counter()
             tmr.start("Rho update & check")
-            rho_tot_new_j = rho_a_new_j if not cfg.open_shell else (rho_a_new_j + rho_b_new_j)
-            p_tot_new_j, rho_diff_j = _pack_density_and_diff_gpu(rho_tot_new_j, p_tot_j, iu_j, ju_j)
-
             tmr.start("Rho linear search")
             if rho_ls_mode > 1 and niter > 10:
                 def _full_energy_at_lambda(lam: float) -> float:
@@ -1508,14 +1834,18 @@ def run_scf(
                 if best_lam == 0.0:
                     next_mo_occ_a = cur_mo_occ_a
                     next_mo_occ_b = cur_mo_occ_b
+                    next_c_on_occ_a = cur_c_on_occ_a
+                    next_c_on_occ_b = cur_c_on_occ_b
                 elif best_lam != 1.0:
                     next_mo_occ_a = None
                     next_mo_occ_b = None
+                    next_c_on_occ_a = None
+                    next_c_on_occ_b = None
                 rho_tot_new_j = rho_a_new_j if not cfg.open_shell else (rho_a_new_j + rho_b_new_j)
                 p_tot_new_j, rho_diff_j = _pack_density_and_diff_gpu(rho_tot_new_j, p_tot_j, iu_j, ju_j)
+                rho_diff = float(rho_diff_j)
             tmr.pause("Rho linear search")
 
-            rho_diff = float(rho_diff_j)
             e_diff = abs(e_iter - evieja)
             scf_prev_energy_rise = e_iter - evieja
 
@@ -1537,6 +1867,8 @@ def run_scf(
                 rho_b_j = rho_b_new_j
             cur_mo_occ_a = next_mo_occ_a
             cur_mo_occ_b = next_mo_occ_b
+            cur_c_on_occ_a = next_c_on_occ_a
+            cur_c_on_occ_b = next_c_on_occ_b
             evieja = e_iter
             tmr.pause("Rho update & check")
             rec.rho_check_s = time.perf_counter() - t_chk0
@@ -1568,8 +1900,14 @@ def run_scf(
                     ls_switch_callback(nmax_cur)
                 rho_ls_mode = 3
                 nmax_cur = 2 * nmax_cur
+                f64_eigh_latched = True
 
             tmr.pause("Iteration")
+
+        if last_c_on_a is not None:
+            mo_a_j = _moc_basechange_gpu(x_mat_j, last_c_on_a)
+            if cfg.open_shell and last_c_on_b is not None:
+                mo_b_j = _moc_basechange_gpu(x_mat_j, last_c_on_b)
 
         eorbs_a_np = np.asarray(eorbs_a_j)
         eorbs_b_np = np.asarray(eorbs_b_j) if eorbs_b_j is not None else None

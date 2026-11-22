@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from scipy.special import hyp1f1
 
 from lio_jax.basis import load_basis_sets
@@ -15,7 +17,20 @@ from lio_jax.input_parser import read_namelist_file, read_xyz_coords
 from lio_jax.integrals import compute_nuclear_repulsion, compute_one_electron_integrals
 from lio_jax.restart import read_restart_with_mos
 from lio_jax.timers import HierarchicalTimer
-from lio_jax.xc import _pbe_closed_pointwise, _pbe_open_pointwise, build_xc_cache, evaluate_xc_open
+from lio_jax.xc import (
+    _pbe_closed_pointwise,
+    _pbe_open_pointwise,
+    build_xc_cache,
+    evaluate_xc_closed,
+    evaluate_xc_forces,
+    evaluate_xc_open,
+)
+from lio_jax.xc_pallas import (
+    build_pallas_sparse_data,
+    evaluate_pallas_xc_closed,
+    evaluate_pallas_xc_forces,
+    evaluate_pallas_xc_open,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -123,3 +138,108 @@ def test_fe3h2o6_basis_and_nuclear_energy() -> None:
     summary = tmr.format_summary()
     assert "LIO TIMING INFORMATION:" in summary
     assert "Exchange-correlation Fock" in summary
+
+
+def test_pallas_sparse_xc_matches_reference_fe3h2o6() -> None:
+    """Validate Pallas block-sparse closed/open XC energy, Fock, MO/AO spin boundaries, and forces."""
+    if jax.default_backend() != "gpu":
+        pytest.skip("Pallas GPU XC test requires GPU backend")
+
+    test_dir = REPO_ROOT / "test" / "LIO_test" / "02_Fe3H2O6"
+    cfg = read_namelist_file(test_dir / "fe3h2o.in")
+    geom = read_xyz_coords(test_dir / "fe3h2o.xyz", natom=cfg.natom, nsol=cfg.nsol)
+    ao, _ = load_basis_sets(
+        geom.iz, cfg.basis_set, cfg.fitting_set, cfg.int_basis, workdir=test_dir, liohome=REPO_ROOT
+    )
+    groups = build_dft_grid(geom.iz, geom.rqm, ao, igrid=2, little_cube_size=15.5, sphere_radius=0.5)
+    # Subset covering small & large PointGroups for fast unit verification
+    sub_groups = groups[:8]
+    m = ao.num_functions
+
+    pa, pb, ca, cb = read_restart_with_mos(
+        test_dir / "restart.in", m=m, nco=41, nunp=cfg.nunp, open_shell=True, indexii=ao.indexii
+    )
+    assert pb is not None and ca is not None and cb is not None
+
+    ref_cache = build_xc_cache(sub_groups, ao, geom.rqm, iexch=cfg.iexch, normalize=True, use_float32=True)
+    pdata = build_pallas_sparse_data(sub_groups, ao, geom.rqm, normalize=True)
+
+    # Force MO path in addition to AO path by testing directly & via a low-mean_m_eff copy
+    pa_j, pb_j = jnp.asarray(pa, dtype=jnp.float32), jnp.asarray(pb, dtype=jnp.float32)
+    ca_j, cb_j = jnp.asarray(ca, dtype=jnp.float32), jnp.asarray(cb, dtype=jnp.float32)
+
+    # 1. Open-shell physical MO case: nco_a=41 (<64) and nco_a+nco_b=87 (>64)
+    e_ref, va_ref, vb_ref = evaluate_xc_open(ref_cache, pa_j, pb_j, need_fock=True, need_energy=True)
+    assert va_ref is not None and vb_ref is not None
+    e_ao, va_ao, vb_ao = evaluate_pallas_xc_open(pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=True, need_energy=True)
+    e_mo, va_mo, vb_mo = evaluate_pallas_xc_open(
+        pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=True, need_energy=True, mo_occ_a=ca_j, mo_occ_b=cb_j
+    )
+    assert va_ao is not None and vb_ao is not None and va_mo is not None and vb_mo is not None
+    assert abs(float(e_ao) - float(e_ref)) < 5.0e-6
+    assert abs(float(e_mo) - float(e_ref)) < 5.0e-6
+    e_ao_rep, _, _ = evaluate_pallas_xc_open(
+        pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=False, need_energy=True
+    )
+    e_mo_rep, _, _ = evaluate_pallas_xc_open(
+        pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=False, need_energy=True, mo_occ_a=ca_j, mo_occ_b=cb_j
+    )
+    assert float(e_ao_rep) == float(e_ao)
+    assert float(e_mo_rep) == float(e_mo)
+    np.testing.assert_allclose(np.asarray(va_ao), np.asarray(va_ref), atol=5.0e-5)
+    np.testing.assert_allclose(np.asarray(vb_ao), np.asarray(vb_ref), atol=5.0e-5)
+    np.testing.assert_allclose(np.asarray(va_mo), np.asarray(va_ref), atol=5.0e-5)
+    np.testing.assert_allclose(np.asarray(vb_mo), np.asarray(vb_ref), atol=5.0e-5)
+
+    # Verify need_fock=False and need_energy=False branches
+    e_only, va_none, vb_none = evaluate_pallas_xc_open(
+        pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=False, need_energy=True, mo_occ_a=ca_j, mo_occ_b=cb_j
+    )
+    assert va_none is None and vb_none is None
+    assert abs(float(e_only) - float(e_ref)) < 5.0e-6
+    e_zero, va_nf, vb_nf = evaluate_pallas_xc_open(
+        pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=True, need_energy=False, mo_occ_a=ca_j, mo_occ_b=cb_j
+    )
+    assert float(e_zero) == 0.0 and va_nf is not None and vb_nf is not None
+    np.testing.assert_allclose(np.asarray(va_nf), np.asarray(va_mo), atol=1.0e-6)
+
+    # 2. Spin-boundary test: nco_a=64, nco_b=64 (aligned 64) and nco_a=32, nco_b=32 (aligned 32)
+    rng = np.random.default_rng(123)
+    for na_test, nb_test in ((64, 64), (32, 32)):
+        ca_t = jnp.asarray(rng.standard_normal((m, na_test)) * 0.03, dtype=jnp.float32)
+        cb_t = jnp.asarray(rng.standard_normal((m, nb_test)) * 0.03, dtype=jnp.float32)
+        pa_t, pb_t = ca_t @ ca_t.T, cb_t @ cb_t.T
+        er, var, vbr = evaluate_xc_open(ref_cache, pa_t, pb_t, need_fock=True, need_energy=True)
+        em, vam, vbm = evaluate_pallas_xc_open(
+            pdata, _pbe_open_pointwise, pa_t, pb_t, need_fock=True, need_energy=True, mo_occ_a=ca_t, mo_occ_b=cb_t
+        )
+        assert abs(float(em) - float(er)) < 5.0e-6
+        np.testing.assert_allclose(np.asarray(vam), np.asarray(var), atol=5.0e-5)
+        np.testing.assert_allclose(np.asarray(vbm), np.asarray(vbr), atol=5.0e-5)
+
+    # 3. Closed-shell MO & AO parity
+    p_cs = pa_j + pb_j
+    ca_cs = jnp.asarray(ca[:, :41] * np.sqrt(2.0), dtype=jnp.float32)
+    p_cs_mo = ca_cs @ ca_cs.T
+    e_cs_ref, v_cs_ref = evaluate_xc_closed(ref_cache, p_cs_mo, need_fock=True, need_energy=True)
+    e_cs_ao, v_cs_ao = evaluate_pallas_xc_closed(pdata, _pbe_closed_pointwise, p_cs_mo, need_fock=True, need_energy=True)
+    e_cs_mo, v_cs_mo = evaluate_pallas_xc_closed(
+        pdata, _pbe_closed_pointwise, p_cs_mo, need_fock=True, need_energy=True, mo_occ=ca_cs
+    )
+    assert abs(float(e_cs_ao) - float(e_cs_ref)) < 5.0e-6
+    assert abs(float(e_cs_mo) - float(e_cs_ref)) < 5.0e-6
+    np.testing.assert_allclose(np.asarray(v_cs_ao), np.asarray(v_cs_ref), atol=5.0e-5)
+    np.testing.assert_allclose(np.asarray(v_cs_mo), np.asarray(v_cs_ref), atol=5.0e-5)
+
+    # 4. Open-shell & closed-shell XC nuclear forces parity
+    g_os_ref = evaluate_xc_forces(ref_cache, ao.func_atom, len(geom.iz), pa_j, pb_j)
+    f_os_mu = np.asarray(evaluate_pallas_xc_forces(pdata, _pbe_open_pointwise, pa_j, pb_j))
+    g_os_pal = np.zeros_like(g_os_ref)
+    np.add.at(g_os_pal, ao.func_atom, f_os_mu)
+    np.testing.assert_allclose(g_os_pal, g_os_ref, atol=5.0e-5)
+
+    g_cs_ref = evaluate_xc_forces(ref_cache, ao.func_atom, len(geom.iz), p_cs)
+    f_cs_mu = np.asarray(evaluate_pallas_xc_forces(pdata, _pbe_closed_pointwise, p_cs))
+    g_cs_pal = np.zeros_like(g_cs_ref)
+    np.add.at(g_cs_pal, ao.func_atom, f_cs_mu)
+    np.testing.assert_allclose(g_cs_pal, g_cs_ref, atol=5.0e-5)

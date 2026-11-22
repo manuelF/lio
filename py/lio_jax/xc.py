@@ -1,19 +1,19 @@
-"""Multi-Tier Hybrid L2-Eager & `PointGroup`-Pruned Sparse/Core GPU XC Engine (`g2g/`).
+"""Multi-Tier Hybrid L2-Eager & Pallas Block-Sparse GPU XC Engine (`g2g/`).
 
 Three-tier hardware-aware execution architecture:
-  1. Tier-1 Eager Basis Cache (`<= 400 MiB`): for small/medium molecules & RT-TDDFT
+  1. Tier-1 Eager Basis Cache (`<= 768 MiB`): for small/medium molecules & RT-TDDFT
      (`00_agua`, `01_OxyMol`, `02_Fe3H2O6`, `05_TDDFTField`, `06_QMinPcharges`,
      `07_TDDFTHCL`, `11_LinearSearchRho`, `14_Moviedens`, `16_AoD_test`), precomputes
-     `(phi4, hess1, hess2)` ONCE on GPU (fitting inside RTX 3080 Ti's 6 MB L2 SRAM for
-     small molecules!) and evaluates XC in a single fused kernel (zero `lax.scan` when
-     `n_pts <= 8192`, zero per-step basis reconstruction across 100,000+ TD steps!).
-  2. Tier-2 Two-Bucket `PointGroup`-Pruned Sparse (`M_SPARSE=256`, `P_SPARSE=2048`) +
-     Core Dense (`M`, `P=8192`) Cache: for large biomolecular QM & QM/MM systems
-     (`03_fosfatoQMMM` `M=364`, `13_Heme` `M=685`), exploits LIO's spatial `PointGroup`
-     sparsity (`is_significative`) to cut backward Fock GEMM FLOPs by up to `7.1x` on
-     ~70–100% of grid points with collision-free deterministic scatter.
+     `(phi4, hess1, hess2)` ONCE on GPU and evaluates XC via zero-atomic `cuBLAS`
+     (zero `lax.scan` when `n_pts <= 8192`, zero per-step basis reconstruction
+     across 100,000+ TD steps!).
+  2. Tier-2 Unified Pallas Triton Block-Sparse Cache (`xc_pallas.py`): for large
+     sparse QM & QM/MM systems (`03_fosfatoQMMM`, `13_Heme`, `15_TrpDFTD`),
+     packs all `GridGroup`s into `(64, 64)` / `(32, 32)` block-sparse tiles and runs
+     FP32-exact (`Precision.HIGHEST`) Pallas Triton kernels at ~21 TFLOP/s, falling
+     back to `hybrid` (`PointGroup`-pruned Sparse + Core) on CPU or huge FP64 grids.
   3. Exact White-Bird / Perdew Euler-Lagrange GGA potential (`pbeCS`, `pbeOS_main`, `gcorc`)
-     using density Laplacians & Hessians, plus occupied-MO (`C_occ`) `3.5x` FLOP reduction.
+     using density Laplacians & Hessians, plus occupied-MO (`C_occ`) FLOP reduction.
 """
 
 from __future__ import annotations
@@ -30,14 +30,23 @@ import numpy as np
 from .basis import BasisSetData
 from .constants import ANG_DEG, INV_SQRT3
 from .grid import GridGroup
+from .xc_pallas import (
+    PallasSparseXCData,
+    build_pallas_sparse_data,
+    can_use_pallas_sparse,
+    evaluate_pallas_xc_closed,
+    evaluate_pallas_xc_forces,
+    evaluate_pallas_xc_open,
+)
 
 
 SCAN_BLOCK_PTS: int = 8192
+SINGLE_BLOCK_MAX_PTS: int = 16384
 SPARSE_TILE_PTS: int = 2048
 M_SPARSE_CAP: int = 256
 S_SPARSE_CAP: int = 128
 
-MAX_EAGER_BASIS_BYTES: int = 400 * 1024 * 1024        # 400 MiB eager basis cache cap
+MAX_EAGER_BASIS_BYTES: int = 768 * 1024 * 1024        # 768 MiB eager basis cache cap
 MAX_RADIAL_CACHE_BYTES: int = 4 * 1024 * 1024 * 1024  # 4 GiB radial cache cap
 
 
@@ -49,7 +58,7 @@ class XCCache:
     iexch: int
     normalize: bool
     dtype: jnp.dtype
-    mode: str  # "empty" | "eager_single" | "eager_scan" | "hybrid"
+    mode: str  # "empty" | "eager_single" | "eager_scan" | "pallas_sparse" | "hybrid"
 
     # Dense / core block arrays (kept for backward compatibility & core sphere groups)
     points: jax.Array          # (n_core_blocks, P_core, 3)
@@ -84,8 +93,11 @@ class XCCache:
     sp_func_scales: jax.Array | None = None    # (n_sp, 256) dtype (0.0 on padded cols)
     sp_func_gidx: jax.Array | None = None      # (n_sp, 256) int32 unique in [0, M + 256)
 
+    # Tier-2 Unified Pallas Triton Block-Sparse Cache
+    pallas_data: PallasSparseXCData | None = None
+
     def sync_tensors(self) -> tuple[Any, ...]:
-        return (
+        base = (
             self.points,
             self.rad_s,
             self.rad_p,
@@ -93,6 +105,9 @@ class XCCache:
             self.eager_phi4,
             self.sp_rad,
         )
+        if self.pallas_data is not None:
+            return base + self.pallas_data.sync_tensors()
+        return base
 
 
 # ---------------------------------------------------------------------------
@@ -584,8 +599,8 @@ def build_xc_cache(
         )
 
     # Check Tier-1 Eager Basis Cache (`<= 400 MiB`): zero per-step basis reconstruction!
-    if total_pts <= SCAN_BLOCK_PTS:
-        blk_pts = min(SCAN_BLOCK_PTS, max(2048, ((total_pts + 2047) // 2048) * 2048))
+    if total_pts <= SINGLE_BLOCK_MAX_PTS:
+        blk_pts = min(SINGLE_BLOCK_MAX_PTS, max(2048, ((total_pts + 2047) // 2048) * 2048))
         n_eager_blocks = 1
     else:
         blk_pts = SCAN_BLOCK_PTS
@@ -630,6 +645,19 @@ def build_xc_cache(
             eager_hess1=e_h1,
             eager_hess2=e_h2,
             eager_weights=w_blocks,
+        )
+
+    if can_use_pallas_sparse(groups, use_float32):
+        p_data = build_pallas_sparse_data(groups, ao_basis, rqm, normalize=normalize)
+        empty_pts = jnp.zeros((0, SCAN_BLOCK_PTS, 3), dtype=dtype)
+        empty_w = jnp.zeros((0, SCAN_BLOCK_PTS), dtype=dtype)
+        return XCCache(
+            m=m, iexch=iexch, normalize=normalize, dtype=dtype, mode="pallas_sparse",
+            points=empty_pts, weights=empty_w,
+            s_centers=s_ctr, s_exps=s_exp, s_coefs=s_cof,
+            p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
+            d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
+            pallas_data=p_data,
         )
 
     # Tier-2 Hybrid `PointGroup`-Pruned Sparse (`M_SPARSE=256`) + Core Dense (`M`) Cache!
@@ -1620,6 +1648,17 @@ def evaluate_xc_closed(
             need_fock, need_energy, use_mo, in_arg,
             cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
         )
+    elif cache.mode == "pallas_sparse":
+        assert cache.pallas_data is not None
+        e_tot, v_xc = evaluate_pallas_xc_closed(
+            cache.pallas_data,
+            _pbe_closed_pointwise,
+            jnp.asarray(rho_ao, dtype=cache.dtype),
+            need_fock=need_fock,
+            need_energy=need_energy,
+            mo_occ=jnp.asarray(mo_occ, dtype=cache.dtype) if use_mo else None,
+        )
+        return e_tot, v_xc
     else:
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)
         v_xc = jnp.zeros((cache.m, cache.m), dtype=jnp.float64)
@@ -1699,6 +1738,18 @@ def evaluate_xc_open(
         e_tot, va, vb = _scan_xc_open_eager(
             need_fock, need_energy, use_mo, fa_in, fb_in,
             cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
+        )
+    elif cache.mode == "pallas_sparse":
+        assert cache.pallas_data is not None
+        return evaluate_pallas_xc_open(
+            cache.pallas_data,
+            _pbe_open_pointwise,
+            jnp.asarray(rho_a, dtype=cache.dtype),
+            jnp.asarray(rho_b, dtype=cache.dtype),
+            need_fock=need_fock,
+            need_energy=need_energy,
+            mo_occ_a=jnp.asarray(mo_occ_a, dtype=cache.dtype) if use_mo else None,
+            mo_occ_b=jnp.asarray(mo_occ_b, dtype=cache.dtype) if use_mo else None,
         )
     else:
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)
@@ -2000,6 +2051,14 @@ def evaluate_xc_forces(
             f_mu_j = _scan_forces_closed_eager(ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights)
         else:
             f_mu_j = _scan_forces_open_eager(ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights)
+    elif cache.mode == "pallas_sparse":
+        assert cache.pallas_data is not None
+        f_mu_j = evaluate_pallas_xc_forces(
+            cache.pallas_data,
+            _pbe_closed_pointwise if rb_j is None else _pbe_open_pointwise,
+            ra_j,
+            rb_j,
+        )
     else:
         f_mu_j = jnp.zeros((cache.m, 3), dtype=jnp.float64)
         if cache.n_sparse_tiles > 0:
