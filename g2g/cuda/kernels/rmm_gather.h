@@ -75,4 +75,44 @@ __global__ void gpu_gather_rdm_open(
   local_rdm_b[idx_up] = val_b;
 }
 
+/**
+ * @brief Open-shell fused vec2 gather for the symmetric warp-per-point density
+ *        kernel (group_m <= WARP_SIZE). Packs true symmetric (alpha, beta)
+ *        density matrix entries S_ij into an interleaved vec_type<scalar_type,2>
+ *        matrix with row stride `rmm_width` (= 32): Fortran stores 2*P_ij for
+ *        off-diagonals (r != c) and P_ii on the diagonal (r == c), so scaling
+ *        off-diagonals by 0.5 yields the true symmetric matrix S_ij = S_ji.
+ *        This lets the warp density kernel run a full unbranched j=0..m-1 row
+ *        contraction on ONLY (F, grad F) — eliminating the O(m^2) Hessian
+ *        contractions (ww1, ww2) by symmetry of S_ij.
+ */
+template <class scalar_type, bool zero_fock = false>
+__global__ void gpu_gather_rdm_open_vec2(
+    const double* __restrict__ global_rdm_a,
+    const double* __restrict__ global_rdm_b,
+    const unsigned int* __restrict__ bigs,
+    const unsigned int* __restrict__ rows,
+    const unsigned int* __restrict__ cols,
+    vec_type<scalar_type, 2>* __restrict__ local_rdm_ab,
+    unsigned int n_indexes,
+    unsigned int rmm_width,
+    double* __restrict__ global_fock_a = nullptr,
+    double* __restrict__ global_fock_b = nullptr,
+    unsigned int rmm_global_size = 0) {
+  unsigned int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (zero_fock && k < rmm_global_size) {
+    global_fock_a[k] = 0.0;
+    global_fock_b[k] = 0.0;
+  }
+  if (k >= n_indexes) return;
+  unsigned int r = rows[k];
+  unsigned int c = cols[k];
+  unsigned int big = bigs[k];
+  const double scale = (r == c) ? 1.0 : 0.5;
+  vec_type<scalar_type, 2> val((scalar_type)(global_rdm_a[big] * scale),
+                               (scalar_type)(global_rdm_b[big] * scale));
+  local_rdm_ab[(size_t)c * rmm_width + r] = val;
+  local_rdm_ab[(size_t)r * rmm_width + c] = val;
+}
+
 #endif  // G2G_KERNELS_RMM_GATHER_H

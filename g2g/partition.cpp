@@ -329,6 +329,7 @@ void PointGroupGPU<scalar_type>::deallocate() {
   rmm_output_ab_cached.deallocate();
   rdm_local_dev_a_cached.deallocate();
   rdm_local_dev_b_cached.deallocate();
+  rdm_local_dev_ab_cached.deallocate();
 #if GPU_KERNELS
   gpu_release_group_rmm_texture(this->cached_tex,   this->cached_tex_src);
   gpu_release_group_rmm_texture(this->cached_tex_b, this->cached_tex_src_b);

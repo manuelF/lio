@@ -1014,25 +1014,14 @@ void PointGroupGPU<scalar_type>::solve_opened(
   }
 
   // GPU-side fused alpha+beta gather from the once-per-solve global P
-  // buffers (see s_global_rdm_a/b_dev). Writes the symmetric (group_m ×
-  // group_m) block of each spin's local scratch; the cuArrays below get fed
-  // via D2D copies. Replaces the per-group CPU pack + 2 Host→Array uploads.
+  // buffers (see s_global_rdm_ab_dev). When group_m <= WARP_SIZE and we don't
+  // need texture bindings for density_derivs (forces), gather straight into an
+  // interleaved symmetric vec2 buffer with stride WARP_SIZE for the
+  // warp-per-point density kernel — skipping separate spin buffers and texture
+  // setup.
+  const bool use_warp_density = (group_m <= (uint)WARP_SIZE && !compute_forces);
   const unsigned int rmm_width = COALESCED_DIMENSION(group_m);
   const unsigned int rmm_height = group_m + DENSITY_BLOCK_SIZE;
-  CudaMatrix<scalar_type>& rdm_local_dev_a = this->rdm_local_dev_a_cached;
-  CudaMatrix<scalar_type>& rdm_local_dev_b = this->rdm_local_dev_b_cached;
-  if (!rdm_local_dev_a.is_allocated() ||
-      rdm_local_dev_a.width != rmm_width || rdm_local_dev_a.height != rmm_height) {
-    rdm_local_dev_a.resize(rmm_width, rmm_height);
-    cudaMemsetAsync(rdm_local_dev_a.data, 0,
-                    sizeof(scalar_type) * rmm_width * rmm_height, 0);
-  }
-  if (!rdm_local_dev_b.is_allocated() ||
-      rdm_local_dev_b.width != rmm_width || rdm_local_dev_b.height != rmm_height) {
-    rdm_local_dev_b.resize(rmm_width, rmm_height);
-    cudaMemsetAsync(rdm_local_dev_b.data, 0,
-                    sizeof(scalar_type) * rmm_width * rmm_height, 0);
-  }
   const unsigned int n_indexes = this->rmm_bigs.size();
   if (!this->rmm_bigs_gpu.is_allocated() && n_indexes > 0) {
     this->rmm_bigs_gpu.resize(n_indexes, 1);
@@ -1045,83 +1034,117 @@ void PointGroupGPU<scalar_type>::solve_opened(
     cudaMemcpy(this->rmm_cols_gpu.data, this->rmm_cols.data(),
                n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice);
   }
+
+  CudaMatrix< vec_type<scalar_type, 2> >& rdm_local_dev_ab =
+      this->rdm_local_dev_ab_cached;
+  cudaTextureObject_t rmm_input_gpu_tex = 0;
+  cudaTextureObject_t rmm_input_gpu_tex2 = 0;
   const unsigned int rmm_global_size =
       fortran_vars.m * (fortran_vars.m + 1) / 2;
-  if (n_indexes > 0) {
-    dim3 gather_block(256);
-    dim3 gather_grid((n_indexes + 255) / 256);
-    gpu_gather_rdm_open<scalar_type><<<gather_grid, gather_block>>>(
-        s_global_rdm_ab_dev.data,
-        s_global_rdm_ab_dev.data + rmm_global_size,
-        this->rmm_bigs_gpu.data, this->rmm_rows_gpu.data,
-        this->rmm_cols_gpu.data,
-        rdm_local_dev_a.data, rdm_local_dev_b.data,
-        n_indexes, rmm_width);
-    cudaAssertNoError("gpu_gather_rdm_open");
-  }
 
-  /*
-  **********************************************************************
-  * Pasando RDM (rmm) a texturas/
-  **********************************************************************
-  */
-
-  // Bind cudaTextureObject_ts directly to the gather output buffers via
-  // cudaResourceTypePitch2D. Rebuilt only when a buffer pointer or the
-  // dimensions change (cudaMallocAsync may return a new ptr on resize).
-  void* src_a = static_cast<void*>(rdm_local_dev_a.data);
-  void* src_b = static_cast<void*>(rdm_local_dev_b.data);
-  if (this->cached_tex == 0 || this->cached_tex_b == 0 ||
-      this->cached_tex_src   != src_a ||
-      this->cached_tex_src_b != src_b ||
-      this->cached_rmm_w != rmm_width ||
-      this->cached_rmm_h != rmm_height) {
-    if (this->cached_tex) {
-      cudaDestroyTextureObject(static_cast<cudaTextureObject_t>(this->cached_tex));
-      this->cached_tex = 0;
+  if (use_warp_density) {
+    if (!rdm_local_dev_ab.is_allocated() ||
+        rdm_local_dev_ab.width != WARP_SIZE ||
+        rdm_local_dev_ab.height != group_m) {
+      rdm_local_dev_ab.resize(WARP_SIZE, group_m);
+      cudaMemsetAsync(rdm_local_dev_ab.data, 0,
+                      sizeof(vec_type<scalar_type, 2>) * (size_t)WARP_SIZE * group_m, 0);
     }
-    if (this->cached_tex_b) {
-      cudaDestroyTextureObject(static_cast<cudaTextureObject_t>(this->cached_tex_b));
-      this->cached_tex_b = 0;
+    if (n_indexes > 0) {
+      dim3 gather_block(256);
+      dim3 gather_grid((n_indexes + 255) / 256);
+      gpu_gather_rdm_open_vec2<scalar_type, false><<<gather_grid, gather_block>>>(
+          s_global_rdm_ab_dev.data,
+          s_global_rdm_ab_dev.data + rmm_global_size,
+          this->rmm_bigs_gpu.data, this->rmm_rows_gpu.data,
+          this->rmm_cols_gpu.data,
+          rdm_local_dev_ab.data,
+          n_indexes, WARP_SIZE);
+      cudaAssertNoError("gpu_gather_rdm_open_vec2");
+    }
+  } else {
+    CudaMatrix<scalar_type>& rdm_local_dev_a = this->rdm_local_dev_a_cached;
+    CudaMatrix<scalar_type>& rdm_local_dev_b = this->rdm_local_dev_b_cached;
+    if (!rdm_local_dev_a.is_allocated() ||
+        rdm_local_dev_a.width != rmm_width || rdm_local_dev_a.height != rmm_height) {
+      rdm_local_dev_a.resize(rmm_width, rmm_height);
+      cudaMemsetAsync(rdm_local_dev_a.data, 0,
+                      sizeof(scalar_type) * rmm_width * rmm_height, 0);
+    }
+    if (!rdm_local_dev_b.is_allocated() ||
+        rdm_local_dev_b.width != rmm_width || rdm_local_dev_b.height != rmm_height) {
+      rdm_local_dev_b.resize(rmm_width, rmm_height);
+      cudaMemsetAsync(rdm_local_dev_b.data, 0,
+                      sizeof(scalar_type) * rmm_width * rmm_height, 0);
+    }
+    if (n_indexes > 0) {
+      dim3 gather_block(256);
+      dim3 gather_grid((n_indexes + 255) / 256);
+      gpu_gather_rdm_open<scalar_type><<<gather_grid, gather_block>>>(
+          s_global_rdm_ab_dev.data,
+          s_global_rdm_ab_dev.data + rmm_global_size,
+          this->rmm_bigs_gpu.data, this->rmm_rows_gpu.data,
+          this->rmm_cols_gpu.data,
+          rdm_local_dev_a.data, rdm_local_dev_b.data,
+          n_indexes, rmm_width);
+      cudaAssertNoError("gpu_gather_rdm_open");
     }
 
-    cudaChannelFormatDesc channelDesc;
+    // Bind cudaTextureObject_ts directly to the gather output buffers via
+    // cudaResourceTypePitch2D. Rebuilt only when a buffer pointer or the
+    // dimensions change (cudaMallocAsync may return a new ptr on resize).
+    void* src_a = static_cast<void*>(rdm_local_dev_a.data);
+    void* src_b = static_cast<void*>(rdm_local_dev_b.data);
+    if (this->cached_tex == 0 || this->cached_tex_b == 0 ||
+        this->cached_tex_src   != src_a ||
+        this->cached_tex_src_b != src_b ||
+        this->cached_rmm_w != rmm_width ||
+        this->cached_rmm_h != rmm_height) {
+      if (this->cached_tex) {
+        cudaDestroyTextureObject(static_cast<cudaTextureObject_t>(this->cached_tex));
+        this->cached_tex = 0;
+      }
+      if (this->cached_tex_b) {
+        cudaDestroyTextureObject(static_cast<cudaTextureObject_t>(this->cached_tex_b));
+        this->cached_tex_b = 0;
+      }
+
+      cudaChannelFormatDesc channelDesc;
 #if FULL_DOUBLE
-    channelDesc = cudaCreateChannelDesc<int2>();
+      channelDesc = cudaCreateChannelDesc<int2>();
 #else
-    channelDesc = cudaCreateChannelDesc<float>();
+      channelDesc = cudaCreateChannelDesc<float>();
 #endif
-    cudaResourceDesc resDesc1{}, resDesc2{};
-    resDesc1.resType = cudaResourceTypePitch2D;
-    resDesc1.res.pitch2D.devPtr = src_a;
-    resDesc1.res.pitch2D.desc   = channelDesc;
-    resDesc1.res.pitch2D.width  = rmm_width;
-    resDesc1.res.pitch2D.height = rmm_height;
-    resDesc1.res.pitch2D.pitchInBytes = sizeof(scalar_type) * rmm_width;
-    resDesc2 = resDesc1;
-    resDesc2.res.pitch2D.devPtr = src_b;
+      cudaResourceDesc resDesc1{}, resDesc2{};
+      resDesc1.resType = cudaResourceTypePitch2D;
+      resDesc1.res.pitch2D.devPtr = src_a;
+      resDesc1.res.pitch2D.desc   = channelDesc;
+      resDesc1.res.pitch2D.width  = rmm_width;
+      resDesc1.res.pitch2D.height = rmm_height;
+      resDesc1.res.pitch2D.pitchInBytes = sizeof(scalar_type) * rmm_width;
+      resDesc2 = resDesc1;
+      resDesc2.res.pitch2D.devPtr = src_b;
 
-    cudaTextureDesc texDesc{};
-    texDesc.addressMode[0] = cudaAddressModeClamp;
-    texDesc.addressMode[1] = cudaAddressModeClamp;
-    texDesc.filterMode = cudaFilterModePoint;
-    texDesc.readMode = cudaReadModeElementType;
-    texDesc.normalizedCoords = 0;
+      cudaTextureDesc texDesc{};
+      texDesc.addressMode[0] = cudaAddressModeClamp;
+      texDesc.addressMode[1] = cudaAddressModeClamp;
+      texDesc.filterMode = cudaFilterModePoint;
+      texDesc.readMode = cudaReadModeElementType;
+      texDesc.normalizedCoords = 0;
 
-    cudaTextureObject_t tex_a = 0, tex_b = 0;
-    cudaCreateTextureObject(&tex_a, &resDesc1, &texDesc, NULL);
-    cudaCreateTextureObject(&tex_b, &resDesc2, &texDesc, NULL);
-    this->cached_tex       = static_cast<unsigned long long>(tex_a);
-    this->cached_tex_b     = static_cast<unsigned long long>(tex_b);
-    this->cached_tex_src   = src_a;
-    this->cached_tex_src_b = src_b;
-    this->cached_rmm_w = rmm_width;
-    this->cached_rmm_h = rmm_height;
+      cudaTextureObject_t tex_a = 0, tex_b = 0;
+      cudaCreateTextureObject(&tex_a, &resDesc1, &texDesc, NULL);
+      cudaCreateTextureObject(&tex_b, &resDesc2, &texDesc, NULL);
+      this->cached_tex       = static_cast<unsigned long long>(tex_a);
+      this->cached_tex_b     = static_cast<unsigned long long>(tex_b);
+      this->cached_tex_src   = src_a;
+      this->cached_tex_src_b = src_b;
+      this->cached_rmm_w = rmm_width;
+      this->cached_rmm_h = rmm_height;
+    }
+    rmm_input_gpu_tex  = static_cast<cudaTextureObject_t>(this->cached_tex);
+    rmm_input_gpu_tex2 = static_cast<cudaTextureObject_t>(this->cached_tex_b);
   }
-  cudaTextureObject_t rmm_input_gpu_tex  =
-      static_cast<cudaTextureObject_t>(this->cached_tex);
-  cudaTextureObject_t rmm_input_gpu_tex2 =
-      static_cast<cudaTextureObject_t>(this->cached_tex_b);
 
   // For CDFT and becke partitioning.
   CudaMatrix<scalar_type> becke_w_gpu;
@@ -1140,26 +1163,39 @@ void PointGroupGPU<scalar_type>::solve_opened(
     becke_w_gpu = becke_w_cpu;
   }
 
+  auto launch_density_opened = [&]() {
+    if (use_warp_density) {
+      dim3 warp_block(DENSITY_OPEN_WARPS_PER_BLOCK * WARP_SIZE, 1, 1);
+      dim3 warp_grid(divUp(this->number_of_points, (uint)DENSITY_OPEN_WARPS_PER_BLOCK), 1, 1);
+      gpu_compute_density_opened_warp<scalar_type, false><<<warp_grid, warp_block>>>(
+          rdm_local_dev_ab.data,
+          this->number_of_points, function_values_transposed_ptr,
+          gradient_values_transposed_ptr, hessian_values_transposed.data, group_m,
+          partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
+          partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
+    } else if (group_m <= (uint)DENSITY_BLOCK_SIZE) {
+      gpu_compute_density_opened<scalar_type, false, true><<<threadGrid, threadBlock>>>(
+          rmm_input_gpu_tex, rmm_input_gpu_tex2,
+          this->number_of_points, function_values_transposed_ptr,
+          gradient_values_transposed_ptr, hessian_values_transposed.data, group_m,
+          partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
+          partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
+    } else {
+      gpu_compute_density_opened<scalar_type, false, false><<<threadGrid, threadBlock>>>(
+          rmm_input_gpu_tex, rmm_input_gpu_tex2,
+          this->number_of_points, function_values_transposed_ptr,
+          gradient_values_transposed_ptr, hessian_values_transposed.data, group_m,
+          partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
+          partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
+    }
+  };
+
   if (compute_energy) {
     CudaMatrix<scalar_type>& energy_gpu = this->energy_cached;
     energy_gpu.resize(this->number_of_points);
 
     if (compute_forces || compute_rmm) {
-      if (group_m <= (uint)DENSITY_BLOCK_SIZE) {
-        gpu_compute_density_opened<scalar_type, false, true><<<threadGrid, threadBlock>>>(
-             rmm_input_gpu_tex, rmm_input_gpu_tex2,
-             this->number_of_points, function_values_transposed_ptr,
-             gradient_values_transposed_ptr,hessian_values_transposed.data, group_m,
-             partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
-             partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
-      } else {
-        gpu_compute_density_opened<scalar_type, false, false><<<threadGrid, threadBlock>>>(
-             rmm_input_gpu_tex, rmm_input_gpu_tex2,
-             this->number_of_points, function_values_transposed_ptr,
-             gradient_values_transposed_ptr,hessian_values_transposed.data, group_m,
-             partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
-             partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
-      }
+      launch_density_opened();
       gpu_accumulate_point_open<scalar_type, true, true, false><<<threadGrid_accumulate, threadBlock_accumulate>>> (
              energy_gpu.data,
              factors_a_gpu.data, factors_b_gpu.data, point_weights_gpu.data,this->number_of_points,block_height,
@@ -1179,21 +1215,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
                                             fortran_vars.atoms, my_cdft_vars.regions, my_cdft_vars.max_nat);
       }
     } else {
-      if (group_m <= (uint)DENSITY_BLOCK_SIZE) {
-        gpu_compute_density_opened<scalar_type, false, true><<<threadGrid, threadBlock>>>(
-             rmm_input_gpu_tex, rmm_input_gpu_tex2,
-             this->number_of_points, function_values_transposed_ptr,
-             gradient_values_transposed_ptr,hessian_values_transposed.data, group_m,
-             partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
-             partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
-      } else {
-        gpu_compute_density_opened<scalar_type, false, false><<<threadGrid, threadBlock>>>(
-             rmm_input_gpu_tex, rmm_input_gpu_tex2,
-             this->number_of_points, function_values_transposed_ptr,
-             gradient_values_transposed_ptr,hessian_values_transposed.data, group_m,
-             partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
-             partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
-      }
+      launch_density_opened();
       gpu_accumulate_point_open<scalar_type, true, false, false><<<threadGrid_accumulate, threadBlock_accumulate>>> (
              energy_gpu.data, factors_a_gpu.data, factors_b_gpu.data, point_weights_gpu.data,
              this->number_of_points, block_height,
@@ -1229,21 +1251,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
       }
     }
   } else {
-    if (group_m <= (uint)DENSITY_BLOCK_SIZE) {
-      gpu_compute_density_opened<scalar_type, false, true><<<threadGrid, threadBlock>>>(
-           rmm_input_gpu_tex, rmm_input_gpu_tex2,
-           this->number_of_points, function_values_transposed_ptr,
-           gradient_values_transposed_ptr,hessian_values_transposed.data, group_m,
-           partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
-           partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
-    } else {
-      gpu_compute_density_opened<scalar_type, false, false><<<threadGrid, threadBlock>>>(
-           rmm_input_gpu_tex, rmm_input_gpu_tex2,
-           this->number_of_points, function_values_transposed_ptr,
-           gradient_values_transposed_ptr,hessian_values_transposed.data, group_m,
-           partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
-           partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data);
-    }
+    launch_density_opened();
     gpu_accumulate_point_open<scalar_type, false, true, false><<<threadGrid_accumulate, threadBlock_accumulate>>> (
            NULL,
            factors_a_gpu.data, factors_b_gpu.data, point_weights_gpu.data,this->number_of_points,block_height,

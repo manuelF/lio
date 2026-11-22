@@ -312,6 +312,10 @@ class PointGroupGPU: public PointGroup<scalar_type> {
     // DENSITY_BLOCK_SIZE.
     G2G::CudaMatrix<scalar_type> rdm_local_dev_a_cached;
     G2G::CudaMatrix<scalar_type> rdm_local_dev_b_cached;  // open-shell only
+    // Fused interleaved (alpha, beta) local P matrix for the warp-per-point
+    // open-shell density path (group_m <= WARP_SIZE): stride = WARP_SIZE so
+    // each j-row is a single coalesced 256B load (float2 / double2).
+    G2G::CudaMatrix< vec_type<scalar_type,2> > rdm_local_dev_ab_cached;
 };
 
 #if FULL_DOUBLE

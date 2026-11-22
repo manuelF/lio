@@ -352,3 +352,250 @@ __launch_bounds__(DENSITY_BLOCK_SIZE, 14) __global__ void gpu_compute_density_op
         vec_type<scalar_type, 4>(rC.x, rC.y, rC.z, scalar_type(0.0f));
   }
 }
+
+// Warp-per-point symmetric open-shell density kernel for small groups
+// (m <= WARP_SIZE).
+//
+// Key algorithmic & architectural improvements over the 64-thread kernel:
+//  1. 1 warp per point (DENSITY_OPEN_WARPS_PER_BLOCK points/block): eliminates
+//     all dead warps and all CTA __syncthreads() (single-warp __syncwarp only).
+//  2. Exploits symmetry of S_ij = S_ji (true symmetric density matrix, with
+//     off-diagonal 2*P_ij halved in gpu_gather_rdm_open_vec2):
+//       V_i   = sum_j S_ij F_j
+//       G_i   = sum_j S_ij grad(F_j)
+//       rho   = sum_i F_i * V_i
+//       dxyz  = 2 * sum_i grad(F_i) * V_i
+//       dd1   = 2 * sum_i (grad(F_i) * G_i + hess1(F_i) * V_i)
+//       dd2   = 2 * sum_i (grad_xxy(F_i) * G_yzz_i + hess2(F_i) * V_i)
+//     This COMPLETELY eliminates the O(m^2) Hessian contractions (ww1, ww2):
+//     - Inner loop drops from 3 LDS.128 -> 1 LDS.128 per j (3x less MIO/LSU!).
+//     - Inner loop drops from 20 FMAs -> 8 FMAs per j (2.5x fewer FLOPs!).
+//     - Shared memory drops 3x (2 KB/block for 4 warps -> 100% occ on SM 6.0+).
+//     - Live accumulators drop from 20 -> 8 floats -> ~40 regs (100% occ!).
+//     - Unbranched full j = 0..m-1 loop: zero triangular warp divergence.
+//  3. Reads fused (alpha, beta) S_ab[j * WARP_SIZE + lane] as a single
+//     coalesced LDG.64 (float2) / LDG.128 (double2) from L1 cache.
+#define DENSITY_OPEN_WARPS_PER_BLOCK 4
+template <class scalar_type, bool lda>
+__launch_bounds__(DENSITY_OPEN_WARPS_PER_BLOCK * WARP_SIZE, 12)
+__global__ void gpu_compute_density_opened_warp(
+    const vec_type<scalar_type, 2>* __restrict__ rdm_ab, uint points,
+    const scalar_type* __restrict__ function_values,
+    const vec_type<scalar_type, 4>* __restrict__ gradient_values,
+    const vec_type<scalar_type, 4>* __restrict__ hessian_values, uint m,
+    scalar_type* __restrict__ out_partial_density_a,
+    vec_type<scalar_type, 4>* __restrict__ out_dxyz_a,
+    vec_type<scalar_type, 4>* __restrict__ out_dd1_a,
+    vec_type<scalar_type, 4>* __restrict__ out_dd2_a,
+    scalar_type* __restrict__ out_partial_density_b,
+    vec_type<scalar_type, 4>* __restrict__ out_dxyz_b,
+    vec_type<scalar_type, 4>* __restrict__ out_dd1_b,
+    vec_type<scalar_type, 4>* __restrict__ out_dd2_b) {
+  const uint warp_id = threadIdx.x >> 5;
+  const uint lane = threadIdx.x & (WARP_SIZE - 1);
+  const uint point = blockIdx.x * DENSITY_OPEN_WARPS_PER_BLOCK + warp_id;
+  if (point >= points) return;
+
+  __shared__ scalar_type fj_sh[DENSITY_OPEN_WARPS_PER_BLOCK][WARP_SIZE];
+  __shared__ vec_type<scalar_type, 4> fgj_sh[DENSITY_OPEN_WARPS_PER_BLOCK][WARP_SIZE];
+
+  const bool valid_lane = (lane < m);
+  const size_t base = (size_t)m * point;
+  if (valid_lane) {
+    if (lda) {
+      fj_sh[warp_id][lane] = function_values[base + lane];
+    } else {
+      vec_type<scalar_type, 4> fgj4 = gradient_values[base + lane];
+      fgj4.w = function_values[base + lane];
+      fgj_sh[warp_id][lane] = fgj4;
+    }
+  }
+  __syncwarp();
+
+  scalar_type partial_density_a(0.0f);
+  scalar_type partial_density_b(0.0f);
+  vec_type<scalar_type, 3> dxyz_a(0.0f, 0.0f, 0.0f);
+  vec_type<scalar_type, 3> dd1_a(0.0f, 0.0f, 0.0f);
+  vec_type<scalar_type, 3> dd2_a(0.0f, 0.0f, 0.0f);
+  vec_type<scalar_type, 3> dxyz_b(0.0f, 0.0f, 0.0f);
+  vec_type<scalar_type, 3> dd1_b(0.0f, 0.0f, 0.0f);
+  vec_type<scalar_type, 3> dd2_b(0.0f, 0.0f, 0.0f);
+
+  if (valid_lane) {
+    scalar_type V_a = 0.0f;
+    scalar_type V_b = 0.0f;
+    vec_type<scalar_type, 3> G_a(0.0f, 0.0f, 0.0f);
+    vec_type<scalar_type, 3> G_b(0.0f, 0.0f, 0.0f);
+
+    const int m_int = (int)m;
+    for (int j = 0; j < m_int; j++) {
+      // Symmetric S_ab: row = j (uniform across warp), col = lane
+      // (contiguous across warp -> 1 coalesced L1 cache line per j).
+      const vec_type<scalar_type, 2> s = rdm_ab[j * WARP_SIZE + lane];
+      const scalar_type sa = s.x;
+      const scalar_type sb = s.y;
+      if (lda) {
+        const scalar_type fjreg = fj_sh[warp_id][j];
+        V_a += sa * fjreg;
+        V_b += sb * fjreg;
+      } else {
+        const vec_type<scalar_type, 4> fgj4 = fgj_sh[warp_id][j];
+        V_a += sa * fgj4.w;
+        V_b += sb * fgj4.w;
+        G_a.x += sa * fgj4.x;
+        G_a.y += sa * fgj4.y;
+        G_a.z += sa * fgj4.z;
+        G_b.x += sb * fgj4.x;
+        G_b.y += sb * fgj4.y;
+        G_b.z += sb * fgj4.z;
+      }
+    }
+
+    if (lda) {
+      const scalar_type Fi = fj_sh[warp_id][lane];
+      partial_density_a = Fi * V_a;
+      partial_density_b = Fi * V_b;
+    } else {
+      // Reuse F/grad F from shared memory; load Hessian ONCE per lane here.
+      const vec_type<scalar_type, 4> fgi4 = fgj_sh[warp_id][lane];
+      const vec_type<scalar_type, 4> fhi14 = hessian_values[base * 2 + (2 * lane + 0)];
+      const vec_type<scalar_type, 4> fhi24 = hessian_values[base * 2 + (2 * lane + 1)];
+      const scalar_type Fi = fgi4.w;
+      const vec_type<scalar_type, 3> Fgi(fgi4.x, fgi4.y, fgi4.z);
+      const vec_type<scalar_type, 3> Fhi1(fhi14.x, fhi14.y, fhi14.z);
+      const vec_type<scalar_type, 3> Fhi2(fhi24.x, fhi24.y, fhi24.z);
+
+      partial_density_a = Fi * V_a;
+      partial_density_b = Fi * V_b;
+
+      // Factor of 2 applied once on lane 0 after the warp reduction.
+      dxyz_a = Fgi * V_a;
+      dxyz_b = Fgi * V_b;
+
+      dd1_a = Fgi * G_a + Fhi1 * V_a;
+      dd1_b = Fgi * G_b + Fhi1 * V_b;
+
+      dd2_a.x = Fgi.x * G_a.y + Fhi2.x * V_a;
+      dd2_a.y = Fgi.x * G_a.z + Fhi2.y * V_a;
+      dd2_a.z = Fgi.y * G_a.z + Fhi2.z * V_a;
+
+      dd2_b.x = Fgi.x * G_b.y + Fhi2.x * V_b;
+      dd2_b.y = Fgi.x * G_b.z + Fhi2.y * V_b;
+      dd2_b.z = Fgi.y * G_b.z + Fhi2.z * V_b;
+    }
+  }
+
+  // 8-way butterfly reduce-scatter across the 32 lanes of the warp.
+  // Replaces 100 sequential __shfl_down_sync MIO ops (20 floats x 5 steps)
+  // with 25 ops (10 + 6 + 3 + 3 + 3), cutting MIO queue stalls by ~4x and
+  // letting 8 distinct lanes issue the 8 global stores concurrently.
+  if (lda) {
+    const bool is_alpha = (lane < 16);
+    scalar_type v = (is_alpha ? partial_density_a : partial_density_b) +
+                    __shfl_xor_sync(0xffffffffu,
+                                    is_alpha ? partial_density_b : partial_density_a,
+                                    16);
+#pragma unroll
+    for (int delta = 8; delta >= 1; delta >>= 1) {
+      v += __shfl_down_sync(0xffffffffu, v, delta);
+    }
+    if (lane == 0) {
+      out_partial_density_a[point] = v;
+      out_dxyz_a[point] = vec_type<scalar_type, 4>(0.0f, 0.0f, 0.0f, 0.0f);
+      out_dd1_a[point]  = vec_type<scalar_type, 4>(0.0f, 0.0f, 0.0f, 0.0f);
+      out_dd2_a[point]  = vec_type<scalar_type, 4>(0.0f, 0.0f, 0.0f, 0.0f);
+    } else if (lane == 16) {
+      out_partial_density_b[point] = v;
+      out_dxyz_b[point] = vec_type<scalar_type, 4>(0.0f, 0.0f, 0.0f, 0.0f);
+      out_dd1_b[point]  = vec_type<scalar_type, 4>(0.0f, 0.0f, 0.0f, 0.0f);
+      out_dd2_b[point]  = vec_type<scalar_type, 4>(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+  } else {
+    // Step 1 (delta=16, 10 SHFLs): lanes 0..15 own alpha, lanes 16..31 own beta.
+    const bool is_alpha = (lane < 16);
+    const scalar_type s_dx  = (is_alpha ? dxyz_a.x : dxyz_b.x) +
+                              __shfl_xor_sync(0xffffffffu, is_alpha ? dxyz_b.x : dxyz_a.x, 16);
+    const scalar_type s_dy  = (is_alpha ? dxyz_a.y : dxyz_b.y) +
+                              __shfl_xor_sync(0xffffffffu, is_alpha ? dxyz_b.y : dxyz_a.y, 16);
+    const scalar_type s_dz  = (is_alpha ? dxyz_a.z : dxyz_b.z) +
+                              __shfl_xor_sync(0xffffffffu, is_alpha ? dxyz_b.z : dxyz_a.z, 16);
+    const scalar_type s_pd  = (is_alpha ? partial_density_a : partial_density_b) +
+                              __shfl_xor_sync(0xffffffffu, is_alpha ? partial_density_b : partial_density_a, 16);
+    const scalar_type s_h1x = (is_alpha ? dd1_a.x : dd1_b.x) +
+                              __shfl_xor_sync(0xffffffffu, is_alpha ? dd1_b.x : dd1_a.x, 16);
+    const scalar_type s_h1y = (is_alpha ? dd1_a.y : dd1_b.y) +
+                              __shfl_xor_sync(0xffffffffu, is_alpha ? dd1_b.y : dd1_a.y, 16);
+    const scalar_type s_h1z = (is_alpha ? dd1_a.z : dd1_b.z) +
+                              __shfl_xor_sync(0xffffffffu, is_alpha ? dd1_b.z : dd1_a.z, 16);
+    const scalar_type s_h2x = (is_alpha ? dd2_a.x : dd2_b.x) +
+                              __shfl_xor_sync(0xffffffffu, is_alpha ? dd2_b.x : dd2_a.x, 16);
+    const scalar_type s_h2y = (is_alpha ? dd2_a.y : dd2_b.y) +
+                              __shfl_xor_sync(0xffffffffu, is_alpha ? dd2_b.y : dd2_a.y, 16);
+    const scalar_type s_h2z = (is_alpha ? dd2_a.z : dd2_b.z) +
+                              __shfl_xor_sync(0xffffffffu, is_alpha ? dd2_b.z : dd2_a.z, 16);
+
+    // Step 2 (delta=8, 6 SHFLs):
+    //   lo8 (lanes 0..7, 16..23)  -> (dxyz.xyz, pd)
+    //   hi8 (lanes 8..15, 24..31) -> (dd1.xyz, dd2.xyz)
+    const bool is_lo8 = ((lane & 8) == 0);
+    const scalar_type q0 = (is_lo8 ? s_dx : s_h1x) +
+                           __shfl_xor_sync(0xffffffffu, is_lo8 ? s_h1x : s_dx, 8);
+    const scalar_type q1 = (is_lo8 ? s_dy : s_h1y) +
+                           __shfl_xor_sync(0xffffffffu, is_lo8 ? s_h1y : s_dy, 8);
+    const scalar_type q2 = (is_lo8 ? s_dz : s_h1z) +
+                           __shfl_xor_sync(0xffffffffu, is_lo8 ? s_h1z : s_dz, 8);
+    const scalar_type q3 = (is_lo8 ? s_pd : s_h2x) +
+                           __shfl_xor_sync(0xffffffffu, is_lo8 ? s_h2x : s_pd, 8);
+    const scalar_type q4 = (is_lo8 ? scalar_type(0.0f) : s_h2y) +
+                           __shfl_xor_sync(0xffffffffu, is_lo8 ? s_h2y : scalar_type(0.0f), 8);
+    const scalar_type q5 = (is_lo8 ? scalar_type(0.0f) : s_h2z) +
+                           __shfl_xor_sync(0xffffffffu, is_lo8 ? s_h2z : scalar_type(0.0f), 8);
+
+    // Step 3 (delta=4, 3 SHFLs): split into 8 groups of 4 lanes, <=3 floats each.
+    const bool is_lo4 = ((lane & 4) == 0);
+    scalar_type v0 = (is_lo4 ? q0 : q3) +
+                     __shfl_xor_sync(0xffffffffu, is_lo4 ? q3 : q0, 4);
+    scalar_type v1 = (is_lo4 ? q1 : q4) +
+                     __shfl_xor_sync(0xffffffffu, is_lo4 ? q4 : q1, 4);
+    scalar_type v2 = (is_lo4 ? q2 : q5) +
+                     __shfl_xor_sync(0xffffffffu, is_lo4 ? q5 : q2, 4);
+
+    // Steps 4 & 5 (delta=2, 1; 6 SHFLs total): finish all 8 groups concurrently.
+    v0 += __shfl_down_sync(0xffffffffu, v0, 2);
+    v1 += __shfl_down_sync(0xffffffffu, v1, 2);
+    v2 += __shfl_down_sync(0xffffffffu, v2, 2);
+    v0 += __shfl_down_sync(0xffffffffu, v0, 1);
+    v1 += __shfl_down_sync(0xffffffffu, v1, 1);
+    v2 += __shfl_down_sync(0xffffffffu, v2, 1);
+
+    const scalar_type two = (scalar_type)2.0;
+    if ((lane & 3) == 0) {
+      switch (lane >> 2) {
+        case 0:
+          out_dxyz_a[point] = vec_type<scalar_type, 4>(two * v0, two * v1, two * v2, scalar_type(0.0f));
+          break;
+        case 1:
+          out_partial_density_a[point] = v0;
+          break;
+        case 2:
+          out_dd1_a[point] = vec_type<scalar_type, 4>(two * v0, two * v1, two * v2, scalar_type(0.0f));
+          break;
+        case 3:
+          out_dd2_a[point] = vec_type<scalar_type, 4>(two * v0, two * v1, two * v2, scalar_type(0.0f));
+          break;
+        case 4:
+          out_dxyz_b[point] = vec_type<scalar_type, 4>(two * v0, two * v1, two * v2, scalar_type(0.0f));
+          break;
+        case 5:
+          out_partial_density_b[point] = v0;
+          break;
+        case 6:
+          out_dd1_b[point] = vec_type<scalar_type, 4>(two * v0, two * v1, two * v2, scalar_type(0.0f));
+          break;
+        case 7:
+          out_dd2_b[point] = vec_type<scalar_type, 4>(two * v0, two * v1, two * v2, scalar_type(0.0f));
+          break;
+      }
+    }
+  }
+}
