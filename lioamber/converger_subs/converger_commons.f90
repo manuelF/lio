@@ -204,7 +204,6 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
    LIODBLE, allocatable :: fock(:,:)
 
    allocate(fock(M_in,M_in))
-   fock = 0.0D0
 
    ndiist  = min(niter, ndiis )
    nediist = min(niter, nediis)
@@ -219,14 +218,19 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
    ! fock the newly constructed damped matrix is stored, for next iteration in
    ! fock_damped
    if ((.not. diis_on) .and. (.not. ediis_on)) then
-      call fock_op%Gets_data_AO(fock)
-
-      if (niter > 1) &
+      if (niter == 1) then
+         call fock_op%Gets_data_AO(fock_damped(:,:,spin))
+         ! When conver_method /= 1, converger_setup already computed
+         ! fock_op%BChange_AOtoON(Xmat, M_in) on this unmodified AO Fock.
+         if (conver_method == 1) call fock_op%BChange_AOtoON(Xmat, M_in)
+      else
+         call fock_op%Gets_data_AO(fock)
          fock = (fock  + damping_factor * fock_damped(:,:,spin)) / &
                   (1.0D0 + damping_factor)
-      fock_damped(:,:,spin) = fock
-      call fock_op%Sets_data_AO(fock)
-      call fock_op%BChange_AOtoON(Xmat, M_in)
+         fock_damped(:,:,spin) = fock
+         call fock_op%Sets_data_AO(fock)
+         call fock_op%BChange_AOtoON(Xmat, M_in)
+      endif
    endif
 
    ! DIIS and EDIIS

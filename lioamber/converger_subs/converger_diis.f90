@@ -1,5 +1,5 @@
 subroutine diis_init(M_in, OPshell)
-   use converger_data, only: fockm, FP_PFm, FP_PFm_T, conver_method, bcoef, &
+   use converger_data, only: fockm, FP_PFm, conver_method, bcoef, &
                              ndiis, EMAT, energy_list, diis_head
    implicit none
    integer, intent(in) :: M_in
@@ -13,15 +13,12 @@ subroutine diis_init(M_in, OPshell)
    if (OPshell) then
       if (.not. allocated(fockm) ) allocate(fockm (M_in, M_in, ndiis, 2))
       if (.not. allocated(FP_PFm)) allocate(FP_PFm(M_in, M_in, ndiis, 2))
-      if (.not. allocated(FP_PFm_T)) allocate(FP_PFm_T(M_in, M_in, ndiis, 2))
    else
       if (.not. allocated(fockm) ) allocate(fockm (M_in, M_in, ndiis, 1))
       if (.not. allocated(FP_PFm)) allocate(FP_PFm(M_in, M_in, ndiis, 1))
-      if (.not. allocated(FP_PFm_T)) allocate(FP_PFm_T(M_in, M_in, ndiis, 1))
    end if
    fockm    = 0.0D0
    FP_PFm   = 0.0D0
-   FP_PFm_T = 0.0D0
    bcoef    = 0.0D0
    EMAT     = 0.0D0
    diis_head = 0
@@ -42,14 +39,13 @@ pure integer function diis_slot_index(jj_legacy)
 end function diis_slot_index
 
 subroutine diis_finalise()
-   use converger_data, only: fockm, FP_PFm, FP_PFm_T, conver_method, bcoef, &
+   use converger_data, only: fockm, FP_PFm, conver_method, bcoef, &
                              EMAT, energy_list
 
    if (conver_method < 1) return
 
    if (allocated(fockm) )    deallocate(fockm )
    if (allocated(FP_PFm))    deallocate(FP_PFm)
-   if (allocated(FP_PFm_T))  deallocate(FP_PFm_T)
    if (allocated(bcoef) )    deallocate(bcoef )
    if (allocated(EMAT ) )    deallocate(EMAT  )
    if ((conver_method > 3) .and. allocated(energy_list)) deallocate(energy_list)
@@ -57,7 +53,7 @@ subroutine diis_finalise()
 end subroutine diis_finalise
 
 subroutine diis_fock_commut(dens_op, fock_op, dens, M_in, spin)
-   use converger_data  , only: fockm, FP_PFm, FP_PFm_T, ndiis, diis_head
+   use converger_data  , only: fockm, FP_PFm, ndiis, diis_head
    use typedef_operator, only: operator
 
    implicit none
@@ -65,7 +61,7 @@ subroutine diis_fock_commut(dens_op, fock_op, dens, M_in, spin)
    LIODBLE  , intent(inout) :: dens(:,:)
    type(operator), intent(inout) :: dens_op, fock_op
 
-   integer :: head_slot, ii, jj
+   integer :: head_slot
 
    ! Circular-buffer layout: the alpha leg of each SCF iteration advances
    ! diis_head once; the beta leg (open-shell) reuses the same slot so both
@@ -76,16 +72,6 @@ subroutine diis_fock_commut(dens_op, fock_op, dens, M_in, spin)
    call dens_op%Gets_data_ON(dens)
    call fock_op%Commut_data_r(dens, FP_PFm(:,:,head_slot,spin), M_in)
    call fock_op%Gets_data_ON( fockm(:,:,head_slot,spin) )
-
-   ! Mirror the new FP_PFm slot into FP_PFm_T so that diis_update_emat can
-   ! compute tr(A*B) = sum_{j,k} A(j,k)*B(k,j) via a single stride-1 DDOT.
-   ! Transpose by hand (column-major write) so we don't pay the temporary
-   ! that gfortran allocates for `transpose(...)` expression.
-   do jj = 1, M_in
-      do ii = 1, M_in
-         FP_PFm_T(ii,jj,head_slot,spin) = FP_PFm(jj,ii,head_slot,spin)
-      enddo
-   enddo
 
 end subroutine diis_fock_commut
 
@@ -140,7 +126,7 @@ subroutine diis_update_energy(energy)
 end subroutine diis_update_energy
 
 subroutine diis_update_emat(niter, ndiist, M_in, open_shell)
-   use converger_data, only: EMAT, ndiis, FP_PFm, FP_PFm_T, diis_head
+   use converger_data, only: EMAT, ndiis, FP_PFm, diis_head
 
    implicit none
    integer     , intent(in)  :: niter, ndiist, M_in
@@ -160,30 +146,34 @@ subroutine diis_update_emat(niter, ndiist, M_in, open_shell)
    endif
 
    head_slot = diis_head
-   ! EMAT(ndiist,ii) = tr( FP_PFm(:,:,head,1) * FP_PFm(:,:,k_slot,1) )
-   !                   (+ same for spin=2 if open shell). k_slot is the
-   ! circular-buffer slot of the iteration that the legacy code addressed via
-   ! k_ind = ii + (ndiis - ndiist).
-   !
+   ! Commut_data_r builds FP_PFm as exact antisymmetric (A(k,j) == -A(j,k)
+   ! bit-for-bit), so tr(A * B) = sum_{j,k} A(j,k)*B(k,j) = -sum_{j,k} A(j,k)*B(j,k)
+   ! directly with stride-1 reads — no transposed FP_PFm_T copy needed.
+   ! Parallelizing the outer ii loop keeps each entry's (kk,jj) reduction order
+   ! identical to sequential execution (100% bit-exact).
+   !$omp parallel do default(none) &
+   !$omp shared(ndiist, ndiis, diis_head, head_slot, M_in, open_shell, FP_PFm, EMAT) &
+   !$omp private(ii, k_ind, k_slot, tr, kk, jj) if(M_in >= 128 .and. ndiist >= 2)
    do ii = 1, ndiist
       k_ind  = ii + (ndiis - ndiist)
       k_slot = mod(diis_head + k_ind - 1, ndiis) + 1
       tr = 0.0d0
       do kk = 1, M_in
          do jj = 1, M_in
-            tr = tr + FP_PFm(jj,kk,head_slot,1) * FP_PFm_T(jj,kk,k_slot,1)
+            tr = tr + FP_PFm(jj,kk,head_slot,1) * FP_PFm(jj,kk,k_slot,1)
          enddo
       enddo
       if (open_shell) then
          do kk = 1, M_in
             do jj = 1, M_in
-               tr = tr + FP_PFm(jj,kk,head_slot,2) * FP_PFm_T(jj,kk,k_slot,2)
+               tr = tr + FP_PFm(jj,kk,head_slot,2) * FP_PFm(jj,kk,k_slot,2)
             enddo
          enddo
       endif
-      EMAT(ndiist,ii) = tr
-      EMAT(ii,ndiist) = tr
+      EMAT(ndiist,ii) = -tr
+      EMAT(ii,ndiist) = -tr
    enddo
+   !$omp end parallel do
 
 end subroutine diis_update_emat
 
@@ -210,7 +200,9 @@ subroutine diis_get_new_fock(fock, ndiist, M_in, spin)
    integer     , intent(in)  :: ndiist, M_in, spin
    LIODBLE, intent(out) :: fock(:,:)
 
-   integer :: ii, jj, kk, kknew, k_slot, LWORK, INFO
+   integer :: ii, jj, kk, kknew, k_slot, LWORK, INFO, ib, iend
+   integer :: slots(ndiist)
+   LIODBLE :: bc
    LIODBLE, allocatable :: work(:), EMAT_aux(:,:)
 
 
@@ -256,21 +248,33 @@ subroutine diis_get_new_fock(fock, ndiist, M_in, spin)
    endif
 
    ! Build new Fock as an extrapolation of previous steps.
-   ! Per-element accumulation order matches the original kk-outer loop
-   ! (b1*f1 + b2*f2 + ... left to right): heme is ulp-sensitive enough
-   ! that switching to DAXPY (which may emit FMA) doubles SCF iters.
-   ! What we DO change: jj-outer (column-major access, fock contiguous
-   ! by column in Fortran), so we don't walk row-major through 470k
-   ! elements 15 times. Cache-friendly and bit-identical to the old loop.
-   fock = 0.0D0
+   ! Per-element accumulation order matches the original kk = 1..ndiist
+   ! left-to-right sum (100% bit-identical to preserve heme convergence), while
+   ! strip-mining rows in L1-resident chunks (256 doubles = 2 KB) and
+   ! parallelizing over columns avoids streaming `fock` to DRAM ndiist times.
    do kk = 1, ndiist
       kknew = kk + (ndiis - ndiist)
-      k_slot = mod(diis_head + kknew - 1, ndiis) + 1
-      do jj = 1, M_in
-         do ii = 1, M_in
-            fock(ii,jj) = fock(ii,jj) + bcoef(kk) * fockm(ii,jj,k_slot,spin)
+      slots(kk) = mod(diis_head + kknew - 1, ndiis) + 1
+   enddo
+
+   !$omp parallel do default(none) &
+   !$omp shared(M_in, ndiist, spin, slots, bcoef, fockm, fock) &
+   !$omp private(jj, ib, iend, kk, k_slot, bc, ii) if(M_in >= 128)
+   do jj = 1, M_in
+      do ib = 1, M_in, 256
+         iend = min(ib + 255, M_in)
+         do ii = ib, iend
+            fock(ii,jj) = 0.0D0
+         enddo
+         do kk = 1, ndiist
+            k_slot = slots(kk)
+            bc     = bcoef(kk)
+            do ii = ib, iend
+               fock(ii,jj) = fock(ii,jj) + bc * fockm(ii,jj,k_slot,spin)
+            enddo
          enddo
       enddo
    enddo
+   !$omp end parallel do
 
 end subroutine diis_get_new_fock
