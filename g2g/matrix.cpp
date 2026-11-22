@@ -313,7 +313,15 @@ template<class T> void CudaMatrix<T>::copy_submatrix(const HostMatrix<T>& c, uns
 	assert(_bytes <= c.bytes() && "CudaMatrix::copy_submatrix: source too small");
 
   #if GPU_KERNELS
-	cudaMemcpy(this->data, c.data, _bytes, cudaMemcpyHostToDevice);
+	if (_elements == 0 && this->height > 1 && c.stride != c.width &&
+	    this->width == c.width && this->height == c.height) {
+		cudaMemcpy2D(this->data, static_cast<size_t>(this->width) * sizeof(T),
+		             c.data, static_cast<size_t>(c.stride) * sizeof(T),
+		             static_cast<size_t>(this->width) * sizeof(T), this->height,
+		             cudaMemcpyHostToDevice);
+	} else {
+		cudaMemcpy(this->data, c.data, _bytes, cudaMemcpyHostToDevice);
+	}
   cudaAssertNoError("CudaMatrix::copy_submatrix");
   #endif
 }
