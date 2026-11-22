@@ -48,22 +48,25 @@ using std::vector;
 using std::endl;
 
 // GPU-side packed Fock buffers shared across all GPU groups within a single
-// Partition::solve() call. Each PointGroupGPU::solve_* atomicAdds its local
-// scatter into these; partition.cpp downloads them once after the parallel
-// region. Allocated lazily; zeroed by gpu_scatter_zero_global_fock.
+// Partition::solve() call. Open-shell alpha and beta are packed contiguously
+// in s_global_fock_ab_dev ([0..N) = alpha, [N..2N) = beta) so zeroing and
+// downloading are single API calls instead of two round-trips.
 static CudaMatrix<double> s_global_fock_dev;
-static CudaMatrix<double> s_global_fock_a_dev;
-static CudaMatrix<double> s_global_fock_b_dev;
+static CudaMatrix<double> s_global_fock_ab_dev;
 
-// GPU-side packed-triangular P (density) buffers, mirror of the Fock pattern
-// but going the other way: uploaded once per Partition::solve() before the
-// parallel region. Each PointGroupGPU::solve_* runs an on-GPU gather kernel
-// that reads from these into a per-group local scratch, then a D2D copy
-// feeds the density-kernel texture. Replaces the per-group CPU pack +
-// Host→Array round-trip that previously fired every SCF/TD iteration.
+// GPU-side packed-triangular P (density) buffers: uploaded once per
+// Partition::solve() before the parallel region. Open-shell alpha and beta
+// are packed contiguously in s_global_rdm_ab_dev ([0..N) = alpha, [N..2N) = beta).
 static CudaMatrix<double> s_global_rdm_dev;
-static CudaMatrix<double> s_global_rdm_a_dev;
-static CudaMatrix<double> s_global_rdm_b_dev;
+static CudaMatrix<double> s_global_rdm_ab_dev;
+
+// Persistent pinned host staging buffers for small/medium DMA transfers
+// (rmm_global_size <= kPinnedStagingMaxElems): avoids per-call driver staging
+// and merges open-shell alpha+beta transfers into one PCIe transaction.
+// Freed in g2g_destroy_cublas().
+static HostMatrix<double> s_pinned_fock_host(HostMatrix<double>::Pinned);
+static HostMatrix<double> s_pinned_fock_ab_host(HostMatrix<double>::Pinned);
+static HostMatrix<double> s_pinned_rdm_ab_host(HostMatrix<double>::Pinned);
 
 // cuBLAS handle used for the GEMM path that replaces the gpu_update_rmm
 // kernel on multi-block (larger group_m) groups. The kernel computes
@@ -86,29 +89,17 @@ extern "C" void g2g_destroy_cublas() {
     cublasDestroy(s_cublas_handle);
     s_cublas_handle = nullptr;
   }
+  if (s_pinned_fock_host.is_allocated()) s_pinned_fock_host.deallocate();
+  if (s_pinned_fock_ab_host.is_allocated()) s_pinned_fock_ab_host.deallocate();
+  if (s_pinned_rdm_ab_host.is_allocated()) s_pinned_rdm_ab_host.deallocate();
 }
 
 // dgmm(LEFT) wrapper: B[r,c] = d[r] * A[r,c]. Column-major view, lda>=m.
-static inline cublasStatus_t cublas_dgmm_left(cublasHandle_t h, int m, int n,
-                                              const float* A, int lda,
-                                              const float* d, float* B, int ldb) {
-  return cublasSdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, lda, d, 1, B, ldb);
-}
+#if FULL_DOUBLE
 static inline cublasStatus_t cublas_dgmm_left(cublasHandle_t h, int m, int n,
                                               const double* A, int lda,
                                               const double* d, double* B, int ldb) {
   return cublasDdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, lda, d, 1, B, ldb);
-}
-// gemm wrapper: C = alpha * op(A) * op(B) + beta * C.
-static inline cublasStatus_t cublas_gemm(cublasHandle_t h,
-                                         cublasOperation_t transa, cublasOperation_t transb,
-                                         int m, int n, int k,
-                                         const float* alpha,
-                                         const float* A, int lda,
-                                         const float* B, int ldb,
-                                         const float* beta,
-                                         float* C, int ldc) {
-  return cublasSgemm(h, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 }
 static inline cublasStatus_t cublas_gemm(cublasHandle_t h,
                                          cublasOperation_t transa, cublasOperation_t transb,
@@ -120,6 +111,23 @@ static inline cublasStatus_t cublas_gemm(cublasHandle_t h,
                                          double* C, int ldc) {
   return cublasDgemm(h, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 }
+#else
+static inline cublasStatus_t cublas_dgmm_left(cublasHandle_t h, int m, int n,
+                                              const float* A, int lda,
+                                              const float* d, float* B, int ldb) {
+  return cublasSdgmm(h, CUBLAS_SIDE_LEFT, m, n, A, lda, d, 1, B, ldb);
+}
+static inline cublasStatus_t cublas_gemm(cublasHandle_t h,
+                                         cublasOperation_t transa, cublasOperation_t transb,
+                                         int m, int n, int k,
+                                         const float* alpha,
+                                         const float* A, int lda,
+                                         const float* B, int ldb,
+                                         const float* beta,
+                                         float* C, int ldc) {
+  return cublasSgemm(h, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+}
+#endif
 
 // Replacement for the multi-block gpu_update_rmm kernel using cuBLAS.
 // function_values is laid out as m rows of COALESCED_DIM(points) cols
@@ -197,6 +205,12 @@ static void gpu_update_rmm_cublas_open(
 // pure DMA enqueue. Open-shell host buffers are not pinned (registering past
 // the Fortran-side allocation broke open-shell SCF — see init.cpp), so the
 // driver stages through its pinned buffer once, still a one-shot cost.
+// Pinned staging buffers pay off for small/medium matrices (m <= ~360, e.g.
+// RT-TDDFT and fosfato) where PCIe launch latency dominates and cudaMallocHost
+// is <0.2 ms, but hurt large matrices (e.g. multiZn m=2600, 54 MB a+b) where
+// cudaMallocHost costs ~50 ms and synchronous CPU memcpy adds ~5 ms/call.
+static constexpr unsigned int kPinnedStagingMaxElems = 65536u;
+
 void gpu_upload_global_rdm(const double* h_rdm,
                            const double* h_rdm_a,
                            const double* h_rdm_b,
@@ -211,17 +225,27 @@ void gpu_upload_global_rdm(const double* h_rdm,
                     rmm_global_size * sizeof(double),
                     cudaMemcpyHostToDevice, 0);
   } else {
-    if (!s_global_rdm_a_dev.is_allocated() ||
-        s_global_rdm_a_dev.width != rmm_global_size) {
-      s_global_rdm_a_dev.resize(rmm_global_size, 1);
-      s_global_rdm_b_dev.resize(rmm_global_size, 1);
+    const unsigned int total = 2 * rmm_global_size;
+    if (!s_global_rdm_ab_dev.is_allocated() ||
+        s_global_rdm_ab_dev.width != total) {
+      s_global_rdm_ab_dev.resize(total, 1);
     }
-    cudaMemcpyAsync(s_global_rdm_a_dev.data, h_rdm_a,
-                    rmm_global_size * sizeof(double),
-                    cudaMemcpyHostToDevice, 0);
-    cudaMemcpyAsync(s_global_rdm_b_dev.data, h_rdm_b,
-                    rmm_global_size * sizeof(double),
-                    cudaMemcpyHostToDevice, 0);
+    const size_t half_bytes = (size_t)rmm_global_size * sizeof(double);
+    if (rmm_global_size <= kPinnedStagingMaxElems) {
+      if (!s_pinned_rdm_ab_host.is_allocated() ||
+          s_pinned_rdm_ab_host.width != total) {
+        s_pinned_rdm_ab_host.resize(total, 1);
+      }
+      memcpy(s_pinned_rdm_ab_host.data, h_rdm_a, half_bytes);
+      memcpy(s_pinned_rdm_ab_host.data + rmm_global_size, h_rdm_b, half_bytes);
+      cudaMemcpyAsync(s_global_rdm_ab_dev.data, s_pinned_rdm_ab_host.data,
+                      2 * half_bytes, cudaMemcpyHostToDevice, 0);
+    } else {
+      cudaMemcpyAsync(s_global_rdm_ab_dev.data, h_rdm_a,
+                      half_bytes, cudaMemcpyHostToDevice, 0);
+      cudaMemcpyAsync(s_global_rdm_ab_dev.data + rmm_global_size, h_rdm_b,
+                      half_bytes, cudaMemcpyHostToDevice, 0);
+    }
   }
 }
 
@@ -234,23 +258,32 @@ void gpu_scatter_zero_global_fock(unsigned int rmm_global_size, bool open) {
     cudaMemsetAsync(s_global_fock_dev.data, 0,
                     rmm_global_size * sizeof(double), 0);
   } else {
-    if (!s_global_fock_a_dev.is_allocated() ||
-        s_global_fock_a_dev.width != rmm_global_size) {
-      s_global_fock_a_dev.resize(rmm_global_size, 1);
-      s_global_fock_b_dev.resize(rmm_global_size, 1);
+    const unsigned int total = 2 * rmm_global_size;
+    if (!s_global_fock_ab_dev.is_allocated() ||
+        s_global_fock_ab_dev.width != total) {
+      s_global_fock_ab_dev.resize(total, 1);
     }
-    cudaMemsetAsync(s_global_fock_a_dev.data, 0,
-                    rmm_global_size * sizeof(double), 0);
-    cudaMemsetAsync(s_global_fock_b_dev.data, 0,
-                    rmm_global_size * sizeof(double), 0);
+    cudaMemsetAsync(s_global_fock_ab_dev.data, 0,
+                    (size_t)total * sizeof(double), 0);
   }
 }
 
 void gpu_scatter_download_global_fock(double* host_dst,
                                       unsigned int rmm_global_size) {
   if (!s_global_fock_dev.is_allocated()) return;
-  cudaMemcpy(host_dst, s_global_fock_dev.data,
-             rmm_global_size * sizeof(double), cudaMemcpyDeviceToHost);
+  const size_t nbytes = (size_t)rmm_global_size * sizeof(double);
+  if (rmm_global_size <= kPinnedStagingMaxElems) {
+    if (!s_pinned_fock_host.is_allocated() ||
+        s_pinned_fock_host.width != rmm_global_size) {
+      s_pinned_fock_host.resize(rmm_global_size, 1);
+    }
+    cudaMemcpy(s_pinned_fock_host.data, s_global_fock_dev.data,
+               nbytes, cudaMemcpyDeviceToHost);
+    memcpy(host_dst, s_pinned_fock_host.data, nbytes);
+  } else {
+    cudaMemcpy(host_dst, s_global_fock_dev.data,
+               nbytes, cudaMemcpyDeviceToHost);
+  }
 }
 
 // Free the per-PointGroupGPU cudaTextureObject cache. Called from
@@ -269,13 +302,23 @@ void gpu_release_group_rmm_texture(unsigned long long& tex_handle,
 void gpu_scatter_download_global_fock_open(double* host_dst_a,
                                            double* host_dst_b,
                                            unsigned int rmm_global_size) {
-  if (s_global_fock_a_dev.is_allocated()) {
-    cudaMemcpy(host_dst_a, s_global_fock_a_dev.data,
-               rmm_global_size * sizeof(double), cudaMemcpyDeviceToHost);
-  }
-  if (s_global_fock_b_dev.is_allocated()) {
-    cudaMemcpy(host_dst_b, s_global_fock_b_dev.data,
-               rmm_global_size * sizeof(double), cudaMemcpyDeviceToHost);
+  if (!s_global_fock_ab_dev.is_allocated()) return;
+  const unsigned int total = 2 * rmm_global_size;
+  const size_t half_bytes = (size_t)rmm_global_size * sizeof(double);
+  if (rmm_global_size <= kPinnedStagingMaxElems) {
+    if (!s_pinned_fock_ab_host.is_allocated() ||
+        s_pinned_fock_ab_host.width != total) {
+      s_pinned_fock_ab_host.resize(total, 1);
+    }
+    cudaMemcpy(s_pinned_fock_ab_host.data, s_global_fock_ab_dev.data,
+               2 * half_bytes, cudaMemcpyDeviceToHost);
+    memcpy(host_dst_a, s_pinned_fock_ab_host.data, half_bytes);
+    memcpy(host_dst_b, s_pinned_fock_ab_host.data + rmm_global_size, half_bytes);
+  } else {
+    cudaMemcpy(host_dst_a, s_global_fock_ab_dev.data,
+               half_bytes, cudaMemcpyDeviceToHost);
+    cudaMemcpy(host_dst_b, s_global_fock_ab_dev.data + rmm_global_size,
+               half_bytes, cudaMemcpyDeviceToHost);
   }
 }
 
@@ -386,8 +429,10 @@ void PointGroupGPU<scalar_type>::solve_closed(
 
   CudaMatrix<scalar_type>& factors_gpu = this->factors_a_cached;
   if (compute_rmm || compute_forces) {
+    // gpu_accumulate_point unconditionally writes every factor[0..points-1]
+    // (and the Libxc path writes every element via exchange_correlation +
+    // accumulate_energy_and_forces), so pre-zeroing is dead work.
     factors_gpu.resize(this->number_of_points);
-    factors_gpu.zero();
   }
 
   int transposed_width = COALESCED_DIMENSION(this->number_of_points);
@@ -790,7 +835,8 @@ void PointGroupGPU<scalar_type>::solve_closed(
 
     CudaMatrix<scalar_type>& rmm_output_gpu = this->rmm_output_cached;
     rmm_output_gpu.resize(COALESCED_DIMENSION(group_m), group_m);
-    rmm_output_gpu.zero();
+    // Both gpu_update_rmm and cublas_gemm (beta=0) overwrite all entries read
+    // by gpu_scatter_rmm, so pre-zeroing is dead work.
 
 
     // Adds CDFT terms to RMM factors.
@@ -961,10 +1007,10 @@ void PointGroupGPU<scalar_type>::solve_opened(
   const dim3 threadBlock_accumulate(DENSITY_ACCUM_BLOCK_SIZE,1,1);
 
   if (compute_rmm || compute_forces) {
+    // gpu_accumulate_point_open unconditionally writes every
+    // factor_a/b[0..points-1], so pre-zeroing is dead work.
     factors_a_gpu.resize(this->number_of_points);
     factors_b_gpu.resize(this->number_of_points);
-    factors_a_gpu.zero();
-    factors_b_gpu.zero();
   }
 
   // GPU-side fused alpha+beta gather from the once-per-solve global P
@@ -999,11 +1045,14 @@ void PointGroupGPU<scalar_type>::solve_opened(
     cudaMemcpy(this->rmm_cols_gpu.data, this->rmm_cols.data(),
                n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice);
   }
+  const unsigned int rmm_global_size =
+      fortran_vars.m * (fortran_vars.m + 1) / 2;
   if (n_indexes > 0) {
     dim3 gather_block(256);
     dim3 gather_grid((n_indexes + 255) / 256);
     gpu_gather_rdm_open<scalar_type><<<gather_grid, gather_block>>>(
-        s_global_rdm_a_dev.data, s_global_rdm_b_dev.data,
+        s_global_rdm_ab_dev.data,
+        s_global_rdm_ab_dev.data + rmm_global_size,
         this->rmm_bigs_gpu.data, this->rmm_rows_gpu.data,
         this->rmm_cols_gpu.data,
         rdm_local_dev_a.data, rdm_local_dev_b.data,
@@ -1380,7 +1429,8 @@ void PointGroupGPU<scalar_type>::solve_opened(
           rmm_out_a_ptr, rmm_out_b_ptr,
           this->rmm_bigs_gpu.data,
           this->rmm_rows_gpu.data, this->rmm_cols_gpu.data,
-          s_global_fock_a_dev.data, s_global_fock_b_dev.data,
+          s_global_fock_ab_dev.data,
+          s_global_fock_ab_dev.data + rmm_global_size,
           n_indexes, ldc_out);
       cudaAssertNoError("gpu_scatter_rmm_open");
     }
