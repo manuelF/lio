@@ -68,6 +68,67 @@ static HostMatrix<double> s_pinned_fock_host(HostMatrix<double>::Pinned);
 static HostMatrix<double> s_pinned_fock_ab_host(HostMatrix<double>::Pinned);
 static HostMatrix<double> s_pinned_rdm_ab_host(HostMatrix<double>::Pinned);
 
+// Zero-copy mapped pinned host buffer for tiny single-group open-shell RDM
+// uploads (rmm_global_size <= 1024, e.g. RT-TDDFT merged cubes). Letting
+// gpu_gather_rdm_open_vec2 read directly from mapped host memory AND zero
+// s_global_fock_ab_dev in the same launch eliminates both cudaMemsetAsync and
+// cudaMemcpyAsync H2D (~12us of DMA-to-compute handoff bubbles per step).
+struct MappedHostDoubleBuf {
+  double* host_ptr = nullptr;
+  double* dev_ptr = nullptr;
+  unsigned int count = 0;
+  bool ensure(unsigned int n) {
+    if (host_ptr && count == n) return true;
+    deallocate();
+    if (cudaHostAlloc(&host_ptr, (size_t)n * sizeof(double),
+                      cudaHostAllocMapped | cudaHostAllocWriteCombined) !=
+        cudaSuccess) {
+      host_ptr = nullptr;
+      return false;
+    }
+    if (cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0) != cudaSuccess) {
+      cudaFreeHost(host_ptr);
+      host_ptr = nullptr;
+      dev_ptr = nullptr;
+      return false;
+    }
+    count = n;
+    return true;
+  }
+  void deallocate() {
+    if (host_ptr) {
+      cudaFreeHost(host_ptr);
+      host_ptr = nullptr;
+      dev_ptr = nullptr;
+      count = 0;
+    }
+  }
+};
+static MappedHostDoubleBuf s_mapped_rdm_ab;
+// Set for the duration of a single-group open-shell fast-path solve to tell
+// solve_opened() to read RDM from s_mapped_rdm_ab.dev_ptr and fuse zeroing of
+// s_global_fock_ab_dev into gpu_gather_rdm_open_vec2.
+static bool s_fused_zero_and_mapped_rdm = false;
+
+bool gpu_prepare_fused_open_step(const double* h_rdm_a, const double* h_rdm_b,
+                                 unsigned int rmm_global_size) {
+  const unsigned int total = 2 * rmm_global_size;
+  if (!s_mapped_rdm_ab.ensure(total)) return false;
+  if (!s_global_fock_ab_dev.is_allocated() ||
+      s_global_fock_ab_dev.width != total) {
+    s_global_fock_ab_dev.resize(total, 1);
+  }
+  const size_t half_bytes = (size_t)rmm_global_size * sizeof(double);
+  memcpy(s_mapped_rdm_ab.host_ptr, h_rdm_a, half_bytes);
+  memcpy(s_mapped_rdm_ab.host_ptr + rmm_global_size, h_rdm_b, half_bytes);
+  s_fused_zero_and_mapped_rdm = true;
+  return true;
+}
+
+void gpu_clear_fused_open_step() {
+  s_fused_zero_and_mapped_rdm = false;
+}
+
 // cuBLAS handle used for the GEMM path that replaces the gpu_update_rmm
 // kernel on multi-block (larger group_m) groups. The kernel computes
 // rmm[i,j] = sum_p factors[p] * f[i,p] * f[j,p] which is A^T * diag(d) * A.
@@ -89,6 +150,7 @@ extern "C" void g2g_destroy_cublas() {
     cublasDestroy(s_cublas_handle);
     s_cublas_handle = nullptr;
   }
+  s_mapped_rdm_ab.deallocate();
   if (s_pinned_fock_host.is_allocated()) s_pinned_fock_host.deallocate();
   if (s_pinned_fock_ab_host.is_allocated()) s_pinned_fock_ab_host.deallocate();
   if (s_pinned_rdm_ab_host.is_allocated()) s_pinned_rdm_ab_host.deallocate();
@@ -319,6 +381,37 @@ void gpu_scatter_download_global_fock_open(double* host_dst_a,
                half_bytes, cudaMemcpyDeviceToHost);
     cudaMemcpy(host_dst_b, s_global_fock_ab_dev.data + rmm_global_size,
                half_bytes, cudaMemcpyDeviceToHost);
+  }
+}
+
+void gpu_scatter_download_and_add_global_fock_open(
+    double* dst_fock_a, double* dst_fock_b, unsigned int rmm_global_size) {
+  if (!s_global_fock_ab_dev.is_allocated()) return;
+  const unsigned int total = 2 * rmm_global_size;
+  const size_t half_bytes = (size_t)rmm_global_size * sizeof(double);
+  if (rmm_global_size <= kPinnedStagingMaxElems) {
+    if (!s_pinned_fock_ab_host.is_allocated() ||
+        s_pinned_fock_ab_host.width != total) {
+      s_pinned_fock_ab_host.resize(total, 1);
+    }
+    cudaMemcpy(s_pinned_fock_ab_host.data, s_global_fock_ab_dev.data,
+               2 * half_bytes, cudaMemcpyDeviceToHost);
+    const double* src_a = s_pinned_fock_ab_host.data;
+    const double* src_b = s_pinned_fock_ab_host.data + rmm_global_size;
+    for (unsigned int i = 0; i < rmm_global_size; i++) {
+      dst_fock_a[i] += src_a[i];
+      dst_fock_b[i] += src_b[i];
+    }
+  } else {
+    std::vector<double> tmp(total);
+    cudaMemcpy(tmp.data(), s_global_fock_ab_dev.data,
+               2 * half_bytes, cudaMemcpyDeviceToHost);
+    const double* src_a = tmp.data();
+    const double* src_b = tmp.data() + rmm_global_size;
+    for (unsigned int i = 0; i < rmm_global_size; i++) {
+      dst_fock_a[i] += src_a[i];
+      dst_fock_b[i] += src_b[i];
+    }
   }
 }
 
@@ -1052,14 +1145,31 @@ void PointGroupGPU<scalar_type>::solve_opened(
     }
     if (n_indexes > 0) {
       dim3 gather_block(256);
-      dim3 gather_grid((n_indexes + 255) / 256);
-      gpu_gather_rdm_open_vec2<scalar_type, false><<<gather_grid, gather_block>>>(
-          s_global_rdm_ab_dev.data,
-          s_global_rdm_ab_dev.data + rmm_global_size,
-          this->rmm_bigs_gpu.data, this->rmm_rows_gpu.data,
-          this->rmm_cols_gpu.data,
-          rdm_local_dev_ab.data,
-          n_indexes, WARP_SIZE);
+      if (s_fused_zero_and_mapped_rdm) {
+        const unsigned int max_work =
+            (rmm_global_size > n_indexes) ? rmm_global_size : n_indexes;
+        dim3 gather_grid((max_work + 255) / 256);
+        gpu_gather_rdm_open_vec2<scalar_type, true><<<gather_grid, gather_block>>>(
+            s_mapped_rdm_ab.dev_ptr,
+            s_mapped_rdm_ab.dev_ptr + rmm_global_size,
+            this->rmm_bigs_gpu.data, this->rmm_rows_gpu.data,
+            this->rmm_cols_gpu.data,
+            rdm_local_dev_ab.data,
+            n_indexes, WARP_SIZE,
+            s_global_fock_ab_dev.data,
+            s_global_fock_ab_dev.data + rmm_global_size,
+            rmm_global_size);
+        s_fused_zero_and_mapped_rdm = false;
+      } else {
+        dim3 gather_grid((n_indexes + 255) / 256);
+        gpu_gather_rdm_open_vec2<scalar_type, false><<<gather_grid, gather_block>>>(
+            s_global_rdm_ab_dev.data,
+            s_global_rdm_ab_dev.data + rmm_global_size,
+            this->rmm_bigs_gpu.data, this->rmm_rows_gpu.data,
+            this->rmm_cols_gpu.data,
+            rdm_local_dev_ab.data,
+            n_indexes, WARP_SIZE);
+      }
       cudaAssertNoError("gpu_gather_rdm_open_vec2");
     }
   } else {

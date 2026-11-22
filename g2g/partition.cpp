@@ -26,6 +26,11 @@ void gpu_scatter_download_global_fock(double* host_dst,
 void gpu_scatter_download_global_fock_open(double* host_dst_a,
                                            double* host_dst_b,
                                            unsigned int rmm_global_size);
+void gpu_scatter_download_and_add_global_fock_open(
+    double* dst_fock_a, double* dst_fock_b, unsigned int rmm_global_size);
+bool gpu_prepare_fused_open_step(const double* h_rdm_a, const double* h_rdm_b,
+                                 unsigned int rmm_global_size);
+void gpu_clear_fused_open_step();
 void gpu_upload_global_rdm(const double* h_rdm,
                            const double* h_rdm_a,
                            const double* h_rdm_b,
@@ -450,6 +455,76 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
                       double* fort_energy_ptr, double* fort_forces_ptr,
                       bool OPEN) {
   double energy = 0.0;
+
+#if GPU_KERNELS
+  // Fast direct path for single-GPU-bin open-shell RMM solves (dominant hot
+  // path in RT-TDDFT): avoids per-step heap allocations, Timer syscalls,
+  // OpenMP dispatch, and double-copying the downloaded Fock buffer.
+  if (OPEN && compute_rmm && !compute_energy && !compute_forces &&
+      !fortran_vars.becke && !(cdft_vars.do_chrg || cdft_vars.do_spin) &&
+      gpu_threads == 1) {
+    const uint gpu_slot = static_cast<uint>(cpu_threads);
+    bool only_gpu_bin = (gpu_slot < work.size() && !work[gpu_slot].empty());
+    for (uint i = 0; only_gpu_bin && i < work.size(); i++) {
+      if (i != gpu_slot && !work[i].empty()) only_gpu_bin = false;
+    }
+    if (only_gpu_bin) {
+      const unsigned int rmm_global_size =
+          fortran_vars.m * (fortran_vars.m + 1) / 2;
+      const uint ncubes = static_cast<uint>(cubes.size());
+      // When there is a single small-m GPU group (e.g. RT-TDDFT merged cube),
+      // fuse global Fock zeroing and zero-copy mapped RDM reads straight into
+      // gpu_gather_rdm_open_vec2 — eliminating both cudaMemsetAsync and
+      // cudaMemcpyAsync H2D from the critical path.
+      bool fused_entry = false;
+      if (work[gpu_slot].size() == 1 && rmm_global_size <= 1024) {
+        const int ind0 = work[gpu_slot][0];
+        const PointGroup<base_scalar_type>* g0 =
+            (ind0 >= (int)ncubes) ? spheres[ind0 - ncubes] : cubes[ind0];
+        if (g0->total_functions() <= 32 && !g0->rmm_bigs.empty()) {
+          fused_entry = gpu_prepare_fused_open_step(
+              fortran_vars.rmm_dens_a.data, fortran_vars.rmm_dens_b.data,
+              rmm_global_size);
+        }
+      }
+      if (!fused_entry) {
+        gpu_scatter_zero_global_fock(rmm_global_size, true);
+        gpu_upload_global_rdm(nullptr,
+                              fortran_vars.rmm_dens_a.data,
+                              fortran_vars.rmm_dens_b.data,
+                              rmm_global_size, true);
+      }
+      Timers ts;
+      CDFTVars cdft_off;
+      cdft_off.do_chrg = false;
+      cdft_off.do_spin = false;
+      double dummy_energy = 0.0;
+      for (uint j = 0; j < work[gpu_slot].size(); j++) {
+        const int ind = work[gpu_slot][j];
+        if (ind >= (int)ncubes) {
+          spheres[ind - ncubes]->solve_opened(
+              ts, true, lda, false, false, dummy_energy,
+              fort_forces_ms[gpu_slot], rmm_outputs_a[gpu_slot],
+              rmm_outputs_b[gpu_slot], becke_dens[gpu_slot],
+              becke_spin[gpu_slot], cdft_off);
+        } else {
+          cubes[ind]->solve_opened(
+              ts, true, lda, false, false, dummy_energy,
+              fort_forces_ms[gpu_slot], rmm_outputs_a[gpu_slot],
+              rmm_outputs_b[gpu_slot], becke_dens[gpu_slot],
+              becke_spin[gpu_slot], cdft_off);
+        }
+      }
+      if (fused_entry) gpu_clear_fused_open_step();
+      gpu_scatter_download_and_add_global_fock_open(
+          fortran_vars.rmm_output_a.data,
+          fortran_vars.rmm_output_b.data,
+          rmm_global_size);
+      *fort_energy_ptr = 0.0;
+      return;
+    }
+  }
+#endif
 
   Timer smallgroups, biggroups;
 
