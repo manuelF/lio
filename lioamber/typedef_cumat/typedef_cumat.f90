@@ -74,6 +74,8 @@ module typedef_cumat
    ! For complex-type matrices.
    type, extends(cumat_basic) :: cumat_x
       TDCOMPLEX, allocatable :: matrix(:,:)
+      real(kind=COMPLEX_SIZE/2), allocatable :: matrix_r(:,:)
+      logical :: is_real = .false.
    contains
       ! Setup methods and the like.
       procedure, pass :: allocate    => allocate_x

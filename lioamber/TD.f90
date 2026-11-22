@@ -1122,11 +1122,17 @@ subroutine td_magnus(M, dim3, OPEN, fock_aop, F1a, F1b, rho_aop, rhonew,       &
    LIODBLE   , intent(inout)   :: F1a(M_f,M_f, dim3), F1b(M_f,M_f, dim3),   &
                                  overlap(:,:), sqsm(M,M)
    TDCOMPLEX, intent(inout)  :: rhonew(M_f,M_f,dim3)
-   TDCOMPLEX, allocatable     :: rho(:,:,:), rho_aux(:,:,:)
-   LIODBLE, allocatable        :: fock_aux(:,:,:), fock(:,:,:)
+   TDCOMPLEX, allocatable, save :: rho(:,:,:), rho_aux(:,:,:)
+   LIODBLE, allocatable, save   :: fock_aux(:,:,:), fock(:,:,:)
+   integer, save                :: tdm_M = 0, tdm_dim3 = 0
 
-   allocate(rho(M_f,M_f,dim3), rho_aux(M_f,M_f,dim3),                      &
-            fock_aux(M_f,M_f, dim3), fock(M_f, M_f, dim3))
+   if (tdm_M /= M_f .or. tdm_dim3 /= dim3) then
+      if (allocated(rho)) deallocate(rho, rho_aux, fock_aux, fock)
+      allocate(rho(M_f,M_f,dim3), rho_aux(M_f,M_f,dim3),                      &
+               fock_aux(M_f,M_f, dim3), fock(M_f, M_f, dim3))
+      tdm_M    = M_f
+      tdm_dim3 = dim3
+   endif
 
    call fock_aop%Gets_data_ON(fock(:,:,1))
    call rho_aop%Gets_dataC_ON(rho(:,:,1))
@@ -1172,7 +1178,7 @@ subroutine td_magnus(M, dim3, OPEN, fock_aop, F1a, F1b, rho_aop, rhonew,       &
 
    call g2g_timer_start('predictor')
    call g2g_timer_sum_start("TD - Predictor")
-   call predictor(F1a, F1b, fock, rho, factorial, Xmat, Xtrans, dt_magnus, &
+   call predictor(F1a, F1b, fock, rho, factorial, Xmat, dt_magnus, &
                   time, M_f, MTB, dim3)
    call g2g_timer_sum_pause("TD - Predictor")
    call g2g_timer_stop('predictor')

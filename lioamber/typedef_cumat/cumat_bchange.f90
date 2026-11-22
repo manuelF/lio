@@ -29,7 +29,7 @@ subroutine change_base_xx(this, input_matrix, mode)
 #ifdef CUBLAS
    use cublasmath, only: basechange_cublas
 #else
-   use mathsubs  , only: basechange_gemm
+   use mathsubs  , only: basechange_gemm_inplace
 #endif
    implicit none
    class(cumat_x)  , intent(in)    :: this
@@ -40,8 +40,13 @@ subroutine change_base_xx(this, input_matrix, mode)
    input_matrix = basechange_cublas(size(input_matrix,1), input_matrix, &
                                     this%cu_pointer, mode)
 #else
-   input_matrix = basechange_gemm(size(input_matrix,1), input_matrix, &
-                                  this%matrix, mode)
+   if (this%is_real) then
+      call basechange_gemm_inplace(size(input_matrix,1), input_matrix, &
+                                   this%matrix_r, mode)
+   else
+      call basechange_gemm_inplace(size(input_matrix,1), input_matrix, &
+                                   this%matrix, mode)
+   endif
 #endif
 
 end subroutine change_base_xx

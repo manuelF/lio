@@ -112,7 +112,9 @@ subroutine destroy_x(this)
    class(cumat_x), intent(inout) :: this
 
    this%mat_size = 0
-   if (allocated(this%matrix)) deallocate(this%matrix)
+   this%is_real  = .false.
+   if (allocated(this%matrix))   deallocate(this%matrix)
+   if (allocated(this%matrix_r)) deallocate(this%matrix_r)
 #ifdef CUBLAS
    call cublas_free(this%cu_pointer)
 #endif

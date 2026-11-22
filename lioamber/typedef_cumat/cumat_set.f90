@@ -85,6 +85,15 @@ subroutine set_x(this, matrix_in, stat)
    if (.not. this%gpu_only ) this%matrix = matrix_in
 #else
    this%matrix = matrix_in
+   if (maxval(abs(aimag(matrix_in))) <= real(0.0D0, COMPLEX_SIZE/2)) then
+      if (.not. allocated(this%matrix_r)) then
+         allocate(this%matrix_r(this%mat_size, this%mat_size))
+      endif
+      this%matrix_r = real(matrix_in, COMPLEX_SIZE/2)
+      this%is_real  = .true.
+   else
+      this%is_real  = .false.
+   endif
 #endif
 
    if (present(stat)) stat = my_stat

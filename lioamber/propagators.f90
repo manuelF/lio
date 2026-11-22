@@ -12,7 +12,7 @@ module propagators
 
 contains
 
-subroutine predictor(F1a, F1b, FON, rho2, factorial, Xmat, Xtrans, timestep, &
+subroutine predictor(F1a, F1b, FON, rho2, factorial, Xmat, timestep, &
                      time, M_in, MTB, dim3)
    ! This routine receives: F1a, F1b, rho2
    ! And gives: F5 = F(t+(deltat/2))
@@ -23,7 +23,7 @@ subroutine predictor(F1a, F1b, FON, rho2, factorial, Xmat, Xtrans, timestep, &
    use faint_cpu    , only: int3lu
    use fockbias_subs, only: fockbias_apply
    use basis_data   , only: M
-   use typedef_cumat, only: cumat_r, cumat_x
+   use typedef_cumat, only: cumat_r
 
    implicit none
    ! MTB is only used in DFTB, it equals 0 otherwise.
@@ -31,16 +31,20 @@ subroutine predictor(F1a, F1b, FON, rho2, factorial, Xmat, Xtrans, timestep, &
    TDCOMPLEX       , intent(in)    :: rho2(M_in,M_in,dim3)
    LIODBLE, intent(in)    :: timestep, time, factorial(NBCH)
    type(cumat_r)   , intent(in)    :: Xmat
-   type(cumat_x)   , intent(in)    :: Xtrans
    LIODBLE, intent(inout) :: F1a(M_in,M_in,dim3), F1b(M_in,M_in,dim3),&
                                       FON(M_in,M_in,dim3)
-   TDCOMPLEX, allocatable :: rho4(:,:,:), rho2t(:,:,:)
-   integer :: M2, MM, nbch_pred
+   TDCOMPLEX, allocatable, save :: rho4(:,:,:)
+   LIODBLE, allocatable, save   :: F3(:,:,:), FBA(:,:,:)
+   integer, save                :: pred_M = 0, pred_dim3 = 0
+   integer :: M2, MM, nbch_pred, ii, jj, idx
    LIODBLE :: E2, tdstep1, Ex, E1, Ehf
-   LIODBLE, allocatable :: F3(:,:,:), FBA(:,:,:)
 
-   allocate(rho4(M_in,M_in,dim3), rho2t(M_in,M_in,dim3), F3(M_in,M_in,dim3), &
-            FBA(M_in,M_in,dim3))
+   if (pred_M /= M_in .or. pred_dim3 /= dim3) then
+      if (allocated(rho4)) deallocate(rho4, F3, FBA)
+      allocate(rho4(M_in,M_in,dim3), F3(M_in,M_in,dim3), FBA(M_in,M_in,dim3))
+      pred_M    = M_in
+      pred_dim3 = dim3
+   endif
    M2 = 2 * M
    MM = M*(M+1)/2
 
@@ -50,7 +54,6 @@ subroutine predictor(F1a, F1b, FON, rho2, factorial, Xmat, Xtrans, timestep, &
    ! Afterwards, rho4 is copied into Pmat_vec in order to calculate F5.
    tdstep1 = timestep * 0.50D0
    F3      = 1.75D0 * F1b - 0.75D0 * F1a
-   rho2t   = rho2
 
    ! The inner predictor propagates rho only to build the corrector Fock, so it
    ! needs far fewer BCH terms than the final propagation: with the half timestep
@@ -66,19 +69,41 @@ subroutine predictor(F1a, F1b, FON, rho2, factorial, Xmat, Xtrans, timestep, &
                          tdstep1, factorial)
    call g2g_timer_sum_pause("TD - Pred inner Magnus")
 
+   ! Xtrans = Xmat^T is purely real and only Re(Xmat * rho4 * Xmat^T) enters
+   ! the packed real density matrix, so transform Re(rho4) directly via Xmat
+   ! ('inv' = Xmat * Mat * Xmat^T) — 4x fewer FLOPs than complex congruence.
    call g2g_timer_sum_start("TD - Pred rho rebuild")
    if (OPEN) then
-      rho2t = rho4
-      call Xtrans%change_base(rho2t(:,:,1), 'dir')
-      call Xtrans%change_base(rho2t(:,:,2), 'dir')
+      FBA(:,:,1) = dble(rho4(:,:,1))
+      FBA(:,:,2) = dble(rho4(:,:,2))
+      call Xmat%change_base(FBA(:,:,1), 'inv')
+      call Xmat%change_base(FBA(:,:,2), 'inv')
 
-      call sprepack_ctr('L', M, rhoalpha, rho2t(MTB+1:MTB+M,MTB+1:MTB+M,1))
-      call sprepack_ctr('L', M, rhobeta , rho2t(MTB+1:MTB+M,MTB+1:MTB+M,2))
-      Pmat_vec = rhoalpha + rhobeta
+      idx = 0
+      do jj = 1, M
+         idx = idx + 1
+         rhoalpha(idx) = FBA(MTB+jj, MTB+jj, 1)
+         rhobeta(idx)  = FBA(MTB+jj, MTB+jj, 2)
+         Pmat_vec(idx) = rhoalpha(idx) + rhobeta(idx)
+         do ii = jj + 1, M
+            idx = idx + 1
+            rhoalpha(idx) = 2.0D0 * FBA(MTB+ii, MTB+jj, 1)
+            rhobeta(idx)  = 2.0D0 * FBA(MTB+ii, MTB+jj, 2)
+            Pmat_vec(idx) = rhoalpha(idx) + rhobeta(idx)
+         enddo
+      enddo
    else
-      rho2t = rho4
-      call Xtrans%change_base(rho2t(:,:,1), 'dir')
-      call sprepack_ctr('L', M, Pmat_vec, rho2t(MTB+1:MTB+M,MTB+1:MTB+M,1))
+      FBA(:,:,1) = dble(rho4(:,:,1))
+      call Xmat%change_base(FBA(:,:,1), 'inv')
+      idx = 0
+      do jj = 1, M
+         idx = idx + 1
+         Pmat_vec(idx) = FBA(MTB+jj, MTB+jj, 1)
+         do ii = jj + 1, M
+            idx = idx + 1
+            Pmat_vec(idx) = 2.0D0 * FBA(MTB+ii, MTB+jj, 1)
+         enddo
+      enddo
    endif
    call g2g_timer_sum_pause("TD - Pred rho rebuild")
 
@@ -115,7 +140,6 @@ subroutine predictor(F1a, F1b, FON, rho2, factorial, Xmat, Xtrans, timestep, &
    end if
    call g2g_timer_sum_pause("TD - Pred Fock->ON")
 
-   deallocate(rho4, rho2t, F3, FBA)
 end subroutine predictor
 
 subroutine magnus(Fock, RhoOld, RhoNew, M, N, dt, factorial)
