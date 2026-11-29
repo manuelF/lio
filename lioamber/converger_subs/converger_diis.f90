@@ -53,7 +53,8 @@ subroutine diis_finalise()
 end subroutine diis_finalise
 
 subroutine diis_fock_commut(dens_op, fock_op, dens, M_in, spin)
-   use converger_data  , only: fockm, FP_PFm, ndiis, diis_head
+   use converger_data  , only: fockm, FP_PFm, ndiis, diis_head, &
+                               have_c_on_occ, n_occ_on, f_occ_on, C_on_occ
    use typedef_operator, only: operator
 
    implicit none
@@ -69,8 +70,14 @@ subroutine diis_fock_commut(dens_op, fock_op, dens, M_in, spin)
    if (spin == 1) diis_head = mod(diis_head, ndiis) + 1
    head_slot = diis_head
 
-   call dens_op%Gets_data_ON(dens)
-   call fock_op%Commut_data_r(dens, FP_PFm(:,:,head_slot,spin), M_in)
+   if (have_c_on_occ .and. (2 * n_occ_on(spin) < M_in)) then
+      call fock_op%Commut_data_lowrank_r(C_on_occ(:, 1:n_occ_on(spin), spin), &
+                                         n_occ_on(spin), f_occ_on,            &
+                                         FP_PFm(:,:,head_slot,spin), M_in)
+   else
+      call dens_op%Gets_data_ON(dens)
+      call fock_op%Commut_data_r(dens, FP_PFm(:,:,head_slot,spin), M_in)
+   endif
    call fock_op%Gets_data_ON( fockm(:,:,head_slot,spin) )
 
 end subroutine diis_fock_commut

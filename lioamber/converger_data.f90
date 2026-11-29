@@ -118,6 +118,15 @@ module converger_data
    ! after it reads (or skips) the pre-computed data_ON.
    logical :: dens_bchange_done = .false.
 
+   ! Orthonormal-basis occupied MO cache populated by SCF after Fock
+   ! diagonalization (when P_AO = f * C_AO_occ * C_AO_occ^T with C_AO = X*C_ON
+   ! and Y^T * X = I). Lets converger_setup skip Y^T P_AO Y (2 M^3 DGEMMs per
+   ! spin) and compute [F', P'] directly in O(M^2 * N_occ) via low-rank GEMMs.
+   logical              :: have_c_on_occ = .false.
+   integer              :: n_occ_on(2)   = 0
+   LIODBLE              :: f_occ_on      = 1.0D0
+   LIODBLE, allocatable :: C_on_occ(:,:,:)
+
    ! Internal variables for Linear Search
    logical                   :: first_call = .true.
    LIODBLE              :: Elast      = 1000.0D0

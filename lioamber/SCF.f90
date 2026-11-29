@@ -43,7 +43,8 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    use fockbias_subs , only: fockbias_loads, fockbias_setmat, fockbias_apply
    use SCF_aux       , only: seek_nan, standard_coefs, messup_densmat, fix_densmat
    use liosubs_math  , only: transform
-   use converger_data, only: Rho_LS, nMax
+   use converger_data, only: Rho_LS, nMax, have_c_on_occ, n_occ_on, f_occ_on, &
+                             C_on_occ
    use converger_subs, only: converger_init, converger_fock, converger_setup, &
                              converger_check, rho_ls_init, do_rho_ls,         &
                              rho_ls_switch
@@ -838,6 +839,22 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
       endif
       have_morb_coefon = .true.
 
+      ! Cache ON-basis occupied MOs for next iter's converger_setup so it can
+      ! skip Y^T * P_AO * Y (exact identity since Y^T * X = I) and use the
+      ! O(M^2 * N_occ) low-rank commutator [F', P'].
+      if ((tbdft_calc == 0) .and. allocated(C_on_occ)) then
+         if (NCOa_f > 0) C_on_occ(:, 1:NCOa_f, 1) = morb_coefon_a(:, 1:NCOa_f)
+         n_occ_on(1) = NCOa_f
+         if (OPEN) then
+            if (NCOb_f > 0) C_on_occ(:, 1:NCOb_f, 2) = morb_coefon_b(:, 1:NCOb_f)
+            n_occ_on(2) = NCOb_f
+         endif
+         f_occ_on      = ocupF
+         have_c_on_occ = .true.
+      else
+         have_c_on_occ = .false.
+      endif
+
       ! Calculates HOMO-LUMO gap (minimum same-spin gap for open shell;
       ! level shifting only couples orbitals within the same spin channel).
       if (NCOa_f >= 1 .and. NCOa_f < M_f) then
@@ -891,6 +908,8 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
             call do_rho_ls(En, E1, E2, Exc, xnano, Pmat_vec, Hmat_vec, &
                            Fmat_vec, Fmat_vec2, Gmat_vec, Ginv_vec, memo)
          endif
+         ! Linear search blends P_old and P_new, so P is no longer C_occ*C_occ^T.
+         have_c_on_occ = .false.
       endif
       call g2g_timer_sum_pause('Rho linear search')
 

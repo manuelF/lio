@@ -58,7 +58,8 @@ subroutine converger_init( M_in, OPshell )
    use converger_data, only: fock_damped, told, etold, scf_prev_was_diis, &
                              scf_curr_was_diis, scf_prev_energy_rise,     &
                              scf_last_energy, diis_started, ediis_started,&
-                             bdiis_started
+                             bdiis_started, have_c_on_occ, n_occ_on,      &
+                             C_on_occ
    use gpu_timers_interface
    implicit none
    integer         , intent(in) :: M_in
@@ -71,8 +72,10 @@ subroutine converger_init( M_in, OPshell )
 
    if (OPshell) then
       if (.not. allocated(fock_damped) ) allocate(fock_damped(M_in, M_in, 2))
+      if (.not. allocated(C_on_occ)    ) allocate(C_on_occ(M_in, M_in, 2))
    else
       if (.not. allocated(fock_damped) ) allocate(fock_damped(M_in, M_in, 1))
+      if (.not. allocated(C_on_occ)    ) allocate(C_on_occ(M_in, M_in, 1))
    end if
    fock_damped(:,:,:) = 0.0D0
 
@@ -83,6 +86,8 @@ subroutine converger_init( M_in, OPshell )
    diis_started         = .false.
    ediis_started        = .false.
    bdiis_started        = .false.
+   have_c_on_occ        = .false.
+   n_occ_on(:)          = 0
 
    call diis_init(M_in, OPshell)
    call ediis_init(M_in, OPshell)
@@ -90,11 +95,13 @@ end subroutine converger_init
 
 subroutine converger_finalise()
    ! Deallocates matrices for the convergence acceleration module.
-   use converger_data, only: fock_damped
+   use converger_data, only: fock_damped, C_on_occ, have_c_on_occ
    use gpu_timers_interface
    implicit none
 
    if (allocated(fock_damped)) deallocate(fock_damped)
+   if (allocated(C_on_occ))    deallocate(C_on_occ)
+   have_c_on_occ = .false.
 
    call diis_finalise()
    call ediis_finalise()
@@ -108,7 +115,9 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
    ! Emat for DIIS or Bmat for EDIIS
    use converger_data  , only: conver_method, ndiis, nediis, dens_bchange_done, &
                                scf_prev_energy_rise, scf_last_energy,           &
-                               scf_prev_was_diis, scf_curr_was_diis, diis_started
+                               scf_prev_was_diis, scf_curr_was_diis,            &
+                               diis_started, have_c_on_occ, n_occ_on, f_occ_on, &
+                               C_on_occ
    use fileio_data     , only: verbose
    use typedef_operator, only: operator
    use typedef_cumat   , only: cumat_r
@@ -158,7 +167,24 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
    ! Gets [F,P] and therefore the DIIS error.
    if (conver_method /= 1) then
       call g2g_timer_sum_start('Conv setup - BChange AOtoON')
-      if (.not. dens_bchange_done) then
+      if (have_c_on_occ) then
+         ! Exact identity: P'(ON) = Y^T P(AO) Y = f * C_on_occ * C_on_occ^T
+         ! (since Y^T * X = I). Skip the 2*M^3 Y^T*P*Y congruence completely;
+         ! only materialize P'(ON) via fast DSYRK when EDIIS needs it or when
+         ! 2*n_occ >= M (where full F'*P' beats low-rank (F'*C)*C^T).
+         if (((conver_method > 5) .and. (.not. diis_started)) .or. &
+             (2 * n_occ_on(1) >= M_in)) then
+            call dens_op%Dens_build_ON(M_in, n_occ_on(1), f_occ_on, &
+                                       C_on_occ(:,:,1))
+         endif
+         if (open_shell) then
+            if (((conver_method > 5) .and. (.not. diis_started)) .or. &
+                (2 * n_occ_on(2) >= M_in)) then
+               call dens_opb%Dens_build_ON(M_in, n_occ_on(2), f_occ_on, &
+                                           C_on_occ(:,:,2))
+            endif
+         endif
+      else if (.not. dens_bchange_done) then
          call dens_op%BChange_AOtoON(Ymat, M_in)
          if (open_shell) call dens_opb%BChange_AOtoON(Ymat, M_in)
       end if
@@ -167,9 +193,6 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
       call g2g_timer_sum_pause('Conv setup - BChange AOtoON')
 
       call g2g_timer_sum_start('Conv setup - DIIS commut')
-      ! `rho` here is just scratch for diis_fock_commut, which overwrites it
-      ! immediately via Gets_data_ON. The earlier Gets_data_AO(rho) calls
-      ! were wasted M*M copies; removed.
       call diis_fock_commut(dens_op, fock_op, rho, M_in, 1)
       call diis_get_error(M_in, 1, verbose)
       if (open_shell) then
@@ -179,6 +202,7 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
       call g2g_timer_sum_pause('Conv setup - DIIS commut')
    endif
    dens_bchange_done = .false.
+   have_c_on_occ     = .false.
 
    ! DIIS and EDIIS
    if (conver_method > 1) then
