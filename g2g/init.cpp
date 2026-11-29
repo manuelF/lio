@@ -461,21 +461,15 @@ extern "C" void g2g_solve_groups_(const uint& computation_type,
   // COMPUTE_ENERGY_ONLY     1
   // COMPUTE_ENERGY_FORCE    2
   // COMPUTE_FORCE_ONLY      3
+  // COMPUTE_RMM_ENERGY      4
 
-  /*	cout << "<================ iteracion [";
-   switch(computation_type) {
-     case COMPUTE_RMM: cout << "rmm"; break;
-     case COMPUTE_ENERGY_ONLY: cout << "energia"; break;
-     case COMPUTE_ENERGY_FORCE: cout << "energia+fuerzas"; break;
-     case COMPUTE_FORCE_ONLY: cout << "fuerzas"; break;
-   }
-         cout << "] ==========>" << endl;
- */
   bool compute_energy = (computation_type == COMPUTE_ENERGY_ONLY ||
-                         computation_type == COMPUTE_ENERGY_FORCE);
+                         computation_type == COMPUTE_ENERGY_FORCE ||
+                         computation_type == COMPUTE_RMM_ENERGY);
   bool compute_forces = (computation_type == COMPUTE_FORCE_ONLY ||
                          computation_type == COMPUTE_ENERGY_FORCE);
-  bool compute_rmm = (computation_type == COMPUTE_RMM);
+  bool compute_rmm = (computation_type == COMPUTE_RMM ||
+                      computation_type == COMPUTE_RMM_ENERGY);
 
   if (energy_all_iterations) compute_energy = true;
 

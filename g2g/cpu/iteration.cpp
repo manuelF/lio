@@ -159,8 +159,8 @@ void PointGroupCPU<scalar_type>::solve_closed(
       if (compute_energy) {
         localenergy += (pd * wp) * (exc + corr);
 
-        // Also calculates Becke partition if needed.
-        if (fortran_vars.becke) {
+        // Also calculates Becke partition if needed (energy-only/force passes).
+        if (fortran_vars.becke && !compute_rmm) {
           for (int i = 0; i < fortran_vars.atoms; i++) {
             becke_dens(i) += wp * pd * (this->points[point].atom_weights(i));
           }
@@ -394,8 +394,8 @@ void PointGroupCPU<scalar_type>::solve_opened(
       if (compute_energy) {
         localenergy += ((pd_a + pd_b) * wp) * (exc + corr);
 
-        // Also calculates Becke partition if needed.
-        if (fortran_vars.becke) {
+        // Also calculates Becke partition if needed (energy-only/force passes).
+        if (fortran_vars.becke && !compute_rmm) {
           for (int i = 0; i < fortran_vars.atoms; i++) {
             becke_dens(i) += wp * (pd_a + pd_b)
                                 * (this->points[point].atom_weights(i));

@@ -20,6 +20,8 @@ Partition partition;
 
 #if GPU_KERNELS
 // Defined in cuda/iteration.cu
+void gpu_zero_global_energy();
+double gpu_download_global_energy();
 void gpu_scatter_zero_global_fock(unsigned int rmm_global_size, bool open);
 void gpu_scatter_download_global_fock(double* host_dst,
                                       unsigned int rmm_global_size);
@@ -466,10 +468,11 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
 
 #if GPU_KERNELS
   // Fast direct path for single-GPU-bin open-shell RMM solves (dominant hot
-  // path in RT-TDDFT): avoids per-step heap allocations, Timer syscalls,
-  // OpenMP dispatch, and double-copying the downloaded Fock buffer.
-  if (OPEN && compute_rmm && !compute_energy && !compute_forces &&
-      !fortran_vars.becke && !(cdft_vars.do_chrg || cdft_vars.do_spin) &&
+  // path in RT-TDDFT and open-shell SCF): avoids per-step heap allocations,
+  // Timer syscalls, OpenMP dispatch, and double-copying the downloaded Fock
+  // buffer. Becke atomic densities are never computed on RMM passes.
+  if (OPEN && compute_rmm && !compute_forces &&
+      !(cdft_vars.do_chrg || cdft_vars.do_spin) &&
       gpu_threads == 1) {
     const uint gpu_slot = static_cast<uint>(cpu_threads);
     bool only_gpu_bin = (gpu_slot < work.size() && !work[gpu_slot].empty());
@@ -485,7 +488,8 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
       // gpu_gather_rdm_open_vec2 — eliminating both cudaMemsetAsync and
       // cudaMemcpyAsync H2D from the critical path.
       bool fused_entry = false;
-      if (work[gpu_slot].size() == 1 && rmm_global_size <= 1024) {
+      if (!compute_energy && work[gpu_slot].size() == 1 &&
+          rmm_global_size <= 1024) {
         const int ind0 = work[gpu_slot][0];
         PointGroup<base_scalar_type>* g0 =
             (ind0 >= (int)ncubes) ? spheres[ind0 - ncubes] : cubes[ind0];
@@ -512,6 +516,9 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
                               fortran_vars.rmm_dens_b.data,
                               rmm_global_size, true);
       }
+      if (compute_energy) {
+        gpu_zero_global_energy();
+      }
       Timers ts;
       CDFTVars cdft_off;
       cdft_off.do_chrg = false;
@@ -521,13 +528,13 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
         const int ind = work[gpu_slot][j];
         if (ind >= (int)ncubes) {
           spheres[ind - ncubes]->solve_opened(
-              ts, true, lda, false, false, dummy_energy,
+              ts, true, lda, false, compute_energy, dummy_energy,
               fort_forces_ms[gpu_slot], rmm_outputs_a[gpu_slot],
               rmm_outputs_b[gpu_slot], becke_dens[gpu_slot],
               becke_spin[gpu_slot], cdft_off);
         } else {
           cubes[ind]->solve_opened(
-              ts, true, lda, false, false, dummy_energy,
+              ts, true, lda, false, compute_energy, dummy_energy,
               fort_forces_ms[gpu_slot], rmm_outputs_a[gpu_slot],
               rmm_outputs_b[gpu_slot], becke_dens[gpu_slot],
               becke_spin[gpu_slot], cdft_off);
@@ -538,7 +545,12 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
           fortran_vars.rmm_output_a.data,
           fortran_vars.rmm_output_b.data,
           rmm_global_size);
-      *fort_energy_ptr = 0.0;
+      *fort_energy_ptr = compute_energy ? gpu_download_global_energy() : 0.0;
+      if (std::isnan(*fort_energy_ptr)) {
+        std::cerr << "ERROR: g2g energy diverged to NaN; aborting." << std::endl;
+        cudaDeviceReset();
+        exit(1);
+      }
       return;
     }
   }
@@ -564,6 +576,17 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
     const unsigned int rmm_global_size =
         fortran_vars.m * (fortran_vars.m + 1) / 2;
     gpu_scatter_zero_global_fock(rmm_global_size, OPEN);
+  }
+  bool use_gpu_scalar_energy = false;
+  if (compute_energy && has_gpu_work) {
+#if USE_LIBXC
+    use_gpu_scalar_energy = !fortran_vars.use_libxc;
+#else
+    use_gpu_scalar_energy = true;
+#endif
+    if (use_gpu_scalar_energy) {
+      gpu_zero_global_energy();
+    }
   }
   // Upload the global packed-triangular P matrix once per solve(). Each
   // PointGroupGPU::solve_* then runs an on-GPU gather to build its per-group
@@ -628,7 +651,7 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
       }
     }
 
-    if (fortran_vars.becke) {
+    if (compute_energy && !compute_rmm && fortran_vars.becke) {
       becke_dens[i].zero();
       if (fortran_vars.OPEN) becke_spin[i].zero();
     }
@@ -805,8 +828,8 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
     }
   }
 
-  // Becke partitioning.
-  if (compute_energy && fortran_vars.becke) {
+  // Becke partitioning (energy-only/force passes only; never needed during SCF).
+  if (compute_energy && !compute_rmm && fortran_vars.becke) {
     fortran_vars.becke_atom_dens.resize(fortran_vars.atoms);
     fortran_vars.becke_atom_dens.zero();
     for (int j = 0; j < fortran_vars.atoms; j++) {
@@ -825,6 +848,12 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
       }
     }
   }
+
+#if GPU_KERNELS
+  if (use_gpu_scalar_energy) {
+    energy += gpu_download_global_energy();
+  }
+#endif
 
   *fort_energy_ptr = energy;
   if (std::isnan(*fort_energy_ptr)) {

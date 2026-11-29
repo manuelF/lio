@@ -54,6 +54,12 @@ using std::endl;
 static CudaMatrix<double> s_global_fock_dev;
 static CudaMatrix<double> s_global_fock_ab_dev;
 
+// Single-double GPU scalar accumulator for XC energy across all GPU groups in
+// a Partition::solve() call (zeroed once before the group loop, reduced via
+// warp/block reduction + atomicAdd inside gpu_accumulate_point[_open], and
+// downloaded once as 8 bytes after the loop).
+static CudaMatrix<double> s_global_energy_dev;
+
 // GPU-side packed-triangular P (density) buffers: uploaded once per
 // Partition::solve() before the parallel region. Open-shell alpha and beta
 // are packed contiguously in s_global_rdm_ab_dev ([0..N) = alpha, [N..2N) = beta).
@@ -399,6 +405,7 @@ extern "C" void g2g_destroy_cublas() {
   if (s_pinned_fock_host.is_allocated()) s_pinned_fock_host.deallocate();
   if (s_pinned_fock_ab_host.is_allocated()) s_pinned_fock_ab_host.deallocate();
   if (s_pinned_rdm_ab_host.is_allocated()) s_pinned_rdm_ab_host.deallocate();
+  if (s_global_energy_dev.is_allocated()) s_global_energy_dev.deallocate();
 }
 
 // dgmm(LEFT) wrapper: B[r,c] = d[r] * A[r,c]. Column-major view, lda>=m.
@@ -554,6 +561,21 @@ void gpu_upload_global_rdm(const double* h_rdm,
                       half_bytes, cudaMemcpyHostToDevice, 0);
     }
   }
+}
+
+void gpu_zero_global_energy() {
+  if (!s_global_energy_dev.is_allocated() || s_global_energy_dev.width != 1) {
+    s_global_energy_dev.resize(1, 1);
+  }
+  cudaMemsetAsync(s_global_energy_dev.data, 0, sizeof(double), 0);
+}
+
+double gpu_download_global_energy() {
+  if (!s_global_energy_dev.is_allocated()) return 0.0;
+  double val = 0.0;
+  cudaMemcpy(&val, s_global_energy_dev.data, sizeof(double),
+             cudaMemcpyDeviceToHost);
+  return val;
 }
 
 void gpu_scatter_zero_global_fock(unsigned int rmm_global_size, bool open) {
@@ -905,11 +927,13 @@ void PointGroupGPU<scalar_type>::solve_closed(
 #undef libxc_init_param
 #endif
 
-  // For CDFT and becke partitioning.
+  // For CDFT and becke partitioning. Becke atomic densities are only read
+  // after energy-only/force solves (never during SCF Fock builds).
+  const bool do_becke = (fortran_vars.becke && compute_energy && !compute_rmm);
   CudaMatrix<scalar_type> becke_w_gpu;
   CudaMatrix<scalar_type> cdft_factors_gpu;
   if (((my_cdft_vars.do_chrg || my_cdft_vars.do_spin) && compute_rmm) ||
-       (fortran_vars.becke && compute_energy)) {
+       do_becke) {
     becke_w_gpu.resize(fortran_vars.atoms * this->number_of_points);
     HostMatrix<scalar_type> becke_w_cpu(fortran_vars.atoms * this->number_of_points);
 
@@ -923,8 +947,12 @@ void PointGroupGPU<scalar_type>::solve_closed(
   }
 
   if (compute_energy) {
+#if USE_LIBXC
     CudaMatrix<scalar_type>& energy_gpu = this->energy_cached;
-    energy_gpu.resize(this->number_of_points);
+    if (fortran_vars.use_libxc) {
+      energy_gpu.resize(this->number_of_points);
+    }
+#endif
 
 #define compute_parameters \
     rmm_input_gpu_tex, this->number_of_points, function_values_transposed_ptr, \
@@ -932,7 +960,7 @@ void PointGroupGPU<scalar_type>::solve_closed(
     dd1_gpu.data,dd2_gpu.data
 
 #define accumulate_parameters \
-    energy_gpu.data, factors_gpu.data, point_weights_gpu.data, this->number_of_points, block_height, \
+    s_global_energy_dev.data, factors_gpu.data, point_weights_gpu.data, this->number_of_points, block_height, \
     partial_densities_gpu.data, dxyz_gpu.data, dd1_gpu.data, dd2_gpu.data, fortran_vars.fexc
 
     if (compute_forces || compute_rmm) {
@@ -1010,13 +1038,19 @@ void PointGroupGPU<scalar_type>::solve_closed(
     }
     cudaAssertNoError("compute_density");
 
-    HostMatrix<scalar_type> energy_cpu(energy_gpu);
-    for (uint i = 0; i < this->number_of_points; i++) {
-      energy += energy_cpu(i);
+#if USE_LIBXC
+    if (fortran_vars.use_libxc) {
+      HostMatrix<scalar_type> energy_cpu(energy_gpu);
+      for (uint i = 0; i < this->number_of_points; i++) {
+        energy += energy_cpu(i);
+      }
     }
+#else
+    (void)energy;
+#endif
 
     // Becke partitioning.
-    if (fortran_vars.becke) {
+    if (do_becke) {
       CudaMatrix<scalar_type> becke_dens_gpu(fortran_vars.atoms * this->number_of_points);
       becke_dens_gpu.zero();
       gpu_compute_becke_cs<scalar_type><<<threadGrid_accumulate, threadBlock_accumulate>>>(becke_dens_gpu.data,
@@ -1550,11 +1584,13 @@ void PointGroupGPU<scalar_type>::solve_opened(
     rmm_input_gpu_tex2 = static_cast<cudaTextureObject_t>(this->cached_tex_b);
   }
 
-  // For CDFT and becke partitioning.
+  // For CDFT and becke partitioning. Becke atomic densities are only read
+  // after energy-only/force solves (never during SCF Fock builds).
+  const bool do_becke = (fortran_vars.becke && compute_energy && !compute_rmm);
   CudaMatrix<scalar_type> becke_w_gpu;
   CudaMatrix<scalar_type> cdft_factors_gpu;
   if (((my_cdft_vars.do_chrg || my_cdft_vars.do_spin) && compute_rmm) ||
-      (fortran_vars.becke && compute_energy)) {
+      do_becke) {
     becke_w_gpu.resize(fortran_vars.atoms * this->number_of_points);
     HostMatrix<scalar_type> becke_w_cpu(fortran_vars.atoms * this->number_of_points);
 
@@ -1630,13 +1666,11 @@ void PointGroupGPU<scalar_type>::solve_opened(
   };
 
   if (compute_energy) {
-    CudaMatrix<scalar_type>& energy_gpu = this->energy_cached;
-    energy_gpu.resize(this->number_of_points);
-
+    (void)energy;
     if (compute_forces || compute_rmm) {
       launch_density_opened();
       gpu_accumulate_point_open<scalar_type, true, true, false><<<threadGrid_accumulate, threadBlock_accumulate>>> (
-             energy_gpu.data,
+             s_global_energy_dev.data,
              factors_a_gpu.data, factors_b_gpu.data, point_weights_gpu.data,this->number_of_points,eff_block_height,
              partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
              partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data, fortran_vars.fexc);
@@ -1656,21 +1690,15 @@ void PointGroupGPU<scalar_type>::solve_opened(
     } else {
       launch_density_opened();
       gpu_accumulate_point_open<scalar_type, true, false, false><<<threadGrid_accumulate, threadBlock_accumulate>>> (
-             energy_gpu.data, factors_a_gpu.data, factors_b_gpu.data, point_weights_gpu.data,
+             s_global_energy_dev.data, NULL, NULL, point_weights_gpu.data,
              this->number_of_points, eff_block_height,
              partial_densities_a_gpu.data, dxyz_a_gpu.data, dd1_a_gpu.data, dd2_a_gpu.data,
              partial_densities_b_gpu.data, dxyz_b_gpu.data, dd1_b_gpu.data, dd2_b_gpu.data, fortran_vars.fexc);
     }
     cudaAssertNoError("compute_density");
 
-    HostMatrix<scalar_type> energy_cpu(energy_gpu);
-
-    for (uint i = 0; i < this->number_of_points; i++) {
-      energy    += energy_cpu(i);
-    }
-
      // Becke partitioning.
-     if (fortran_vars.becke) {   
+     if (do_becke) {   
       CudaMatrix<scalar_type> becke_dens_gpu(fortran_vars.atoms * this->number_of_points);
       CudaMatrix<scalar_type> becke_spin_gpu(fortran_vars.atoms * this->number_of_points);
       becke_dens_gpu.zero();
