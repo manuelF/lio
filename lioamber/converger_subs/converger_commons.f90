@@ -314,12 +314,15 @@ subroutine select_methods(diis_on, ediis_on, bdiis_on, rollback_on, niter, verbo
       ! Always do damping
       case (1)
 
-      ! Damping the first two steps, diis afterwards
+      ! Damping the first two steps, diis afterwards (skip forced iter-2 heavy
+      ! damping when warm-started near convergence, e.g. ASPC / VCINP / CDFT).
       case (2)
-         if (niter > 2) diis_on = .true.
+         if ((niter > 2) .or. (niter == 2 .and. diis_error < 5.0D-2)) &
+            diis_on = .true.
       case (4)
          bdiis_on = .true.
-         if (niter > 2) diis_on = .true.
+         if ((niter > 2) .or. (niter == 2 .and. diis_error < 5.0D-2)) &
+            diis_on = .true.
 
       ! Damping until good enough, diis afterwards
       case(3)
