@@ -23,6 +23,18 @@ static __inline__ __device__ double os_fetch_double(cudaTextureObject_t t,
 #define os_fetch(t, x, y) tex2D<float>(t, x, y)
 #endif
 
+// Single-precision rsqrt/rcp with IEEE-accurate refinement (immune to
+// -use_fast_math's ~21-bit MUFU.RSQ/RCP truncation while staying 100% on the
+// FP32 pipeline — zero FP64 instructions).
+static __inline__ __device__ float os_rsqrt(float x) {
+  float r = rsqrtf(x);
+  return r * fmaf(-0.5f * x, r * r, 1.5f);
+}
+static __inline__ __device__ double os_rsqrt(double x) { return rsqrt(x); }
+
+static __inline__ __device__ float os_rcp(float x) { return __frcp_rn(x); }
+static __inline__ __device__ double os_rcp(double x) { return 1.0 / x; }
+
 //
 // Calculates F(m,U) values for m = 0 to max_m (F(m,U) is used in the
 // Obara-Saika recursion relations)
@@ -39,13 +51,6 @@ __device__ void lio_gamma(scalar_type* __restrict__ F_mU, scalar_type U) {
   scalar_type ti, delt, delt2, delt3, delt4, delt5;
 
   // Calculate small-U branch value of F(m,U)
-  // TODO: need to rethink how this branch (Taylor series expansion) is
-  // calculated
-  // There's 6 reads to gpu_str, and currently U is not ordered wrt thread
-  // order, so the access pattern is terrible
-  // Ideas: -reorder threads wrt U (seems to make things worse)
-  //        -place gpu_str in texture memory (current implementation, doesn't
-  //        seem to improve over global memory)
   if (U <= 43.975) {
     it = 20.0 * (U + 0.025);
     ti = it;

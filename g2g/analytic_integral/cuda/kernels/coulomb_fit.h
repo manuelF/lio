@@ -50,7 +50,7 @@ __global__ void gpu_coulomb_fit1(uint num_terms,
     //__shared__ scalar_type fit_dens_sh[QMMM_BLOCK_SIZE];
     __shared__ double rc_sh[6][QMMM_BLOCK_SIZE];
 
-    scalar_type ai, aj, inv_two_zeta;
+    scalar_type ai, aj, zeta_s, inv_two_zeta;
     scalar_type dens[term_type == 0
                          ? 1
                          : (term_type == 1
@@ -168,6 +168,7 @@ __global__ void gpu_coulomb_fit1(uint num_terms,
       // final results
       //
       double zeta = (double)ai + (double)aj;
+      zeta_s = static_cast<scalar_type>(zeta);
       inv_two_zeta = 1.0 / (2.0 * zeta);
       P[0] = (A.x * (double)ai + B.x * (double)aj) / zeta;
       P[1] = (A.y * (double)ai + B.y * (double)aj) / zeta;
@@ -246,31 +247,26 @@ __global__ void gpu_coulomb_fit1(uint num_terms,
                 prefactor_dens;
             scalar_type inv_two_eta, rho_eta;
             {
-              double zeta = (double)ai + (double)aj;
-              double zeta_eta = zeta + (double)ac_val_dens_sh[j].x;
-              scalar_type W[3];
-              W[0] = (P[0] * zeta +
-                      nuc_pos_dens_sh[j].x * (double)ac_val_dens_sh[j].x) /
-                     zeta_eta;
-              W[1] = (P[1] * zeta +
-                      nuc_pos_dens_sh[j].y * (double)ac_val_dens_sh[j].x) /
-                     zeta_eta;
-              W[2] = (P[2] * zeta +
-                      nuc_pos_dens_sh[j].z * (double)ac_val_dens_sh[j].x) /
-                     zeta_eta;
-              WmP[0] = W[0] - P[0];
-              WmP[1] = W[1] - P[1];
-              WmP[2] = W[2] - P[2];
-              WmQ[0] = W[0] - nuc_pos_dens_sh[j].x;
-              WmQ[1] = W[1] - nuc_pos_dens_sh[j].y;
-              WmQ[2] = W[2] - nuc_pos_dens_sh[j].z;
-              rho = ((double)ac_val_dens_sh[j].x * zeta) / zeta_eta;
-              inv_two_zeta_eta = 1.0 / (2.0 * zeta_eta);
-              rho_zeta = (double)ac_val_dens_sh[j].x / zeta_eta;
-              inv_two_eta = 1.0 / (2.0 * (double)ac_val_dens_sh[j].x);
-              rho_eta = zeta / zeta_eta;
-              prefactor_dens = (double)ac_val_dens_sh[j].y /
-                               ((double)ac_val_dens_sh[j].x * sqrt(zeta_eta));
+              const scalar_type eta = ac_val_dens_sh[j].x;
+              const scalar_type zeta_eta = zeta_s + eta;
+              const scalar_type inv_sqrt_ze = os_rsqrt(zeta_eta);
+              const scalar_type inv_ze = os_rcp(zeta_eta);
+              const scalar_type PmQ0 = P[0] - nuc_pos_dens_sh[j].x;
+              const scalar_type PmQ1 = P[1] - nuc_pos_dens_sh[j].y;
+              const scalar_type PmQ2 = P[2] - nuc_pos_dens_sh[j].z;
+              rho_zeta = eta * inv_ze;
+              rho_eta = zeta_s * inv_ze;
+              rho = zeta_s * rho_zeta;
+              inv_two_zeta_eta = scalar_type(0.5) * inv_ze;
+              const scalar_type inv_eta = os_rcp(eta);
+              inv_two_eta = scalar_type(0.5) * inv_eta;
+              WmP[0] = -rho_zeta * PmQ0;
+              WmP[1] = -rho_zeta * PmQ1;
+              WmP[2] = -rho_zeta * PmQ2;
+              WmQ[0] = rho_eta * PmQ0;
+              WmQ[1] = rho_eta * PmQ1;
+              WmQ[2] = rho_eta * PmQ2;
+              prefactor_dens = (ac_val_dens_sh[j].y * inv_eta) * inv_sqrt_ze;
             }
             //
             // Do the core part of the forces calculation - the evaluation of
@@ -282,11 +278,15 @@ __global__ void gpu_coulomb_fit1(uint num_terms,
             //
             // BEGIN TERM-TYPE DEPENDENT PART
             rc_sh[0][tid] = 0.0;
-            rc_sh[1][tid] = 0.0;
-            rc_sh[2][tid] = 0.0;
-            rc_sh[3][tid] = 0.0;
-            rc_sh[4][tid] = 0.0;
-            rc_sh[5][tid] = 0.0;
+            if (func_type > 0) {
+              rc_sh[1][tid] = 0.0;
+              rc_sh[2][tid] = 0.0;
+              if (func_type > 1) {
+                rc_sh[3][tid] = 0.0;
+                rc_sh[4][tid] = 0.0;
+                rc_sh[5][tid] = 0.0;
+              }
+            }
 #ifdef FOCK_CALC
 #undef FOCK_CALC
 #endif
@@ -391,8 +391,12 @@ __global__ void gpu_coulomb_fit1(uint num_terms,
                 warpReduce<double>(rc_sh[0], tid);
               }
               if (tid == 0) {
-                atomicAdd(&rc_partial[global_stride * blockIdx.x + rc_ind],
-                          rc_sh[0][0]);
+                if (tile_n == 1) {
+                  rc_partial[global_stride * blockIdx.x + rc_ind] = rc_sh[0][0];
+                } else {
+                  atomicAdd(&rc_partial[global_stride * blockIdx.x + rc_ind],
+                            rc_sh[0][0]);
+                }
               }
               break;
             case 1:
@@ -415,16 +419,30 @@ __global__ void gpu_coulomb_fit1(uint num_terms,
                 warpReduce<double>(rc_sh[2], tid - WARP_SIZE2);
               }
               if (tid == 0) {
-                atomicAdd(&rc_partial[global_stride * blockIdx.x + rc_ind],
-                          rc_sh[0][0]);
+                if (tile_n == 1) {
+                  rc_partial[global_stride * blockIdx.x + rc_ind] = rc_sh[0][0];
+                } else {
+                  atomicAdd(&rc_partial[global_stride * blockIdx.x + rc_ind],
+                            rc_sh[0][0]);
+                }
               } else if (tid == WARP_SIZE) {
-                atomicAdd(
-                    &rc_partial[global_stride * blockIdx.x + (rc_ind + 1)],
-                    rc_sh[1][0]);
+                if (tile_n == 1) {
+                  rc_partial[global_stride * blockIdx.x + (rc_ind + 1)] =
+                      rc_sh[1][0];
+                } else {
+                  atomicAdd(
+                      &rc_partial[global_stride * blockIdx.x + (rc_ind + 1)],
+                      rc_sh[1][0]);
+                }
               } else if (tid == WARP_SIZE2) {
-                atomicAdd(
-                    &rc_partial[global_stride * blockIdx.x + (rc_ind + 2)],
-                    rc_sh[2][0]);
+                if (tile_n == 1) {
+                  rc_partial[global_stride * blockIdx.x + (rc_ind + 2)] =
+                      rc_sh[2][0];
+                } else {
+                  atomicAdd(
+                      &rc_partial[global_stride * blockIdx.x + (rc_ind + 2)],
+                      rc_sh[2][0]);
+                }
               }
               break;
             case 2:
@@ -456,25 +474,46 @@ __global__ void gpu_coulomb_fit1(uint num_terms,
                 warpReduce<double>(rc_sh[5], tid - WARP_SIZE2);
               }
               if (tid == 0) {
-                atomicAdd(&rc_partial[global_stride * blockIdx.x + (rc_ind)],
-                          rc_sh[0][0]);
-                atomicAdd(
-                    &rc_partial[global_stride * blockIdx.x + (rc_ind + 1)],
-                    rc_sh[1][0]);
+                if (tile_n == 1) {
+                  rc_partial[global_stride * blockIdx.x + (rc_ind)] =
+                      rc_sh[0][0];
+                  rc_partial[global_stride * blockIdx.x + (rc_ind + 1)] =
+                      rc_sh[1][0];
+                } else {
+                  atomicAdd(&rc_partial[global_stride * blockIdx.x + (rc_ind)],
+                            rc_sh[0][0]);
+                  atomicAdd(
+                      &rc_partial[global_stride * blockIdx.x + (rc_ind + 1)],
+                      rc_sh[1][0]);
+                }
               } else if (tid == WARP_SIZE) {
-                atomicAdd(
-                    &rc_partial[global_stride * blockIdx.x + (rc_ind + 2)],
-                    rc_sh[2][0]);
-                atomicAdd(
-                    &rc_partial[global_stride * blockIdx.x + (rc_ind + 3)],
-                    rc_sh[3][0]);
+                if (tile_n == 1) {
+                  rc_partial[global_stride * blockIdx.x + (rc_ind + 2)] =
+                      rc_sh[2][0];
+                  rc_partial[global_stride * blockIdx.x + (rc_ind + 3)] =
+                      rc_sh[3][0];
+                } else {
+                  atomicAdd(
+                      &rc_partial[global_stride * blockIdx.x + (rc_ind + 2)],
+                      rc_sh[2][0]);
+                  atomicAdd(
+                      &rc_partial[global_stride * blockIdx.x + (rc_ind + 3)],
+                      rc_sh[3][0]);
+                }
               } else if (tid == WARP_SIZE2) {
-                atomicAdd(
-                    &rc_partial[global_stride * blockIdx.x + (rc_ind + 4)],
-                    rc_sh[4][0]);
-                atomicAdd(
-                    &rc_partial[global_stride * blockIdx.x + (rc_ind + 5)],
-                    rc_sh[5][0]);
+                if (tile_n == 1) {
+                  rc_partial[global_stride * blockIdx.x + (rc_ind + 4)] =
+                      rc_sh[4][0];
+                  rc_partial[global_stride * blockIdx.x + (rc_ind + 5)] =
+                      rc_sh[5][0];
+                } else {
+                  atomicAdd(
+                      &rc_partial[global_stride * blockIdx.x + (rc_ind + 4)],
+                      rc_sh[4][0]);
+                  atomicAdd(
+                      &rc_partial[global_stride * blockIdx.x + (rc_ind + 5)],
+                      rc_sh[5][0]);
+                }
               }
               break;
           }
@@ -516,32 +555,4 @@ __global__ void gpu_coulomb_rc_reduce(double* rc_partial, uint stride,
     }
     rc_partial[my_rc_ind] = my_partial_rc;
   }
-}
-
-template <class scalar_type>
-__global__ void gpu_coulomb_fit2(double* rc, scalar_type* fit_dens,
-                                 double* G_inv, uint* input_ind, uint m_dens) {
-  uint ffnum = index_x(blockDim, blockIdx, threadIdx);
-  bool valid_thread = ffnum < m_dens;
-  uint af_ind;
-  if (valid_thread) af_ind = input_ind[ffnum];
-  int tid = threadIdx.x;
-
-  __shared__ double rc_sh[QMMM_BLOCK_SIZE];
-  double my_fit_dens = 0.0;
-
-  for (int i = 0; i < m_dens; i += QMMM_BLOCK_SIZE) {
-    if (i + tid < m_dens) {
-      rc_sh[tid] = rc[i + tid];
-    }
-    __syncthreads();
-    if (valid_thread) {
-      for (int j = 0; j < QMMM_BLOCK_SIZE && i + j < m_dens; j++) {
-        my_fit_dens +=
-            rc_sh[j] * G_inv[(i + j) * COALESCED_DIMENSION(m_dens) + ffnum];
-      }
-    }
-    __syncthreads();
-  }
-  if (valid_thread) fit_dens[af_ind] = my_fit_dens;
 }
