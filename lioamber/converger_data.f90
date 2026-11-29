@@ -61,6 +61,7 @@ module converger_data
 
    ! Internal variables
    LIODBLE, allocatable :: fock_damped(:,:,:)
+   LIODBLE, allocatable :: fock_work(:,:)
    LIODBLE              :: rho_diff         = 1.0D0
    LIODBLE              :: DIIS_error       = 100.0D0
    LIODBLE              :: DIIS_error_spin(2) = 100.0D0

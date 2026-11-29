@@ -55,7 +55,7 @@ end subroutine converger_options_check
 
 subroutine converger_init( M_in, OPshell )
    ! Initialises and allocates matrices.
-   use converger_data, only: fock_damped, told, etold, scf_prev_was_diis, &
+   use converger_data, only: fock_damped, fock_work, told, etold, scf_prev_was_diis, &
                              scf_curr_was_diis, scf_prev_energy_rise,     &
                              scf_last_energy, diis_started, ediis_started,&
                              bdiis_started, have_c_on_occ, n_occ_on,      &
@@ -77,6 +77,10 @@ subroutine converger_init( M_in, OPshell )
       if (.not. allocated(fock_damped) ) allocate(fock_damped(M_in, M_in, 1))
       if (.not. allocated(C_on_occ)    ) allocate(C_on_occ(M_in, M_in, 1))
    end if
+   if (allocated(fock_work)) then
+      if (size(fock_work, 1) /= M_in .or. size(fock_work, 2) /= M_in) deallocate(fock_work)
+   endif
+   if (.not. allocated(fock_work)) allocate(fock_work(M_in, M_in))
    fock_damped(:,:,:) = 0.0D0
 
    scf_prev_was_diis    = .false.
@@ -96,11 +100,12 @@ end subroutine converger_init
 
 subroutine converger_finalise()
    ! Deallocates matrices for the convergence acceleration module.
-   use converger_data, only: fock_damped, C_on_occ, have_c_on_occ
+   use converger_data, only: fock_damped, fock_work, C_on_occ, have_c_on_occ
    use gpu_timers_interface
    implicit none
 
    if (allocated(fock_damped)) deallocate(fock_damped)
+   if (allocated(fock_work))   deallocate(fock_work)
    if (allocated(C_on_occ))    deallocate(C_on_occ)
    have_c_on_occ = .false.
 
@@ -133,7 +138,6 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
 
    logical      :: open_shell
    integer      :: ndiist, nediist
-   LIODBLE, allocatable :: rho(:,:)
 
    ! If DIIS is turned on, update fockm with the current transformed F' (into
    ! ON basis) and update FP_PFm with the current transformed [F',P']
@@ -163,7 +167,6 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
 
    open_shell = .false.
    if (present(dens_opb)) open_shell = .true.
-   allocate(rho(M_in,M_in))
 
    ! Gets [F,P] and therefore the DIIS error.
    if (conver_method /= 1) then
@@ -194,10 +197,10 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
       call g2g_timer_sum_pause('Conv setup - BChange AOtoON')
 
       call g2g_timer_sum_start('Conv setup - DIIS commut')
-      call diis_fock_commut(dens_op, fock_op, rho, M_in, 1)
+      call diis_fock_commut(dens_op, fock_op, M_in, 1)
       call diis_get_error(M_in, 1, verbose)
       if (open_shell) then
-         call diis_fock_commut(dens_opb, fock_opb, rho, M_in, 2)
+         call diis_fock_commut(dens_opb, fock_opb, M_in, 2)
          call diis_get_error(M_in, 2, verbose)
       endif
       call g2g_timer_sum_pause('Conv setup - DIIS commut')
@@ -224,15 +227,15 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
       endif
    endif
 
-   deallocate(rho)
 end subroutine converger_setup
 
 subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
 
    ! Gets new Fock using convergence acceleration.
-   use converger_data  , only: damping_factor, fock_damped, conver_method, &
-                                 level_shift, lvl_shift_en, lvl_shift_cut,   &
-                                 ndiis, nediis, scf_curr_was_diis
+   use converger_data  , only: damping_factor, fock_damped, fock_work,       &
+                                 conver_method, level_shift, lvl_shift_en,   &
+                                 lvl_shift_cut, ndiis, nediis,               &
+                                 scf_curr_was_diis
    use fileio_data     , only: verbose
    use typedef_operator, only: operator
    use typedef_cumat   , only: cumat_r
@@ -246,10 +249,15 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
    type(operator) , intent(inout) :: fock_op
 
    logical :: bdiis_on, ediis_on, diis_on, rollback_on
-   integer :: ndiist, nediist
-   LIODBLE, allocatable :: fock(:,:)
+   integer :: ndiist, nediist, ii, jj
+   LIODBLE :: inv_denom
 
-   allocate(fock(M_in,M_in))
+   if (.not. allocated(fock_work)) then
+      allocate(fock_work(M_in, M_in))
+   else if (size(fock_work, 1) /= M_in .or. size(fock_work, 2) /= M_in) then
+      deallocate(fock_work)
+      allocate(fock_work(M_in, M_in))
+   endif
 
    ndiist  = min(niter, ndiis )
    nediist = min(niter, nediis)
@@ -263,6 +271,7 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
    ! F in fock_damped for next iteration's damping and put F' = X^T * F * X in
    ! fock. On an energy-rejection DIIS rollback, restore the clean running
    ! damped Fock directly instead of mixing in the exploded Fock matrix.
+   inv_denom = 1.0D0 / (1.0D0 + damping_factor)
    if ((.not. diis_on) .and. (.not. ediis_on)) then
       if (niter == 1) then
          call fock_op%Gets_data_AO(fock_damped(:,:,spin))
@@ -273,34 +282,50 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
          call fock_op%Sets_data_AO(fock_damped(:,:,spin))
          call fock_op%BChange_AOtoON(Xmat, M_in)
       else
-         call fock_op%Gets_data_AO(fock)
-         fock = (fock  + damping_factor * fock_damped(:,:,spin)) / &
-                  (1.0D0 + damping_factor)
-         fock_damped(:,:,spin) = fock
-         call fock_op%Sets_data_AO(fock)
+         call fock_op%Gets_data_AO(fock_work)
+         !$omp parallel do default(none) &
+         !$omp shared(M_in, spin, fock_work, fock_damped, damping_factor, inv_denom) &
+         !$omp private(jj, ii) if(M_in >= 128)
+         do jj = 1, M_in
+            do ii = 1, M_in
+               fock_work(ii, jj) = (fock_work(ii, jj) + &
+                  damping_factor * fock_damped(ii, jj, spin)) * inv_denom
+               fock_damped(ii, jj, spin) = fock_work(ii, jj)
+            enddo
+         enddo
+         !$omp end parallel do
+         call fock_op%Sets_data_AO(fock_work)
          call fock_op%BChange_AOtoON(Xmat, M_in)
       endif
    else
       ! Maintain fock_damped as a smooth exponentially-damped AO Fock shadow
       ! (never raw undamped F_k, which can itself oscillate +25 Eh on metals,
       ! and never stale from iter 2).
-      call fock_op%Gets_data_AO(fock)
-      fock_damped(:,:,spin) = (fock + damping_factor * fock_damped(:,:,spin)) / &
-                              (1.0D0 + damping_factor)
+      call fock_op%Gets_data_AO(fock_work)
+      !$omp parallel do default(none) &
+      !$omp shared(M_in, spin, fock_work, fock_damped, damping_factor, inv_denom) &
+      !$omp private(jj, ii) if(M_in >= 128)
+      do jj = 1, M_in
+         do ii = 1, M_in
+            fock_damped(ii, jj, spin) = (fock_work(ii, jj) + &
+               damping_factor * fock_damped(ii, jj, spin)) * inv_denom
+         enddo
+      enddo
+      !$omp end parallel do
    endif
 
    ! DIIS and EDIIS
    if (conver_method > 1) then
       if (diis_on) then
-         call diis_get_new_fock(fock, ndiist, M_in, spin, bdiis_on)
-         call fock_op%Sets_data_ON(fock)
+         call diis_get_new_fock(fock_work, ndiist, M_in, spin, bdiis_on)
+         call fock_op%Sets_data_ON(fock_work)
       endif
 
       ! EDIIS
       if (conver_method > 5) then
          if (ediis_on) then
-            call ediis_get_new_fock(fock, nediist, spin)
-            call fock_op%Sets_data_ON(fock)
+            call ediis_get_new_fock(fock_work, nediist, spin)
+            call fock_op%Sets_data_ON(fock_work)
          endif
       endif
    endif
@@ -317,7 +342,6 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
    ! in this same iter still sees the previous iter's flag).
    if (spin == 1) scf_curr_was_diis = diis_on .or. ediis_on
 
-   deallocate(fock)
 end subroutine converger_fock
 
 subroutine select_methods(diis_on, ediis_on, bdiis_on, rollback_on, niter, verbose, spin)
@@ -442,21 +466,28 @@ subroutine converger_check(rho_old, rho_new, energy_old, energy_new, &
    LIODBLE, intent(in)  :: rho_new(:,:), rho_old(:)
    logical     , intent(out) :: is_converged, ls_change
 
-   integer      :: jj, kk, Rposition, M2
+   integer      :: jj, kk, Rposition, M2, n_dim
    LIODBLE :: del, e_diff
 
-   M2       = 2 * size(rho_new,1)
+   n_dim    = size(rho_new, 1)
+   M2       = 2 * n_dim
    e_diff   = abs(energy_new - energy_old)
 
+   ! rho_new is symmetric; reading rho_new(kk, jj) turns the inner kk loop
+   ! from stride-M cache misses into stride-1 column-major streaming.
    rho_diff = 0.0D0
-   do jj = 1 , size(rho_new,1)
-   do kk = jj, size(rho_new,1)
-         Rposition = kk + (M2 - jj) * (jj -1) / 2
-         del       = (rho_new(jj,kk) - rho_old(Rposition))
+   !$omp parallel do default(none) shared(n_dim, M2, rho_new, rho_old) &
+   !$omp private(jj, kk, Rposition, del) reduction(+:rho_diff) &
+   !$omp schedule(guided) if(n_dim >= 128)
+   do jj = 1, n_dim
+      do kk = jj, n_dim
+         Rposition = kk + (M2 - jj) * (jj - 1) / 2
+         del       = rho_new(kk, jj) - rho_old(Rposition)
          rho_diff  = rho_diff + 2.0D0 * del * del
       enddo
    enddo
-   rho_diff = sqrt(rho_diff) / dble(size(rho_new,1))
+   !$omp end parallel do
+   rho_diff = sqrt(rho_diff) / dble(n_dim)
 
    is_converged = .false.
    if (e_diff < Etold) then

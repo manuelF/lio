@@ -33,14 +33,21 @@ subroutine messup_densmat(dens_mat)
    ! Prepares density matrix for placement in RMM and usage in integrals.
    implicit none
    LIODBLE, intent(inout) :: dens_mat(:,:)
-   integer :: icount, jcount
+   integer :: icount, jcount, n1, n2
 
-   do jcount = 1, size(dens_mat, 2)
-   do icount = 1, size(dens_mat, 1)
-      if (icount /= jcount) &
-         dens_mat(icount,jcount) = 2.0D0 * dens_mat(icount,jcount)
+   n1 = size(dens_mat, 1)
+   n2 = size(dens_mat, 2)
+   !$omp parallel do default(none) shared(n1, n2, dens_mat) &
+   !$omp private(jcount, icount) if(n2 >= 128)
+   do jcount = 1, n2
+      do icount = 1, jcount - 1
+         dens_mat(icount, jcount) = 2.0D0 * dens_mat(icount, jcount)
+      enddo
+      do icount = jcount + 1, n1
+         dens_mat(icount, jcount) = 2.0D0 * dens_mat(icount, jcount)
+      enddo
    enddo
-   enddo
+   !$omp end parallel do
 end subroutine messup_densmat
 
 subroutine seek_nan(vecToTest, vecStart, vecEnd, phrase)

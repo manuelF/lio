@@ -914,60 +914,76 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
       ! Perfoms TBDFT checks and extracts density matrices. Allocates xnano,
       ! which contains the total (alpha+beta) density matrix.
       call g2g_timer_sum_start('Rho update & check')
-      allocate ( xnano(M,M) )
-
-      if (tbdft_calc == 0) then
-         xnano = rho_a
-         if (OPEN) xnano = xnano + rho_b
-      else
-         rhoa_TBDFT = rho_a
-         call extract_rhoDFT(M, rho_a, rho_a0)
-         xnano = rho_a0
-
-         if (OPEN) then
-            rhob_TBDFT = rho_b
-            call extract_rhoDFT(M, rho_b, rho_b0)
-            xnano = xnano + rho_b0
-         endif
-      endif
-
-      ! Optional linear search in Rho; each step re-evaluates the energy
-      ! (int3lu + g2g), so it can dominate the iteration when active.
-      call g2g_timer_sum_start('Rho linear search')
-      if ((rho_LS > 1) .and. (niter > 10)) then
-         ! Performs a linear search in Rho if activated. This uses the
-         ! vector-form densities as the old densities, and matrix-form
-         ! densities as the new ones.
-         if (open) then
-            call do_rho_ls(En, E1, E2, Exc, xnano, Pmat_vec, Hmat_vec,    &
-                           Fmat_vec, Fmat_vec2, Gmat_vec, Ginv_vec, memo, &
-                           rho_a, rho_b, rhoalpha, rhobeta)
-         else
-            call do_rho_ls(En, E1, E2, Exc, xnano, Pmat_vec, Hmat_vec, &
+      if (tbdft_calc == 0 .and. (.not. OPEN)) then
+         ! Closed-shell DFT: rho_a already holds the total AO density (avoid
+         ! per-iteration M x M allocate + copy + page-fault churn on xnano).
+         call g2g_timer_sum_start('Rho linear search')
+         if ((rho_LS > 1) .and. (niter > 10)) then
+            call do_rho_ls(En, E1, E2, Exc, rho_a, Pmat_vec, Hmat_vec, &
                            Fmat_vec, Fmat_vec2, Gmat_vec, Ginv_vec, memo)
+            have_c_on_occ = .false.
          endif
-         ! Linear search blends P_old and P_new, so P is no longer C_occ*C_occ^T.
-         have_c_on_occ = .false.
-      endif
-      call g2g_timer_sum_pause('Rho linear search')
+         call g2g_timer_sum_pause('Rho linear search')
 
-      E = E + Eexact
-      ! Checks convergence criteria and starts linear search if able.
-      call converger_check(Pmat_vec, xnano, Evieja, E, niter, converged, &
-                           open, changed_to_LS)
+         E = E + Eexact
+         call converger_check(Pmat_vec, rho_a, Evieja, E, niter, converged, &
+                              open, changed_to_LS)
+         call sprepack('L', M, Pmat_vec, rho_a)
+      else
+         allocate ( xnano(M,M) )
 
-      ! Updates old density matrices with the new ones and updates energy.
-      call sprepack('L', M, Pmat_vec, xnano)
-      if (OPEN) then
-         if (tbdft_calc /= 0) then
-            call sprepack('L', M, rhoalpha, rho_a0)
-            call sprepack('L', M, rhobeta , rho_b0)
+         if (tbdft_calc == 0) then
+            xnano = rho_a + rho_b
          else
-            call sprepack('L', M, rhoalpha, rho_a)
-            call sprepack('L', M, rhobeta , rho_b)
+            rhoa_TBDFT = rho_a
+            call extract_rhoDFT(M, rho_a, rho_a0)
+            xnano = rho_a0
+
+            if (OPEN) then
+               rhob_TBDFT = rho_b
+               call extract_rhoDFT(M, rho_b, rho_b0)
+               xnano = xnano + rho_b0
+            endif
          endif
+
+         ! Optional linear search in Rho; each step re-evaluates the energy
+         ! (int3lu + g2g), so it can dominate the iteration when active.
+         call g2g_timer_sum_start('Rho linear search')
+         if ((rho_LS > 1) .and. (niter > 10)) then
+            ! Performs a linear search in Rho if activated. This uses the
+            ! vector-form densities as the old densities, and matrix-form
+            ! densities as the new ones.
+            if (open) then
+               call do_rho_ls(En, E1, E2, Exc, xnano, Pmat_vec, Hmat_vec,    &
+                              Fmat_vec, Fmat_vec2, Gmat_vec, Ginv_vec, memo, &
+                              rho_a, rho_b, rhoalpha, rhobeta)
+            else
+               call do_rho_ls(En, E1, E2, Exc, xnano, Pmat_vec, Hmat_vec, &
+                              Fmat_vec, Fmat_vec2, Gmat_vec, Ginv_vec, memo)
+            endif
+            ! Linear search blends P_old and P_new, so P is no longer C_occ*C_occ^T.
+            have_c_on_occ = .false.
+         endif
+         call g2g_timer_sum_pause('Rho linear search')
+
+         E = E + Eexact
+         ! Checks convergence criteria and starts linear search if able.
+         call converger_check(Pmat_vec, xnano, Evieja, E, niter, converged, &
+                              open, changed_to_LS)
+
+         ! Updates old density matrices with the new ones and updates energy.
+         call sprepack('L', M, Pmat_vec, xnano)
+         if (OPEN) then
+            if (tbdft_calc /= 0) then
+               call sprepack('L', M, rhoalpha, rho_a0)
+               call sprepack('L', M, rhobeta , rho_b0)
+            else
+               call sprepack('L', M, rhoalpha, rho_a)
+               call sprepack('L', M, rhobeta , rho_b)
+            endif
+         endif
+         deallocate ( xnano )
       endif
-      deallocate ( xnano )
       Evieja = E
       call g2g_timer_sum_pause('Rho update & check')
 
@@ -1087,22 +1103,29 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 !       Eecp - Efective core potential
 !       E_restrain - distance restrain
 
-!       One electron Kinetic (with aint >3) or Kinetic + Nuc-elec (aint >=3)
-        call int1(En, Fmat_vec, Hmat_vec, Smat, d, r, Iz, natom, &
-                  ntatom)
+!       Computing the E1-fock without the MM (or ECP) contribution.
+!       When nsol == 0 and .not. ecpmode, Hmat_vec already holds the pure
+!       1-electron QM Hamiltonian from Initialize SCF, so E1s == E1 and Es == Ens.
+        if (nsol.gt.0 .or. ecpmode) then
+!          One electron Kinetic (with aint >3) or Kinetic + Nuc-elec (aint >=3)
+           call int1(En, Fmat_vec, Hmat_vec, Smat, d, r, Iz, natom, &
+                     ntatom)
 
-!       Computing the E1-fock without the MM atoms
-        if (nsol.gt.0.and.igpu.ge.1) then
-          call aint_qmmm_init(0,r,pc)
-          call aint_qmmm_fock(E1s,Etrash)
-          call aint_qmmm_init(nsol,r,pc)
+!          Computing the E1-fock without the MM atoms
+           if (nsol.gt.0.and.igpu.ge.1) then
+             call aint_qmmm_init(0,r,pc)
+             call aint_qmmm_fock(E1s,Etrash)
+             call aint_qmmm_init(nsol,r,pc)
+           endif
+
+!          E1s (here) is the 1e-energy without the MM contribution
+           E1s=0.D0
+           do kk=1,MM
+             E1s = E1s + Pmat_vec(kk) * Hmat_vec(kk)
+           enddo
+        else
+           E1s = E1
         endif
-
-!       E1s (here) is the 1e-energy without the MM contribution
-        E1s=0.D0
-        do kk=1,MM
-          E1s = E1s + Pmat_vec(kk) * Hmat_vec(kk)
-        enddo
 
 !       Es is the QM/MM energy computated as total 1e - E1s + QMnuc-MMcharges
 !       NucleusQM-CHarges MM

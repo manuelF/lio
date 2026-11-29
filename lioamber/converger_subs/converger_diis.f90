@@ -52,17 +52,17 @@ subroutine diis_finalise()
 
 end subroutine diis_finalise
 
-subroutine diis_fock_commut(dens_op, fock_op, dens, M_in, spin)
+subroutine diis_fock_commut(dens_op, fock_op, M_in, spin)
    use converger_data  , only: fockm, FP_PFm, ndiis, diis_head, &
                                have_c_on_occ, n_occ_on, f_occ_on, C_on_occ
    use typedef_operator, only: operator
 
    implicit none
    integer       , intent(in)    :: M_in, spin
-   LIODBLE  , intent(inout) :: dens(:,:)
    type(operator), intent(inout) :: dens_op, fock_op
 
    integer :: head_slot
+   LIODBLE, allocatable :: dens(:,:)
 
    ! Circular-buffer layout: the alpha leg of each SCF iteration advances
    ! diis_head once; the beta leg (open-shell) reuses the same slot so both
@@ -75,8 +75,10 @@ subroutine diis_fock_commut(dens_op, fock_op, dens, M_in, spin)
                                          n_occ_on(spin), f_occ_on,            &
                                          FP_PFm(:,:,head_slot,spin), M_in)
    else
+      allocate(dens(M_in, M_in))
       call dens_op%Gets_data_ON(dens)
       call fock_op%Commut_data_r(dens, FP_PFm(:,:,head_slot,spin), M_in)
+      deallocate(dens)
    endif
    call fock_op%Gets_data_ON( fockm(:,:,head_slot,spin) )
 
@@ -86,22 +88,30 @@ subroutine diis_get_error(M_in, spin, verbose)
    use converger_data, only: FP_PFm, diis_error, diis_error_spin, diis_head
    integer, intent(in)  :: M_in, spin, verbose
 
-   integer      :: ii, jj, head_slot
-   LIODBLE :: max_error, avg_error
+   integer :: ii, jj, head_slot
+   LIODBLE :: max_error, avg_error, val
 
    head_slot = diis_head
-   max_error = maxval(abs(FP_PFm(:,:,head_slot,spin)))
-   diis_error_spin(spin) = max_error
-
+   ! FP_PFm is exact antisymmetric (A(ii,jj) == -A(jj,ii), diagonal == 0), so
+   ! scanning only the strict lower triangle column-by-column computes both
+   ! max|A| and ||A||_F in one stride-1 OpenMP pass (vs the old row-major scan).
+   max_error = 0.0D0
+   avg_error = 0.0D0
    if (verbose > 3) then
-      avg_error = 0.0D0
-      do ii=1, M_in
-      do jj=1, M_in
-         avg_error = avg_error + &
-                     FP_PFm(ii,jj,head_slot,spin) * FP_PFm(ii,jj,head_slot,spin)
+      !$omp parallel do default(none) &
+      !$omp shared(M_in, head_slot, spin, FP_PFm) &
+      !$omp private(jj, ii, val) reduction(max:max_error) &
+      !$omp reduction(+:avg_error) schedule(guided) if(M_in >= 128)
+      do jj = 1, M_in - 1
+         do ii = jj + 1, M_in
+            val = FP_PFm(ii, jj, head_slot, spin)
+            if (abs(val) > max_error) max_error = abs(val)
+            avg_error = avg_error + val * val
+         enddo
       enddo
-      enddo
-      avg_error = sqrt(avg_error / M_in)
+      !$omp end parallel do
+      diis_error_spin(spin) = max_error
+      avg_error = sqrt(2.0D0 * avg_error / M_in)
 
       if (spin == 1) write(*,'(2x,A22,ES14.7,A18,ES14.7)')        &
                            "Max Alpha DIIS error: ", max_error, &
@@ -109,6 +119,19 @@ subroutine diis_get_error(M_in, spin, verbose)
       if (spin == 2) write(*,'(2x,A22,ES14.7,A18,ES14.7)')        &
                            "Max Beta  DIIS error: ", max_error, &
                            " | Average error: ", avg_error
+   else
+      !$omp parallel do default(none) &
+      !$omp shared(M_in, head_slot, spin, FP_PFm) &
+      !$omp private(jj, ii, val) reduction(max:max_error) &
+      !$omp schedule(guided) if(M_in >= 128)
+      do jj = 1, M_in - 1
+         do ii = jj + 1, M_in
+            val = abs(FP_PFm(ii, jj, head_slot, spin))
+            if (val > max_error) max_error = val
+         enddo
+      enddo
+      !$omp end parallel do
+      diis_error_spin(spin) = max_error
    endif
 
    ! Updates DIIS error with the greatest value for alpha or beta.
