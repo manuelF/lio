@@ -428,6 +428,7 @@ template class Matrix<double3>;
 template class Matrix<float>;
 template class Matrix<float3>;
 template class Matrix<uint>;
+template class Matrix<unsigned long long>;
 
 template class Matrix< vec_type<float, 2> >;
 template class Matrix< vec_type<float, 3> >;
@@ -453,9 +454,11 @@ template class HostMatrix<float>;
 template class HostMatrix<double3>;
 template class HostMatrix<float3>;
 template class HostMatrix<uint>;
+template class HostMatrix<unsigned long long>;
 
 template class CudaMatrix<float>;
 template class CudaMatrix<uint>;
+template class CudaMatrix<unsigned long long>;
 template class CudaMatrix<double>;
 
 template class FortranMatrix<double>;

@@ -69,7 +69,8 @@ use basis_data, only: cool, cools, kkind, kkinds, kknumd, kknums
    LIODBLE, intent(in) :: Evec(MM), Dvec(MM), Xvec(MM), Ginv(MMd)
    LIODBLE, intent(out) :: afE(Md), afD(Md), afX(Md)
 
-   integer :: ind, kk_ind, iikk, m_ind, k_ind
+   integer :: ind, kk_ind, m_ind, k_ind
+   integer(kind=8) :: iikk
    real :: int3s
    LIODBLE :: int3d
    LIODBLE, allocatable :: RcE(:), RcD(:), RcX(:)
@@ -79,7 +80,7 @@ use basis_data, only: cool, cools, kkind, kkinds, kknumd, kknums
 
    ! accumulate Rc LIODBLE
    do kk_ind = 1, kknumd
-      iikk = (kk_ind - 1) * Md
+      iikk = int(kk_ind - 1, 8) * int(Md, 8)
       do k_ind = 1, Md
          int3d = cool(iikk + k_ind)
          ind = kkind(kk_ind)
@@ -91,7 +92,7 @@ use basis_data, only: cool, cools, kkind, kkinds, kknumd, kknums
 
    ! accumulate Rc simple precision
    do kk_ind = 1, kknums
-      iikk = (kk_ind - 1) * Md
+      iikk = int(kk_ind - 1, 8) * int(Md, 8)
       do k_ind = 1, Md
          int3s = cools(iikk + k_ind)
          ind = kkinds(kk_ind)

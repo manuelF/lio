@@ -22,7 +22,7 @@ template <class scalar_type, uint term_type>
 __global__ void gpu_coulomb_fit1(uint num_terms,
                                  G2G::vec_type<scalar_type, 2>* ac_values,
                                  uint* func2nuc, scalar_type* dens_values,
-                                 uint* func_code, uint* local_dens,
+                                 unsigned long long* func_code, uint* local_dens,
                                  double* rc_partial, uint global_stride,
                                  G2G::vec_type<scalar_type, 2>* ac_values_dens,
                                  G2G::vec_type<scalar_type, 3>* nuc_pos_dens,
@@ -75,7 +75,7 @@ __global__ void gpu_coulomb_fit1(uint num_terms,
         // Decode the function code to figure out which two functions and two
         // primitives this thread maps to
         //
-        uint my_func_code = func_code[ffnum];
+        unsigned long long my_func_code = func_code[ffnum];
 
         uint div = MAX_CONTRACTIONS;
         uint cont2 = my_func_code % div;
@@ -204,7 +204,14 @@ __global__ void gpu_coulomb_fit1(uint num_terms,
     inner_step[1] = 3;
     inner_step[2] = 6;
 
-    uint rc_ind = 0;
+    uint rc_base[3];
+    rc_base[0] = 0;
+    rc_base[1] = s_end;
+    {
+      uint p_span = (p_end > p_offset) ? (p_end - p_offset) : 0;
+      rc_base[2] =
+          s_end + (p_span / QMMM_BLOCK_SIZE) * 126 + (p_span % QMMM_BLOCK_SIZE);
+    }
     // gridDim.y tiles the density-function (outer i) loop across blocks so
     // small grids (few primitive pairs) still fill the GPU.  When gridDim.y==1
     // this collapses to the original single-block-per-pair traversal.
@@ -217,6 +224,10 @@ __global__ void gpu_coulomb_fit1(uint num_terms,
       for (int i = term_start[func_type] + tile_y * QMMM_BLOCK_SIZE;
            i < term_end[func_type];
            i += tile_n * QMMM_BLOCK_SIZE) {
+        uint rc_ind =
+            rc_base[func_type] +
+            ((i - term_start[func_type]) / QMMM_BLOCK_SIZE) *
+                inner_stop[func_type];
         if (i + tid < term_end[func_type]) {
           nuc_pos_dens_sh[tid] = nuc_pos_dens[i + tid];
           ac_val_dens_sh[tid] = ac_values_dens[i + tid];

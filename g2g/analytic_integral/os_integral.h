@@ -30,7 +30,7 @@ class OSIntegral {
   uint dens_counts[MAX_TERM_TYPES];
 
   // Input
-  std::vector<uint> func_code;
+  std::vector<unsigned long long> func_code;
   std::vector<uint> local_dens;
   std::vector<scalar_type> dens_values;
 
@@ -43,7 +43,7 @@ class OSIntegral {
   // Common input for O-S integral evaluation
   G2G::CudaMatrix<G2G::vec_type<scalar_type, 2> > factor_ac_dev;
   G2G::CudaMatrixUInt nuc_dev;
-  G2G::CudaMatrixUInt func_code_dev;
+  G2G::CudaMatrix<unsigned long long> func_code_dev;
   G2G::CudaMatrixUInt local_dens_dev;
   G2G::CudaMatrix<scalar_type> dens_values_dev;
 

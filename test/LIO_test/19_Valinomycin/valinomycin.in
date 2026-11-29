@@ -1,0 +1,14 @@
+&lio
+ nsol        = 0
+ natom       = 168
+ charge      = 0
+ int_basis   = t
+ basis_set   = "DZVP"
+ writeforces = t
+ mulliken    = t
+ dipole      = t
+ nmax        = 200
+ energy_all_iterations = t
+ free_global_memory = -1
+ timers = 2
+&end

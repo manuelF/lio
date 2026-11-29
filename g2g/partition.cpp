@@ -269,9 +269,10 @@ int PointGroup<scalar_type>::elements() const {
 
 template <class scalar_type>
 size_t PointGroup<scalar_type>::size_in_gpu() const {
-  uint total_cost = 0;
-  uint single_matrix_cost =
-      COALESCED_DIMENSION(number_of_points) * total_functions();
+  size_t total_cost = 0;
+  size_t single_matrix_cost =
+      static_cast<size_t>(COALESCED_DIMENSION(number_of_points)) *
+      static_cast<size_t>(total_functions());
 
   total_cost += single_matrix_cost;  // 1 scalar_type functions
   if (fortran_vars.do_forces || fortran_vars.gga)

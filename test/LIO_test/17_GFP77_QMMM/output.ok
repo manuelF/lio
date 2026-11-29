@@ -1,0 +1,269 @@
+WELCOME TO LIO
+Sun 29 Nov 2026 10:22:32 PM CET
+Namelist &lionml not found.
+
+LIO input variables
+ ! -- General and theory level: -- !
+  Natom =    84, Nsol =    28188, charge =     0, Nunp =     0, open =  F,
+  basis_set = DZVP                     fitting_set = DZVP Coulomb Fitting     ,
+  int_basis =  T, nMax =   200, Told =  1.00E-06, Etold =  1.00E-01,
+  IExch =   9, rMax =    16.000000, rMaxS =     5.000000, IGrid =  2,
+  IGrid2 =  2, initial_guess =  0DBug =  F, n_ghosts =    0
+ ! -- Convergence acceleration: -- !
+  conver_method =  2, Gold =    10.000000, DIIS =  T, NDIIS =  15,
+  hybrid_converg =  F, good_cut =  1.00E-03, DIIS_bias =     1.050000,
+  DIIS_start =  1.00E-02, bDIIS_start =  1.00E-03, level_shift =  F,
+  lvl_shift_en =     0.25000000, lvl_shift_cut =     0.00500000
+ ! -- Input and output options: -- !
+  verbose =   4, style =  F, timers =   2, writeXYZ =  F, writeForces =  T,
+  dipole =  T, mulliken =  T, lowdin =  F, fukui =  F, print_coeffs =  F,
+  VCInp =  F, FRestartIn = restart.in               , restart_freq =     0,
+  FRestart = restart.out              , TDRestart =  F, writeDens =  F,
+  TD_rst_freq =    500, gaussian_convert =  F,
+  rst_dens =   0becke =  F
+ ! -- TD-DFT and external field: -- !
+  timeDep =  0, NTDStep =          0, TDStep =     0.00200000, propagator =  1,
+  NBCH =   10, field =  F, a0 =  1000.00000000, epsilon =     1.00000000,
+  Fx =     0.00000000, Fy =     0.00000000, Fz =     0.00000000, n_fields_iso =     0,
+  n_fields_aniso =     0, field_iso_file = field.in                 ,
+  field_aniso_file = fieldaniso.in            , td_do_pop =     0, td_eu_step =     0
+  td_do_opop =     0, td_rho_purify =   0
+ ! -- Effective Core Potentials: -- !
+  ECPMode =  F, ECPTypes =   0, TipeECP = NOT-DEFINED              ,
+  Fock_ECP_read =  F, Fock_ECP_write =  F, cutECP =  T, cut2_0 =    35.00000000,
+  cut3_0 =    45.00000000, verbose_ECP =  0, ECP_debug =  F, fullTimer_ECP =  F,
+  local_nonlocal =  0, ECP_full_range_int =  F
+  ZListECP = 
+ ! -- Minimizations and restraints: -- !
+  steep =  F, minimzation_steep =     0.05000000, energy_cut =     0.00010000,
+  force_cut =     0.00001000, n_min_steeps =   500, lineal_search =  T,
+  n_points =     5, number_restr =     0
+ ! -- CubeGen: -- !
+  CubeGen_only =  F, cube_res =    40, cube_sel =     0, cube_dens =  F,
+  cube_orb =  F, cube_elec =  F, cube_dens_file = dens.cube                ,
+  cube_orb_file = orb.cube                 , cube_elec_file = dens.cube                
+ ! -- GPU Options: -- !
+  energy_all_iterations =  T, assign_all_functions =  F, remove_zero_weights =  T,
+  max_function_exponent =    10, free_global_memory =    -1.00000000,
+  sphere_radius =     0.60000002, little_cube_size =     8.00000000,
+  min_points_per_cube =     1, gpu_level =     4
+ ! -- Transport and TBDFT: -- !
+  transport_calc =  F, generate_rho0 =  F, driving_rate =     0.00100000,
+  gate_field =  F, pop_drive =   1, save_charge_freq =     1, TBDFT_calc =     0,
+  MTB =     0, alfaTB =     0.00000000, betaTB =     0.00000000,
+  gammaTB =     0.00000000, start_TDTB =     0,
+  end_TDTB =     0, n_biasTB =     0, driving_rateTB=    0.00000000,
+  nbias=    0, TB_q_tot =   10, TB_charge_ref=    0.00000000, TB_q_told=    0.00000100
+ ! -- Ehrenfest: -- !
+  ndyn_steps =      0, edyn_steps =      0, nullify_forces =  F,
+  wdip_nfreq =     0, wdip_fname = liorun.dip               , rsti_loads =  F,
+  rsto_saves =  F, rsto_nfreq =  F, rsti_fname = liorun.rsti              ,
+  rsto_fname = liorun.rsto              , eefld_on =  F, eefld_ampx =    0.00000000,
+  eefld_ampy =     0.00000000, eefld_ampz =     0.00000000,
+  eefld_timeamp =     0.20000000, eefld_timepos =     1.00000000,
+  eefld_timegfh =  F, eefld_timegih =  F, eefld_wavelen =     0.00000000
+ ! -- Fock Bias Potentials: -- !
+  fockbias_is_active =  F, fockbias_is_shaped =  F, fockbias_timeamp0 =     0.00000000,
+  fockbias_timegrow =     0.00000000, fockbias_timefall =     0.00000000,
+  fockbias_readfile = atombias.in              
+ ! -- DOS and PDOS options: -- !
+  dos_calc =  F, pdos_calc =  F, pdos_allb =  F
+ ! -- VdW interaction options: -- !
+  dftd3 =  F
+G2G initialisation.
+  GPU Device used: NVIDIA GeForce RTX 3080 Ti
+  Using 7 CPU Threads and 1 GPU Threads.
+  QM atoms: 84 - MM atoms: 0
+  Total number of basis: 688 (s: 208 p: 80 d: 40)
+  Closed shell calculation - Occupied MO: 153
+AINT initialisation.
+  Density basis - s: 456 p: 120 d: 120 - Total (w/contractions): 1536
+  Using device 0 for analytic integral calculations.
+  Auto-detected fgm=0.440 (cache need: 4790.3 MB, free: 11444.3 MB, headroom: 2288.9 MB, 159 GPU groups)
+ ! -- CEED calculation: -- !
+  ceed_calc =  F, ceed_td_step =    100, k_ceed =  1.00E+00
+
+LIO initialisation.
+
+Starting SCF cycles.
+  Convergence criteria are: 
+   1.00E-06 in Rho mean squared difference,  1.00E-01 Eh in energy differences.
+  Max Alpha DIIS error:  3.7014368E+00 | Average error:  2.0303474E+00
+  Step =    1 |Energy =   -192.177099 Eh |ΔRho =  6.23E-01 -ΔEnergy =  1.92E+02
+  [iter]  1  fock=  143.4 build=    1.3 accel=   12.5 diag=   27.9 rest=    2.7 tot=  187.8ms
+  Max Alpha DIIS error:  4.8877594E+00 | Average error:  2.4524170E+00
+  Step =    2 |Energy =   1144.645369 Eh |ΔRho =  2.42E-01 -ΔEnergy =  1.34E+03
+  [iter]  2  fock=   44.6 build=    0.9 accel=    4.5 diag=   21.2 rest=    5.6 tot=   76.9ms
+  Max Alpha DIIS error:  3.8001260E+00 | Average error:  2.1913226E+00
+  Step =    3 |Energy =    343.121387 Eh |ΔRho =  1.34E+00 -ΔEnergy =  8.02E+02
+  [iter]  3  fock=   34.2 build=    0.6 accel=    4.4 diag=   21.3 rest=    2.3 tot=   62.9ms
+  Max Alpha DIIS error:  5.2797573E+00 | Average error:  1.9989146E+00
+  Step =    4 |Energy =    486.644066 Eh |ΔRho =  1.68E+00 -ΔEnergy =  1.44E+02
+  [iter]  4  fock=   33.9 build=    0.6 accel=    4.5 diag=   21.0 rest=    2.4 tot=   62.4ms
+  Max Alpha DIIS error:  4.9555304E+00 | Average error:  2.6468664E+00
+  Step =    5 |Energy =    219.160263 Eh |ΔRho =  2.74E+00 -ΔEnergy =  2.67E+02
+  [iter]  5  fock=   34.0 build=    0.4 accel=    4.5 diag=   20.8 rest=    2.5 tot=   62.2ms
+  Max Alpha DIIS error:  4.0626412E+00 | Average error:  2.2580213E+00
+  Step =    6 |Energy =   -209.644278 Eh |ΔRho =  2.75E+00 -ΔEnergy =  4.29E+02
+  [iter]  6  fock=   34.0 build=    0.4 accel=    4.6 diag=   21.0 rest=    2.6 tot=   62.6ms
+  Max Alpha DIIS error:  2.8344218E+00 | Average error:  1.9471659E+00
+  Step =    7 |Energy =   -322.435366 Eh |ΔRho =  1.12E+00 -ΔEnergy =  1.13E+02
+  [iter]  7  fock=   34.1 build=    0.5 accel=    4.7 diag=   20.6 rest=    2.7 tot=   62.6ms
+  Max Alpha DIIS error:  2.1278642E+00 | Average error:  1.6515218E+00
+  Step =    8 |Energy =   -826.059488 Eh |ΔRho =  7.20E-01 -ΔEnergy =  5.04E+02
+  [iter]  8  fock=   34.0 build=    0.5 accel=    4.9 diag=   20.8 rest=    2.9 tot=   63.0ms
+  Max Alpha DIIS error:  3.3726057E+00 | Average error:  2.0970796E+00
+  Step =    9 |Energy =   -145.273064 Eh |ΔRho =  4.00E-01 -ΔEnergy =  6.81E+02
+  [iter]  9  fock=   34.1 build=    0.5 accel=    5.0 diag=   20.7 rest=    2.9 tot=   63.4ms
+  Max Alpha DIIS error:  2.1065115E+00 | Average error:  1.6819181E+00
+  Step =   10 |Energy =   -827.575573 Eh |ΔRho =  3.95E-01 -ΔEnergy =  6.82E+02
+  [iter] 10  fock=   34.0 build=    0.5 accel=    5.1 diag=   20.6 rest=    3.0 tot=   63.2ms
+  Max Alpha DIIS error:  1.6328238E+00 | Average error:  1.0365932E+00
+  Step =   11 |Energy =  -1621.085503 Eh |ΔRho =  2.36E-01 -ΔEnergy =  7.94E+02
+  [iter] 11  fock=   34.0 build=    0.5 accel=    5.1 diag=   20.7 rest=    3.1 tot=   63.3ms
+  Max Alpha DIIS error:  1.3271945E+00 | Average error:  8.1249794E-01
+  Step =   12 |Energy =  -1788.306991 Eh |ΔRho =  4.56E-01 -ΔEnergy =  1.67E+02
+  [iter] 12  fock=   34.0 build=    0.5 accel=    5.2 diag=   20.6 rest=    3.2 tot=   63.5ms
+  Max Alpha DIIS error:  2.0189711E+00 | Average error:  1.4416029E+00
+  Step =   13 |Energy =  -1120.995662 Eh |ΔRho =  3.01E-01 -ΔEnergy =  6.67E+02
+  [iter] 13  fock=   34.0 build=    0.6 accel=    5.2 diag=   20.6 rest=    3.3 tot=   63.6ms
+  Max Alpha DIIS error:  1.7090451E+00 | Average error:  1.0692417E+00
+  Step =   14 |Energy =  -1501.926609 Eh |ΔRho =  1.81E-01 -ΔEnergy =  3.81E+02
+  [iter] 14  fock=   33.9 build=    0.6 accel=    5.4 diag=   20.8 rest=    3.5 tot=   64.1ms
+  Max Alpha DIIS error:  1.7550767E+00 | Average error:  1.0102889E+00
+  Step =   15 |Energy =  -1583.772495 Eh |ΔRho =  1.37E-01 -ΔEnergy =  8.18E+01
+  [iter] 15  fock=   34.0 build=    0.5 accel=    5.5 diag=   20.8 rest=    3.5 tot=   64.4ms
+  Max Alpha DIIS error:  1.2472685E+00 | Average error:  6.8960225E-01
+  Step =   16 |Energy =  -1797.113497 Eh |ΔRho =  2.50E-01 -ΔEnergy =  2.13E+02
+  [iter] 16  fock=   34.0 build=    0.5 accel=    5.4 diag=   20.9 rest=    3.7 tot=   64.5ms
+  Max Alpha DIIS error:  2.0954049E+00 | Average error:  9.6077462E-01
+  Step =   17 |Energy =  -1692.169919 Eh |ΔRho =  2.10E-01 -ΔEnergy =  1.05E+02
+  [iter] 17  fock=   33.9 build=    0.5 accel=    5.6 diag=   20.9 rest=    3.5 tot=   64.4ms
+  Max Alpha DIIS error:  3.8988371E-01 | Average error:  1.8919050E-01
+  Step =   18 |Energy =  -1937.290673 Eh |ΔRho =  2.25E-01 -ΔEnergy =  2.45E+02
+  [iter] 18  fock=   34.0 build=    0.5 accel=    5.4 diag=   20.7 rest=    3.6 tot=   64.2ms
+  Max Alpha DIIS error:  1.7468182E+00 | Average error:  8.8700783E-01
+  Step =   19 |Energy =  -1726.191850 Eh |ΔRho =  2.22E-01 -ΔEnergy =  2.11E+02
+  [iter] 19  fock=   34.0 build=    0.5 accel=    5.4 diag=   20.7 rest=    3.5 tot=   64.1ms
+  Max Alpha DIIS error:  7.2762633E-01 | Average error:  2.2693124E-01
+  Step =   20 |Energy =  -1937.828473 Eh |ΔRho =  6.58E-02 -ΔEnergy =  2.12E+02
+  [iter] 20  fock=   34.0 build=    0.5 accel=    5.5 diag=   20.8 rest=    3.5 tot=   64.2ms
+  Max Alpha DIIS error:  1.1033700E+00 | Average error:  3.4260823E-01
+    DIIS rollback: previous step raised E by  4.150E+01 Eh (rho_diff  6.582E-02); restoring damped Fock.
+  Step =   21 |Energy =  -1896.331612 Eh |ΔRho =  6.36E-01 -ΔEnergy =  4.15E+01
+  [iter] 21  fock=   33.9 build=    0.5 accel=    5.5 diag=   21.1 rest=    3.9 tot=   64.9ms
+  Max Alpha DIIS error:  3.2374392E+00 | Average error:  2.1105901E+00
+  Step =   22 |Energy =   -155.290878 Eh |ΔRho =  6.33E-01 -ΔEnergy =  1.74E+03
+  [iter] 22  fock=   33.9 build=    0.5 accel=    5.5 diag=   20.9 rest=    3.6 tot=   64.4ms
+  Max Alpha DIIS error:  4.5756081E-01 | Average error:  1.2426816E-01
+  Step =   23 |Energy =  -1941.991509 Eh |ΔRho =  3.28E-02 -ΔEnergy =  1.79E+03
+  [iter] 23  fock=   34.0 build=    0.5 accel=    5.4 diag=   20.9 rest=    3.6 tot=   64.4ms
+  Max Alpha DIIS error:  4.5768956E-01 | Average error:  1.7046006E-01
+  Step =   24 |Energy =  -1934.137552 Eh |ΔRho =  3.55E-02 -ΔEnergy =  7.85E+00
+  [iter] 24  fock=   34.0 build=    0.5 accel=    5.4 diag=   20.8 rest=    3.6 tot=   64.3ms
+  Max Alpha DIIS error:  1.6802127E-01 | Average error:  5.4974396E-02
+  Step =   25 |Energy =  -1944.009312 Eh |ΔRho =  1.23E-02 -ΔEnergy =  9.87E+00
+  [iter] 25  fock=   34.0 build=    0.5 accel=    5.5 diag=   20.8 rest=    3.5 tot=   64.2ms
+  Max Alpha DIIS error:  3.3708419E-01 | Average error:  8.9674029E-02
+  Step =   26 |Energy =  -1942.515110 Eh |ΔRho =  1.18E-02 -ΔEnergy =  1.49E+00
+  [iter] 26  fock=   34.1 build=    0.5 accel=    5.4 diag=   20.9 rest=    3.5 tot=   64.4ms
+  Max Alpha DIIS error:  4.9450581E-02 | Average error:  3.0272489E-02
+  Step =   27 |Energy =  -1944.188747 Eh |ΔRho =  3.56E-03 -ΔEnergy =  1.67E+00
+  [iter] 27  fock=   34.0 build=    0.5 accel=    5.4 diag=   20.8 rest=    3.5 tot=   64.2ms
+  Max Alpha DIIS error:  4.2880971E-02 | Average error:  1.4754128E-02
+  Step =   28 |Energy =  -1944.263283 Eh |ΔRho =  1.56E-03 -ΔEnergy =  7.45E-02
+  [iter] 28  fock=   34.0 build=    0.5 accel=    5.5 diag=   20.8 rest=    3.5 tot=   64.3ms
+  Max Alpha DIIS error:  2.2417045E-02 | Average error:  1.2258113E-02
+  Step =   29 |Energy =  -1944.267474 Eh |ΔRho =  1.08E-03 -ΔEnergy =  4.19E-03
+  [iter] 29  fock=   34.0 build=    0.5 accel=    5.5 diag=   20.9 rest=    3.6 tot=   64.5ms
+  Max Alpha DIIS error:  1.4165729E-02 | Average error:  5.4515884E-03
+  Step =   30 |Energy =  -1944.278973 Eh |ΔRho =  7.85E-04 -ΔEnergy =  1.15E-02
+  [iter] 30  fock=   34.1 build=    0.4 accel=    5.4 diag=    4.6 rest=    3.6 tot=   48.1ms
+  Max Alpha DIIS error:  1.4987746E-02 | Average error:  5.4258023E-03
+  Step =   31 |Energy =  -1944.279062 Eh |ΔRho =  8.56E-04 -ΔEnergy =  8.96E-05
+  [iter] 31  fock=   34.0 build=    0.4 accel=    5.4 diag=    4.4 rest=    3.5 tot=   47.7ms
+  Max Alpha DIIS error:  9.4895192E-03 | Average error:  3.5987487E-03
+  Step =   32 |Energy =  -1944.280423 Eh |ΔRho =  8.29E-04 -ΔEnergy =  1.36E-03
+  [iter] 32  fock=   34.0 build=    0.4 accel=    5.4 diag=    4.4 rest=    3.6 tot=   47.7ms
+-------------------------------------------------------------------------------------------
+                   LIO TIMING INFORMATION:
+-------------------------------------------------------------------------------------------
+
+Total time: 4.04971s
+Total                                  4.049709s (100.00% of Total)
+  Forces                                 0.468019s ( 11.56% of Total)
+    Coulomb+Exchange-correlation           0.108904s ( 23.27% of Forces)
+      Coulomb gradients                      0.047737s ( 43.83% of Coulomb+Exchange-correlation)
+      Exchange-correlation gradients         0.044331s ( 40.71% of Coulomb+Exchange-correlation)
+    DFTD3 Gradients                        0.000000s (  0.00% of Forces)
+    Overlap gradients                      0.010607s (  2.27% of Forces)
+    QM/MM gradients                        0.348452s ( 74.45% of Forces)
+  Population Analysis                    0.001452s (  0.04% of Total)
+    Mulliken                               0.000780s ( 53.72% of Population Analysis)
+  SCF                                    3.542803s ( 87.48% of Total)
+    Finalize SCF                           0.115078s (  3.25% of SCF)
+      DFTD3 Energy                           0.000000s (  0.00% of Finalize SCF)
+      Exchange-correlation energy            0.024144s ( 20.98% of Finalize SCF)
+      energy-weighted density                0.000813s (  0.71% of Finalize SCF)
+    Initialize SCF                         0.828332s ( 23.38% of SCF)
+      1-e Fock                               0.235135s ( 28.39% of Initialize SCF)
+        Nuclear attraction                     0.011204s (  4.76% of 1-e Fock)
+        QM/MM                                  0.223759s ( 95.16% of 1-e Fock)
+      Coulomb G matrix                       0.047304s (  5.71% of Initialize SCF)
+        G invert                               0.022634s ( 47.85% of Coulomb G matrix)
+      Coulomb precalc                        0.265716s ( 32.08% of Initialize SCF)
+      Exchange-correlation grid setup        0.123592s ( 14.92% of Initialize SCF)
+      Overlap diagonalization                0.085562s ( 10.33% of Initialize SCF)
+      initial guess                          0.029780s (  3.60% of Initialize SCF)
+    Iteration                              2.523361s ( 71.22% of SCF)
+      Density build                          0.027994s (  1.11% of Iteration)
+      Fock integrals                         1.479247s ( 58.62% of Iteration)
+        Coulomb fit + Fock                     0.168594s ( 11.40% of Fock integrals)
+        Exchange-correlation Fock              1.303717s ( 88.13% of Fock integrals)
+      Fock matrix build                      0.020096s (  0.80% of Iteration)
+      Rho update & check                     0.015153s (  0.60% of Iteration)
+        Rho linear search                      0.000009s (  0.06% of Rho update & check)
+      SCF - Fock Diagonalization (sum)       0.671895s ( 26.63% of Iteration)
+      SCF - MOC base change (sum)            0.019283s (  0.76% of Iteration)
+      SCF acceleration                       0.071573s (  2.84% of Iteration)
+      SCF acceleration setup                 0.216519s (  8.58% of Iteration)
+        Conv setup - BChange AOtoON            0.091434s ( 42.23% of SCF acceleration setup)
+        Conv setup - DIIS commut               0.083419s ( 38.53% of SCF acceleration setup)
+        Conv setup - DIIS update_emat          0.041524s ( 19.18% of SCF acceleration setup)
+-------------------------------------------------------------------------------------------
+G2G Deinitialisation.
+  Max Alpha DIIS error:  1.0587791E-02 | Average error:  3.3182761E-03
+  Step =   33 |Energy =  -1944.280900 Eh |ΔRho =  5.65E-04 -ΔEnergy =  4.78E-04
+  [iter] 33  fock=   33.9 build=    0.4 accel=    5.4 diag=    4.4 rest=    3.5 tot=   47.5ms
+  Max Alpha DIIS error:  8.3346140E-03 | Average error:  2.2464144E-03
+  Step =   34 |Energy =  -1944.281481 Eh |ΔRho =  7.28E-04 -ΔEnergy =  5.80E-04
+  [iter] 34  fock=   33.9 build=    0.4 accel=    5.3 diag=    4.4 rest=    3.5 tot=   47.4ms
+  Max Alpha DIIS error:  5.6964228E-03 | Average error:  1.7339947E-03
+  Step =   35 |Energy =  -1944.281730 Eh |ΔRho =  1.90E-04 -ΔEnergy =  2.49E-04
+  [iter] 35  fock=   33.9 build=    0.4 accel=    5.3 diag=    4.3 rest=    3.5 tot=   47.5ms
+  Max Alpha DIIS error:  1.8535454E-03 | Average error:  7.9029852E-04
+  Step =   36 |Energy =  -1944.281970 Eh |ΔRho =  1.21E-04 -ΔEnergy =  2.40E-04
+  [iter] 36  fock=   33.9 build=    0.4 accel=    5.3 diag=    4.3 rest=    3.4 tot=   47.3ms
+  Max Alpha DIIS error:  1.2729686E-03 | Average error:  4.2202919E-04
+  Step =   37 |Energy =  -1944.282021 Eh |ΔRho =  9.83E-05 -ΔEnergy =  5.06E-05
+  [iter] 37  fock=   33.9 build=    0.4 accel=    5.4 diag=    4.3 rest=    3.4 tot=   47.5ms
+  Max Alpha DIIS error:  2.9581493E-04 | Average error:  1.1062637E-04
+  Step =   38 |Energy =  -1944.282037 Eh |ΔRho =  2.01E-05 -ΔEnergy =  1.62E-05
+  [iter] 38  fock=   33.9 build=    0.4 accel=    5.3 diag=   20.9 rest=    3.7 tot=   64.3ms
+  Max Alpha DIIS error:  1.7794149E-04 | Average error:  6.0037027E-05
+  Step =   39 |Energy =  -1944.282037 Eh |ΔRho =  4.88E-06 -ΔEnergy =  4.93E-07
+  [iter] 39  fock=   34.1 build=    0.5 accel=    5.4 diag=    2.3 rest=    3.7 tot=   45.9ms
+  Max Alpha DIIS error:  5.5608415E-05 | Average error:  1.8423254E-05
+  Step =   40 |Energy =  -1944.282039 Eh |ΔRho =  2.61E-06 -ΔEnergy =  1.41E-06
+  [iter] 40  fock=   33.9 build=    0.4 accel=    5.4 diag=    2.2 rest=    3.5 tot=   45.5ms
+  Convergence achieved in     40 iterations. Final energy  -1944.2820386 A.U.
+
+Final Energy Contributions in A.U.
+  Total energy =     -1941.723039
+  One electron =    -11377.988962
+  Coulomb      =      5314.119333
+  Nuclear      =      4386.804562
+  Exch. Corr.  =      -264.474045
+  QM-MM nuc.   =         2.558998
+  QM-MM elec.  =        -2.742925
+

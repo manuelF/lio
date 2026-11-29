@@ -48,7 +48,7 @@ subroutine write_forces(dxyz, natom, offset, uid)
    enddo
 
    return
-100 format (I5,2x,f10.6,2x,f10.6,2x,f10.6)
+100 format (I8,2x,f10.6,2x,f10.6,2x,f10.6)
 end subroutine write_forces
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
 

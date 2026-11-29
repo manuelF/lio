@@ -20,7 +20,7 @@
 template <class scalar_type, uint term_type, bool do_cl, bool do_qm>
 __global__ void gpu_qmmm_fock(
     uint num_terms, G2G::vec_type<scalar_type, 2>* ac_values, uint* func2nuc,
-    uint* func_code, uint* local_fock_ind, double* fock, uint global_stride,
+    unsigned long long* func_code, uint* local_fock_ind, double* fock, uint global_stride,
     G2G::vec_type<scalar_type, 3>* clatom_pos, scalar_type* clatom_chg) {
   uint ffnum = index_x(blockDim, blockIdx, threadIdx);
   int tid = threadIdx.x;
@@ -66,7 +66,7 @@ __global__ void gpu_qmmm_fock(
         // Decode the function code to figure out which two functions and two
         // primitives this thread maps to
         //
-        uint my_func_code = func_code[ffnum];
+        unsigned long long my_func_code = func_code[ffnum];
 
         uint div = MAX_CONTRACTIONS;
         uint cont2 = my_func_code % div;

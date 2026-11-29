@@ -29,8 +29,8 @@
 
 #define FORCE_BLOCK_SIZE 256
 
-// used for "types" constant memory
-#define MAX_ATOMS 200
+// used for "types" constant memory and per-block shared arrays
+#define MAX_ATOMS 1024
 
 #define COMPUTE_RMM 0
 #define COMPUTE_ENERGY_ONLY 1

@@ -158,6 +158,13 @@ extern "C" void g2g_parameter_init_(
     const unsigned int& ec_functional_id, bool& becke){
   fortran_vars.atoms = natom;
   fortran_vars.max_atoms = max_atoms;
+  if (fortran_vars.atoms > MAX_ATOMS) {
+    fprintf(stderr,
+            "ERROR: QM atom count (%u) exceeds MAX_ATOMS (%d). "
+            "Increase MAX_ATOMS in g2g/common.h and rebuild.\n",
+            fortran_vars.atoms, MAX_ATOMS);
+    abort();
+  }
   fortran_vars.gaussians = ngaussians;
 
   fortran_vars.do_forces = (nopt == 2);

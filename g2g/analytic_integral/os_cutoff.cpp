@@ -136,16 +136,17 @@ void OSIntegral<scalar_type>::new_cutoff(void) {
               // about 9000
               //       if m needs to ever be larger than that, we need to break
               //       this up into multiple arrays
-              uint this_func_code =
-                  nj;  // First, primitive # nj in the lowest part
+              unsigned long long this_func_code =
+                  static_cast<unsigned long long>(nj);  // First, primitive # nj in the lowest part
               this_func_code +=
-                  ni *
+                  static_cast<unsigned long long>(ni) *
                   MAX_CONTRACTIONS;  // Primitive # ni after the space for nj
               this_func_code +=
-                  j * MAX_CONTRACTIONS *
+                  static_cast<unsigned long long>(j) * MAX_CONTRACTIONS *
                   MAX_CONTRACTIONS;  // Function # j after space for primitives
               this_func_code +=
-                  i * MAX_CONTRACTIONS * MAX_CONTRACTIONS *
+                  static_cast<unsigned long long>(i) * MAX_CONTRACTIONS *
+                  MAX_CONTRACTIONS *
                   G2G::fortran_vars
                       .m;  // Finally, function # i in the highest part
 

@@ -187,7 +187,8 @@ bool OSIntegral<scalar_type>::load_input( void )
       localfunc++;
     }
     size_t gpu_size = factor_ac_cpu.bytes() + nuc_cpu.bytes();
-    gpu_size += (func_code.size() + local_dens.size()) * sizeof(uint);
+    gpu_size += func_code.size() * sizeof(unsigned long long) +
+                local_dens.size() * sizeof(uint);
     gpu_size += dens_values.size() * sizeof(scalar_type);
 //    float mb_size = (float)gpu_size / 1048576.0f;
 //    cout << "O-S common input size: " << mb_size << " MB" << endl;

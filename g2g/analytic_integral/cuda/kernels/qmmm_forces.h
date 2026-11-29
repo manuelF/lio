@@ -21,7 +21,7 @@
 template <class scalar_type, uint term_type, bool do_cl, bool do_qm>
 __global__ void gpu_qmmm_forces(
     uint num_terms, G2G::vec_type<scalar_type, 2>* ac_values, uint* func2nuc,
-    scalar_type* dens_values, uint* func_code, uint* local_dens,
+    scalar_type* dens_values, unsigned long long* func_code, uint* local_dens,
     G2G::vec_type<scalar_type, 3>* mm_forces,
     G2G::vec_type<scalar_type, 3>* qm_forces, uint global_stride,
     G2G::vec_type<scalar_type, 3>* clatom_pos, scalar_type* clatom_chg) {
@@ -68,7 +68,7 @@ __global__ void gpu_qmmm_forces(
         // Decode the function code to figure out which two functions and two
         // primitives this thread maps to
         //
-        uint my_func_code = func_code[ffnum];
+        unsigned long long my_func_code = func_code[ffnum];
 
         uint div = MAX_CONTRACTIONS;
         uint cont2 = my_func_code % div;

@@ -1,4 +1,5 @@
 #include "global_memory_pool.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,20 @@ int GlobalMemoryPool::tryAlloc(size_t size) {
   cudaGetDevice(&current_device);
 #endif
   if (_freeGlobalMemory[current_device] < size) return 1;
+#if GPU_KERNELS
+  // Guard against uncounted GPU allocations (cuBLAS/cuSOLVER workspaces,
+  // per-group accumulators, transient transpose buffers, fragmentation) so
+  // caching gracefully falls back to streaming instead of triggering CUDA OOM.
+  size_t live_free = 0, live_total = 0;
+  if (cudaMemGetInfo(&live_free, &live_total) == cudaSuccess) {
+    const size_t min_headroom = 512ULL * 1024 * 1024;
+    const size_t pct_headroom = live_total / 10;
+    const size_t transient_headroom = size / 2;
+    const size_t headroom =
+        std::max(min_headroom, std::max(pct_headroom, transient_headroom));
+    if (live_free < size + headroom) return 1;
+  }
+#endif
   _freeGlobalMemory[current_device] -= size;
   return 0;
 }

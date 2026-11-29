@@ -1264,14 +1264,29 @@ void PointGroupGPU<scalar_type>::solve_closed(
   }
   timers.rmm.pause_and_sync();
 
-  /* clear functions */
-  if(!(this->inGlobal)) {
+  /* clear functions and per-group scratch when not cached in global memory */
+  if (!(this->inGlobal)) {
     function_values.deallocate();
     gradient_values.deallocate();
     hessian_values_transposed.deallocate();
+    rmm_scaled_scratch.deallocate();
+    partial_densities_a_cached.deallocate();
+    dxyz_a_cached.deallocate();
+    dd1_a_cached.deallocate();
+    dd2_a_cached.deallocate();
+    factors_a_cached.deallocate();
+    energy_cached.deallocate();
+    rmm_output_cached.deallocate();
+    rmm_bigs_gpu.deallocate();
+    rmm_rows_gpu.deallocate();
+    rmm_cols_gpu.deallocate();
+    point_weights_gpu_cached.deallocate();
+    gpu_release_group_rmm_texture(this->cached_tex, this->cached_tex_src);
+    this->cached_rmm_w = 0;
+    this->cached_rmm_h = 0;
+    rdm_local_dev_a_cached.deallocate();
     this->open_gemm_layout = false;
   }
-  // cuArray + textureObject are now cached on the group; freed in dtor.
 }
 
 //======================
@@ -1931,11 +1946,35 @@ void PointGroupGPU<scalar_type>::solve_opened(
   }
   timers.rmm.pause_and_sync();
 
-  /* clear functions */
-  if(!(this->inGlobal)) {
+  /* clear functions and per-group scratch when not cached in global memory */
+  if (!(this->inGlobal)) {
     function_values.deallocate();
     gradient_values.deallocate();
     hessian_values_transposed.deallocate();
+    rmm_scaled_scratch.deallocate();
+    partial_densities_a_cached.deallocate();
+    partial_densities_b_cached.deallocate();
+    dxyz_a_cached.deallocate();
+    dd1_a_cached.deallocate();
+    dd2_a_cached.deallocate();
+    dxyz_b_cached.deallocate();
+    dd1_b_cached.deallocate();
+    dd2_b_cached.deallocate();
+    factors_a_cached.deallocate();
+    factors_b_cached.deallocate();
+    energy_cached.deallocate();
+    rmm_output_ab_cached.deallocate();
+    rmm_bigs_gpu.deallocate();
+    rmm_rows_gpu.deallocate();
+    rmm_cols_gpu.deallocate();
+    point_weights_gpu_cached.deallocate();
+    gpu_release_group_rmm_texture(this->cached_tex, this->cached_tex_src);
+    gpu_release_group_rmm_texture(this->cached_tex_b, this->cached_tex_src_b);
+    this->cached_rmm_w = 0;
+    this->cached_rmm_h = 0;
+    rdm_local_dev_a_cached.deallocate();
+    rdm_local_dev_b_cached.deallocate();
+    rdm_local_dev_ab_cached.deallocate();
     this->open_gemm_layout = false;
   }
   // cuArrays + textureObjects are cached on the group; freed in dtor.

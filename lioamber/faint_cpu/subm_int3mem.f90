@@ -94,7 +94,8 @@ subroutine int3mem(r, d, natom, ntatom)
    integer           :: ns, nsd, nd, ndd, np, npd, kknan, knan, lk,            &
                         lij, l1, l2, l3, l4, l5, l6, l12, l23, l34, l45, l56,  &
                         ifunct, jfunct, kfunct, nci, ncj, nck, lcount,         &
-                        cool_ind, Ll(3)
+                        Ll(3)
+   integer(kind=8)   :: cool_ind, Md8
    logical           :: done_sp, done_dp
 
    allocate (Jx(M))
@@ -103,6 +104,7 @@ subroutine int3mem(r, d, natom, ntatom)
    start_s = 0
    ns  = nshell(0) ; np  = nshell(1) ; nd  = nshell(2)
    nsd = nshelld(0); npd = nshelld(1); ndd = nshelld(2)
+   Md8 = int(Md, kind=8)
 
    sq3=1.D0
    if (NORM) sq3 = dsqrt(3.D0)
@@ -408,7 +410,7 @@ subroutine int3mem(r, d, natom, ntatom)
    if (allocated(kkind))  deallocate(kkind)
    if (allocated(cools))  deallocate(cools)
    if (allocated(kkinds)) deallocate(kkinds)
-   allocate(cool(kknumd*Md), cools(kknums*Md))
+   allocate(cool(int(kknumd, 8) * Md8), cools(int(kknums, 8) * Md8))
    allocate(kkind(kknumd)  , kkinds(kknums))
    ! End of cool dimensions
 
@@ -424,12 +426,12 @@ subroutine int3mem(r, d, natom, ntatom)
    ! element built from them) are identical to the serial version.
    !$omp parallel default(shared) private(cool_ind)
    !$omp do schedule(static)
-   do cool_ind = 1, size(cool)
+   do cool_ind = 1_8, size(cool, kind=8)
       cool(cool_ind) = 0.0D0
    enddo
    !$omp end do nowait
    !$omp do schedule(static)
-   do cool_ind = 1, size(cools)
+   do cool_ind = 1_8, size(cools, kind=8)
       cools(cool_ind) = 0.0
    enddo
    !$omp end do
@@ -494,10 +496,10 @@ subroutine int3mem(r, d, natom, ntatom)
                                sks * FUNCT(0,uf) / (ad(kfunct,nck) * dsqrt(t0))
 
                         if (rexp .lt. rmaxs) then
-                           cool_ind = (kknumd -1) * Md + kfunct
+                           cool_ind = (kknumd -1) * Md8 + kfunct
                            cool(cool_ind) = cool(cool_ind) + term
                         else
-                           cool_ind = (kknums -1) * Md + kfunct
+                           cool_ind = (kknums -1) * Md8 + kfunct
                            cools(cool_ind) = cools(cool_ind) + real(term)
                         endif
                      enddo
@@ -528,10 +530,10 @@ subroutine int3mem(r, d, natom, ntatom)
                            term = (W(l1) - r(Nucd(kfunct),l1)) * ss1s
 
                            if (rexp .lt. rmaxs) then
-                              cool_ind = (kknumd -1) * Md + kfunct + l1 -1
+                              cool_ind = (kknumd -1) * Md8 + kfunct + l1 -1
                               cool(cool_ind) = cool(cool_ind) + term
                            else
-                              cool_ind = (kknums -1) * Md + kfunct + l1 -1
+                              cool_ind = (kknums -1) * Md8 + kfunct + l1 -1
                               cools(cool_ind) = cools(cool_ind) + real(term)
                            endif
                         enddo
@@ -575,10 +577,10 @@ subroutine int3mem(r, d, natom, ntatom)
 
                               l12  = Ll(l1) + l2
                               if (rexp .lt. rmaxs) then
-                                 cool_ind = (kknumd -1) * Md + kfunct + l12 -1
+                                 cool_ind = (kknumd -1) * Md8 + kfunct + l12 -1
                                  cool(cool_ind) = cool(cool_ind) + term
                               else
-                                 cool_ind = (kknums -1) * Md + kfunct + l12 -1
+                                 cool_ind = (kknums -1) * Md8 + kfunct + l12 -1
                                  cools(cool_ind) = cools(cool_ind) + real(term)
                               endif
                            enddo
@@ -669,10 +671,10 @@ subroutine int3mem(r, d, natom, ntatom)
                                         (W(l1) - Q(l1)            ) * ss1s)
 
                         if (rexp .lt. rmaxs) then
-                           cool_ind = (l1 + kknumd -4) * Md + kfunct
+                           cool_ind = (l1 + kknumd -4) * Md8 + kfunct
                            cool(cool_ind) = cool(cool_ind) + term
                         else
-                           cool_ind = (l1 + kknums -4) * Md + kfunct
+                           cool_ind = (l1 + kknums -4) * Md8 + kfunct
                            cools(cool_ind) = cools(cool_ind) + real(term)
                         endif
                      enddo
@@ -714,10 +716,10 @@ subroutine int3mem(r, d, natom, ntatom)
                            term = term * ccoef
 
                            if(rexp .lt. rmaxs) then
-                              cool_ind = (l1 + kknumd-4) * Md + kfunct + l2 -1
+                              cool_ind = (l1 + kknumd-4) * Md8 + kfunct + l2 -1
                               cool(cool_ind) = cool(cool_ind) + term
                            else
-                              cool_ind = (l1 + kknums-4) * Md + kfunct + l2 -1
+                              cool_ind = (l1 + kknums-4) * Md8 + kfunct + l2 -1
                               cools(cool_ind) = cools(cool_ind) + real(term)
                            endif
 
@@ -786,10 +788,10 @@ subroutine int3mem(r, d, natom, ntatom)
 
                               l23 = Ll(l2) + l3
                               if(rexp .lt. rmaxs) then
-                                 cool_ind = (l1 + kknumd -4)*Md + kfunct + l23-1
+                                 cool_ind = (l1 + kknumd -4)*Md8+kfunct + l23-1
                                  cool(cool_ind) = cool(cool_ind) + term
                               else
-                                 cool_ind = (l1 + kknums -4)*Md + kfunct + l23-1
+                                 cool_ind = (l1 + kknums -4)*Md8+kfunct + l23-1
                                  cools(cool_ind) = cools(cool_ind) + real(term)
                               endif
                            enddo
@@ -923,16 +925,16 @@ subroutine int3mem(r, d, natom, ntatom)
                               lcount = lcount +1
                               if (rexp .lt. rmaxs) then
                                  if (ifunct .eq. jfunct) then
-                                    cool_ind = (lcount + kknumd -7) *Md + kfunct
+                                    cool_ind = (lcount + kknumd -7) *Md8+kfunct
                                  else
-                                    cool_ind = (lcount + kknumd -10)*Md + kfunct
+                                    cool_ind = (lcount + kknumd -10)*Md8+kfunct
                                  endif
                                  cool(cool_ind) = cool(cool_ind) + term
                               else
                                  if (ifunct .eq. jfunct) then
-                                    cool_ind = (lcount + kknums -7) *Md + kfunct
+                                    cool_ind = (lcount + kknums -7) *Md8+kfunct
                                  else
-                                    cool_ind = (lcount + kknums -10)*Md + kfunct
+                                    cool_ind = (lcount + kknums -10)*Md8+kfunct
                                  endif
                                  cools(cool_ind) = cools(cool_ind) + real(term)
                               endif
@@ -1005,20 +1007,20 @@ subroutine int3mem(r, d, natom, ntatom)
 
                                  if (rexp .lt. rmaxs) then
                                     if (ifunct .eq. jfunct) then
-                                       cool_ind = (lcount + kknumd -7)  * Md + &
+                                       cool_ind = (lcount + kknumd -7) *Md8 + &
                                                   kfunct + l3 -1
                                     else
-                                       cool_ind = (lcount + kknumd -10) * Md + &
+                                       cool_ind = (lcount + kknumd -10)*Md8 + &
                                                   kfunct + l3 -1
                                     endif
                                     cool(cool_ind) = cool(cool_ind) + term
 
                                  else
                                     if (ifunct .eq. jfunct) then
-                                       cool_ind = (lcount + kknums -7)  * Md + &
+                                       cool_ind = (lcount + kknums -7) *Md8 + &
                                                   kfunct + l3 -1
                                     else
-                                       cool_ind = (lcount + kknums -10) * Md + &
+                                       cool_ind = (lcount + kknums -10)*Md8 + &
                                                   kfunct + l3 -1
                                     endif
                                     cools(cool_ind)=cools(cool_ind) + real(term)
@@ -1128,19 +1130,19 @@ subroutine int3mem(r, d, natom, ntatom)
                                     l34 = Ll(l3) + l4
                                     if (rexp .lt. rmaxs) then
                                        if (ifunct .eq. jfunct) then
-                                          cool_ind = (lcount + kknumd -7 )*Md +&
+                                          cool_ind = (lcount + kknumd -7 )*Md8+&
                                                      kfunct + l34 -1
                                        else
-                                          cool_ind = (lcount + kknumd -10)*Md +&
+                                          cool_ind = (lcount + kknumd -10)*Md8+&
                                                      kfunct + l34 -1
                                        endif
                                        cool(cool_ind) = cool(cool_ind) + term
                                     else
                                        if (ifunct .eq. jfunct) then
-                                          cool_ind = (lcount + kknums -7 )*Md +&
+                                          cool_ind = (lcount + kknums -7 )*Md8+&
                                                      kfunct + l34 -1
                                        else
-                                          cool_ind = (lcount + kknums -10)*Md +&
+                                          cool_ind = (lcount + kknums -10)*Md8+&
                                                      kfunct + l34 -1
                                        endif
                                        cools(cool_ind) = cools(cool_ind) + &
@@ -1251,10 +1253,10 @@ subroutine int3mem(r, d, natom, ntatom)
 
                            l12 = Ll(l1) + l2
                            if (rexp .lt. rmaxs) then
-                              cool_ind = (l12 + kknumd -7) * Md + kfunct
+                              cool_ind = (l12 + kknumd -7) * Md8 + kfunct
                               cool(cool_ind) = cool(cool_ind) + term
                            else
-                              cool_ind = (l12 + kknums -7) * Md + kfunct
+                              cool_ind = (l12 + kknums -7) * Md8 + kfunct
                               cools(cool_ind) = cools(cool_ind) + real(term)
                            endif
                         enddo
@@ -1319,10 +1321,10 @@ subroutine int3mem(r, d, natom, ntatom)
 
                               l12 = Ll(l1) + l2
                               if (rexp .lt. rmaxs) then
-                                 cool_ind = (l12 + kknumd -7)*Md + kfunct + l3-1
+                                 cool_ind = (l12 + kknumd -7)*Md8+kfunct + l3-1
                                  cool(cool_ind) = cool(cool_ind) + term
                               else
-                                 cool_ind = (l12 + kknums -7)*Md + kfunct + l3-1
+                                 cool_ind = (l12 + kknums -7)*Md8+kfunct + l3-1
                                  cools(cool_ind) = cools(cool_ind) + real(term)
                               endif
                            enddo
@@ -1425,11 +1427,11 @@ subroutine int3mem(r, d, natom, ntatom)
                                  l12 = Ll(l1) + l2
                                  l34 = Ll(l3) + l4
                                  if (rexp .lt. rmaxs) then
-                                    cool_ind = (l12 + kknumd -7) * Md + kfunct &
+                                    cool_ind = (l12 + kknumd -7)*Md8 + kfunct &
                                              + l34 -1
                                     cool(cool_ind) = cool(cool_ind) + term
                                  else
-                                    cool_ind = (l12 + kknums -7) * Md + kfunct &
+                                    cool_ind = (l12 + kknums -7)*Md8 + kfunct &
                                              + l34 -1
                                     cools(cool_ind) = cools(cool_ind) + &
                                                       real(term)
@@ -1565,10 +1567,10 @@ subroutine int3mem(r, d, natom, ntatom)
                               l12    = Ll(l1) + l2
                               lcount = lcount +1
                               if (rexp .lt. rmaxs) then
-                                 cool_ind = (lcount + kknumd -19) * Md + kfunct
+                                 cool_ind = (lcount + kknumd -19) * Md8 + kfunct
                                  cool(cool_ind) = cool(cool_ind) + term
                               else
-                                 cool_ind = (lcount + kknums -19) * Md + kfunct
+                                 cool_ind = (lcount + kknums -19) * Md8 + kfunct
                                  cools(cool_ind) = cools(cool_ind) + real(term)
                               endif
                            enddo
@@ -1665,11 +1667,11 @@ subroutine int3mem(r, d, natom, ntatom)
 
                                  l12=Ll(l1)+l2
                                  if (rexp .lt. rmaxs) then
-                                    cool_ind = (lcount + kknumd -19) * Md + &
+                                    cool_ind = (lcount + kknumd -19) * Md8 + &
                                                kfunct + l4 -1
                                     cool(cool_ind) = cool(cool_ind) + term
                                  else
-                                    cool_ind = (lcount + kknums -19) * Md + &
+                                    cool_ind = (lcount + kknums -19) * Md8 + &
                                                kfunct + l4 -1
                                     cools(cool_ind)=cools(cool_ind) + real(term)
                                  endif
@@ -1809,11 +1811,11 @@ subroutine int3mem(r, d, natom, ntatom)
 
                                     l45 = Ll(l4) + l5
                                     if (rexp .lt. rmaxs) then
-                                       cool_ind = (lcount + kknumd -19) * Md + &
+                                       cool_ind = (lcount + kknumd -19)*Md8 + &
                                                   kfunct + l45 -1
                                        cool(cool_ind) = cool(cool_ind) + term
                                     else
-                                       cool_ind = (lcount + kknums -19) * Md + &
+                                       cool_ind = (lcount + kknums -19)*Md8 + &
                                                    kfunct + l45 -1
                                        cools(cool_ind) = cools(cool_ind) + &
                                                          real(term)
@@ -2017,19 +2019,19 @@ subroutine int3mem(r, d, natom, ntatom)
                                     lcount = lcount +1
                                     if (rexp .lt. rmaxs) then
                                        if (jfunct .eq. ifunct) then
-                                          cool_ind = (lcount + kknumd -22) *Md &
+                                          cool_ind = (lcount + kknumd -22)*Md8 &
                                                    + kfunct
                                        else
-                                          cool_ind = (lcount + kknumd -37) *Md &
+                                          cool_ind = (lcount + kknumd -37)*Md8 &
                                                    + kfunct
                                        endif
                                        cool(cool_ind) = cool(cool_ind) + term
                                     else
                                        if (jfunct .eq. ifunct) then
-                                          cool_ind = (lcount + kknums -22) *Md &
+                                          cool_ind = (lcount + kknums -22)*Md8 &
                                                    + kfunct
                                        else
-                                          cool_ind = (lcount + kknums -37) *Md &
+                                          cool_ind = (lcount + kknums -37)*Md8 &
                                                    + kfunct
                                        endif
                                        cools(cool_ind) = cools(cool_ind) &
@@ -2198,19 +2200,19 @@ subroutine int3mem(r, d, natom, ntatom)
                                        if (rexp .lt. rmaxs) then
                                           if (jfunct .eq. ifunct) then
                                              cool_ind = (lcount + kknumd-22) * &
-                                                        Md + kfunct + l5-1
+                                                        Md8 + kfunct + l5-1
                                           else
                                              cool_ind = (lcount + kknumd-37) * &
-                                                        Md + kfunct + l5-1
+                                                        Md8 + kfunct + l5-1
                                           endif
                                           cool(cool_ind)=cool(cool_ind) + term
                                        else
                                           if (jfunct .eq. ifunct) then
                                              cool_ind = (lcount + kknums-22) * &
-                                                        Md + kfunct + l5-1
+                                                        Md8 + kfunct + l5-1
                                           else
                                              cool_ind = (lcount + kknums-37) * &
-                                                        Md + kfunct + l5-1
+                                                        Md8 + kfunct + l5-1
                                           endif
                                           cools(cool_ind) = cools(cool_ind) + &
                                                             real(term)
@@ -2473,20 +2475,20 @@ subroutine int3mem(r, d, natom, ntatom)
                                           if (rexp .lt. rmaxs) then
                                              if (jfunct .eq. ifunct) then
                                                 cool_ind = (lcount + kknumd-22)&
-                                                         * Md + kfunct + l56-1
+                                                         * Md8 + kfunct + l56-1
                                              else
                                                 cool_ind = (lcount + kknumd-37)&
-                                                         * Md + kfunct + l56-1
+                                                         * Md8 + kfunct + l56-1
                                              endif
                                              cool(cool_ind) = cool(cool_ind)   &
                                                              + term
                                           else
                                              if (jfunct .eq. ifunct) then
                                                 cool_ind = (lcount + kknums-22)&
-                                                         * Md + kfunct + l56-1
+                                                         * Md8 + kfunct + l56-1
                                              else
                                                 cool_ind = (lcount + kknums-37)&
-                                                         * Md + kfunct + l56-1
+                                                         * Md8 + kfunct + l56-1
                                              endif
                                              cools(cool_ind) = cools(cool_ind) &
                                                              + real(term)
