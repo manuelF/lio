@@ -147,10 +147,8 @@ subroutine diis_update_emat(niter, ndiist, M_in, open_shell)
 
    head_slot = diis_head
    ! Commut_data_r builds FP_PFm as exact antisymmetric (A(k,j) == -A(j,k)
-   ! bit-for-bit), so tr(A * B) = sum_{j,k} A(j,k)*B(k,j) = -sum_{j,k} A(j,k)*B(j,k)
-   ! directly with stride-1 reads — no transposed FP_PFm_T copy needed.
-   ! Parallelizing the outer ii loop keeps each entry's (kk,jj) reduction order
-   ! identical to sequential execution (100% bit-exact).
+   ! bit-for-bit, A(k,k) == 0), so tr(A * B) = -2 * sum_{k<j} A(j,k) * B(j,k).
+   ! Reading only the strict lower triangle halves memory traffic and FLOPs.
    !$omp parallel do default(none) &
    !$omp shared(ndiist, ndiis, diis_head, head_slot, M_in, open_shell, FP_PFm, EMAT) &
    !$omp private(ii, k_ind, k_slot, tr, kk, jj) if(M_in >= 128 .and. ndiist >= 2)
@@ -158,20 +156,20 @@ subroutine diis_update_emat(niter, ndiist, M_in, open_shell)
       k_ind  = ii + (ndiis - ndiist)
       k_slot = mod(diis_head + k_ind - 1, ndiis) + 1
       tr = 0.0d0
-      do kk = 1, M_in
-         do jj = 1, M_in
+      do kk = 1, M_in - 1
+         do jj = kk + 1, M_in
             tr = tr + FP_PFm(jj,kk,head_slot,1) * FP_PFm(jj,kk,k_slot,1)
          enddo
       enddo
       if (open_shell) then
-         do kk = 1, M_in
-            do jj = 1, M_in
+         do kk = 1, M_in - 1
+            do jj = kk + 1, M_in
                tr = tr + FP_PFm(jj,kk,head_slot,2) * FP_PFm(jj,kk,k_slot,2)
             enddo
          enddo
       endif
-      EMAT(ndiist,ii) = -tr
-      EMAT(ii,ndiist) = -tr
+      EMAT(ndiist,ii) = -2.0d0 * tr
+      EMAT(ii,ndiist) = -2.0d0 * tr
    enddo
    !$omp end parallel do
 
@@ -293,11 +291,11 @@ subroutine diis_get_new_fock(fock, ndiist, M_in, spin, bdiis_on)
    endif
 100 continue
 
-   ! Build new Fock as an extrapolation of previous steps.
-   ! Per-element accumulation order matches the original kk = 1..ndiist
-   ! left-to-right sum (100% bit-identical to preserve heme convergence), while
-   ! strip-mining rows in L1-resident chunks (256 doubles = 2 KB) and
-   ! parallelizing over columns avoids streaming `fock` to DRAM ndiist times.
+   ! Build new symmetric Fock as an extrapolation of previous steps.
+   ! Compute only the lower triangle (ii >= jj) in 256-row L1-resident chunks
+   ! (halving DRAM reads of the ndiis history matrices) and mirror into the
+   ! upper triangle. Per-element kk = 1..ndiist sum order on the lower triangle
+   ! (the exact triangle read by DSYEVD('V','L')) is 100% preserved.
    do kk = 1, ndiist
       kknew = kk + (ndiis - ndiist)
       slots(kk) = mod(diis_head + kknew - 1, ndiis) + 1
@@ -305,9 +303,9 @@ subroutine diis_get_new_fock(fock, ndiist, M_in, spin, bdiis_on)
 
    !$omp parallel do default(none) &
    !$omp shared(M_in, ndiist, spin, slots, bcoef, fockm, fock) &
-   !$omp private(jj, ib, iend, kk, k_slot, bc, ii) if(M_in >= 128)
+   !$omp private(jj, ib, iend, kk, k_slot, bc, ii) schedule(guided) if(M_in >= 128)
    do jj = 1, M_in
-      do ib = 1, M_in, 256
+      do ib = jj, M_in, 256
          iend = min(ib + 255, M_in)
          do ii = ib, iend
             fock(ii,jj) = 0.0D0
@@ -319,6 +317,15 @@ subroutine diis_get_new_fock(fock, ndiist, M_in, spin, bdiis_on)
                fock(ii,jj) = fock(ii,jj) + bc * fockm(ii,jj,k_slot,spin)
             enddo
          enddo
+      enddo
+   enddo
+   !$omp end parallel do
+
+   !$omp parallel do default(none) shared(M_in, fock) &
+   !$omp private(jj, ii) schedule(guided) if(M_in >= 128)
+   do jj = 2, M_in
+      do ii = 1, jj - 1
+         fock(ii, jj) = fock(jj, ii)
       enddo
    enddo
    !$omp end parallel do

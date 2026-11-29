@@ -199,7 +199,8 @@ subroutine ediis_get_new_fock(fock, position, spin)
 end subroutine ediis_get_new_fock
 
 !#############################################################################!
-! Computes Tr((A1 - A2) * (B1 - B2)) for symmetric matrices (stride-1 order).
+! Computes Tr((A1 - A2) * (B1 - B2)) for symmetric matrices (lower triangle +
+! diagonal only, halving memory traffic & FLOPs).
 subroutine sym_trace_diff(A1, A2, B1, B2, M_in, trace)
    implicit none
    integer, intent(in)  :: M_in
@@ -207,13 +208,17 @@ subroutine sym_trace_diff(A1, A2, B1, B2, M_in, trace)
                            B1(M_in, M_in), B2(M_in, M_in)
    LIODBLE, intent(out) :: trace
    integer :: ii, jj
+   LIODBLE :: off_sum, diag_sum
 
-   trace = 0.0D0
+   diag_sum = 0.0D0
+   off_sum  = 0.0D0
    do jj = 1, M_in
-      do ii = 1, M_in
-         trace = trace + (A1(ii,jj) - A2(ii,jj)) * (B1(ii,jj) - B2(ii,jj))
+      diag_sum = diag_sum + (A1(jj,jj) - A2(jj,jj)) * (B1(jj,jj) - B2(jj,jj))
+      do ii = jj + 1, M_in
+         off_sum = off_sum + (A1(ii,jj) - A2(ii,jj)) * (B1(ii,jj) - B2(ii,jj))
       enddo
    enddo
+   trace = diag_sum + 2.0D0 * off_sum
 end subroutine sym_trace_diff
 
 ! Computes Tr((A1 - A2) * B) for symmetric matrices (stride-1 order).
