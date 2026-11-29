@@ -56,7 +56,8 @@ end subroutine converger_options_check
 subroutine converger_init( M_in, OPshell )
    ! Initialises and allocates matrices.
    use converger_data, only: fock_damped, told, etold, scf_prev_was_diis, &
-                             scf_prev_energy_rise
+                             scf_curr_was_diis, scf_prev_energy_rise,     &
+                             scf_last_energy
    use gpu_timers_interface
    implicit none
    integer         , intent(in) :: M_in
@@ -75,7 +76,9 @@ subroutine converger_init( M_in, OPshell )
    fock_damped(:,:,:) = 0.0D0
 
    scf_prev_was_diis    = .false.
+   scf_curr_was_diis    = .false.
    scf_prev_energy_rise = 0.0D0
+   scf_last_energy      = 0.0D0
 
    call diis_init(M_in, OPshell)
    call ediis_init(M_in, OPshell)
@@ -99,7 +102,9 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
 
    ! Sets up matrices needed for convergence acceleration, such as
    ! Emat for DIIS or Bmat for EDIIS
-   use converger_data  , only: conver_method, ndiis, nediis, dens_bchange_done
+   use converger_data  , only: conver_method, ndiis, nediis, dens_bchange_done, &
+                               scf_prev_energy_rise, scf_last_energy,           &
+                               scf_prev_was_diis, scf_curr_was_diis
    use fileio_data     , only: verbose
    use typedef_operator, only: operator
    use typedef_cumat   , only: cumat_r
@@ -128,6 +133,19 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
 
    ndiist  = min(niter, ndiis )
    nediist = min(niter, nediis)
+
+   ! Update signed energy rise and promote scf_curr_was_diis -> scf_prev_was_diis
+   ! ONCE per iteration BEFORE converger_fock runs for spin=1 and spin=2, so
+   ! energy-rejection rollback fires on the exact iteration a DIIS jump occurs
+   ! AND makes identical alpha/beta decisions on open-shell systems.
+   if (niter > 1) then
+      scf_prev_energy_rise = energy - scf_last_energy
+      scf_prev_was_diis    = scf_curr_was_diis
+   else
+      scf_prev_energy_rise = 0.0D0
+      scf_prev_was_diis    = .false.
+   endif
+   scf_last_energy = energy
 
    open_shell = .false.
    if (present(dens_opb)) open_shell = .true.
@@ -186,7 +204,7 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
    ! Gets new Fock using convergence acceleration.
    use converger_data  , only: damping_factor, fock_damped, conver_method, &
                                  level_shift, lvl_shift_en, lvl_shift_cut,   &
-                                 ndiis, nediis, scf_prev_was_diis
+                                 ndiis, nediis, scf_curr_was_diis
    use fileio_data     , only: verbose
    use typedef_operator, only: operator
    use typedef_cumat   , only: cumat_r
@@ -199,7 +217,7 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
    type(cumat_r)  , intent(in)    :: Xmat
    type(operator) , intent(inout) :: fock_op
 
-   logical :: bdiis_on, ediis_on, diis_on
+   logical :: bdiis_on, ediis_on, diis_on, rollback_on
    integer :: ndiist, nediist
    LIODBLE, allocatable :: fock(:,:)
 
@@ -209,20 +227,23 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
    nediist = min(niter, nediis)
 
    ! Selects methods according to different criteria.
-   call select_methods(diis_on, ediis_on, bdiis_on, niter, verbose, spin)
+   call select_methods(diis_on, ediis_on, bdiis_on, rollback_on, niter, verbose, spin)
 
    ! THIS IS DAMPING
    ! THIS IS SPARTA!
    ! If we are not doing diis this iteration, apply damping to F, save this
    ! F in fock_damped for next iteration's damping and put F' = X^T * F * X in
-   ! fock the newly constructed damped matrix is stored, for next iteration in
-   ! fock_damped
+   ! fock. On an energy-rejection DIIS rollback, restore the clean running
+   ! damped Fock directly instead of mixing in the exploded Fock matrix.
    if ((.not. diis_on) .and. (.not. ediis_on)) then
       if (niter == 1) then
          call fock_op%Gets_data_AO(fock_damped(:,:,spin))
          ! When conver_method /= 1, converger_setup already computed
          ! fock_op%BChange_AOtoON(Xmat, M_in) on this unmodified AO Fock.
          if (conver_method == 1) call fock_op%BChange_AOtoON(Xmat, M_in)
+      else if (rollback_on) then
+         call fock_op%Sets_data_AO(fock_damped(:,:,spin))
+         call fock_op%BChange_AOtoON(Xmat, M_in)
       else
          call fock_op%Gets_data_AO(fock)
          fock = (fock  + damping_factor * fock_damped(:,:,spin)) / &
@@ -231,6 +252,13 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
          call fock_op%Sets_data_AO(fock)
          call fock_op%BChange_AOtoON(Xmat, M_in)
       endif
+   else
+      ! Maintain fock_damped as a smooth exponentially-damped AO Fock shadow
+      ! (never raw undamped F_k, which can itself oscillate +25 Eh on metals,
+      ! and never stale from iter 2).
+      call fock_op%Gets_data_AO(fock)
+      fock_damped(:,:,spin) = (fock + damping_factor * fock_damped(:,:,spin)) / &
+                              (1.0D0 + damping_factor)
    endif
 
    ! DIIS and EDIIS
@@ -256,16 +284,15 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
          if (verbose > 3) write(*,'(2x,A)') "Applying level shift."
    endif
 
-   ! Record whether this iter used DIIS extrapolation. Used by the next iter's
-   ! energy-rejection rollback check in select_methods. Only the alpha pass
-   ! (spin == 1) writes the flag; beta uses the same diis_on decision via
-   ! select_methods, so they're always consistent.
-   if (spin == 1) scf_prev_was_diis = diis_on .or. ediis_on
+   ! Record whether this iter used DIIS/EDIIS extrapolation into scf_curr_was_diis
+   ! (promoted to scf_prev_was_diis on the next iter's converger_setup, so spin=2
+   ! in this same iter still sees the previous iter's flag).
+   if (spin == 1) scf_curr_was_diis = diis_on .or. ediis_on
 
    deallocate(fock)
 end subroutine converger_fock
 
-subroutine select_methods(diis_on, ediis_on, bdiis_on, niter, verbose, spin)
+subroutine select_methods(diis_on, ediis_on, bdiis_on, rollback_on, niter, verbose, spin)
    ! Selects the convergence acceleration method(s) to use in each step.
    use converger_data, only: good_cut, rho_diff, rho_LS, EDIIS_start, &
                              DIIS_start, bDIIS_start, conver_method,  &
@@ -276,11 +303,12 @@ subroutine select_methods(diis_on, ediis_on, bdiis_on, niter, verbose, spin)
    use gpu_timers_interface
    implicit none
    integer, intent(in)      :: niter, verbose, spin
-   logical, intent(out)     :: diis_on, ediis_on, bdiis_on
+   logical, intent(out)     :: diis_on, ediis_on, bdiis_on, rollback_on
 
-   bdiis_on = .false.
-   diis_on  = .false.
-   ediis_on = .false.
+   bdiis_on    = .false.
+   diis_on     = .false.
+   ediis_on    = .false.
+   rollback_on = .false.
    ! Checks convergence criteria.
    select case (conver_method)
       ! Always do damping
@@ -354,13 +382,14 @@ subroutine select_methods(diis_on, ediis_on, bdiis_on, niter, verbose, spin)
    if (scf_prev_was_diis .and. &
        (rho_diff < scf_rollback_rho_gate) .and. &
        (scf_prev_energy_rise > scf_rollback_threshold)) then
-      diis_on  = .false.
-      ediis_on = .false.
-      bdiis_on = .false.
+      diis_on     = .false.
+      ediis_on    = .false.
+      bdiis_on    = .false.
+      rollback_on = .true.
       if (verbose > 3 .and. spin == 1) write(*,'(2x,A,ES10.3,A,ES10.3,A)') &
          "  DIIS rollback: previous step raised E by ", &
          scf_prev_energy_rise, " Eh (rho_diff ", rho_diff, &
-         "); damping this iter."
+         "); restoring damped Fock."
    endif
 end subroutine select_methods
 
@@ -369,8 +398,8 @@ subroutine converger_check(rho_old, rho_new, energy_old, energy_new, &
    ! Checks convergence
    use fileio        , only: write_energy_convergence
    use converger_data, only: told, Etold, rho_diff, diis_error, conver_method, &
-                             rho_LS, nMax, scf_prev_energy_rise,              &
-                             conv_commut_tol, conv_rho_relax, conv_ediff_tol
+                             rho_LS, nMax, conv_commut_tol, conv_rho_relax,    &
+                             conv_ediff_tol
 
    ! Calculates convergence criteria in density matrix, and
    ! store new density matrix in Pmat_vec.
@@ -387,11 +416,6 @@ subroutine converger_check(rho_old, rho_new, energy_old, energy_new, &
 
    M2       = 2 * size(rho_new,1)
    e_diff   = abs(energy_new - energy_old)
-
-   ! Signed energy delta drives the DIIS rollback heuristic in select_methods.
-   ! Positive => energy rose; if the previous iter was a DIIS step, next iter
-   ! will fall back to damping.
-   scf_prev_energy_rise = energy_new - energy_old
 
    rho_diff = 0.0D0
    do jj = 1 , size(rho_new,1)

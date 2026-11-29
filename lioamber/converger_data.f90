@@ -90,7 +90,9 @@ module converger_data
    ! commutator. Threshold is conservative (1 Eh) so it never fires in a well-
    ! behaved SCF.
    LIODBLE :: scf_prev_energy_rise   = 0.0D0
+   LIODBLE :: scf_last_energy        = 0.0D0
    logical :: scf_prev_was_diis      = .false.
+   logical :: scf_curr_was_diis      = .false.
    LIODBLE :: scf_rollback_threshold = 10.0D0
    ! Only fire rollback when the system is close enough to converged that
    ! DIIS *should* have produced a near-stationary step. rho_diff at the
