@@ -1,169 +1,191 @@
 #include "datatypes/datatypes.fh"
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
-! SCF_EXTRAPOLATION                                                           !
-!                                                                            !
-! Cross-step density extrapolation for the SCF starting guess (Kolafa 2004,  !
-! "Always Stable Predictor-Corrector", ASPC; here the predictor used as an   !
-! SCF guess). LIO is primarily a QM/MM MD code: along a smooth BOMD /        !
-! geometry-optimization trajectory the converged density of step t is a      !
-! smooth function of the nuclear coordinates, so it can be extrapolated from !
-! the last few converged densities far more accurately than the plain VCINP  !
-! "reuse the single last density" guess. A better guess means fewer SCF      !
-! iterations every step, which multiplies over a whole trajectory.           !
-!                                                                            !
-! Predictor (k previous converged densities, i=1 newest):                    !
-!     P_pred = sum_{i=1..k} B_i * P(t+1-i),   B_i = (-1)^(i+1) * C(k,i).      !
-! These time-reversible coefficients satisfy sum_i B_i = 1, so the predicted !
-! density conserves the electron count tr(P S) = N exactly (each stored P    !
-! has the same trace and the coefficients sum to one). The prediction need   !
-! not be exactly idempotent: it is only a *guess*; the very first SCF        !
-! half-iteration rebuilds an idempotent density by diagonalization, so no    !
-! McWeeny purification is required for the guess to be valid (purification   !
-! only matters for XL-BOMD, where the propagated density enters the forces). !
-!                                                                            !
-! Safety:                                                                    !
-!   * No-op on single points and on the first trajectory step (no history).  !
-!   * The order ramps up as history fills (order = min(stored, max_order)),  !
-!     so early steps stay conservative.                                      !
-!   * Guess-only: it changes *where the SCF starts*, never the converged     !
-!     fixed point, so it cannot change the physical result -- only the       !
-!     iteration count moves. A poor extrapolation can only cost iterations,  !
-!     which the conservative default order and the self-correcting SCF bound.!
+! SCF_EXTRAPOLATION                                                            !
+!                                                                              !
+! Metric-invariant cross-step density extrapolation for the SCF starting guess !
+! (Kolafa 2004, "Always Stable Predictor-Corrector", ASPC, performed in the    !
+! symmetric Lowdin orthonormal basis P_sym = S^(1/2) P S^(1/2)).               !
+!                                                                              !
+! Why symmetric Lowdin space instead of raw AO matrices:                       !
+!   * When nuclei move between MD / geometry-optimization steps, the AO        !
+!     overlap matrix S(t) changes, so a raw AO linear combination violates     !
+!     electron conservation Tr(P_pred S(t+1)) /= N.                            !
+!   * S^(1/2) is a unique, smooth, gauge-invariant function of S(R) (no        !
+!     eigenvector sign-flip or degenerate-subspace ambiguity). Storing         !
+!     P_sym(t) = S(t)^(1/2) P(t) S(t)^(1/2), extrapolating with Kolafa         !
+!     stabilized ASPC weights (sum_i B_i = 1), and back-transforming via       !
+!     P_pred = S(t+1)^(-1/2) P_sym_pred S(t+1)^(-1/2) satisfies                !
+!       Tr(P_pred S(t+1)) = Tr(P_sym_pred) = sum_i B_i Tr(P_sym(t+1-i)) = N    !
+!     EXACTLY at the new nuclear geometry.                                     !
+!   * Kolafa stabilized ASPC coefficients (e.g. [2.8, -2.8, 1.2, -0.2],        !
+!     L1 norm = 7.0) halve noise amplification compared to raw Lagrange        !
+!     [4, -6, 4, -1] (L1 norm = 15.0).                                         !
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
 module scf_extrapolation
+   use linalg_interface        , only: dgemm
+   use packed_storage_interface, only: spunpack_rho, spunpack, sprepack
    implicit none
    private
    public :: scf_extrap_predict, scf_extrap_store, scf_extrap_reset
 
-   ! Maximum predictor order (ring-buffer depth). Order 4 (coefficients
-   ! 4,-6,4,-1) is a robust ASPC default: high enough to capture the smooth
-   ! trajectory curvature, low enough to stay stable against trajectory noise.
    integer, parameter :: max_order = 4
+   logical, parameter :: enabled   = .true.
 
-   ! Ships unconditionally on (no-toggle rule). Compile-time switch only: flip to
-   ! .false. and rebuild to A/B-benchmark the extrapolation; the dead branch is
-   ! then removed by the optimizer.
-   logical, parameter :: enabled = .true.
-   integer      :: stored      = 0        ! number of valid history entries
-   integer      :: head        = 0        ! ring slot of the newest entry (1..max_order)
-   integer      :: vlen        = 0        ! length of the stored vectors (MM)
-   logical      :: hist_open   = .false.  ! spin layout of the stored history
+   integer :: stored    = 0       ! number of valid history entries
+   integer :: head      = 0       ! ring slot of newest entry (1..max_order)
+   integer :: vlen      = 0       ! packed length MM = M*(M+1)/2
+   logical :: hist_open = .false. ! spin layout of stored history
 
-   ! Geometry fingerprint of the newest stored density. Extrapolation only fires
-   ! when the nuclei actually moved between steps (MD / geometry optimization);
-   ! at fixed geometry (transport / DLVN density driving, TD predictor, repeated
-   ! property solves) the density is not a smooth function of the coordinates, so
-   ! cross-step extrapolation is meaningless and is skipped.
    LIODBLE :: geo_fp_last = 0.0D0
-   logical      :: have_geo_fp = .false.
+   logical :: have_geo_fp = .false.
 
-   ! Ring buffers (vlen, max_order). For closed shell only hist_t is used; for
-   ! open shell hist_a / hist_b hold the alpha / beta spin densities.
+   ! Ring buffers of packed lower-triangular symmetric Lowdin densities
+   ! P_sym = S^(1/2) P S^(1/2) (normal symmetric storage, no 2x off-diagonal).
    LIODBLE, allocatable :: hist_t(:,:)
    LIODBLE, allocatable :: hist_a(:,:)
    LIODBLE, allocatable :: hist_b(:,:)
 
 contains
 
-! Cheap fingerprint of a nuclear configuration, used only to detect whether the
-! geometry changed between SCF solves. A coordinate-index-weighted sum makes
-! accidental collisions between two distinct trajectory geometries vanishingly
-! unlikely (and a collision would only mean one skipped extrapolation).
 pure function geo_fingerprint(r, ntatom) result(fp)
    implicit none
-   integer        , intent(in) :: ntatom
-   LIODBLE, intent(in) :: r(ntatom,3)
+   integer, intent(in) :: ntatom
+   LIODBLE, intent(in) :: r(ntatom, 3)
    LIODBLE :: fp
-   integer        :: i, k
+   integer :: i, k
+
    fp = 0.0D0
    do k = 1, 3
       do i = 1, ntatom
-         fp = fp + r(i,k) * dble(3*i + k)
+         fp = fp + r(i, k) * dble(3 * i + k)
       enddo
    enddo
 end function geo_fingerprint
 
-! Maps a 1-based logical offset (1 = newest) to its ring slot.
 pure integer function ring_slot(offset) result(slot)
    implicit none
    integer, intent(in) :: offset
    slot = mod(head - (offset - 1) - 1 + max_order, max_order) + 1
 end function ring_slot
 
-! Drops all stored history (called when the system / spin layout changes).
 subroutine scf_extrap_reset()
    implicit none
    stored = 0
    head   = 0
 end subroutine scf_extrap_reset
 
-! Builds the predicted guess density from the converged-density history and
-! overwrites Pmat (closed) or rhoalpha/rhobeta + Pmat (open). No-op until at
-! least two converged densities are available.
-subroutine scf_extrap_predict(MM, Pmat, rhoalpha, rhobeta, openshell, r, ntatom)
+! Transforms a packed AO density vector (with LIO's 2x off-diagonal convention)
+! into packed lower-triangular Lowdin space: P_sym = sqsm * P_ao * sqsm.
+subroutine ao_vec_to_lowdin_vec(M, MM, Pvec_ao, sqsm, Pvec_sym)
    implicit none
-   integer        , intent(in)    :: MM, ntatom
-   logical        , intent(in)    :: openshell
-   ! rhoalpha / rhobeta are size 1 for closed shell (see drive.f90), so they
-   ! are assumed-shape and only ever touched on the open-shell branch.
-   LIODBLE, intent(inout) :: Pmat(MM), rhoalpha(:), rhobeta(:)
-   LIODBLE, intent(in)    :: r(ntatom,3)
+   integer, intent(in)  :: M, MM
+   LIODBLE, intent(in)  :: Pvec_ao(:), sqsm(M, M)
+   LIODBLE, intent(out) :: Pvec_sym(MM)
 
-   integer         :: order, ii, slot
+   LIODBLE, allocatable :: P_ao(:,:), tmp(:,:), P_sym(:,:)
+
+   allocate(P_ao(M, M), tmp(M, M), P_sym(M, M))
+   call spunpack_rho('L', M, Pvec_ao(1:MM), P_ao)
+   call dgemm('N', 'N', M, M, M, 1.0D0, sqsm, M, P_ao, M, 0.0D0, tmp, M)
+   call dgemm('N', 'N', M, M, M, 1.0D0, tmp,  M, sqsm, M, 0.0D0, P_sym, M)
+   call sprepack('L', M, Pvec_sym, P_sym)
+   deallocate(P_ao, tmp, P_sym)
+end subroutine ao_vec_to_lowdin_vec
+
+! Transforms a packed lower-triangular Lowdin density back to a packed AO
+! density vector (with LIO's 2x off-diagonal convention):
+!   P_ao = sqsm_inv * P_sym * sqsm_inv.
+subroutine lowdin_vec_to_ao_vec(M, MM, Pvec_sym, sqsm_inv, Pvec_ao)
+   implicit none
+   integer, intent(in)  :: M, MM
+   LIODBLE, intent(in)  :: Pvec_sym(MM), sqsm_inv(M, M)
+   LIODBLE, intent(out) :: Pvec_ao(:)
+
+   integer :: ii, jj, base
+   LIODBLE, allocatable :: P_sym(:,:), tmp(:,:), P_ao(:,:)
+
+   allocate(P_sym(M, M), tmp(M, M), P_ao(M, M))
+   call spunpack('L', M, Pvec_sym, P_sym)
+   call dgemm('N', 'N', M, M, M, 1.0D0, sqsm_inv, M, P_sym,    M, 0.0D0, tmp,  M)
+   call dgemm('N', 'N', M, M, M, 1.0D0, tmp,      M, sqsm_inv, M, 0.0D0, P_ao, M)
+
+   ! Pack lower triangle with symmetrized 2x off-diagonals (LIO RMM convention).
+   do jj = 1, M
+      base = (2 * M - jj) * (jj - 1) / 2
+      Pvec_ao(base + jj) = P_ao(jj, jj)
+      do ii = jj + 1, M
+         Pvec_ao(base + ii) = P_ao(ii, jj) + P_ao(jj, ii)
+      enddo
+   enddo
+   deallocate(P_sym, tmp, P_ao)
+end subroutine lowdin_vec_to_ao_vec
+
+! Builds the metric-consistent predicted guess density from the Lowdin-space
+! history and overwrites Pmat (closed) or rhoalpha/rhobeta + Pmat (open).
+subroutine scf_extrap_predict(M, MM, Pmat, rhoalpha, rhobeta, openshell, &
+                              r, ntatom, sqsm_inv)
+   implicit none
+   integer, intent(in)    :: M, MM, ntatom
+   logical, intent(in)    :: openshell
+   LIODBLE, intent(inout) :: Pmat(MM), rhoalpha(:), rhobeta(:)
+   LIODBLE, intent(in)    :: r(ntatom, 3), sqsm_inv(M, M)
+
+   integer :: order, ii, slot
    LIODBLE :: coef(max_order), fp
+   LIODBLE, allocatable :: pred_sym(:)
 
    if (.not. enabled)              return
-   if (vlen /= MM)                 return   ! no history for this system yet
+   if (vlen /= MM)                 return
    if (hist_open .neqv. openshell) return
-   if (stored < 2)                 return   ! <2 densities: nothing to extrapolate
-                                            ! (also covers single points / step 1)
+   if (stored < 1)                 return
 
-   ! Only extrapolate if the geometry moved since the last converged density;
-   ! at fixed geometry the density history is not a smooth trajectory.
    fp = geo_fingerprint(r, ntatom)
    if (.not. have_geo_fp)          return
-   ! Bit-exact "geometry unchanged" test. geo_fingerprint is pure and serial, so
-   ! identical coordinates reproduce identical bits; compare the bit patterns as
-   ! integers for an exact equality test.
    if (transfer(fp, 0_8) == transfer(geo_fp_last, 0_8)) return
 
    order = min(stored, max_order)
    call aspc_coeffs(order, coef)
 
+   allocate(pred_sym(MM))
    if (openshell) then
-      rhoalpha = 0.0D0
-      rhobeta  = 0.0D0
+      pred_sym = 0.0D0
       do ii = 1, order
          slot     = ring_slot(ii)
-         rhoalpha = rhoalpha + coef(ii) * hist_a(:, slot)
-         rhobeta  = rhobeta  + coef(ii) * hist_b(:, slot)
+         pred_sym = pred_sym + coef(ii) * hist_a(:, slot)
       enddo
-      Pmat = rhoalpha + rhobeta
-   else
-      Pmat = 0.0D0
+      call lowdin_vec_to_ao_vec(M, MM, pred_sym, sqsm_inv, rhoalpha)
+
+      pred_sym = 0.0D0
       do ii = 1, order
-         slot = ring_slot(ii)
-         Pmat = Pmat + coef(ii) * hist_t(:, slot)
+         slot     = ring_slot(ii)
+         pred_sym = pred_sym + coef(ii) * hist_b(:, slot)
       enddo
+      call lowdin_vec_to_ao_vec(M, MM, pred_sym, sqsm_inv, rhobeta)
+
+      Pmat(1:MM) = rhoalpha(1:MM) + rhobeta(1:MM)
+   else
+      pred_sym = 0.0D0
+      do ii = 1, order
+         slot     = ring_slot(ii)
+         pred_sym = pred_sym + coef(ii) * hist_t(:, slot)
+      enddo
+      call lowdin_vec_to_ao_vec(M, MM, pred_sym, sqsm_inv, Pmat)
    endif
+   deallocate(pred_sym)
 end subroutine scf_extrap_predict
 
-! Pushes the just-converged density onto the history ring buffer. Called once
-! per SCF solve, after convergence.
-subroutine scf_extrap_store(MM, Pmat, rhoalpha, rhobeta, openshell, r, ntatom)
+! Pushes the converged density (transformed to Lowdin space S^(1/2) P S^(1/2))
+! onto the history ring buffer.
+subroutine scf_extrap_store(M, MM, Pmat, rhoalpha, rhobeta, openshell, &
+                            r, ntatom, sqsm)
    implicit none
-   integer        , intent(in) :: MM, ntatom
-   logical        , intent(in) :: openshell
-   ! rhoalpha / rhobeta are size 1 for closed shell (see drive.f90), so they
-   ! are assumed-shape and only ever touched on the open-shell branch.
+   integer, intent(in) :: M, MM, ntatom
+   logical, intent(in) :: openshell
    LIODBLE, intent(in) :: Pmat(MM), rhoalpha(:), rhobeta(:)
-   LIODBLE, intent(in) :: r(ntatom,3)
+   LIODBLE, intent(in) :: r(ntatom, 3), sqsm(M, M)
 
    if (.not. enabled) return
 
-   ! (Re)allocate / reset when the system size or spin layout changes. Note the
-   ! parentheses around the .neqv. term: in Fortran .neqv. binds looser than
-   ! .or., so it must be grouped explicitly.
    if (vlen /= MM .or. (hist_open .neqv. openshell) .or. .not. allocated(hist_t)) then
       if (allocated(hist_t)) deallocate(hist_t)
       if (allocated(hist_a)) deallocate(hist_a)
@@ -177,38 +199,46 @@ subroutine scf_extrap_store(MM, Pmat, rhoalpha, rhobeta, openshell, r, ntatom)
 
    head = mod(head, max_order) + 1
    if (openshell) then
-      hist_a(:, head) = rhoalpha
-      hist_b(:, head) = rhobeta
-      hist_t(:, head) = Pmat
+      call ao_vec_to_lowdin_vec(M, MM, rhoalpha, sqsm, hist_a(:, head))
+      call ao_vec_to_lowdin_vec(M, MM, rhobeta,  sqsm, hist_b(:, head))
+      hist_t(:, head) = hist_a(:, head) + hist_b(:, head)
    else
-      hist_t(:, head) = Pmat
+      call ao_vec_to_lowdin_vec(M, MM, Pmat, sqsm, hist_t(:, head))
    endif
    stored = min(stored + 1, max_order)
 
-   ! Record the geometry of this converged density for the move-detection gate.
    geo_fp_last = geo_fingerprint(r, ntatom)
    have_geo_fp = .true.
 end subroutine scf_extrap_store
 
-! Time-reversible ASPC predictor coefficients B_i = (-1)^(i+1) * C(order,i),
-! i = 1..order (i = 1 is the newest density). They sum to one.
+! Kolafa (2004) stabilized ASPC predictor coefficients:
+!   B_j = (-1)^(j+1) * j * C(2*K, K-j) / C(2*K-2, K-1),   j = 1..K.
+! Satisfy sum_j B_j = 1 (exact electron count) and exact linear extrapolation,
+! with half the L1 noise amplification of raw Lagrange extrapolation:
+!   K=2: [ 2.0, -1.0 ]                      (L1 = 3.0)
+!   K=3: [ 2.5, -2.0,  0.5 ]                (L1 = 5.0 vs 7.0 Lagrange)
+!   K=4: [ 2.8, -2.8,  1.2, -0.2 ]          (L1 = 7.0 vs 15.0 Lagrange)
 pure subroutine aspc_coeffs(order, coef)
    implicit none
-   integer        , intent(in)  :: order
+   integer, intent(in)  :: order
    LIODBLE, intent(out) :: coef(:)
-   integer :: ii
-   LIODBLE :: binom
 
-   binom = 1.0D0
-   do ii = 1, order
-      ! C(order,ii) = C(order,ii-1) * (order-ii+1)/ii
-      binom = binom * dble(order - ii + 1) / dble(ii)
-      if (mod(ii, 2) == 1) then
-         coef(ii) =  binom
-      else
-         coef(ii) = -binom
-      endif
-   enddo
+   select case (order)
+      case (1)
+         coef(1) = 1.0D0
+      case (2)
+         coef(1) =  2.0D0
+         coef(2) = -1.0D0
+      case (3)
+         coef(1) =  2.5D0
+         coef(2) = -2.0D0
+         coef(3) =  0.5D0
+      case default
+         coef(1) =  2.8D0
+         coef(2) = -2.8D0
+         coef(3) =  1.2D0
+         coef(4) = -0.2D0
+   end select
 end subroutine aspc_coeffs
 
 end module scf_extrapolation

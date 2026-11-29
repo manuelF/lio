@@ -363,14 +363,14 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
 !
 !
-!  Fockbias setup
+!  Fockbias setup (tmpmat holds Lowdin S^(-1/2) and is kept until
+!  scf_extrap_predict below for metric-invariant density extrapolation).
         if ( allocated(sqsm) ) deallocate(sqsm)
         if ( allocated(tmpmat) ) deallocate(tmpmat)
         allocate( sqsm(M,M), tmpmat(M,M) )
         call overop%Gets_orthog_2m( 2, 0.0d0, tmpmat, sqsm )
         call fockbias_loads( natom, nuc )
         call fockbias_setmat( sqsm )
-        deallocate( tmpmat )
 
 
 !TBDFT: Dimensions of Xmat and Ymat are modified for TBDFT.
@@ -544,12 +544,12 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
       write(*,'(A)') "Starting SCF cycles."
    endif
 
-   ! Cross-step density extrapolation (ASPC). On MD / geometry-optimization
-   ! steps after the first, replace the plain VCINP "reuse last density" guess
-   ! with a time-reversible extrapolation of the last few converged densities.
-   ! No-op on single points and on step 1 (no history yet). Guess-only: the
-   ! converged result is unchanged, only the iteration count moves.
-   call scf_extrap_predict(MM, Pmat_vec, rhoalpha, rhobeta, OPEN, r, ntatom)
+   ! Cross-step density extrapolation (metric-invariant Lowdin ASPC). On MD /
+   ! geometry-optimization steps after the first, replace the plain VCINP guess
+   ! with an extrapolation in symmetric Lowdin space (preserving Tr(P S) = N).
+   call scf_extrap_predict(M, MM, Pmat_vec, rhoalpha, rhobeta, OPEN, r, &
+                           ntatom, tmpmat)
+   deallocate(tmpmat)
 
    converged = .false.
    call converger_init( M_f, OPEN )
@@ -941,10 +941,10 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
       converge   = converge + 1
       noconverge = 0
 
-      ! Push the converged density onto the ASPC history so the next MD /
-      ! geometry step can extrapolate from it. Only converged densities are
-      ! stored, so a failed step never poisons the trajectory history.
-      call scf_extrap_store(MM, Pmat_vec, rhoalpha, rhobeta, OPEN, r, ntatom)
+      ! Push the converged density (in symmetric Lowdin space) onto the ASPC
+      ! history so the next MD / geometry step can extrapolate from it.
+      call scf_extrap_store(M, MM, Pmat_vec, rhoalpha, rhobeta, OPEN, r, &
+                            ntatom, sqsm)
    endif
 
    if (changed_to_LS) then

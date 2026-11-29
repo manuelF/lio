@@ -79,6 +79,7 @@ $(tmplist:%.o=$(OBJPATH)/%.o) : gpu_timers_interface.o
 tmplist := SCF.o TD.o subm_int2.o subm_int3lu.o initial_guess.o fock_commuts.o
 tmplist += excitedsubs.o ehrensubs.o liosubs_math.o linear_algebra.o mathsubs.o
 tmplist += typedef_cumat.o typedef_operator.o cdft_subs.o converger_subs.o
+tmplist += scf_extrapolation.o
 $(tmplist:%.o=$(OBJPATH)/%.o) : linalg_interface.o
 
 # Explicit interfaces for the g2g_*/aint_*/int3lu_gpu_* C hooks.
@@ -96,7 +97,7 @@ $(tmplist:%.o=$(OBJPATH)/%.o) : openblas_interface.o
 
 # Explicit interfaces for the packed<->square storage helpers.
 tmplist := SCF.o TD.o drive.o liomain.o propagators.o transport.o tbdft_subs.o converger_subs.o ceed_subs.o
-tmplist += extern_functional.o initial_guess.o
+tmplist += extern_functional.o initial_guess.o scf_extrapolation.o
 tmplist += excitedsubs.o cdft_subs.o properties.o
 $(tmplist:%.o=$(OBJPATH)/%.o) : packed_storage_interface.o
 
