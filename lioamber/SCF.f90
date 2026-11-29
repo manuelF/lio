@@ -803,10 +803,18 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
          MO_coef_at_b = morb_coefat
       endif
 
-      ! Calculates HOMO-LUMO gap.
-      HL_gap = abs(Eorbs(NCOa_f+1) - Eorbs(NCOa_f))
-      if (OPEN) HL_gap = abs(min(Eorbs(NCOa_f+1),Eorbs_b(NCOb_f+1)) &
-                             - max(Eorbs(NCOa_f),Eorbs_b(NCOb_f)))
+      ! Calculates HOMO-LUMO gap (minimum same-spin gap for open shell;
+      ! level shifting only couples orbitals within the same spin channel).
+      if (NCOa_f >= 1 .and. NCOa_f < M_f) then
+         HL_gap = abs(Eorbs(NCOa_f+1) - Eorbs(NCOa_f))
+      else
+         HL_gap = 10.0D0
+      endif
+      if (OPEN) then
+         if (NCOb_f >= 1 .and. NCOb_f < M_f) then
+            HL_gap = min(HL_gap, abs(Eorbs_b(NCOb_f+1) - Eorbs_b(NCOb_f)))
+         endif
+      endif
 
       ! We are not sure how to translate the sumation over molecular orbitals
       ! and energies when changing from TBDFT system to DFT subsystem. Forces
