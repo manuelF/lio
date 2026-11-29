@@ -1,6 +1,6 @@
 # SCF & Simulation Step-Count Reduction — New Approaches (2026-11-29)
 
-**Status:** IN PROGRESS — **Phase 1 (all RC-4 bug fixes + Strategy 2 free GPU scalar $E_{\text{KS}}$ + Cholesky `dtrsv` + Löwdin ASPC) IMPLEMENTED & VERIFIED**; Phases 2–4 queued.
+**Status:** IN PROGRESS — **Phase 1 (RC-4 bug fixes + Strategy 2) & SCF Algebra/Pseudo-Diag Wave (Strategy 6B + ON-basis algebraic reductions + triangular `DTRMM`) IMPLEMENTED & VERIFIED**; Phase 2 smearing / spin-decoupled DIIS / always-on EDIIS blend in `conver_method=2` **TESTED & REJECTED** (data in §5); Phases 3–4 (`g2g` IBP GGA, grid slicing, `Rho_LS`) queued.
 **Companion to:** [`scf_iteration_reduction_strategies_2026_06_14.md`](scf_iteration_reduction_strategies_2026_06_14.md) (the earlier 18-item master catalogue).
 
 Per-iteration BLAS/LAPACK and CUDA kernels are now near their hardware floors (10–20× faster than baseline), leaving **iteration count** and **algorithmic reformulation** as the dominant remaining levers. This document records four structural root causes discovered directly in `lioamber/` and `g2g/` traces, followed by **8 original approaches** spanning precision, convergence criteria, slicing mechanisms (grid, operator, orbital subspace, basis, spectral time-step), and electronic-structure physics.
@@ -208,3 +208,55 @@ All RC-4 bug fixes plus Strategy 2 (free GPU scalar-reduced variational $E_{\tex
 | **`00_agua` 5-step geom-opt (Löwdin ASPC)** | Raw AO Lagrange (`stored>=2`), SCF#2 = 14 it | Metric-invariant Löwdin ASPC (`stored>=1`), SCF#2 = **8 it**, avg **7.46 it/SCF** | **−43% on step 2** | — | — | Smooth monotone descent |
 
 All 12 GPU-native e2e tests (`00_agua`, `01_OxyMol`, `02_Fe3H2O6`, `03_fosfatoQMMM`, `04_2_ECP`, `04_ECP`, `05_TDDFTField`, `06_QMinPcharges`, `07_TDDFTHCL`, `09_TBDFT`, `15_TrpDFTD`, `16_AoD_test`) PASS 100%.
+
+---
+
+## 5. SCF Algebra & Active-Window Pseudo-Diagonalization Wave (Measured Results & Rejected Heuristics)
+
+Building on top of Phase 1 (`ce24c9b2`), we systematically targeted every remaining CPU-SCF bottleneck (`diag`, `BChange AOtoON`, `DIIS commut`, `EMAT`, `DIIS_build`, `MOC base change`, `Overlap diagonalization`) and tested the Phase 2 convergence heuristics on the strict `OMP ∈ {1,4,6,8}` heme protocol.
+
+### 5.1 Shipped Unconditional SCF Improvements (All Verified, Zero Toggles)
+
+1. **Eliminate redundant `dens_op%BChange_AOtoON(Ymat)` + $O(M^2 N_{\text{occ}})$ low-rank DIIS commutator (`SCF.f90`, `Commut_data.f90`, `Dens_build.f90`, `converger_commons.f90`, `converger_diis.f90`, `converger_data.f90`):**
+   - Since $Y^T X \equiv I$ across all orthogonalization modes, $P'_{\text{ON}} = Y^T P_{\text{AO}} Y \equiv f \, C'_{\text{occ}} C'^{\,T}_{\text{occ}}$. Caching `C_on_occ` ($M \times N_{\text{occ}}$) drops the entire $4 M^3$ `dens_op%BChange_AOtoON` congruence and evaluates $[F', P'] = f[(F' C'_o) C'^{\,T}_o - C'_o (F' C'_o)^T]$ in $4 M^2 N_{\text{occ}}$ FLOPs (vs $2 M^3$ full `DGEMM`; $N_{\text{occ}}/M = 0.228$ on heme, $0.275$ on fosfato). Safely invalidated on `niter == 1`, `tbdft_calc /= 0`, and after `do_rho_ls`.
+2. **Triangular `DTRMM` congruence & multiplication for Cholesky `Xmat = L^{-T}` (`typedef_cumat/*`, `basechange_gemm.f90`, `linalg_interface.f90`, `BChange_data.f90`):**
+   - Default non-Löwdin orthogonalization (`method_id = 1`) produces strictly upper-triangular $X = L^{-T}$ and lower-triangular $Y = L$. Detecting `is_upper_tri` / `is_lower_tri` once in `cumat_r%set` dispatches `change_base` to two in-place BLAS-3 `DTRMM` calls (`basechange_d_trmm_inplace`: 2× fewer FLOPs, zero scratch buffer) and `multiply` to `DTRMM`. Also fixed latent Fortran implied-`SAVE` on `mode` in `BChange_data.f90`.
+   - Combined with (1), `Conv setup - BChange AOtoON` drops **3.3×–4.0×** (`18.59 → 5.70 ms/it` on heme OMP=6, `85.05 → 24.46 ms/it` on heme OMP=1, `1.77–2.23 → 0.55–0.58 ms/it` on fosfato).
+3. **Occupied-only `MOC base change` during SCF + single post-SCF full transform (`SCF.f90`, `cumat_multiply.f90`):**
+   - Transforms only `1:NCO` columns inside the SCF loop (`C_ao(:, 1:NCO) = X * C_on(:, 1:NCO)` via triangular `DTRMM`), deferring the full $M \times M$ transform and `standard_coefs` once to `Finalize SCF`. Cuts `MOC base change` **4.1×–6.9×** (`5.44 → 1.08 ms/it` heme median, `21.16 → 3.07 ms/it` OMP=1, `0.44 → 0.11 ms/it` fosfato).
+4. **Half-bandwidth symmetric/antisymmetric DIIS & EDIIS kernels (`converger_diis.f90`, `converger_ediis.f90`):**
+   - `diis_update_emat` sums only the strict lower triangle (`-2 * sum`); `diis_get_new_fock` accumulates the lower triangle in 256-row L1 tiles and mirrors to the upper triangle; `sym_trace_diff` sums lower triangle + diagonal. Cuts `DIIS update_emat` and `DIIS_build` **~1.35×–2.0×**.
+5. **Fast `Overlap diagonalization` (`Gets_orthog_2m.f90`, `typedef_sop.f90`, `SCF.f90`, `Makefile.depends`):**
+   - Replaced two slow gfortran `matmul`s in `matmul3` with $O(M^2)$ diagonal column scaling + single BLAS-3 `DGEMM`, and reused `X_min, Y_min` in `SCF.f90` when `do_lowdin()` is true.
+6. **Active-Window Woodbury–Cayley O–V Pseudo-Diagonalization (Strategy 6B — `Diagon_datamat.f90`, `typedef_operator.f90`, `SCF.f90`):**
+   - `13_Heme`'s converged spectrum has near-degenerate frontier orbitals (`gapA = 0.56 mHa`, `gapB = 2.81 mHa`) surrounded by large gaps (`36–72 mHa`) — only `W = 12` (alpha) and `W = 6` (beta) orbitals fall within `win_cut = 0.05 Ha` of the Fermi level (`W = 0` on gapped `03_fosfatoQMMM`, `gap = 176 mHa`).
+   - `Pseudo_diagon_datamat` exactly diagonalizes the tiny $W \times W$ projected frontier block $F_{AA}$ via `DSYEVD(W)` (resolving near-degeneracies and level crossings identically to full `DSYEVD`), annihilates all remaining well-separated O–V couplings via 2×2 Jacobi–Cayley tangents, and applies the exact unitary Woodbury–Cayley update ($Q^T Q = I_M$) to both $C_o$ and $C_v$ in $O(M N_o N_v)$ FLOPs (`DPOTRF` + `2×DTRSM` + `DGEMM`s).
+   - **Critical residual discipline:** Accepting loose `max_x <= 2.5e-2` at `diis_err < 5e-2` polluted DIIS on `13_Heme` (OMP median regressed `86 → 125`, `ov1` `108 → 182.5`). Tightening to `diis_err <= 1.5e-2` when `n_win > 0` with strict adaptive 1–3 sweep contraction gates (`sweep 2: max_x <= 3e-3`, `sweep 3: max_x <= 5e-4`, plus trailing $W \times W$ cleanup and one canonical `DSYEVD` in `Finalize SCF`) keeps density error $< 10^{-6}$ and **cuts `diag` 1.42×–1.75×** while improving `13_Heme` std OMP median from `95.5` down to `70.5`.
+   - Also benchmarked `cusolverDnDsyevd` (26.9 ms at $M=685$ on consumer FP64 RTX 3080 Ti vs 22.5 ms CPU `DSYEVD` and 5.7 ms CPU Woodbury–Cayley) and OpenBLAS `DSYEVR(1..N_o+1)` (42.9 ms vs 40.4 ms `DSYEVD`), confirming CPU Active-Window Woodbury–Cayley is the fastest exact-orthogonal eigensolver on this hardware.
+
+### 5.2 Before (`ce24c9b2`) vs After SCF Wave (`before_scf_opt.json` vs `after_scf_opt.json`)
+
+| Benchmark | Metric | BEFORE (`ce24c9b2`) | AFTER (SCF Wave) | Speedup / Δ |
+|-----------|--------|---------------------|------------------|-------------|
+| **`03_fosfatoQMMM` default** (3 runs, all PASS) | Iters / `ms/it` | 23–24 it / `22.29` med | **23 it** (3/3) / **`18.13`** med | **−18.7%** total `ms/it` |
+| | CPU-SCF / `diag` / `acc` / `MOC` | `10.42` / `6.25` / `3.21` / `0.44` ms | **`6.46`** / **`4.41`** / **`1.44`** / **`0.11`** ms | **1.61×** / **1.42×** / **2.24×** / **4.09×** |
+| | Wall time (median) | `1.57 s` | **`1.09 s`** | **1.45×** |
+| **`03_fosfatoQMMM` overlap=1** (2 runs, all PASS) | `ms/it` / CPU-SCF / Wall | `23.68` / `12.27` ms / `1.72 s` | **`18.17`** / **`6.84`** ms / **`1.12 s`** | **−23.3%** / **1.79×** / **1.53×** |
+| **`13_Heme` std OMP `{1,4,6,8}`** | Iters (MED / spread) | `[112, 65, 131, 79]` (**95.5**, 65–131) | **`[67, 74, 74, 64]` (70.5, 64–74)** | **−26.2%** median iters |
+| | Total `ms/it` (MED; OMP=1,6) | `156.66` (`296.1`, `147.8`) | **`106.75`** (**`171.8`**, **`102.4`**) | **−31.9%** (**−42.0%** OMP=1) |
+| | CPU-SCF `ms/it` (MED; OMP=1,6) | `102.62` (`243.4`, `93.9`) | **`53.97`** (**`119.2`**, **`49.8`**) | **1.90×** (**2.04×** OMP=1) |
+| | `diag` / `acc` / `MOC` (MED) | `47.98` / `43.71` / `5.44` ms | **`27.41`** / **`20.70`** / **`1.08`** ms | **1.75×** / **2.11×** / **5.02×** |
+| | Wall time (MED; default) | `17.34 s` (default `20.63 s`) | **`9.60 s`** (default **`9.03 s`**) | **1.81×** (default **2.29×**) |
+| **`13_Heme` ov1 OMP `{1,4,6,8}`** | Iters / `ms/it` / Wall (MED) | `108.0` / `154.06` ms / `25.49 s` | `109.0` / **`109.69`** ms / **`15.43 s`** | **−28.8%** `ms/it`, **1.65×** wall |
+
+All 12 GPU-native e2e tests pass 100%; all 9 `13_Heme` runs converge cleanly to `-3139.212184 ± 2 µHa`.
+
+### 5.3 Phase-2 Heuristics Rigorously Tested & REJECTED (Do Not Retry)
+
+1. **Strategy 5 — Residual-driven dynamic per-spin Fermi–Dirac smearing (FON-DFT) — REJECTED:**
+   - Non-monotone $k_B T$ drove heme to `DIIS_err = 7.7e-4` in 18 steps, then locked into an infinite period-2 bang-bang cycle ($k_B T = 0.020 \leftrightarrow 0$) because turning off smearing jumped `DIIS_err` back to `0.05`.
+   - Strictly monotone cooling (`smear_cool = 0.85`, `kT_max = 0.012`, `gap_cut = 0.08`) severely regressed convergence: `13_Heme` std OMP `{1,4,6,8}` median jumped `86 → 200.5` (`[312, 201, 159, 200]`), ov1 median jumped `108 → 259.0`, `heme_omp=4` trapped in a **wrong excited basin (`-3139.211495`, +690 µHa error)**, and `03_fosfatoQMMM` regressed `23 → 33 iters`. Root cause: finite-$T$ smearing relaxes into an excited Fe-$3d$ mixture (`-3139.14`) and drops the trajectory onto the wrong side of the basin boundary when cooled.
+2. **Strategy 4 (part 4) — Spin-decoupled open-shell DIIS (`EMAT(:,:,2)` independent $c_\alpha \neq c_\beta$) — REJECTED:**
+   - `13_Heme` oscillated past 363 iterations at `E ≈ -3139.04`, `DIIS_err ~ 0.05`. Root cause: in UKS, Coulomb $J[P_\alpha + P_\beta]$ strongly couples $\alpha$ and $\beta$; independent weights break total charge consistency between the extrapolated $\alpha$ and $\beta$ Fock matrices.
+3. **Strategy 4 (part 3) — Always-on Garza–Scuseria smooth EDIIS↔CDIIS blend in default `conver_method = 2` (`e_hi = 0.10, e_lo = 1e-3`) — REJECTED:**
+   - `13_Heme` std OMP median moved marginally `86.0 → 80.5`, but building `Dens_build_ON + BMAT` added `+8.5 ms/it` (`acc: 23.2 → 32.0 ms/it`), leaving net wall time flat (`11.0 s` vs `10.9 s`), while `heme_ov1` worsened `108 → 116` and `03_fosfatoQMMM` regressed `23 → 24–25 iters` and `21.5 → 23.5 ms/it`. Reverted from `conver_method = 2` (fast lower-triangle `sym_trace_diff` retained for explicit `conver_method = 6`).
