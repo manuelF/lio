@@ -83,7 +83,7 @@ subroutine diis_fock_commut(dens_op, fock_op, dens, M_in, spin)
 end subroutine diis_fock_commut
 
 subroutine diis_get_error(M_in, spin, verbose)
-   use converger_data, only: FP_PFm, diis_error, diis_head
+   use converger_data, only: FP_PFm, diis_error, diis_error_spin, diis_head
    integer, intent(in)  :: M_in, spin, verbose
 
    integer      :: ii, jj, head_slot
@@ -91,6 +91,7 @@ subroutine diis_get_error(M_in, spin, verbose)
 
    head_slot = diis_head
    max_error = maxval(abs(FP_PFm(:,:,head_slot,spin)))
+   diis_error_spin(spin) = max_error
 
    if (verbose > 3) then
       avg_error = 0.0D0

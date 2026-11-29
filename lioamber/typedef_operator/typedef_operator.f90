@@ -18,6 +18,7 @@ module typedef_operator
      procedure, pass :: Sets_dataC_ON
      procedure, pass :: Gets_dataC_ON
      procedure, pass :: Diagon_datamat
+     procedure, pass :: Pseudo_diagon_datamat
      procedure, pass :: Dens_build
      procedure, pass :: Dens_build_ON
      procedure, pass :: Commut_data_r

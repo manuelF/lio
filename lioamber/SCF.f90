@@ -44,7 +44,7 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    use SCF_aux       , only: seek_nan, standard_coefs, messup_densmat, fix_densmat
    use liosubs_math  , only: transform
    use converger_data, only: Rho_LS, nMax, have_c_on_occ, n_occ_on, f_occ_on, &
-                             C_on_occ
+                             C_on_occ, conver_method, diis_error_spin
    use converger_subs, only: converger_init, converger_fock, converger_setup, &
                              converger_check, rho_ls_init, do_rho_ls,         &
                              rho_ls_switch
@@ -95,9 +95,13 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 
    ! Persistent ON-basis MO eigenvector buffers (avoid per-iter allocate/free
    ! and retain the final converged ON eigenvectors for a single full MOC
-   ! transform at SCF exit).
+   ! transform at SCF exit and for late-iter Woodbury-Cayley pseudo-diag).
    LIODBLE, allocatable :: morb_coefon_a(:,:), morb_coefon_b(:,:)
    logical :: have_morb_coefon
+   logical :: used_pseudo, last_used_pseudo_a, last_used_pseudo_b
+   integer :: pseudo_streak_a, pseudo_streak_b
+   LIODBLE, parameter :: pseudo_err_cut = 5.0D-2
+   integer, parameter :: pseudo_max_streak = 8
 
 !------------------------------------------------------------------------------!
 !  TBDFT: variables to use as input for some subroutines instead of M and NCO
@@ -241,7 +245,11 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    if (OPEN) then
       allocate(fock_b(M_f,M_f), rho_b(M_f,M_f), morb_coefon_b(M_f,M_f))
    end if
-   have_morb_coefon = .false.
+   have_morb_coefon   = .false.
+   last_used_pseudo_a = .false.
+   last_used_pseudo_b = .false.
+   pseudo_streak_a    = 0
+   pseudo_streak_b    = 0
 
 !------------------------------------------------------------------------------!
 ! TODO: damp and gold should no longer be here??
@@ -784,10 +792,29 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
       call converger_fock(niter, M_f, fock_aop, 1, NCOa_f, HL_gap, Xmat)
       call g2g_timer_sum_pause('SCF acceleration')
 
-      ! Fock(ON) diagonalization
+      ! Fock(ON) diagonalization (use exact Woodbury-Cayley O-V pseudo-diag
+      ! when near convergence with a clean gap; fall back to full DSYEVD
+      ! periodically or whenever rotation angles / gap safety gates trigger).
       call g2g_timer_sum_start('SCF - Fock Diagonalization (sum)')
       t_diag_w = t_diag_w - omp_get_wtime()
-      call fock_aop%Diagon_datamat( morb_coefon_a, morb_energy )
+      used_pseudo = .false.
+      if (have_morb_coefon .and. (conver_method > 1) .and. &
+          (tbdft_calc == 0) .and. (M_f >= 128) .and.       &
+          (diis_error_spin(1) < pseudo_err_cut) .and.      &
+          (pseudo_streak_a < pseudo_max_streak)) then
+         morb_energy = Eorbs
+         call fock_aop%Pseudo_diagon_datamat(morb_coefon_a, morb_energy, &
+                                             M_f, NCOa_f, diis_error_spin(1), &
+                                             used_pseudo)
+      endif
+      if (used_pseudo) then
+         pseudo_streak_a    = pseudo_streak_a + 1
+         last_used_pseudo_a = .true.
+      else
+         call fock_aop%Diagon_datamat( morb_coefon_a, morb_energy )
+         pseudo_streak_a    = 0
+         last_used_pseudo_a = .false.
+      endif
       call g2g_timer_sum_pause('SCF - Fock Diagonalization (sum)')
       t_diag_w = t_diag_w + omp_get_wtime()
 
@@ -818,7 +845,24 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
          ! Fock(ON) diagonalization (beta channel)
          call g2g_timer_sum_start('SCF - Fock Diagonalization (sum)')
          t_diag_w = t_diag_w - omp_get_wtime()
-         call fock_bop%Diagon_datamat( morb_coefon_b, morb_energy )
+         used_pseudo = .false.
+         if (have_morb_coefon .and. (conver_method > 1) .and. &
+             (tbdft_calc == 0) .and. (M_f >= 128) .and.       &
+             (diis_error_spin(2) < pseudo_err_cut) .and.      &
+             (pseudo_streak_b < pseudo_max_streak)) then
+            morb_energy = Eorbs_b
+            call fock_bop%Pseudo_diagon_datamat(morb_coefon_b, morb_energy, &
+                                                M_f, NCOb_f, diis_error_spin(2), &
+                                                used_pseudo)
+         endif
+         if (used_pseudo) then
+            pseudo_streak_b    = pseudo_streak_b + 1
+            last_used_pseudo_b = .true.
+         else
+            call fock_bop%Diagon_datamat( morb_coefon_b, morb_energy )
+            pseudo_streak_b    = 0
+            last_used_pseudo_b = .false.
+         endif
          call g2g_timer_sum_pause('SCF - Fock Diagonalization (sum)')
          t_diag_w = t_diag_w + omp_get_wtime()
 
@@ -952,9 +996,14 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 
    call g2g_timer_sum_start('Finalize SCF')
 
-   ! Perform the full M x M AO MO-coefficient transform and sign
-   ! standardization once at SCF exit for properties, forces, and restarts.
+   ! Ensure canonical DSYEVD eigenpairs on exit if the final iteration used
+   ! Woodbury-Cayley pseudo-diag (guarantees exact canonical Eorbs, MO_coef_at,
+   ! energy-weighted density, forces, Mulliken, and Fukui).
    if (have_morb_coefon) then
+      if (last_used_pseudo_a) then
+         call fock_aop%Diagon_datamat(morb_coefon_a, morb_energy)
+         Eorbs = morb_energy
+      endif
       if (allocated(MO_coef_at)) then
          if (size(MO_coef_at, 1) /= M_f .or. size(MO_coef_at, 2) /= M_f) then
             deallocate(MO_coef_at)
@@ -966,6 +1015,10 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
       call Xmat%multiply(MO_coef_at, morb_coefon_a)
       call standard_coefs(MO_coef_at)
       if (OPEN) then
+         if (last_used_pseudo_b) then
+            call fock_bop%Diagon_datamat(morb_coefon_b, morb_energy)
+            Eorbs_b = morb_energy
+         endif
          if (allocated(MO_coef_at_b)) then
             if (size(MO_coef_at_b, 1) /= M_f .or. &
                 size(MO_coef_at_b, 2) /= M_f) then

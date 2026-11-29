@@ -59,7 +59,7 @@ subroutine converger_init( M_in, OPshell )
                              scf_curr_was_diis, scf_prev_energy_rise,     &
                              scf_last_energy, diis_started, ediis_started,&
                              bdiis_started, have_c_on_occ, n_occ_on,      &
-                             C_on_occ
+                             C_on_occ, diis_error_spin
    use gpu_timers_interface
    implicit none
    integer         , intent(in) :: M_in
@@ -88,6 +88,7 @@ subroutine converger_init( M_in, OPshell )
    bdiis_started        = .false.
    have_c_on_occ        = .false.
    n_occ_on(:)          = 0
+   diis_error_spin(:)   = 100.0D0
 
    call diis_init(M_in, OPshell)
    call ediis_init(M_in, OPshell)
