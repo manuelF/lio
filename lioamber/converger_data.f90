@@ -26,7 +26,7 @@ module converger_data
    LIODBLE :: lvl_shift_cut  = 0.005D0
 
    ! DIIS error cut for each convergence strategy:
-   LIODBLE :: EDIIS_start    = 1D-20
+   LIODBLE :: EDIIS_start    = 1.0D2
    LIODBLE :: DIIS_start     = 0.01D0
    LIODBLE :: bDIIS_start    = 1D-3
 
@@ -105,6 +105,7 @@ module converger_data
 
    ! Internal variables for EDIIS
    integer                   :: nediis          = 15
+   integer                   :: ediis_head      = 0
    logical                   :: EDIIS_not_ADIIS = .true.
    LIODBLE, allocatable :: ediis_fock(:,:,:,:)
    LIODBLE, allocatable :: ediis_dens(:,:,:,:)

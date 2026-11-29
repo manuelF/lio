@@ -1,6 +1,18 @@
 !#############################################################################!
-! These routines are intended for EDIIS and ADIIS convergence. However,       !
-! they do not currently work as intended. Lose time here at your own risk.    !
+! EDIIS and ADIIS convergence acceleration routines.                          !
+!                                                                             !
+! Both EDIIS and ADIIS are expressed in the unified quadratic form over the   !
+! unit simplex {c_i >= 0, sum_i c_i = 1}:                                     !
+!     min_c  f(c) = g^T c + 0.5 * c^T H c,   grad f(c) = g + H c              !
+!                                                                             !
+! In LIO's density convention (P = 2 C_occ C_occ^T for closed shell;          !
+! P_a, P_b = C_occ C_occ^T for open shell), dE = <F, dP> (summed over spins   !
+! without an extra factor of 2):                                              !
+!   * EDIIS (Kudin et al., JCP 116, 8255 (2002)):                             !
+!       g_i = E_i,   H_ij = -0.5 * <D_i - D_j, F_i - F_j>   (H_ii = 0)        !
+!   * ADIIS (Hu & Yang, JCP 132, 054109 (2010)):                              !
+!       g_i = <D_i - D_n, F_n>,                                               !
+!       H_ij = 0.5 * (<D_i - D_n, F_j - F_n> + <D_j - D_n, F_i - F_n>)        !
 !                                                                             !
 ! Externally called subroutines (from converger_commons):                     !
 !   * ediis_init                                                              !
@@ -8,48 +20,41 @@
 !   * ediis_update_energy_fock_rho                                            !
 !   * ediis_update_bmat                                                       !
 !   * ediis_get_new_fock                                                      !
-!                                                                             !
-! Internal subroutines:                                                       !
-!   * matmul_trace                                                            !
-!   * get_coefs_dfp                                                           !
-!   * get_coefs_charly                                                        !
-!   * f_coef                                                                  !
-!   * min_alpha                                                               !
-!   * gradient                                                                !
-!   * displacement                                                            !
-!                                                                             !
-! Useful references are:                                                      !
-!   * Kudin et al., JCP 116 (2002), DOI:10.1063/1.1470195 (for EDIIS)         !
-!   * Hu et al.   , JCP 132 (2010), DOI:10.1063/1.3304922 (for ADIIS)         !
-!                                                                             ! 
-! Last one losing time here: Federico Pedron, May/2019                        !
 !#############################################################################!
 subroutine ediis_init(M_in, open_shell)
-   use converger_data, only: nediis, ediis_fock, ediis_dens, BMAT, EDIIS_E,&
-                             conver_method, EDIIS_coef
-
+   use converger_data, only: nediis, ediis_head, ediis_fock, ediis_dens, BMAT, &
+                             EDIIS_E, conver_method, EDIIS_coef
    implicit none
    logical, intent(in) :: open_shell
    integer, intent(in) :: M_in
 
    if (conver_method < 6) return
-   if (.not. allocated(BMAT))       allocate(BMAT(nediis,nediis))
+   if (.not. allocated(BMAT))       allocate(BMAT(nediis, nediis))
    if (.not. allocated(EDIIS_E))    allocate(EDIIS_E(nediis))
    if (.not. allocated(EDIIS_coef)) allocate(EDIIS_coef(nediis))
    if (.not. open_shell) then
-      if (.not. allocated(ediis_fock)) allocate(ediis_fock(M_in,M_in,nediis,1))
-      if (.not. allocated(ediis_dens)) allocate(ediis_dens(M_in,M_in,nediis,1))
+      if (.not. allocated(ediis_fock)) allocate(ediis_fock(M_in, M_in, nediis, 1))
+      if (.not. allocated(ediis_dens)) allocate(ediis_dens(M_in, M_in, nediis, 1))
    else
-      if (.not. allocated(ediis_fock)) allocate(ediis_fock(M_in,M_in,nediis,2))
-      if (.not. allocated(ediis_dens)) allocate(ediis_dens(M_in,M_in,nediis,2))
+      if (.not. allocated(ediis_fock)) allocate(ediis_fock(M_in, M_in, nediis, 2))
+      if (.not. allocated(ediis_dens)) allocate(ediis_dens(M_in, M_in, nediis, 2))
    endif
 
-   BMAT       = 0.0d0
-   ediis_fock = 0.0d0
-   ediis_dens = 0.0d0
-   EDIIS_E    = 0.0d0
-   EDIIS_coef = 0.0d0
+   BMAT       = 0.0D0
+   ediis_fock = 0.0D0
+   ediis_dens = 0.0D0
+   EDIIS_E    = 0.0D0
+   EDIIS_coef = 0.0D0
+   ediis_head = 0
 end subroutine ediis_init
+
+! Maps logical index idx in [1..nlast] (1 = oldest, nlast = newest) to its
+! physical slot in the circular buffer ediis_fock / ediis_dens.
+pure integer function ediis_slot_index(idx, nlast)
+   use converger_data, only: nediis, ediis_head
+   integer, intent(in) :: idx, nlast
+   ediis_slot_index = mod(ediis_head - (nlast - idx) - 1 + nediis, nediis) + 1
+end function ediis_slot_index
 
 subroutine ediis_finalise()
    use converger_data, only: ediis_fock, ediis_dens, BMAT, EDIIS_E, &
@@ -62,608 +67,370 @@ subroutine ediis_finalise()
    if (allocated(ediis_fock)) deallocate(ediis_fock)
    if (allocated(ediis_dens)) deallocate(ediis_dens)
    if (allocated(BMAT)      ) deallocate(BMAT)
-
 end subroutine ediis_finalise
 
-subroutine ediis_update_energy_fock_rho(fock_op, dens_op, position, spin, &
-                                        niter)
-   use converger_data  , only: ediis_fock, ediis_dens, nediis
+subroutine ediis_update_energy_fock_rho(fock_op, dens_op, spin)
+   use converger_data  , only: ediis_fock, ediis_dens, nediis, ediis_head
    use typedef_operator, only: operator
-   
-   integer       , intent(in) :: position, spin, niter
-   
+   implicit none
+   integer       , intent(in) :: spin
    type(operator), intent(in) :: fock_op, dens_op
-   integer :: ii
 
-   if (niter > nediis) then
-      do ii = 1, nediis-1
-         ediis_fock(:,:,ii,spin) = ediis_fock(:,:,ii+1,spin)
-         ediis_dens(:,:,ii,spin) = ediis_dens(:,:,ii+1,spin)
-      enddo
-   endif
-
-   call fock_op%Gets_data_ON(ediis_fock(:,:,position,spin))
-   call dens_op%Gets_data_ON(ediis_dens(:,:,position,spin))
-endsubroutine ediis_update_energy_fock_rho
+   if (spin == 1) ediis_head = mod(ediis_head, nediis) + 1
+   call fock_op%Gets_data_ON(ediis_fock(:,:,ediis_head,spin))
+   call dens_op%Gets_data_ON(ediis_dens(:,:,ediis_head,spin))
+end subroutine ediis_update_energy_fock_rho
 
 subroutine ediis_update_bmat(energy, nlast, niter, M_in, open_shell)
-   use converger_data  , only: nediis, ediis_fock, ediis_dens, BMAT, EDIIS_E, &
-                               EDIIS_not_ADIIS
-   use typedef_operator, only: operator
-
+   use converger_data, only: nediis, ediis_head, ediis_fock, ediis_dens, BMAT, &
+                             EDIIS_E, EDIIS_not_ADIIS
    implicit none
-   integer     , intent(in)  :: niter, nlast, M_in
-   logical     , intent(in)  :: open_shell
-   LIODBLE, intent(in)  :: energy
+   integer, intent(in) :: niter, nlast, M_in
+   logical, intent(in) :: open_shell
+   LIODBLE, intent(in) :: energy
 
-   integer                   :: ii, jj
-   LIODBLE              :: trace1, trace2, trace3, trace4
-   trace1 = 0.0D0 ; trace2 = 0.0D0
-   trace3 = 0.0D0 ; trace4 = 0.0D0 
+   integer :: ii, jj, si, sj, slast
+   LIODBLE :: tr_a, tr_b, tr_ij, tr_ji
+
+   slast = ediis_head
 
    if (EDIIS_not_ADIIS) then
-      ! Calculates EDIIS components.
-
-      ! Updating BMAT if there are enough iterations.
+      ! EDIIS: g_i = E_i, H_ij = -0.5 * <D_i - D_j, F_i - F_j>
       if (niter > nediis) then
-         do jj = 1, nlast-1
-            EDIIS_E(jj) = EDIIS_E(jj+1)
-            do ii = 1, nlast-1
-               BMAT(ii,jj) = BMAT(ii+1,jj+1)
+         do jj = 1, nlast - 1
+            EDIIS_E(jj) = EDIIS_E(jj + 1)
+            do ii = 1, nlast - 1
+               BMAT(ii, jj) = BMAT(ii + 1, jj + 1)
             enddo
          enddo
       endif
 
-      EDIIS_E(nlast) = energy
-      do ii = 1, nlast-1
-         call matmul_trace(ediis_dens(:,:,ii,1) - ediis_dens(:,:,nlast,1), &
-                           ediis_fock(:,:,ii,1) - ediis_fock(:,:,nlast,1), &
-                           M_in, trace1)
-                           
+      EDIIS_E(nlast)     = energy
+      BMAT(nlast, nlast) = 0.0D0
+      do ii = 1, nlast - 1
+         si = ediis_slot_index(ii, nlast)
+         call sym_trace_diff(ediis_dens(:,:,si,1), ediis_dens(:,:,slast,1), &
+                             ediis_fock(:,:,si,1), ediis_fock(:,:,slast,1), &
+                             M_in, tr_a)
+         tr_b = 0.0D0
          if (open_shell) then
-            call matmul_trace(ediis_dens(:,:,ii,2) - ediis_dens(:,:,nlast,2),&
-                              ediis_fock(:,:,ii,2) - ediis_fock(:,:,nlast,2),&
-                              M_in, trace2)
+            call sym_trace_diff(ediis_dens(:,:,si,2), ediis_dens(:,:,slast,2), &
+                                ediis_fock(:,:,si,2), ediis_fock(:,:,slast,2), &
+                                M_in, tr_b)
          endif
-
-         BMAT(ii,nlast) = trace1 + trace2
-         BMAT(nlast,ii) = BMAT(ii,nlast)
-      enddo   
+         BMAT(ii, nlast) = -0.5D0 * (tr_a + tr_b)
+         BMAT(nlast, ii) = BMAT(ii, nlast)
+      enddo
    else
-      ! Calculates ADIIS components.
-      EDIIS_E  = 0.0D0
-      do ii = 1, nlast-1
-         call matmul_trace(ediis_dens(:,:,ii,1) - ediis_dens(:,:,nlast,1), &
-                           ediis_fock(:,:,nlast,1), M_in, trace1)
+      ! ADIIS: g_i = <D_i - D_n, F_n>,
+      !        H_ij = 0.5 * (<D_i - D_n, F_j - F_n> + <D_j - D_n, F_i - F_n>)
+      ! Note: g_n = 0 and H_in = H_ni = 0 by construction.
+      EDIIS_E(1:nlast)       = 0.0D0
+      BMAT(1:nlast, 1:nlast) = 0.0D0
 
+      do ii = 1, nlast - 1
+         si = ediis_slot_index(ii, nlast)
+         call sym_trace_diff_r(ediis_dens(:,:,si,1), ediis_dens(:,:,slast,1), &
+                               ediis_fock(:,:,slast,1), M_in, tr_a)
+         tr_b = 0.0D0
          if (open_shell) then
-            call matmul_trace(ediis_dens(:,:,ii,2) - ediis_dens(:,:,nlast,2), &
-                              ediis_fock(:,:,nlast,2), M_in, trace2)
+            call sym_trace_diff_r(ediis_dens(:,:,si,2), ediis_dens(:,:,slast,2), &
+                                  ediis_fock(:,:,slast,2), M_in, tr_b)
          endif
-         EDIIS_E(ii) = trace2 + trace1
-         do jj = 1, nlast-1
-            call matmul_trace(ediis_dens(:,:,ii,1) - ediis_dens(:,:,nlast,1), &
-                              ediis_fock(:,:,jj,1) - ediis_fock(:,:,nlast,1), &
-                              M_in, trace3)
+         EDIIS_E(ii) = tr_a + tr_b
+
+         do jj = ii, nlast - 1
+            sj = ediis_slot_index(jj, nlast)
+            call sym_trace_diff(ediis_dens(:,:,si,1), ediis_dens(:,:,slast,1), &
+                                ediis_fock(:,:,sj,1), ediis_fock(:,:,slast,1), &
+                                M_in, tr_a)
+            tr_b = 0.0D0
             if (open_shell) then
-               call matmul_trace(ediis_dens(:,:,ii,2)-ediis_dens(:,:,nlast,2), &
-                                 ediis_fock(:,:,jj,2)-ediis_fock(:,:,nlast,2), &
-                                 M_in, trace4)
+               call sym_trace_diff(ediis_dens(:,:,si,2), ediis_dens(:,:,slast,2), &
+                                   ediis_fock(:,:,sj,2), ediis_fock(:,:,slast,2), &
+                                   M_in, tr_b)
             endif
-            BMAT(ii,jj) = trace1 + trace2 + trace3 + trace4
-            BMAT(jj,ii) = BMAT(ii,jj)
+            tr_ij = tr_a + tr_b
+
+            if (jj == ii) then
+               BMAT(ii, ii) = tr_ij
+            else
+               call sym_trace_diff(ediis_dens(:,:,sj,1), ediis_dens(:,:,slast,1), &
+                                   ediis_fock(:,:,si,1), ediis_fock(:,:,slast,1), &
+                                   M_in, tr_a)
+               tr_b = 0.0D0
+               if (open_shell) then
+                  call sym_trace_diff(ediis_dens(:,:,sj,2), ediis_dens(:,:,slast,2), &
+                                      ediis_fock(:,:,si,2), ediis_fock(:,:,slast,2), &
+                                      M_in, tr_b)
+               endif
+               tr_ji = tr_a + tr_b
+               BMAT(ii, jj) = 0.5D0 * (tr_ij + tr_ji)
+               BMAT(jj, ii) = BMAT(ii, jj)
+            endif
          enddo
       enddo
    endif
-
 end subroutine ediis_update_bmat
 
 subroutine ediis_get_new_fock(fock, position, spin)
    use converger_data, only: EDIIS_E, ediis_fock, BMAT, EDIIS_coef
-
    implicit none
-   integer     , intent(in)  :: position, spin
+   integer, intent(in)  :: position, spin
    LIODBLE, intent(out) :: fock(:,:)
+   integer :: ii, si
 
-   integer :: ii, solver
-
-   ! Solves linear equation and gets new Fock matrix.
    if (spin == 1) then
-      solver = 0
-      if (solver == 1) then
-         call get_coefs_dfp(EDIIS_coef(1:position), EDIIS_E(1:position), &
-                           BMAT(1:position,1:position), position)
+      if (position <= 1) then
+         EDIIS_coef(1) = 1.0D0
       else
-         call get_coefs_charly(EDIIS_coef(1:position), EDIIS_E(1:position), &
-                              BMAT(1:position,1:position), position)
+         call solve_simplex_qp(EDIIS_coef(1:position), EDIIS_E(1:position), &
+                               BMAT(1:position, 1:position), position)
       endif
    endif
 
    fock = 0.0D0
    do ii = 1, position
-      fock(:,:) = fock(:,:) + EDIIS_coef(ii) * ediis_fock(:,:,ii,spin)
+      if (EDIIS_coef(ii) > 0.0D0) then
+         si = ediis_slot_index(ii, position)
+         fock(:,:) = fock(:,:) + EDIIS_coef(ii) * ediis_fock(:,:,si,spin)
+      endif
    enddo
 end subroutine ediis_get_new_fock
 
 !#############################################################################!
-subroutine matmul_trace(mat1, mat2, M_in, trace)
+! Computes Tr((A1 - A2) * (B1 - B2)) for symmetric matrices (stride-1 order).
+subroutine sym_trace_diff(A1, A2, B1, B2, M_in, trace)
    implicit none
-   integer     , intent(in)  :: M_in
-   LIODBLE, intent(in)  :: mat1(M_in,M_in), mat2(M_in, M_in)
+   integer, intent(in)  :: M_in
+   LIODBLE, intent(in)  :: A1(M_in, M_in), A2(M_in, M_in), &
+                           B1(M_in, M_in), B2(M_in, M_in)
    LIODBLE, intent(out) :: trace
-   integer      :: ii, jj
-   LIODBLE :: mat3(M_in)
-
-   mat3  = 0.0D0
-   trace = 0.0D0
-
-   do ii=1, M_in
-   do jj=1, M_in
-      mat3(ii) = mat1(ii,jj) * mat2(jj,ii) + mat3(ii)
-   enddo
-   enddo
-
-   do ii=1, M_in
-      trace = trace + mat3(ii)
-   enddo
-end subroutine matmul_trace
-
-subroutine get_coefs_dfp(coef, Ener, BMAT, ndim)
-   implicit none
-   integer     , intent(in)    :: ndim
-   LIODBLE, intent(in)    :: Ener(ndim), BMAT(ndim,ndim)
-   LIODBLE, intent(inout) :: coef(ndim)
-
-
-   integer      :: n_iter, icount, jcount
-   LIODBLE :: funct_val, sum_p, step_max, temp_val, funct_ls, check_val, &
-                   fac, fae, fad, sumdg, sumxi
-   LIODBLE, allocatable :: hessian_inv(:,:), grad(:), coef_new(:), &
-                                dgrad(:), hdgrad(:), xi(:)
-     
-   allocate(hessian_inv(ndim, ndim), xi(ndim), grad(ndim), coef_new(ndim), &
-            dgrad(ndim), hdgrad(ndim))
-
-   ! Initial guess
-   coef = 0.0d0
-   jcount = 1
-   do icount = 2, ndim
-      sumdg = Ener(icount) - BMAT(icount,icount)
-      sumxi = Ener(jcount) - BMAT(jcount,jcount)
-      if (sumdg < sumxi) jcount = icount
-   enddo
-   coef(jcount) = 0.9D0
-   do icount = 1, jcount-1
-      coef(icount) = (1.0D0 - coef(jcount)) / (ndim - 1)
-   enddo
-   do icount = jcount+1, ndim
-      coef(icount) = (1.0D0 - coef(jcount)) / (ndim - 1)
-   enddo
-   coef = coef / sum(coef)
-   
-   call f_coef(Ener, BMAT, coef, funct_val, ndim)
-   call gradient(coef, grad, Ener, BMAT, ndim)
-
-   hessian_inv = 0.0D0
-   xi = -grad
-   sum_p = 0.0D0
-   do icount = 1, ndim
-      hessian_inv(icount,icount) = 1.0D0
-      sum_p = sum_p + coef(icount) * coef(icount)
-   enddo
-
-   step_max = 100.0D0 * max(sqrt(sum_p), dble(ndim))
-   do n_iter = 1, 500
-      call line_search(ndim, coef, funct_val, grad, xi, coef_new, funct_ls, &
-                      step_max, Ener, BMAT)
-
-      ! Updates coefficients
-      xi   = coef_new - coef
-      coef = coef_new
-
-      ! Checks convergence in coefficients.
-      check_val = 0.0D0
-      do icount = 1, ndim
-         temp_val = abs(xi(icount)) / max(abs(coef(icount)), 1.0D0)
-         if (check_val < temp_val) check_val = temp_val
-      enddo
-      if (check_val > 1.0D-7) exit
-      
-      dgrad = grad
-      call gradient(coef, grad, Ener, BMAT, ndim)
-
-      ! Checks convergence in gradient.
-      check_val = 0.0D0
-      do icount = 1, ndim
-         temp_val = abs(grad(icount)) * max(abs(coef(icount)), 1.0D0) &
-                    / max(abs(funct_ls), 1.0D0)
-         if (check_val < temp_val) check_val = temp_val
-      enddo
-      if (check_val > 1.0D-7) exit
-
-      dgrad  = grad - dgrad
-      hdgrad = 0.0D0
-      do icount = 1, ndim
-      do jcount = 1, ndim
-         hdgrad(icount) = hdgrad(icount) + hessian_inv(icount, jcount) &
-                                         * dgrad(jcount)
-      enddo
-      enddo
-
-      fac   = 0.0D0
-      fae   = 0.0D0
-      sumdg = 0.0D0
-      sumxi = 0.0D0
-      do icount = 1, ndim
-         fac   = fac + dgrad(icount) * xi(icount)
-         fae   = fae + dgrad(icount) * hdgrad(icount)
-         sumdg = sumdg + dgrad(icount) * dgrad(icount)
-         sumxi = sumxi + xi(icount)    * xi(icount)
-      enddo
-
-      ! Skips update if fac is not big enough
-      if ((fac*fac) > (1D-7 * sumdg * sumxi)) then
-         fac = 1.0D0 / fac
-         fad = 1.0D0 / fae
-         dgrad = fac * xi - fad * hdgrad
-         
-         do icount = 1, ndim
-         do jcount = 1, ndim
-            hessian_inv(icount,jcount) = hessian_inv(icount,jcount)            &
-                                       + fac * xi(icount)     * xi(jcount)     &
-                                       - fad * hdgrad(icount) * hdgrad(jcount) &
-                                       + fae * dgrad(icount)  * dgrad(jcount)
-         enddo
-         enddo
-      endif
-
-      xi = 0.0D0
-      do icount = 1, ndim
-      do jcount = 1, ndim
-         xi(icount) = xi(icount) - hessian_inv(icount, jcount) * grad(jcount)
-      enddo
-      enddo
-   enddo
-  
-   if (n_iter > 500) stop "NO CONVERGENCE IN EDIIS"
-
-   ! Standardizes coefficients so that the comply with the constrains.
-
-   if (coef(ndim) < 1e-6) coef(ndim) = 1.0D0
-   sumdg = 0.0D0
-   do icount = 1, ndim
-      sumdg = sumdg + coef(icount) * coef(icount)
-   enddo
-   do icount = 1, ndim
-      coef(icount) = coef(icount) * coef(icount) / sumdg
-   enddo
-
-   deallocate(hessian_inv, xi, grad, coef_new, dgrad, hdgrad)
-end subroutine get_coefs_dfp
-
-subroutine get_coefs_charly(coef, Ener, BMAT, ndim)
-   implicit none
-   
-   integer     , intent(in)  :: ndim
-   LIODBLE, intent(in)  :: BMAT(ndim,ndim), Ener(ndim)
-   LIODBLE, intent(out) :: coef(ndim)
-
-   logical      :: converged, big_alpha1, big_alpha2, update
-   integer      :: ii, conv_steps, yind, zind(ndim-1), lastindex, newindex
-   LIODBLE :: aux_coef(ndim), new_coef(ndim), grad(ndim), &
-                   delta(ndim), r_grad(ndim-1), alpha1, alpha2,&
-                   alpha3, alpha_aux, vec_alpha2(ndim-1)
-   LIODBLE :: result1, result2
-
-   coef         = 1.0d0/dble(ndim)
-   new_coef     = 0.0d0
-   delta        = 0.0d0
-   aux_coef     = 0.0d0
-   r_grad       = 0.0d0
-   lastindex    = 0
-   newindex     = 1
-   yind         = 1
-   alpha1       = 0.0d0
-   alpha2       = 0.0d0
-   alpha3       = 0.0d0
-   alpha_aux    = 0.0d0
-   converged    = .true.
-   conv_steps   = 0
-
-   do ii=2, ndim
-      zind(ii-1) = ii
-   enddo
-
-   do while (converged .and. (conv_steps <= 100000))
-      conv_steps = conv_steps +1
-      big_alpha1 = .false.
-      big_alpha2 = .false.
-      update     = .false.
-      converged  = .false.
-
-      call gradient(coef, grad, Ener, BMAT ,ndim)
-      call displacement (grad, zind, yind, delta, coef, ndim)
-
-      do ii=1, ndim-1
-         if (abs(delta(zind(ii))) > 1.0D-8) then
-            converged = .true.
-            exit
-         endif
-      enddo
-      if (converged .eqv. .false.) then
-        exit
-      endif
-
-      if (delta(yind) < 0.0d0) then
-         alpha1 = -coef(yind) / delta(yind)
-      else
-         big_alpha1 = .true.
-      endif
-
-      do ii=1, ndim-1
-         vec_alpha2(ii) = -delta(zind(ii)) / coef(zind(ii))
-      enddo
-      alpha2 = maxval(vec_alpha2)
-      alpha2 = 1.0d0 / alpha2
-
-      if (alpha2 <= 0.0d0) then
-         big_alpha2 = .true.
-      endif
-
-      call min_alpha(Ener, BMAT, coef,delta, alpha3, ndim)
-
-      if (big_alpha1 .and. big_alpha2) then
-      elseif (big_alpha1) then
-         if (alpha3 > alpha2) alpha3 = alpha2
-         
-         call f_coef(Ener,BMAT, coef + alpha2 * delta, result1, ndim)
-         call f_coef(Ener,BMAT, coef + alpha3 * delta, result2, ndim)
-
-         if (result1 < result2) alpha3 = alpha2
-
-      elseif (big_alpha2) then
-         if (alpha3 > alpha1) then
-            alpha3  = alpha1
-            update  = .true.
-         endif
-
-         call f_coef(Ener,BMAT, coef + alpha1 * delta, result1, ndim)
-         call f_coef(Ener,BMAT, coef + alpha3 * delta, result2, ndim)
-         
-         if (result1 < result2) then
-            alpha3 = alpha1
-            update = .true.
-         endif
-
-      else
-         if (alpha1 < alpha2) then
-            alpha_aux = alpha1
-         else
-            alpha_aux = alpha2
-         endif
-         if (alpha3 > alpha_aux) alpha3 = alpha_aux
-         call f_coef(Ener,BMAT, coef + alpha_aux * delta, result1, ndim)
-         call f_coef(Ener,BMAT, coef + alpha3    * delta, result2, ndim)
-         if (result1 <  result2) alpha3 = alpha_aux
-         if (alpha3  >= alpha1 ) update = .true.
-      endif
-
-      new_coef = coef + alpha3 * delta
-      coef     = new_coef
-
-      if (update) then
-         newindex = newindex+1
-         if (newindex == ndim+1) newindex = 2
-         lastindex        = yind
-         yind             = zind(newindex-1)
-         zind(newindex-1) = lastindex
-      endif
-   enddo
-
-   ! Normalizes coefficients
-   if (coef(ndim) < 1e-6) coef(ndim) = 1.0D0
-   result1 = 0.0D0
-   do ii = 1, ndim
-      result1 = result1 + coef(ii) * coef(ii)
-   enddo
-   do ii = 1, ndim
-      coef(ii) = coef(ii) * coef(ii) / result1
-   enddo
-end subroutine get_coefs_charly
-
-subroutine line_search(ndim, x_old, f_old, grad, xi, x_new, f_new, step_max, &
-                       Ener, BMAT)
-   implicit none
-   integer     , intent(in)    :: ndim
-   LIODBLE, intent(in)    :: x_old(ndim), grad(ndim), f_old, step_max, &
-                                  Ener(ndim), BMAT(ndim, ndim)
-   LIODBLE, intent(out)   :: x_new(ndim), f_new
-   LIODBLE, intent(inout) :: xi(ndim)
-
-   integer      :: icount
-   logical      :: first_step
-   LIODBLE :: sum_x, slope, lambda_min, temp, lambda, lambda2, f_new2, &
-                   f_old2, lambda_temp, rhs1, rhs2, temp2
-
-
-   sum_x = 0.0D0
-   do icount = 1, ndim
-      sum_x = sum_x + xi(icount) * xi(icount)
-   enddo
-   sum_x = sqrt(sum_x)
-   if (sum_x > step_max) xi = xi * step_max / sum_x
-
-   slope = 0.0D0
-   do icount = 1, ndim
-      slope = slope + grad(icount) * xi(icount)
-   enddo
-
-   lambda_min = 0.0D0
-   do icount = 1, ndim
-      temp = abs(xi(icount)) / max(abs(x_old(icount)), 1.0D0)
-      if (temp > lambda_min) lambda_min = temp
-   enddo
-   lambda_min = 1.0D-7 / lambda_min
-
-   lambda  = 1.0D0
-   lambda2 = 0.0D0
-   f_new2  = 0.0D0
-   f_old2  = 0.0D0
-   first_step = .true.
-   do
-      x_new = x_old + lambda * xi
-      call f_coef(Ener, BMAT, x_new, f_new, ndim)
-
-      if (lambda < lambda_min) then
-         ! Exits cycle if step is too small.
-         x_new = x_old
-         exit
-      else if (f_new < (f_old + 1.0D-4 * lambda * slope)) then
-         ! Exits cycle if function f is decreased sufficiently.
-         exit
-      else
-         ! Runs normally
-         if (first_step) then
-            ! First step of the cycle
-            lambda_temp = - slope / (2.0D0 * (f_new - f_old - slope))
-            first_step = .false.
-         else
-            rhs1 = f_new  - f_old  - lambda  * slope
-            rhs2 = f_new2 - f_old2 - lambda2 * slope
-
-            temp  = (rhs1 / (lambda * lambda) - rhs2 / (lambda2 * lambda2)) / &
-                    (lambda - lambda2)
-            temp2 = (- lambda2 * rhs1 / (lambda  * lambda)   &
-                     + lambda  * rhs2 / (lambda2 * lambda2)) &
-                     / (lambda - lambda2)
-            if (abs(temp) < 1E-37) then
-               lambda_temp = - slope / (2.0D0 * temp2)
-            else
-               lambda_temp = (-temp2 + &
-                              sqrt(temp2 * temp2 - 3.0D0 * temp * slope)) &
-                              / (3.0D0 * temp)
-            endif
-            if (lambda_temp > 0.5D0 * lambda) lambda_temp = 0.5D0 * lambda
-         endif
-      endif
-
-      lambda2 = lambda
-      f_new2  = f_new
-      f_old2  = f_old
-      lambda  = max(lambda_temp, 0.1D0 * lambda)
-   enddo
-end subroutine line_search
-
-subroutine gradient(coef, grad, Ener, BMAT ,ndim)
-   use converger_data, only: EDIIS_not_ADIIS
-
-   implicit none
-   integer     , intent(in)  :: ndim
-   LIODBLE, intent(in)  :: coef(ndim), Ener(ndim), BMAT(ndim,ndim)
-   LIODBLE, intent(out) :: grad(ndim)
    integer :: ii, jj
 
-   grad = 0.0d0
-   if (EDIIS_not_ADIIS) then
-      do ii = 1, ndim
-         do jj = 1, ndim
-            grad(ii) = grad(ii) - BMAT(ii,jj) * coef(jj)
-         enddo
-         grad(ii) = grad(ii) + Ener(ii)
+   trace = 0.0D0
+   do jj = 1, M_in
+      do ii = 1, M_in
+         trace = trace + (A1(ii,jj) - A2(ii,jj)) * (B1(ii,jj) - B2(ii,jj))
       enddo
-   else
-      do ii = 1, ndim
-         do jj = 1, ndim
-            grad(ii) = grad(ii) + BMAT(ii,jj) * coef(jj)
-         enddo
-         grad(ii) = grad(ii) + Ener(ii)
+   enddo
+end subroutine sym_trace_diff
+
+! Computes Tr((A1 - A2) * B) for symmetric matrices (stride-1 order).
+subroutine sym_trace_diff_r(A1, A2, B, M_in, trace)
+   implicit none
+   integer, intent(in)  :: M_in
+   LIODBLE, intent(in)  :: A1(M_in, M_in), A2(M_in, M_in), B(M_in, M_in)
+   LIODBLE, intent(out) :: trace
+   integer :: ii, jj
+
+   trace = 0.0D0
+   do jj = 1, M_in
+      do ii = 1, M_in
+         trace = trace + (A1(ii,jj) - A2(ii,jj)) * B(ii,jj)
       enddo
-      grad = 2.0D0 * grad
-   endif
+   enddo
+end subroutine sym_trace_diff_r
 
-end subroutine gradient
-
-subroutine f_coef(Ener, BMAT, coef, result, ndim)
-   use converger_data, only: EDIIS_not_ADIIS
-
+! Euclidean projection of vector v onto the unit simplex {c >= 0, sum(c) = 1}
+! (Duchi et al., ICML 2008). Exact in O(n^2) for small n (n <= nediis ~ 15).
+subroutine project_simplex(v, c, ndim)
    implicit none
-   integer     , intent(in)  :: ndim
-   LIODBLE, intent(in)  :: Ener(ndim), BMAT(ndim,ndim), coef(ndim)
-   LIODBLE, intent(out) :: result
-   integer      :: ii, jj
-   LIODBLE :: sum1, sum2
+   integer, intent(in)  :: ndim
+   LIODBLE, intent(in)  :: v(ndim)
+   LIODBLE, intent(out) :: c(ndim)
 
-   sum1   = 0.0d0
-   sum2   = 0.0d0
-   result = 0.0d0
+   integer :: ii, jj
+   LIODBLE :: u(ndim), key, cssv, tau, csum
 
+   ! Sort u = v in descending order (insertion sort).
+   u = v
+   do ii = 2, ndim
+      key = u(ii)
+      jj  = ii - 1
+      do while (jj >= 1)
+         if (u(jj) >= key) exit
+         u(jj + 1) = u(jj)
+         jj = jj - 1
+      enddo
+      u(jj + 1) = key
+   enddo
+
+   cssv = 0.0D0
+   tau  = 1.0D0 - u(1)
    do ii = 1, ndim
-      sum1 = sum1 + Ener(ii) * coef(ii)
-   enddo
-
-   do jj = 1, ndim
-   do ii = 1, ndim
-      sum2 = sum2 + BMAT(ii,jj) * coef(ii) * coef(jj)
-   enddo
-   enddo
-
-   if (EDIIS_not_ADIIS) then
-      result = sum1 - sum2
-   else
-      result = 2.0D0 * sum1 + sum2
-   endif
-end subroutine f_coef
-
-subroutine displacement(grad, zind, yind, delta, coef, ndim)
-   implicit none
-   integer     , intent(in)  :: ndim, yind, zind(ndim-1)
-   LIODBLE, intent(in)  :: coef(ndim), grad(ndim)
-   LIODBLE, intent(out) :: delta(ndim)
-
-   integer      :: ii
-   LIODBLE :: r_grad(ndim-1)
-
-   delta = 0.0D0
-   do ii = 1, ndim-1
-      r_grad(ii) = grad(zind(ii)) - grad(yind)
-      if ((r_grad(ii) < 0.0D0) .or. (coef(zind(ii)) > 0.0D0)) then
-         delta(zind(ii)) = -r_grad(ii)
-      else
-         delta(zind(ii)) = 0.0D0
+      cssv = cssv + u(ii)
+      if (u(ii) + (1.0D0 - cssv) / dble(ii) > 0.0D0) then
+         tau = (1.0D0 - cssv) / dble(ii)
       endif
    enddo
 
-   do ii = 1, ndim-1
-      delta(yind) = - delta(zind(ii)) + delta(yind)
+   csum = 0.0D0
+   do ii = 1, ndim
+      c(ii) = max(v(ii) + tau, 0.0D0)
+      csum  = csum + c(ii)
    enddo
-end subroutine displacement
+   if (csum > 0.0D0) then
+      c = c / csum
+   else
+      c       = 0.0D0
+      c(ndim) = 1.0D0
+   endif
+end subroutine project_simplex
 
-subroutine min_alpha(Ener, BMAT, coef, delta, alpha, ndim)
+! Minimizes f(c) = g^T c + 0.5 * c^T H c over the unit simplex {c >= 0, sum c = 1}
+! where H is symmetric (possibly indefinite). Uses multi-start initialization
+! over vertices/edges followed by Barzilai-Borwein spectral projected gradient
+! with exact 1D quadratic line search (strictly monotone descent on the simplex).
+subroutine solve_simplex_qp(coef, g, H, ndim)
    implicit none
-   integer     , intent(in)   :: ndim
-   LIODBLE, intent(in)   :: Ener(ndim), BMAT(ndim,ndim), &
-                                 coef(ndim), delta(ndim)
-   LIODBLE,  intent(out) :: alpha
+   integer, intent(in)  :: ndim
+   LIODBLE, intent(in)  :: g(ndim), H(ndim, ndim)
+   LIODBLE, intent(out) :: coef(ndim)
 
-   integer      :: ii, jj
-   LIODBLE :: num1, num2, den1
+   integer, parameter :: max_qp_iter = 500
+   integer :: ii, jj, iter, best_v, min_g_idx
+   LIODBLE :: g_loc(ndim)
+   LIODBLE :: grad(ndim), grad_prev(ndim), c_prev(ndim), c_trial(ndim)
+   LIODBLE :: dir(ndim), Hdir(ndim), dc(ndim), dg(ndim)
+   LIODBLE :: f_best, f_try, slope, curv, t_star, gap, tol, scale_val
+   LIODBLE :: alpha, num_bb, den_bb, csum, f_e1, h_12, g_min
 
-   num1  = 0.0d0
-   num2  = 0.0d0
-   den1  = 0.0d0
-   alpha = 0.0d0
+   ! Shift g by its minimum (adds a constant to g^T c since sum c = 1) to avoid
+   ! catastrophic cancellation when total energies are O(-10^3..-10^4) Eh.
+   g_min = minval(g)
+   g_loc = g - g_min
 
-   do ii=1, ndim
-      num1 = num1 + Ener(ii) * delta(ii)
+   ! 1. Multi-start initialization: best vertex, all edges from best vertex,
+   !    and uniform barycenter (robust even when H is indefinite).
+   best_v = 1
+   f_best = g_loc(1) + 0.5D0 * H(1, 1)
+   do ii = 2, ndim
+      f_try = g_loc(ii) + 0.5D0 * H(ii, ii)
+      if (f_try < f_best) then
+         f_best = f_try
+         best_v = ii
+      endif
+   enddo
+   coef         = 0.0D0
+   coef(best_v) = 1.0D0
+
+   ! Check exact 1D optimum along every edge (1-t)*e_{best_v} + t*e_jj.
+   f_e1 = g_loc(best_v) + 0.5D0 * H(best_v, best_v)
+   do jj = 1, ndim
+      if (jj == best_v) cycle
+      h_12  = H(best_v, jj)
+      slope = (g_loc(jj) - g_loc(best_v)) + (h_12 - H(best_v, best_v))
+      curv  = H(best_v, best_v) + H(jj, jj) - 2.0D0 * h_12
+      if (curv > 1.0D-15) then
+         t_star = min(1.0D0, max(0.0D0, -slope / curv))
+      else if (slope < 0.0D0) then
+         t_star = 1.0D0
+      else
+         t_star = 0.0D0
+      endif
+      f_try = f_e1 + t_star * slope + 0.5D0 * t_star * t_star * curv
+      if (f_try < f_best) then
+         f_best       = f_try
+         coef         = 0.0D0
+         coef(best_v) = 1.0D0 - t_star
+         coef(jj)     = t_star
+      endif
    enddo
 
-   do jj=1, ndim
-   do ii=1, ndim
-      num2 = num2 + BMAT(ii,jj) * delta(ii) * coef(jj)
-      den1 = den1 + BMAT(ii,jj) * delta(ii) * delta(jj)
+   ! Also check uniform barycenter.
+   c_trial = 1.0D0 / dble(ndim)
+   f_try   = 0.0D0
+   do jj = 1, ndim
+      f_try = f_try + g_loc(jj) * c_trial(jj)
+      do ii = 1, ndim
+         f_try = f_try + 0.5D0 * H(ii, jj) * c_trial(ii) * c_trial(jj)
+      enddo
    enddo
+   if (f_try < f_best) then
+      f_best = f_try
+      coef   = c_trial
+   endif
+
+   ! Problem scale for KKT stopping tolerance and initial step size.
+   scale_val = max(maxval(abs(g_loc)), maxval(abs(H)))
+   scale_val = max(scale_val, 1.0D-12)
+   tol       = 1.0D-11 * scale_val
+   alpha     = 1.0D0 / max(maxval(abs(H)), 1.0D-6)
+
+   ! Initial gradient: grad = g_loc + H * coef.
+   do ii = 1, ndim
+      grad(ii) = g_loc(ii)
+   enddo
+   do jj = 1, ndim
+      do ii = 1, ndim
+         grad(ii) = grad(ii) + H(ii, jj) * coef(jj)
+      enddo
    enddo
 
-   alpha = (num1 - num2)/den1
-end subroutine min_alpha
+   ! 2. Barzilai-Borwein Spectral Projected Gradient with exact quadratic LS.
+   do iter = 1, max_qp_iter
+      min_g_idx = 1
+      do ii = 2, ndim
+         if (grad(ii) < grad(min_g_idx)) min_g_idx = ii
+      enddo
+      ! Frank-Wolfe KKT duality gap on the simplex: gap == 0 iff exact KKT.
+      gap = dot_product(coef, grad) - grad(min_g_idx)
+      if (gap <= tol) exit
+
+      call project_simplex(coef - alpha * grad, c_trial, ndim)
+      dir = c_trial - coef
+      if (maxval(abs(dir)) <= 1.0D-14) then
+         ! Fallback to Frank-Wolfe vertex direction if BB step was too tiny.
+         dir            = -coef
+         dir(min_g_idx) = 1.0D0 - coef(min_g_idx)
+      endif
+
+      ! Exact 1D minimization of f(coef + t*dir) on t in [0, 1].
+      slope = dot_product(grad, dir)
+      if (slope >= 0.0D0) exit
+
+      Hdir = 0.0D0
+      do jj = 1, ndim
+         do ii = 1, ndim
+            Hdir(ii) = Hdir(ii) + H(ii, jj) * dir(jj)
+         enddo
+      enddo
+      curv = dot_product(dir, Hdir)
+      if (curv > 1.0D-15) then
+         t_star = min(1.0D0, -slope / curv)
+      else
+         t_star = 1.0D0
+      endif
+
+      c_prev    = coef
+      grad_prev = grad
+      coef      = coef + t_star * dir
+      grad      = grad + t_star * Hdir
+
+      ! Barzilai-Borwein step length for next iteration.
+      dc     = coef - c_prev
+      dg     = grad - grad_prev
+      num_bb = dot_product(dc, dc)
+      den_bb = dot_product(dc, dg)
+      if (den_bb > 1.0D-15 * num_bb) then
+         alpha = min(1.0D6, max(1.0D-6, num_bb / den_bb))
+      else
+         alpha = 1.0D0 / max(maxval(abs(H)), 1.0D-6)
+      endif
+   enddo
+
+   ! Clean up tiny negative roundoff and renormalize linearly (never square).
+   csum = 0.0D0
+   do ii = 1, ndim
+      if (coef(ii) < 0.0D0) coef(ii) = 0.0D0
+      csum = csum + coef(ii)
+   enddo
+   if (csum > 0.0D0) then
+      coef = coef / csum
+   else
+      coef       = 0.0D0
+      coef(ndim) = 1.0D0
+   endif
+end subroutine solve_simplex_qp
 !#############################################################################!

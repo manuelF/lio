@@ -49,15 +49,16 @@ subroutine converger_options_check(energ_all_iter)
       '  WARNING - Turning to damping-only convergence for linear search.'
     end if
 
-   ! For biased DIIS, full energy is needed.
-   if ((conver_method == 4) .or. (conver_method == 5)) energ_all_iter = .true.
+   ! For biased DIIS and EDIIS/ADIIS, full energy is needed.
+   if (conver_method >= 4) energ_all_iter = .true.
 end subroutine converger_options_check
 
 subroutine converger_init( M_in, OPshell )
    ! Initialises and allocates matrices.
    use converger_data, only: fock_damped, told, etold, scf_prev_was_diis, &
                              scf_curr_was_diis, scf_prev_energy_rise,     &
-                             scf_last_energy
+                             scf_last_energy, diis_started, ediis_started,&
+                             bdiis_started
    use gpu_timers_interface
    implicit none
    integer         , intent(in) :: M_in
@@ -79,6 +80,9 @@ subroutine converger_init( M_in, OPshell )
    scf_curr_was_diis    = .false.
    scf_prev_energy_rise = 0.0D0
    scf_last_energy      = 0.0D0
+   diis_started         = .false.
+   ediis_started        = .false.
+   bdiis_started        = .false.
 
    call diis_init(M_in, OPshell)
    call ediis_init(M_in, OPshell)
@@ -104,7 +108,7 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
    ! Emat for DIIS or Bmat for EDIIS
    use converger_data  , only: conver_method, ndiis, nediis, dens_bchange_done, &
                                scf_prev_energy_rise, scf_last_energy,           &
-                               scf_prev_was_diis, scf_curr_was_diis
+                               scf_prev_was_diis, scf_curr_was_diis, diis_started
    use fileio_data     , only: verbose
    use typedef_operator, only: operator
    use typedef_cumat   , only: cumat_r
@@ -186,11 +190,10 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
       ! Stores energy for bDIIS (all niter >= 1 so energy_list aligns 1-to-1 with EMAT)
       if (conver_method > 3) call diis_update_energy(energy)
 
-      ! EDIIS
-      if (conver_method > 5) then
-         call ediis_update_energy_fock_rho(fock_op, dens_op, nediist, 1, niter)
-         if (open_shell) call ediis_update_energy_fock_rho(fock_op, dens_op, &
-                                                           nediist, 2, niter)
+      ! EDIIS (only maintain subspace while EDIIS is still active)
+      if ((conver_method > 5) .and. (.not. diis_started)) then
+         call ediis_update_energy_fock_rho(fock_op, dens_op, 1)
+         if (open_shell) call ediis_update_energy_fock_rho(fock_opb, dens_opb, 2)
          call ediis_update_bmat(energy, nediist, niter, M_in, open_shell)
 
       endif
