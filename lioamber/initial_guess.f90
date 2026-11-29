@@ -108,6 +108,7 @@ module initial_guess_subs
    use packed_storage_interface
    use gpu_timers_interface
    use linalg_interface
+   use linear_algebra, only: matrix_diagon
 
 contains
 
@@ -124,7 +125,6 @@ subroutine get_initial_guess(M, MM, NCO, NCOb, Xmat, Hvec, Smat, Rhovec, &
                                    nshell(0:2)
 
    LIODBLE, intent(inout) :: Rhovec(:), rhoalpha(:), rhobeta(:)
-   LIODBLE :: ocupF
 
    call g2g_timer_start('initial guess')
    call g2g_timer_sum_start('initial guess')
@@ -136,15 +136,8 @@ subroutine get_initial_guess(M, MM, NCO, NCOb, Xmat, Hvec, Smat, Rhovec, &
       ! regress agua (14->16) and fosfato (24->27), helping only some
       ! point-charge cases, so it is not the default. See
       ! research/convergence/initial_guess_gwh_2026_06_14.md.
-      if (.not. openshell) then
-         ocupF = 2.0D0
-         call initial_guess_1e(M, MM, NCO, ocupF, Hvec, Xmat, Rhovec )
-      else
-         ocupF = 1.0D0
-         call initial_guess_1e(M, MM, NCO , ocupF, Hvec, Xmat, rhoalpha)
-         call initial_guess_1e(M, MM, NCOb, ocupF, Hvec, Xmat, rhobeta)
-         Rhovec   = rhoalpha + rhobeta
-      end if
+      call initial_guess_1e(M, MM, NCO, NCOb, openshell, Hvec, Xmat, &
+                            Rhovec, rhoalpha, rhobeta)
    case (1)
       call initial_guess_aufbau(M, MM, Rhovec, rhoalpha, rhobeta, natom, NCO,&
                                 NCOb, Iz, nshell, Nuc, openshell)
@@ -153,15 +146,8 @@ subroutine get_initial_guess(M, MM, NCO, NCOb, Xmat, Hvec, Smat, Rhovec, &
       ! Builds an effective Fock from the core-Hamiltonian diagonal and the
       ! overlap off-diagonals. Guess-only: the converged result is unchanged,
       ! only the iteration count moves.
-      if (.not. openshell) then
-         ocupF = 2.0D0
-         call initial_guess_gwh(M, MM, NCO, ocupF, Hvec, Smat, Xmat, Rhovec )
-      else
-         ocupF = 1.0D0
-         call initial_guess_gwh(M, MM, NCO , ocupF, Hvec, Smat, Xmat, rhoalpha)
-         call initial_guess_gwh(M, MM, NCOb, ocupF, Hvec, Smat, Xmat, rhobeta)
-         Rhovec   = rhoalpha + rhobeta
-      end if
+      call initial_guess_gwh(M, MM, NCO, NCOb, openshell, Hvec, Smat, Xmat, &
+                             Rhovec, rhoalpha, rhobeta)
    case default
       write(*,*) "ERROR - Initial guess: Wrong value for input initial_guess."
    end select
@@ -181,18 +167,17 @@ subroutine initial_guess_aufbau(M, MM, rhototal, rhoalpha, rhobeta, natom, NCO, 
    integer         , intent(in)  :: M, MM, natom, NCO, NCOb, nshell(0:2), &
                                     Iz(natom),Nuc(M)
    logical         , intent(in)  :: openshell
-   LIODBLE, intent(out) :: rhototal(MM), rhoalpha(MM), rhobeta(MM)
+   LIODBLE, intent(out) :: rhototal(:), rhoalpha(:), rhobeta(:)
 
-   LIODBLE, allocatable :: start_dens(:,:), start_dens_alpha(:,:), &
-                                    start_dens_beta(:,:)
-   integer         , allocatable :: n_elecs(:,:)
-   integer                       :: icount, total_iz, atom_id
+   LIODBLE, allocatable :: diag_dens(:)
+   integer, allocatable :: n_elecs(:,:)
+   integer              :: icount, total_iz, atom_id, diag_idx
+   LIODBLE              :: scale_tot, scale_a, scale_b
 
-   allocate(start_dens(M,M), start_dens_alpha(M,M), start_dens_beta(M,M), &
-            n_elecs(natom,3))
+   allocate(diag_dens(M), n_elecs(natom,3))
 
    call initialise_eec()
-   start_dens(:,:) = 0.0D0
+   diag_dens(:) = 0.0D0
    n_elecs = 0
 
    total_iz = 0
@@ -204,10 +189,10 @@ subroutine initial_guess_aufbau(M, MM, rhototal, rhoalpha, rhobeta, natom, NCO, 
    do icount = 1, nshell(0)
       atom_id = Nuc(icount)
       if (n_elecs(atom_id,1) >= 2) then
-         start_dens(icount,icount) = 2.0D0
+         diag_dens(icount) = 2.0D0
          n_elecs(atom_id,1) = n_elecs(atom_id,1) - 2
       else if (n_elecs(atom_id,1) > 0) then
-         start_dens(icount,icount) = 1.0D0
+         diag_dens(icount) = 1.0D0
          n_elecs(atom_id,1) = 0
       endif
    enddo
@@ -215,14 +200,14 @@ subroutine initial_guess_aufbau(M, MM, rhototal, rhoalpha, rhobeta, natom, NCO, 
    do icount = nshell(0)+1, nshell(1)+nshell(0), 3
       atom_id = Nuc(icount)
       if (n_elecs(atom_id,2) >= 6) then
-         start_dens(icount  ,icount  ) = 2.0D0
-         start_dens(icount+1,icount+1) = 2.0D0
-         start_dens(icount+2,icount+2) = 2.0D0
+         diag_dens(icount  ) = 2.0D0
+         diag_dens(icount+1) = 2.0D0
+         diag_dens(icount+2) = 2.0D0
          n_elecs(atom_id,2) = n_elecs(atom_id,2) - 6
       else if (n_elecs(atom_id,2) > 0) then
-         start_dens(icount, icount)     = dble(n_elecs(atom_id,2)) / 3.0D0
-         start_dens(icount+1, icount+1) = dble(n_elecs(atom_id,2)) / 3.0D0
-         start_dens(icount+2, icount+2) = dble(n_elecs(atom_id,2)) / 3.0D0
+         diag_dens(icount  ) = dble(n_elecs(atom_id,2)) / 3.0D0
+         diag_dens(icount+1) = dble(n_elecs(atom_id,2)) / 3.0D0
+         diag_dens(icount+2) = dble(n_elecs(atom_id,2)) / 3.0D0
          n_elecs(atom_id,2) = 0
       endif
    enddo
@@ -230,92 +215,181 @@ subroutine initial_guess_aufbau(M, MM, rhototal, rhoalpha, rhobeta, natom, NCO, 
    do icount = nshell(1)+nshell(0)+1, nshell(2)+nshell(0)+nshell(1), 6
       atom_id = Nuc(icount)
       if (n_elecs(atom_id,3) >= 10) then
-         start_dens(icount, icount)     = 5.0D0 / 3.0D0
-         start_dens(icount+1, icount+1) = 5.0D0 / 3.0D0
-         start_dens(icount+2, icount+2) = 5.0D0 / 3.0D0
-         start_dens(icount+3, icount+3) = 5.0D0 / 3.0D0
-         start_dens(icount+4, icount+4) = 5.0D0 / 3.0D0
-         start_dens(icount+5, icount+5) = 5.0D0 / 3.0D0
+         diag_dens(icount:icount+5) = 5.0D0 / 3.0D0
          n_elecs(atom_id,3) = n_elecs(atom_id,3) - 10
       else if (n_elecs(atom_id,3) > 0) then
-         start_dens(icount, icount)     = dble(n_elecs(atom_id,3)) / 6.0D0
-         start_dens(icount+1, icount+1) = dble(n_elecs(atom_id,3)) / 6.0D0
-         start_dens(icount+2, icount+2) = dble(n_elecs(atom_id,3)) / 6.0D0
-         start_dens(icount+3, icount+3) = dble(n_elecs(atom_id,3)) / 6.0D0
-         start_dens(icount+4, icount+4) = dble(n_elecs(atom_id,3)) / 6.0D0
-         start_dens(icount+5, icount+5) = dble(n_elecs(atom_id,3)) / 6.0D0
+         diag_dens(icount:icount+5) = dble(n_elecs(atom_id,3)) / 6.0D0
          n_elecs(atom_id,3) = 0
       endif
    enddo
 
+   rhototal(1:MM) = 0.0D0
    if (openshell) then
-      start_dens_alpha(:,:) = start_dens(:,:) * dble(NCO ) / dble(total_iz)
-      start_dens_beta(:,:)  = start_dens(:,:) * dble(NCOb) / dble(total_iz)
-      start_dens(:,:)       = start_dens_alpha(:,:) + start_dens_beta(:,:)
-      call sprepack('L', M, rhoalpha, start_dens_alpha)
-      call sprepack('L', M, rhobeta , start_dens_beta)
+      rhoalpha(1:MM) = 0.0D0
+      rhobeta(1:MM)  = 0.0D0
+      scale_a = dble(NCO ) / dble(total_iz)
+      scale_b = dble(NCOb) / dble(total_iz)
+      do icount = 1, M
+         diag_idx = icount + (2*M - icount) * (icount - 1) / 2
+         rhoalpha(diag_idx) = diag_dens(icount) * scale_a
+         rhobeta(diag_idx)  = diag_dens(icount) * scale_b
+         rhototal(diag_idx) = rhoalpha(diag_idx) + rhobeta(diag_idx)
+      enddo
    else
-      start_dens(:,:) = start_dens(:,:) * dble(NCO*2) / dble(total_iz)
+      scale_tot = dble(NCO*2) / dble(total_iz)
+      do icount = 1, M
+         diag_idx = icount + (2*M - icount) * (icount - 1) / 2
+         rhototal(diag_idx) = diag_dens(icount) * scale_tot
+      enddo
    endif
 
-   call sprepack('L', M, rhototal, start_dens)
-   deallocate(start_dens, start_dens_alpha, start_dens_beta, n_elecs)
+   deallocate(diag_dens, n_elecs)
    return
 end subroutine initial_guess_aufbau
+
+! Shared solver for core-Hamiltonian (1e) and GWH initial guesses.
+! Transforms symmetric fmat -> X^T fmat X (using triangular DTRMM when X is
+! upper triangular, avoiding any scratch matrix), diagonalizes once via
+! matrix_diagon, back-transforms only the occupied columns, and builds the
+! packed density directly via DSYRK('L').
+subroutine solve_guess_fock(Nmat, Nvec, NCO, NCOb, openshell, fmat, Xmat, &
+                            rhototal, rhoalpha, rhobeta)
+   implicit none
+   integer, intent(in)    :: Nmat, Nvec, NCO, NCOb
+   logical, intent(in)    :: openshell
+   LIODBLE, intent(inout) :: fmat(Nmat, Nmat)
+   LIODBLE, intent(in)    :: Xmat(Nmat, Nmat)
+   LIODBLE, intent(inout) :: rhototal(:), rhoalpha(:), rhobeta(:)
+
+   LIODBLE, allocatable :: morb_energy(:), morb_coefon(:,:), c_occ(:,:), tmp(:,:)
+   logical :: is_upper_tri
+   integer :: ii, jj, base, max_occ
+
+   ! Detect whether Xmat is upper triangular (Cholesky inverse U^-1) so we can
+   ! apply X^T F X in-place with two DTRMMs (half the FLOPs, zero tmp matrix).
+   is_upper_tri = .true.
+   outer_tri: do jj = 1, Nmat - 1
+      do ii = jj + 1, Nmat
+         if (abs(Xmat(ii, jj)) > 0.0D0) then
+            is_upper_tri = .false.
+            exit outer_tri
+         end if
+      end do
+   end do outer_tri
+
+   if (is_upper_tri) then
+      call DTRMM('R', 'U', 'N', 'N', Nmat, Nmat, 1.0D0, Xmat, Nmat, fmat, Nmat)
+      call DTRMM('L', 'U', 'T', 'N', Nmat, Nmat, 1.0D0, Xmat, Nmat, fmat, Nmat)
+   else
+      allocate(tmp(Nmat, Nmat))
+      call DGEMM('N', 'N', Nmat, Nmat, Nmat, 1.0D0, fmat, Nmat, Xmat, Nmat, &
+                 0.0D0, tmp, Nmat)
+      call DGEMM('T', 'N', Nmat, Nmat, Nmat, 1.0D0, Xmat, Nmat, tmp, Nmat, &
+                 0.0D0, fmat, Nmat)
+      deallocate(tmp)
+   end if
+
+   allocate(morb_coefon(Nmat, Nmat), morb_energy(Nmat))
+   morb_energy(:) = 0.0D0
+   call matrix_diagon(fmat, morb_coefon, morb_energy)
+   deallocate(morb_energy)
+
+   ! Back-transform only the occupied eigenvectors: C_occ = X * C'_occ.
+   if (openshell) then
+      max_occ = max(NCO, NCOb)
+   else
+      max_occ = NCO
+   end if
+
+   if (max_occ > 0) then
+      allocate(c_occ(Nmat, max_occ))
+      if (is_upper_tri) then
+         c_occ(:, 1:max_occ) = morb_coefon(:, 1:max_occ)
+         call DTRMM('L', 'U', 'N', 'N', Nmat, max_occ, 1.0D0, Xmat, Nmat, &
+                    c_occ, Nmat)
+      else
+         call DGEMM('N', 'N', Nmat, max_occ, Nmat, 1.0D0, Xmat, Nmat, &
+                    morb_coefon, Nmat, 0.0D0, c_occ, Nmat)
+      end if
+   end if
+   deallocate(morb_coefon)
+
+   ! Build packed AO density via DSYRK('L'), reusing fmat as lower-triangle
+   ! scratch and applying the factor-of-2 off-diagonal packing directly.
+   if (.not. openshell) then
+      if (NCO > 0) then
+         call DSYRK('L', 'N', Nmat, NCO, 2.0D0, c_occ, Nmat, 0.0D0, fmat, Nmat)
+         !$omp parallel do default(none) shared(Nmat, fmat, rhototal) &
+         !$omp private(jj, ii, base) schedule(guided)
+         do jj = 1, Nmat
+            base = (2*Nmat - jj) * (jj - 1) / 2
+            rhototal(base + jj) = fmat(jj, jj)
+            do ii = jj + 1, Nmat
+               rhototal(base + ii) = 2.0D0 * fmat(ii, jj)
+            end do
+         end do
+         !$omp end parallel do
+      else
+         rhototal(1:Nvec) = 0.0D0
+      end if
+   else
+      if (NCO > 0) then
+         call DSYRK('L', 'N', Nmat, NCO, 1.0D0, c_occ, Nmat, 0.0D0, fmat, Nmat)
+         !$omp parallel do default(none) shared(Nmat, fmat, rhoalpha) &
+         !$omp private(jj, ii, base) schedule(guided)
+         do jj = 1, Nmat
+            base = (2*Nmat - jj) * (jj - 1) / 2
+            rhoalpha(base + jj) = fmat(jj, jj)
+            do ii = jj + 1, Nmat
+               rhoalpha(base + ii) = 2.0D0 * fmat(ii, jj)
+            end do
+         end do
+         !$omp end parallel do
+      else
+         rhoalpha(1:Nvec) = 0.0D0
+      end if
+
+      if (NCOb > 0) then
+         call DSYRK('L', 'N', Nmat, NCOb, 1.0D0, c_occ, Nmat, 0.0D0, fmat, Nmat)
+         !$omp parallel do default(none) shared(Nmat, fmat, rhobeta) &
+         !$omp private(jj, ii, base) schedule(guided)
+         do jj = 1, Nmat
+            base = (2*Nmat - jj) * (jj - 1) / 2
+            rhobeta(base + jj) = fmat(jj, jj)
+            do ii = jj + 1, Nmat
+               rhobeta(base + ii) = 2.0D0 * fmat(ii, jj)
+            end do
+         end do
+         !$omp end parallel do
+      else
+         rhobeta(1:Nvec) = 0.0D0
+      end if
+
+      rhototal(1:Nvec) = rhoalpha(1:Nvec) + rhobeta(1:Nvec)
+   end if
+
+   if (allocated(c_occ)) deallocate(c_occ)
+   return
+end subroutine solve_guess_fock
 
 ! This subroutine performs the 1e-integral guess. It takes the Hmat as a      !
 ! vector, transforms it into a matrix, diagonalizes it, and builds the        !
 ! density from the resulting orbitals.                                        !
-subroutine initial_guess_1e(Nmat, Nvec, NCO, ocupF, hmat_vec, Xmat, densat_vec)
-   use SCF_aux     , only: messup_densmat
-
+subroutine initial_guess_1e(Nmat, Nvec, NCO, NCOb, openshell, hmat_vec, Xmat, &
+                            rhototal, rhoalpha, rhobeta)
    implicit none
-   integer         , intent(in)    :: Nmat, Nvec, NCO
-   LIODBLE, intent(in)    :: ocupF, Xmat(Nmat,Nmat), hmat_vec(Nvec)
-   LIODBLE, intent(inout) :: densat_vec(Nvec)
+   integer, intent(in)    :: Nmat, Nvec, NCO, NCOb
+   logical, intent(in)    :: openshell
+   LIODBLE, intent(in)    :: Xmat(Nmat,Nmat), hmat_vec(Nvec)
+   LIODBLE, intent(inout) :: rhototal(:), rhoalpha(:), rhobeta(:)
 
-   LIODBLE, allocatable   :: morb_energy(:), morb_coefon(:,:),   &
-                                      morb_coefat(:,:),                   &
-                                      hmat(:,:), dens_mao(:,:), tmp(:,:)
-   LIODBLE, allocatable   :: WORK(:)
-   integer, allocatable            :: IWORK(:)
-   integer                         :: LWORK, LIWORK, info
+   LIODBLE, allocatable :: hmat(:,:)
 
-   allocate( morb_coefon(Nmat, Nmat), morb_energy(Nmat), dens_mao(Nmat, Nmat) )
-   allocate( morb_coefat(Nmat, Nmat), hmat(Nmat,Nmat), tmp(Nmat,Nmat) )
-
-   call spunpack('L', Nmat, hmat_vec, hmat )
-
-   ! Transform the 1e Hamiltonian to the orthonormal basis: F' = X^T H X.
-   call DGEMM('N','N', Nmat, Nmat, Nmat, 1.0D0, hmat, Nmat, Xmat, Nmat, &
-              0.0D0, tmp, Nmat)
-   call DGEMM('T','N', Nmat, Nmat, Nmat, 1.0D0, Xmat, Nmat, tmp, Nmat, &
-              0.0D0, morb_coefon, Nmat)
-   morb_energy(:) = 0.0d0
-
-   ! Divide-and-conquer diagonalization (dsyevd) instead of the QR-based
-   ! dsyev: same eigenvectors, ~2-3x faster at these matrix sizes.
-   allocate( WORK(1), IWORK(1) )
-   call dsyevd('V', 'L', Nmat, morb_coefon, Nmat, morb_energy, WORK, -1, &
-               IWORK, -1, info)
-   LWORK  = INT( WORK(1) )
-   LIWORK = IWORK(1)
-   deallocate( WORK, IWORK )
-   allocate( WORK(LWORK), IWORK(LIWORK) )
-   call dsyevd('V', 'L', Nmat, morb_coefon, Nmat, morb_energy, WORK, LWORK, &
-               IWORK, LIWORK, info)
-
-   ! Back-transform coefficients to the AO basis and build the density from
-   ! the occupied block: P = ocupF * C_occ C_occ^T.
-   call DGEMM('N','N', Nmat, Nmat, Nmat, 1.0D0, Xmat, Nmat, morb_coefon, &
-              Nmat, 0.0D0, morb_coefat, Nmat)
-   call DGEMM('N','T', Nmat, Nmat, NCO, ocupF, morb_coefat, Nmat, &
-              morb_coefat, Nmat, 0.0D0, dens_mao, Nmat)
-   call messup_densmat( dens_mao )
-   call sprepack( 'L', Nmat, densat_vec, dens_mao)
-
-   deallocate( morb_coefon, morb_energy, dens_mao, morb_coefat, hmat, tmp, &
-               WORK, IWORK )
+   allocate(hmat(Nmat, Nmat))
+   call spunpack('L', Nmat, hmat_vec, hmat)
+   call solve_guess_fock(Nmat, Nvec, NCO, NCOb, openshell, hmat, Xmat, &
+                         rhototal, rhoalpha, rhobeta)
+   deallocate(hmat)
    return
 end subroutine initial_guess_1e
 
@@ -327,70 +401,42 @@ end subroutine initial_guess_1e
 ! the orthonormal basis (F' = X^T F X) exactly as in the 1e guess, and the    !
 ! density is built from the occupied block. This is a starting guess only:    !
 ! the converged SCF result is unaffected, only the iteration count changes.   !
-subroutine initial_guess_gwh(Nmat, Nvec, NCO, ocupF, hmat_vec, smat, Xmat, &
-                             densat_vec)
-   use SCF_aux     , only: messup_densmat
-
+subroutine initial_guess_gwh(Nmat, Nvec, NCO, NCOb, openshell, hmat_vec, smat, &
+                             Xmat, rhototal, rhoalpha, rhobeta)
    implicit none
-   integer         , intent(in)    :: Nmat, Nvec, NCO
-   LIODBLE, intent(in)    :: ocupF, Xmat(Nmat,Nmat), hmat_vec(Nvec), &
-                                      smat(Nmat,Nmat)
-   LIODBLE, intent(inout) :: densat_vec(Nvec)
+   integer, intent(in)    :: Nmat, Nvec, NCO, NCOb
+   logical, intent(in)    :: openshell
+   LIODBLE, intent(in)    :: Xmat(Nmat,Nmat), hmat_vec(Nvec), smat(Nmat,Nmat)
+   LIODBLE, intent(inout) :: rhototal(:), rhoalpha(:), rhobeta(:)
 
-   LIODBLE, allocatable   :: morb_energy(:), morb_coefon(:,:),   &
-                                      morb_coefat(:,:), hmat(:,:),        &
-                                      fmat(:,:), dens_mao(:,:), tmp(:,:)
-   LIODBLE, allocatable   :: WORK(:)
-   integer, allocatable            :: IWORK(:)
-   integer                         :: LWORK, LIWORK, info, ii, jj
-   LIODBLE, parameter     :: gwh_k = 1.75D0
+   LIODBLE, allocatable :: fmat(:,:), hdiag(:)
+   integer              :: ii, jj, diag_idx
+   LIODBLE, parameter   :: gwh_k = 1.75D0
 
-   allocate( morb_coefon(Nmat, Nmat), morb_energy(Nmat), dens_mao(Nmat, Nmat) )
-   allocate( morb_coefat(Nmat, Nmat), hmat(Nmat,Nmat), fmat(Nmat,Nmat), &
-             tmp(Nmat,Nmat) )
-
-   call spunpack('L', Nmat, hmat_vec, hmat )
+   allocate(fmat(Nmat, Nmat), hdiag(Nmat))
+   do jj = 1, Nmat
+      diag_idx = jj + (2*Nmat - jj) * (jj - 1) / 2
+      hdiag(jj) = hmat_vec(diag_idx)
+   end do
 
    ! Build the GWH effective Fock from the core-Hamiltonian diagonal and the
    ! overlap. Diagonal is the bare core element; off-diagonals are interpolated
    ! between the two on-site energies and scaled by the overlap and K.
+   !$omp parallel do default(none) shared(Nmat, fmat, smat, hdiag) &
+   !$omp private(jj, ii) schedule(guided)
    do jj = 1, Nmat
-      fmat(jj,jj) = hmat(jj,jj)
-      do ii = jj+1, Nmat
-         fmat(ii,jj) = 0.5D0 * gwh_k * smat(ii,jj) * (hmat(ii,ii) + hmat(jj,jj))
-         fmat(jj,ii) = fmat(ii,jj)
-      enddo
-   enddo
+      fmat(jj, jj) = hdiag(jj)
+      do ii = jj + 1, Nmat
+         fmat(ii, jj) = 0.5D0 * gwh_k * smat(ii, jj) * (hdiag(ii) + hdiag(jj))
+         fmat(jj, ii) = fmat(ii, jj)
+      end do
+   end do
+   !$omp end parallel do
+   deallocate(hdiag)
 
-   ! Transform the GWH Fock to the orthonormal basis: F' = X^T F X.
-   call DGEMM('N','N', Nmat, Nmat, Nmat, 1.0D0, fmat, Nmat, Xmat, Nmat, &
-              0.0D0, tmp, Nmat)
-   call DGEMM('T','N', Nmat, Nmat, Nmat, 1.0D0, Xmat, Nmat, tmp, Nmat, &
-              0.0D0, morb_coefon, Nmat)
-   morb_energy(:) = 0.0d0
-
-   ! Divide-and-conquer diagonalization (dsyevd).
-   allocate( WORK(1), IWORK(1) )
-   call dsyevd('V', 'L', Nmat, morb_coefon, Nmat, morb_energy, WORK, -1, &
-               IWORK, -1, info)
-   LWORK  = INT( WORK(1) )
-   LIWORK = IWORK(1)
-   deallocate( WORK, IWORK )
-   allocate( WORK(LWORK), IWORK(LIWORK) )
-   call dsyevd('V', 'L', Nmat, morb_coefon, Nmat, morb_energy, WORK, LWORK, &
-               IWORK, LIWORK, info)
-
-   ! Back-transform coefficients to the AO basis and build the density from
-   ! the occupied block: P = ocupF * C_occ C_occ^T.
-   call DGEMM('N','N', Nmat, Nmat, Nmat, 1.0D0, Xmat, Nmat, morb_coefon, &
-              Nmat, 0.0D0, morb_coefat, Nmat)
-   call DGEMM('N','T', Nmat, Nmat, NCO, ocupF, morb_coefat, Nmat, &
-              morb_coefat, Nmat, 0.0D0, dens_mao, Nmat)
-   call messup_densmat( dens_mao )
-   call sprepack( 'L', Nmat, densat_vec, dens_mao)
-
-   deallocate( morb_coefon, morb_energy, dens_mao, morb_coefat, hmat, fmat, &
-               tmp, WORK, IWORK )
+   call solve_guess_fock(Nmat, Nvec, NCO, NCOb, openshell, fmat, Xmat, &
+                         rhototal, rhoalpha, rhobeta)
+   deallocate(fmat)
    return
 end subroutine initial_guess_gwh
 

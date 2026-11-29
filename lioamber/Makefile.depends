@@ -502,7 +502,7 @@ include linear_algebra/linear_algebra.mk
 SRCDIRS += linear_algebra
 OBJECTS += linear_algebra.o
 tmplist :=
-tmplist += SCF.o typedef_operator.o typedef_sop.o converger_subs.o
+tmplist += SCF.o typedef_operator.o typedef_sop.o converger_subs.o initial_guess.o
 $(tmplist:%.o=$(OBJPATH)/%.o) : $(OBJPATH)/linear_algebra.mod
 
 include mathsubs/mathsubs.mk
