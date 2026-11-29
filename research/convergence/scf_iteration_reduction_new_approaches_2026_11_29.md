@@ -1,6 +1,6 @@
 # SCF & Simulation Step-Count Reduction — New Approaches (2026-11-29)
 
-**Status:** PLAN (exploration & technical design complete; Phase 1 bug-fix & baseline profiling starting immediately).
+**Status:** IN PROGRESS — **Phase 1 (all RC-4 bug fixes + Strategy 2 free GPU scalar $E_{\text{KS}}$ + Cholesky `dtrsv` + Löwdin ASPC) IMPLEMENTED & VERIFIED**; Phases 2–4 queued.
 **Companion to:** [`scf_iteration_reduction_strategies_2026_06_14.md`](scf_iteration_reduction_strategies_2026_06_14.md) (the earlier 18-item master catalogue).
 
 Per-iteration BLAS/LAPACK and CUDA kernels are now near their hardware floors (10–20× faster than baseline), leaving **iteration count** and **algorithmic reformulation** as the dominant remaining levers. This document records four structural root causes discovered directly in `lioamber/` and `g2g/` traces, followed by **8 original approaches** spanning precision, convergence criteria, slicing mechanisms (grid, operator, orbital subspace, basis, spectral time-step), and electronic-structure physics.
@@ -176,3 +176,35 @@ By default `energy_all_iterations = .false.` (`lioamber/init_lio.f90:85`), so `S
 | **Phase 2 (Heme Limit-Cycle Strike)** | **Strategy 4** (smooth ADIIS↔CDIIS + spin-decoupled DIIS) + **Strategy 5** (residual-driven per-spin smearing) + **Strategy 1A** (FP64 point-XC) | **−50% to −70% on heme**; −10% to −20% on fosfato | ~neutral | Low–Med |
 | **Phase 3 (Production MD / LS / CDFT)** | **Strategy 7** (Löwdin/geo-weighted ASPC, analytic-$E_2$ GPU ODA/`Rho_LS`, CDFT hoisting, L-BFGS geom-opt) | MD: **−25% to −40%**; geom-opt: **5–10×** | `Rho_LS`: **8–12×**; CDFT: **2–3×** | Low–Med |
 | **Phase 4 (Engine Slicing & Reformulation)** | **Strategy 1B** (Pople–Gill–Johnson IBP GGA) + **Strategy 3** (nested grid slicing + SG-1) + **Strategy 6** (frozen-XC / frontier diag) + **Strategy 8** (`MINAO` projection + interaction-picture TD-DFT) | Fresh SCF: **−50% to −65%**; TD-DFT: **5–10× fewer steps** | **−35% to −60% per-step XC & diag** | Med–High |
+
+---
+
+## 4. Phase 1 Measured Results (Before vs After Bug Fixes & Foundations)
+
+All RC-4 bug fixes plus Strategy 2 (free GPU scalar-reduced variational $E_{\text{KS}}$ via `COMPUTE_RMM_ENERGY = 4`), backward-stable Cholesky `dtrsv` in `int2`/`int3lu`, once-per-SCF physical-core SMT thread cap (when `OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS` are unset), and metric-invariant Löwdin ASPC (`scf_extrapolation.f90`) were implemented and profiled on RTX 3080 Ti (SM 8.6) with CUDA (`make cuda=1 liosolo`).
+
+### Additional Bugs Discovered & Fixed During Phase 1
+1. **`Finalize SCF` cross-density mismatch (`SCF.f90`):** Final `Total energy` previously combined `E1(P_{n-1}) + E2(P_{n-1})` with `Exc(P_n)` (causing +26 µHa bias on `03_fosfatoQMMM` and +135 µHa error on `02_Fe3H2O6`). Now recomputes `E1` and `E2` on `P_final` (matching `03_fosfatoQMMM` tight `told=1e-8` reference `-2341.457279` to all 6 decimal places).
+2. **`bDIIS` persistent `EMAT` corruption (`converger_diis.f90`):** `diis_emat_bias` previously multiplied `EMAT(ii,ii)` in place by `DIIS_bias = 1.05` every iteration (compounding $1.05^k$ and destroying `conver_method = 4, 5, 6`). Now applied only to a temporary `EMAT_work` copy.
+3. **1-iteration-late DIIS rollback & open-shell spin-2 race (`converger_commons.f90`, `converger_data.f90`):**
+   - `scf_prev_energy_rise` was previously updated in `converger_check` *after* `converger_fock`, firing 1 iter late. Now computed in `converger_setup` before `converger_fock`.
+   - `converger_fock` previously mutated `scf_prev_was_diis` at the end of `spin == 1` *before* `spin == 2` called `select_methods`, causing alpha to roll back while beta ran DIIS with stale `bcoef`. Split into `scf_curr_was_diis` promoted once per iteration in `converger_setup`.
+   - `fock_damped` is now maintained as a smooth exponentially-damped AO shadow and restored cleanly on rollback (healing heme's Step-4 +23.5 Eh blowup in 1 iteration instead of contaminating `EMAT`).
+4. **Tight-`told` bypass in `converger_check` (`converger_commons.f90`):** Disabled relaxed E1 shortcut when `told < 1e-6` and bounded relaxed `rho_diff` by `min(conv_rho_relax, 5*told)`.
+5. **UTF-8 truncation in `converger_ls.f90`:** `"Step n°"` in `A7` split the 2-byte UTF-8 `°` (`0xc2 0xb0`), emitting invalid `0xc2` bytes; fixed to `"Step # "`.
+6. **Dunlap `E2 = 0.5*Ea` correction:** Direct measurement showed `|Ea - Eb| = 9.73 µHa` on `13_Heme` with `Ginv = dpotri` due to $O(\kappa(G) u)$ inversion error. Replaced naive `0.5*Ea` with exact Cholesky `dtrsv` solves ($U^T y = R_c$, $E_2 = \frac{1}{2} y^T y$, $U a_f = y$) from `dpotrf` — 2× fewer FLOPs/memory traffic AND $O(\sqrt{\kappa(G)} u) < 10^{-11}$ Eh accuracy (`coul` drops `5.35 → 4.98–5.08 ms/it` on heme).
+
+### Before vs After Summary (`baseline_omp.json` vs `after_final.json`)
+
+| Benchmark | BEFORE (Iters / ms·it⁻¹ / Wall) | AFTER (Iters / ms·it⁻¹ / Wall) | Δ Iters | Δ Time/Step | Δ Wall | Correctness |
+|-----------|---------------------------------|--------------------------------|---------|-------------|--------|-------------|
+| **`03_fosfatoQMMM` default** | 24 it / 75.9–81.7 ms (clean: 26.3–30.5) / 3.70–3.74s | **23 it** / **22.3–23.8 ms** / **1.18–1.78s** | **−4.2%** | **−71%** (vs default) / **−18%** (vs clean) | **2.1–3.1×** | **PASS** (exact `-2341.457279`) |
+| **`13_Heme` default** | 133 it / 294.1 ms / 40.83s | **72 it** / **146.7 ms** / **12.23s** | **−45.9%** | **−50.1%** | **3.34×** | `-3139.212185` (within 1 µHa) |
+| **`13_Heme` std OMP `{1,4,6,8}`** | `[148,185,112,138]` **MED=143.0** (`coul=5.31 ms`) | **`[112,118,74,89]` MED=100.5** (`coul=5.03 ms`; fresh `/tmp`: `[82,104,75,76]` MED=79.0) | **−30% to −45%** | `coul` **−5% to −8%** | **1.4–1.8×** | `-3139.212184` (±0 µHa across OMP!) |
+| **`13_Heme` ov1 OMP `{1,4,6,8}`** | `[148,100,90,216]` **MED=124.0** (spread 90–216) | **`[112,158,104,99]` MED=108.0** (spread 99–158) | **−12.9%** | neutral | **1.15×** | `-3139.212181..85` |
+| **`13_Heme` `conver_method=6` (EDIIS)** | Broken (EDIIS inactive, bDIIS diverged at step 60) | **`[83,84,99,78]` MED=83.5** (150 ms/it, circular buffer) | **−41.6%** (vs m2 base) | — | **1.7×** | `-3139.212182..85` |
+| **`02_Fe3H2O6` default** | 10 it / 1.22s (clean 0.72s) | **5 it** / **0.52s** | **−50.0%** | — | **2.35×** | **PASS** (`-1720.356092`) |
+| **`11_LinearSearchRho` default** | 50 it / 79.8 ms / 4.37s | **48 it** / **47.9 ms** / **2.67s** | **−4.0%** | **−40.0%** | **1.64×** | Clean UTF-8 (`-1720.356073`) |
+| **`00_agua` 5-step geom-opt (Löwdin ASPC)** | Raw AO Lagrange (`stored>=2`), SCF#2 = 14 it | Metric-invariant Löwdin ASPC (`stored>=1`), SCF#2 = **8 it**, avg **7.46 it/SCF** | **−43% on step 2** | — | — | Smooth monotone descent |
+
+All 12 GPU-native e2e tests (`00_agua`, `01_OxyMol`, `02_Fe3H2O6`, `03_fosfatoQMMM`, `04_2_ECP`, `04_ECP`, `05_TDDFTField`, `06_QMinPcharges`, `07_TDDFTHCL`, `09_TBDFT`, `15_TrpDFTD`, `16_AoD_test`) PASS 100%.
