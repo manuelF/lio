@@ -67,13 +67,18 @@ __forceinline__ __host__ __device__ void calc_ggaOS(scalar_type dens_a, scalar_t
       const scalar_type gay2 = grad_a.y * grad_a.y;
       const scalar_type gaz2 = grad_a.z * grad_a.z;
       scalar_type grad2_a = gax2 + gay2 + gaz2;
-      dgrad_a = sqrt(grad2_a);
-      delgrad_a =
-          (gax2 * hess1_a.x +
-            (scalar_type)2.0f * grad_a.x * grad_a.y * hess2_a.x +
-            (scalar_type)2.0f * grad_a.y * grad_a.z * hess2_a.z +
-            (scalar_type)2.0f * grad_a.x * grad_a.z * hess2_a.y +
-            gay2 * hess1_a.y + gaz2 * hess1_a.z) / dgrad_a;
+      if (grad2_a > (scalar_type)MIN_PRECISION) {
+        dgrad_a = sqrt(grad2_a);
+        delgrad_a =
+            (gax2 * hess1_a.x +
+              (scalar_type)2.0f * grad_a.x * grad_a.y * hess2_a.x +
+              (scalar_type)2.0f * grad_a.y * grad_a.z * hess2_a.z +
+              (scalar_type)2.0f * grad_a.x * grad_a.z * hess2_a.y +
+              gay2 * hess1_a.y + gaz2 * hess1_a.z) / dgrad_a;
+      } else {
+        dgrad_a = (scalar_type)0.0f;
+        delgrad_a = (scalar_type)0.0f;
+      }
       rlap_a = hess1_a.x + hess1_a.y + hess1_a.z;  // Laplacian Up
 
       // Down density
@@ -81,13 +86,18 @@ __forceinline__ __host__ __device__ void calc_ggaOS(scalar_type dens_a, scalar_t
       const scalar_type gby2 = grad_b.y * grad_b.y;
       const scalar_type gbz2 = grad_b.z * grad_b.z;
       scalar_type grad2_b = gbx2 + gby2 + gbz2;
-      dgrad_b = sqrt(grad2_b);
-      delgrad_b =
-          (gbx2 * hess1_b.x +
-            (scalar_type)2.0f * grad_b.x * grad_b.y * hess2_b.x +
-            (scalar_type)2.0f * grad_b.y * grad_b.z * hess2_b.z +
-            (scalar_type)2.0f * grad_b.x * grad_b.z * hess2_b.y +
-            gby2 * hess1_b.y + gbz2 * hess1_b.z) / dgrad_b;
+      if (grad2_b > (scalar_type)MIN_PRECISION) {
+        dgrad_b = sqrt(grad2_b);
+        delgrad_b =
+            (gbx2 * hess1_b.x +
+              (scalar_type)2.0f * grad_b.x * grad_b.y * hess2_b.x +
+              (scalar_type)2.0f * grad_b.y * grad_b.z * hess2_b.z +
+              (scalar_type)2.0f * grad_b.x * grad_b.z * hess2_b.y +
+              gby2 * hess1_b.y + gbz2 * hess1_b.z) / dgrad_b;
+      } else {
+        dgrad_b = (scalar_type)0.0f;
+        delgrad_b = (scalar_type)0.0f;
+      }
       rlap_b = hess1_b.x + hess1_b.y + hess1_b.z;
 
       // Up + Down densities
@@ -95,12 +105,17 @@ __forceinline__ __host__ __device__ void calc_ggaOS(scalar_type dens_a, scalar_t
       const scalar_type gy2 = grad.y * grad.y;
       const scalar_type gz2 = grad.z * grad.z;
       scalar_type grad2 = gx2 + gy2 + gz2;
-      dgrad = sqrt(grad2);
-      delgrad = (gx2 * hess1.x + gy2 * hess1.y
-                  + gz2 * hess1.z +
-                  (scalar_type)2.0f * grad.x * grad.y * hess2.x +
-                  (scalar_type)2.0f * grad.y * grad.z * hess2.z +
-                  (scalar_type)2.0f * grad.x * grad.z * hess2.y) / dgrad;
+      if (grad2 > (scalar_type)MIN_PRECISION) {
+        dgrad = sqrt(grad2);
+        delgrad = (gx2 * hess1.x + gy2 * hess1.y
+                    + gz2 * hess1.z +
+                    (scalar_type)2.0f * grad.x * grad.y * hess2.x +
+                    (scalar_type)2.0f * grad.y * grad.z * hess2.z +
+                    (scalar_type)2.0f * grad.x * grad.z * hess2.y) / dgrad;
+      } else {
+        dgrad = (scalar_type)0.0f;
+        delgrad = (scalar_type)0.0f;
+      }
       pbeOS_main<scalar_type>(dens_a, dgrad_a, delgrad_a, rlap_a, dens_b,
                               dgrad_b, delgrad_b, rlap_b, dgrad, delgrad, expbe,
                               vxpbe_a, vxpbe_b, ecpbe, corr1, corr2, vcpbe_a,
