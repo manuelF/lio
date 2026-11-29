@@ -368,7 +368,12 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
         if ( allocated(sqsm) ) deallocate(sqsm)
         if ( allocated(tmpmat) ) deallocate(tmpmat)
         allocate( sqsm(M,M), tmpmat(M,M) )
-        call overop%Gets_orthog_2m( 2, 0.0d0, tmpmat, sqsm )
+        if (do_lowdin()) then
+           tmpmat = X_min
+           sqsm   = Y_min
+        else
+           call overop%Gets_orthog_2m( 2, 0.0d0, tmpmat, sqsm )
+        endif
         call fockbias_loads( natom, nuc )
         call fockbias_setmat( sqsm )
 

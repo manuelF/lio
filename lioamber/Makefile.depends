@@ -78,7 +78,7 @@ $(tmplist:%.o=$(OBJPATH)/%.o) : gpu_timers_interface.o
 # sites). Aggregator objects cover their #included subdir fragments.
 tmplist := SCF.o TD.o subm_int2.o subm_int3lu.o initial_guess.o fock_commuts.o
 tmplist += excitedsubs.o ehrensubs.o liosubs_math.o linear_algebra.o mathsubs.o
-tmplist += typedef_cumat.o typedef_operator.o cdft_subs.o converger_subs.o
+tmplist += typedef_cumat.o typedef_operator.o typedef_sop.o cdft_subs.o converger_subs.o
 tmplist += scf_extrapolation.o
 $(tmplist:%.o=$(OBJPATH)/%.o) : linalg_interface.o
 

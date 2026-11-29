@@ -2,7 +2,7 @@
 subroutine Gets_orthog_2m( this, method_id, maxval_ld, Xmat, Ymat )
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
 
-   use liosubs_math, only: purge_zeros_m, matmul3
+   use liosubs_math, only: purge_zeros_m
    implicit none
    class(sop), intent(in)  :: this
    integer   , intent(in)  :: method_id
@@ -10,8 +10,9 @@ subroutine Gets_orthog_2m( this, method_id, maxval_ld, Xmat, Ymat )
    LIODBLE    , intent(out) :: Xmat(:,:)
    LIODBLE    , intent(out) :: Ymat(:,:)
 
-   LIODBLE    , allocatable :: Gmat_li(:,:), Ginv_li(:,:)
-   logical                 :: error_found      
+   LIODBLE    , allocatable :: Gmat_li(:,:), Ginv_li(:,:), Wmat(:,:)
+   logical                 :: error_found
+   integer                 :: N, jj
 
 
 !  Checks and preps
@@ -21,21 +22,23 @@ subroutine Gets_orthog_2m( this, method_id, maxval_ld, Xmat, Ymat )
       print*, "ABORTING RUN"; stop
    endif
 
+   N = this%Nbasis
    error_found = .false.
-   error_found = (error_found).or.( this%Nbasis /= size(Xmat,1) )
-   error_found = (error_found).or.( this%Nbasis /= size(Xmat,2) )
-   error_found = (error_found).or.( this%Nbasis /= size(Ymat,1) )
-   error_found = (error_found).or.( this%Nbasis /= size(Ymat,2) )
+   error_found = (error_found).or.( N /= size(Xmat,1) )
+   error_found = (error_found).or.( N /= size(Xmat,2) )
+   error_found = (error_found).or.( N /= size(Ymat,1) )
+   error_found = (error_found).or.( N /= size(Ymat,2) )
 
-   allocate( Gmat_li( this%Nbasis, this%Nbasis ) )
-   allocate( Ginv_li( this%Nbasis, this%Nbasis ) )
+   allocate( Gmat_li(N, N), Ginv_li(N, N) )
 
    Gmat_li = this%Gmat
    Ginv_li = this%Ginv
    call this%Drop_ldvals( maxval_ld, Gmat_li, Ginv_li )
 
 
-!  Returns the appropriate basis matrix (note: Ytrp = Xinv)
+!  Returns the appropriate basis matrix (note: Ytrp = Xinv).
+!  Gmat_li and Ginv_li are diagonal: scale columns of Umat in O(N^2) and finish
+!  with a single BLAS-3 DGEMM instead of two full N^3 matmuls.
 !------------------------------------------------------------------------------!
    select case (method_id)
       case (0)
@@ -44,22 +47,41 @@ subroutine Gets_orthog_2m( this, method_id, maxval_ld, Xmat, Ymat )
          Ymat = this%Ymat
 
       case (1)
-!        Cholesky Decomposition
-!        S = Y * Yt = L * Lt
-         Xmat = matmul3( this%Umat, Ginv_li, this%Vtrp )
-         Ymat = matmul3( this%Umat, Gmat_li, this%Vtrp )
+!        Cholesky Decomposition: S = Y * Yt = L * Lt
+         allocate( Wmat(N, N) )
+         do jj = 1, N
+            Wmat(:, jj) = this%Umat(:, jj) * Ginv_li(jj, jj)
+         enddo
+         call dgemm('N', 'N', N, N, N, 1.0d0, Wmat, N, this%Vtrp, N, &
+                    0.0d0, Xmat, N)
+         do jj = 1, N
+            Wmat(:, jj) = this%Umat(:, jj) * Gmat_li(jj, jj)
+         enddo
+         call dgemm('N', 'N', N, N, N, 1.0d0, Wmat, N, this%Vtrp, N, &
+                    0.0d0, Ymat, N)
+         deallocate( Wmat )
 
       case (2)
-!        Symetric/Lowdin Orthogonalization
-!        S = Y * Yt = (U*sq*Ut)*(U*sq*Ut)
-         Xmat = matmul3( this%Umat, Ginv_li, this%Utrp )
-         Ymat = matmul3( this%Umat, Gmat_li, this%Utrp )
+!        Symmetric/Lowdin Orthogonalization: S = Y * Yt = (U*sq*Ut)*(U*sq*Ut)
+         allocate( Wmat(N, N) )
+         do jj = 1, N
+            Wmat(:, jj) = this%Umat(:, jj) * Ginv_li(jj, jj)
+         enddo
+         call dgemm('N', 'T', N, N, N, 1.0d0, Wmat, N, this%Umat, N, &
+                    0.0d0, Xmat, N)
+         do jj = 1, N
+            Wmat(:, jj) = this%Umat(:, jj) * Gmat_li(jj, jj)
+         enddo
+         call dgemm('N', 'T', N, N, N, 1.0d0, Wmat, N, this%Umat, N, &
+                    0.0d0, Ymat, N)
+         deallocate( Wmat )
 
       case (3)
-!        Canonical Orthogonalization
-!        S = Y * Yt = (U*sq)*(sq*Ut)
-         Xmat = matmul( this%Umat, Ginv_li )
-         Ymat = matmul( this%Umat, Gmat_li )
+!        Canonical Orthogonalization: S = Y * Yt = (U*sq)*(sq*Ut)
+         do jj = 1, N
+            Xmat(:, jj) = this%Umat(:, jj) * Ginv_li(jj, jj)
+            Ymat(:, jj) = this%Umat(:, jj) * Gmat_li(jj, jj)
+         enddo
 
       case default
          print*,"ERROR INSIDE Gets_orthog_2m: wrong method_id=", method_id
