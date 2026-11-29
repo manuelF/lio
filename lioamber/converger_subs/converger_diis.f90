@@ -177,56 +177,90 @@ subroutine diis_update_emat(niter, ndiist, M_in, open_shell)
 
 end subroutine diis_update_emat
 
-subroutine diis_emat_bias(ndiist)
-   use converger_data, only: EMAT, ndiis, energy_list, DIIS_bias
-   
-   implicit none
-   integer, intent(in)    :: ndiist
-   integer :: Emin_index, ii
-   
-   Emin_index = minloc(energy_list((ndiis - ndiist +1):ndiis),1)   
-   do ii = 1, Emin_index -1
-      Emat(ii,ii) = Emat(ii,ii) * DIIS_bias
-   enddo
-   do ii = Emin_index +1, ndiist
-      Emat(ii,ii) = Emat(ii,ii) * DIIS_bias
-   enddo
-
-end subroutine diis_emat_bias
-
-subroutine diis_get_new_fock(fock, ndiist, M_in, spin)
-   use converger_data, only: EMAT, ndiis, bcoef, fockm, diis_head
+subroutine diis_get_new_fock(fock, ndiist, M_in, spin, bdiis_on)
+   use converger_data, only: EMAT, ndiis, bcoef, fockm, diis_head, &
+                             energy_list, DIIS_bias
    implicit none
    integer     , intent(in)  :: ndiist, M_in, spin
+   logical     , intent(in)  :: bdiis_on
    LIODBLE, intent(out) :: fock(:,:)
 
-   integer :: ii, jj, kk, kknew, k_slot, LWORK, INFO, ib, iend
+   integer :: ii, jj, kk, kknew, k_slot, LWORK, INFO, ib, iend, Emin_index
    integer :: slots(ndiist)
-   LIODBLE :: bc
-   LIODBLE, allocatable :: work(:), EMAT_aux(:,:)
+   logical :: use_diag_scale
+   LIODBLE :: bc, d_max, border_alpha, emat_scale
+   LIODBLE, allocatable :: work(:), EMAT_aux(:,:), EMAT_work(:,:), dscale(:)
 
 
    ! First call to this routines gets DIIS coefficients.
    if (spin == 1) then
-      allocate(EMAT_aux(ndiist+1,ndiist+1))
-      do ii = 1, ndiist
-         do jj = 1, ndiist
-            EMAT_aux(ii,jj) = EMAT(ii,jj)
+      allocate(EMAT_aux(ndiist+1,ndiist+1), EMAT_work(ndiist,ndiist), dscale(ndiist))
+      do jj = 1, ndiist
+         do ii = 1, ndiist
+            EMAT_work(ii,jj) = EMAT(ii,jj)
          enddo
-         EMAT_aux(ii,ndiist+1) = -1.0D0
-         EMAT_aux(ndiist+1,ii) = -1.0D0
       enddo
-      EMAT_aux(ndiist+1, ndiist+1) = 0.0D0
 
-      !   THE MATRIX EMAT SHOULD HAVE THE FOLLOWING SHAPE:
-      !      |<E(1)*E(1)>  <E(1)*E(2)> ...   -1.0|
-      !      |<E(2)*E(1)>  <E(2)*E(2)> ...   -1.0|
-      !      |<E(3)*E(1)>  <E(3)*E(2)> ...   -1.0|
-      !      |<E(4)*E(1)>  <E(4)*E(2)> ...   -1.0|
-      !      |     .            .      ...     . |
-      !      |   -1.0         -1.0     ...    0. |
-      !   WHERE <E(I)*E(J)> IS THE SCALAR PRODUCT OF [F*P] FOR ITERATION I
-      !   TIMES [F*P] FOR ITERATION J.
+      ! Biased DIIS: penalize diagonals of non-lowest-energy iterates on the
+      ! temporary working copy ONLY (never mutate persistent EMAT in place,
+      ! which previously compounded DIIS_bias^k across iterations).
+      if (bdiis_on .and. allocated(energy_list)) then
+         Emin_index = minloc(energy_list((ndiis - ndiist + 1):ndiis), 1)
+         do ii = 1, ndiist
+            if (ii /= Emin_index) then
+               EMAT_work(ii,ii) = EMAT_work(ii,ii) * DIIS_bias
+            endif
+         enddo
+      endif
+
+      ! Exact symmetric diagonal equilibration of the DIIS system:
+      !   (D B D) c_tilde - (alpha D 1) lambda_tilde = 0
+      !   -(alpha D 1)^T c_tilde                     = -1
+      ! where D_ii = 1/sqrt(|B_ii|), alpha = 1/max(D_ii), and c = alpha*D*c_tilde.
+      ! Mathematically identical to the unscaled Pulay system (zero bias), while
+      ! placing every diagonal at -1, every off-diagonal in [-1, 1], and the
+      ! Lagrange border in [-1, 0), eliminating 10^10+ scaling distortion in DGELS.
+      use_diag_scale = .true.
+      d_max = 0.0D0
+      do ii = 1, ndiist
+         if (abs(EMAT_work(ii,ii)) > 1.0D-300) then
+            dscale(ii) = 1.0D0 / sqrt(abs(EMAT_work(ii,ii)))
+            if (dscale(ii) > d_max) d_max = dscale(ii)
+         else
+            use_diag_scale = .false.
+            exit
+         endif
+      enddo
+
+      if (use_diag_scale .and. d_max > 0.0D0) then
+         border_alpha = 1.0D0 / d_max
+         do jj = 1, ndiist
+            do ii = 1, ndiist
+               EMAT_aux(ii,jj) = dscale(ii) * EMAT_work(ii,jj) * dscale(jj)
+            enddo
+            EMAT_aux(jj,ndiist+1) = -border_alpha * dscale(jj)
+            EMAT_aux(ndiist+1,jj) = -border_alpha * dscale(jj)
+         enddo
+         EMAT_aux(ndiist+1, ndiist+1) = 0.0D0
+      else
+         emat_scale = maxval(abs(EMAT_work(1:ndiist, 1:ndiist)))
+         if (emat_scale > 1.0D-300) then
+            do jj = 1, ndiist
+               do ii = 1, ndiist
+                  EMAT_aux(ii,jj) = EMAT_work(ii,jj) / emat_scale
+               enddo
+               EMAT_aux(jj,ndiist+1) = -1.0D0
+               EMAT_aux(ndiist+1,jj) = -1.0D0
+            enddo
+            EMAT_aux(ndiist+1, ndiist+1) = 0.0D0
+         else
+            ! All error vectors identically zero: keep the newest Fock matrix.
+            bcoef(1:ndiist) = 0.0D0
+            bcoef(ndiist)   = 1.0D0
+            deallocate(EMAT_aux, EMAT_work, dscale)
+            goto 100
+         endif
+      endif
 
       do ii = 1, ndiist
          bcoef(ii) = 0.0d0
@@ -244,8 +278,20 @@ subroutine diis_get_new_fock(fock, ndiist, M_in, spin)
       LWORK = MIN( 1000, INT( WORK( 1 ) ) )
       CALL DGELS('No transpose',ndiist+1, ndiist+1, 1, EMAT_aux, ndiist+1, &
                  bcoef, ndiist+1, WORK, LWORK, INFO )
-      deallocate (work, EMAT_aux)
+
+      if (INFO == 0) then
+         if (use_diag_scale .and. d_max > 0.0D0) then
+            do ii = 1, ndiist
+               bcoef(ii) = border_alpha * dscale(ii) * bcoef(ii)
+            enddo
+         endif
+      else
+         bcoef(1:ndiist) = 0.0D0
+         bcoef(ndiist)   = 1.0D0
+      endif
+      deallocate (work, EMAT_aux, EMAT_work, dscale)
    endif
+100 continue
 
    ! Build new Fock as an extrapolation of previous steps.
    ! Per-element accumulation order matches the original kk = 1..ndiist

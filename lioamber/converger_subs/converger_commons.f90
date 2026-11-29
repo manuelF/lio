@@ -165,8 +165,8 @@ subroutine converger_setup(niter, M_in, dens_op, fock_op, energy, &
       call g2g_timer_sum_start('Conv setup - DIIS update_emat')
       call diis_update_emat(niter, ndiist, M_in, open_shell)
       call g2g_timer_sum_pause('Conv setup - DIIS update_emat')
-      ! Stores energy for bDIIS
-      if ((conver_method > 3) .and. (niter > 1)) call diis_update_energy(energy)
+      ! Stores energy for bDIIS (all niter >= 1 so energy_list aligns 1-to-1 with EMAT)
+      if (conver_method > 3) call diis_update_energy(energy)
 
       ! EDIIS
       if (conver_method > 5) then
@@ -236,9 +236,7 @@ subroutine converger_fock(niter, M_in, fock_op, spin, n_orbs, HL_gap, Xmat)
    ! DIIS and EDIIS
    if (conver_method > 1) then
       if (diis_on) then
-         if (bdiis_on) call diis_emat_bias(ndiist)
-
-         call diis_get_new_fock(fock, ndiist, M_in, spin)
+         call diis_get_new_fock(fock, ndiist, M_in, spin, bdiis_on)
          call fock_op%Sets_data_ON(fock)
       endif
 
