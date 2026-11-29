@@ -289,6 +289,30 @@ def _diag_fock_on_gpu_f32(f_on: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 @jax.jit
+def _diag_fock_open_gpu(
+    f_on_a: jax.Array, f_on_b: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    ea, ca = jnp.linalg.eigh(0.5 * (f_on_a + f_on_a.T))
+    eb, cb = jnp.linalg.eigh(0.5 * (f_on_b + f_on_b.T))
+    return ea, ca, eb, cb
+
+
+@jax.jit
+def _diag_fock_open_gpu_f32(
+    f_on_a: jax.Array, f_on_b: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Coarse-SCF open-shell FP32 sequential `eigh` fused into one XLA executable."""
+    ea, ca = jnp.linalg.eigh((0.5 * (f_on_a + f_on_a.T)).astype(jnp.float32))
+    eb, cb = jnp.linalg.eigh((0.5 * (f_on_b + f_on_b.T)).astype(jnp.float32))
+    return (
+        ea.astype(jnp.float64),
+        ca.astype(jnp.float64),
+        eb.astype(jnp.float64),
+        cb.astype(jnp.float64),
+    )
+
+
+@jax.jit
 def _moc_basechange_gpu(x_mat: jax.Array, c_on: jax.Array) -> jax.Array:
     c_ao = jnp.matmul(x_mat, c_on)
     signs = jnp.where(c_ao[0, :] < 0.0, -1.0, 1.0)
@@ -385,19 +409,26 @@ def _post_diag_spin_impl(
 @partial(jax.jit, static_argnames=("m",))
 def _fock_build_closed_gpu(
     f_hj_packed: jax.Array,
+    p_tot: jax.Array,
+    h_tot: jax.Array,
     v_xc_a: jax.Array,
     iu: jax.Array,
     ju: jax.Array,
     m: int,
     v_bias_a: jax.Array | None = None,
-) -> jax.Array:
+) -> tuple[jax.Array, jax.Array]:
+    e1 = jnp.dot(p_tot, h_tot)
     f_ao = _unpack_op_impl(f_hj_packed, iu, ju, m) + v_xc_a
-    return f_ao if v_bias_a is None else (f_ao + v_bias_a)
+    if v_bias_a is not None:
+        f_ao = f_ao + v_bias_a
+    return e1, f_ao
 
 
 @partial(jax.jit, static_argnames=("m",))
 def _fock_build_open_gpu(
     f_hj_packed: jax.Array,
+    p_tot: jax.Array,
+    h_tot: jax.Array,
     v_xc_a: jax.Array,
     v_xc_b: jax.Array,
     iu: jax.Array,
@@ -405,7 +436,8 @@ def _fock_build_open_gpu(
     m: int,
     v_bias_a: jax.Array | None = None,
     v_bias_b: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    e1 = jnp.dot(p_tot, h_tot)
     f_hj = _unpack_op_impl(f_hj_packed, iu, ju, m)
     f_ao_a = f_hj + v_xc_a
     f_ao_b = f_hj + v_xc_b
@@ -413,7 +445,7 @@ def _fock_build_open_gpu(
         f_ao_a = f_ao_a + v_bias_a
     if v_bias_b is not None:
         f_ao_b = f_ao_b + v_bias_b
-    return f_ao_a, f_ao_b
+    return e1, f_ao_a, f_ao_b
 
 
 @partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a"))
@@ -798,9 +830,9 @@ def _run_scf_cpu_linalg_loop(
     # Build contiguous L2-resident `(MM, Md)` Coulomb 3c tensor + `(Md, Md)` `g_mat` / `g_inv`
     c_full_np = np.zeros((mm, coulomb.md), dtype=np.float64)
     if coulomb.kkind_d.shape[0] > 0:
-        c_full_np[np.asarray(coulomb.kkind_d)] += np.asarray(coulomb.cool_d, dtype=np.float64)
+        c_full_np[np.asarray(coulomb.kkind_d)] += np.asarray(coulomb.cool_d.T, dtype=np.float64)
     if coulomb.kkind_s.shape[0] > 0:
-        c_full_np[np.asarray(coulomb.kkind_s)] += np.asarray(coulomb.cool_s, dtype=np.float64)
+        c_full_np[np.asarray(coulomb.kkind_s)] += np.asarray(coulomb.cool_s.T, dtype=np.float64)
     g_inv_np = np.asarray(coulomb.g_inv, dtype=np.float64)
     g_mat_np = np.asarray(coulomb.g_mat, dtype=np.float64)
 
@@ -1535,8 +1567,6 @@ def run_scf(
             tmr.pause("Exchange-correlation Fock")
             rec.xc_s = time.perf_counter() - t_xc0
 
-            e1_j = jnp.dot(p_tot_j, h_tot_j)
-
             if sync_sections and not sync_sub:
                 sync_jax((v_xc_a, v_xc_b))
             tmr.pause("Fock integrals")
@@ -1546,12 +1576,14 @@ def run_scf(
             tmr.start("Fock matrix build")
             assert v_xc_a is not None
             if not cfg.open_shell:
-                f_ao_a = _fock_build_closed_gpu(f_hj_packed, v_xc_a, iu_j, ju_j, m, v_bias_a_j)
+                e1_j, f_ao_a = _fock_build_closed_gpu(
+                    f_hj_packed, p_tot_j, h_tot_j, v_xc_a, iu_j, ju_j, m, v_bias_a_j
+                )
                 f_ao_b = None
             else:
                 assert v_xc_b is not None
-                f_ao_a, f_ao_b = _fock_build_open_gpu(
-                    f_hj_packed, v_xc_a, v_xc_b, iu_j, ju_j, m, v_bias_a_j, v_bias_b_j
+                e1_j, f_ao_a, f_ao_b = _fock_build_open_gpu(
+                    f_hj_packed, p_tot_j, h_tot_j, v_xc_a, v_xc_b, iu_j, ju_j, m, v_bias_a_j, v_bias_b_j
                 )
             if sync_sections:
                 sync_jax((f_ao_a, f_ao_b))
@@ -1733,12 +1765,13 @@ def run_scf(
                         or (niter >= nmax_cur - 5)
                     ):
                         f64_eigh_latched = True
-                diag_fn = _diag_fock_on_gpu if f64_eigh_latched else _diag_fock_on_gpu_f32
-                eorbs_a_j, c_on_a = diag_fn(f_on_a)
                 if cfg.open_shell:
                     assert f_on_b is not None
-                    eorbs_b_j, c_on_b = diag_fn(f_on_b)
+                    diag_open_fn = _diag_fock_open_gpu if f64_eigh_latched else _diag_fock_open_gpu_f32
+                    eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = diag_open_fn(f_on_a, f_on_b)
                 else:
+                    diag_fn = _diag_fock_on_gpu if f64_eigh_latched else _diag_fock_on_gpu_f32
+                    eorbs_a_j, c_on_a = diag_fn(f_on_a)
                     c_on_b = None
             last_c_on_a = c_on_a
             last_c_on_b = c_on_b

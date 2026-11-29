@@ -352,9 +352,9 @@ def run_tbdft_scf(
     mm_qm = (m_qm * (m_qm + 1)) // 2
     c_full_np = np.zeros((mm_qm, coulomb.md), dtype=np.float64)
     if coulomb.kkind_d.shape[0] > 0:
-        c_full_np[np.asarray(coulomb.kkind_d)] += np.asarray(coulomb.cool_d, dtype=np.float64)
+        c_full_np[np.asarray(coulomb.kkind_d)] += np.asarray(coulomb.cool_d.T, dtype=np.float64)
     if coulomb.kkind_s.shape[0] > 0:
-        c_full_np[np.asarray(coulomb.kkind_s)] += np.asarray(coulomb.cool_s, dtype=np.float64)
+        c_full_np[np.asarray(coulomb.kkind_s)] += np.asarray(coulomb.cool_s.T, dtype=np.float64)
     g_inv_np = np.asarray(coulomb.g_inv, dtype=np.float64)
     g_mat_np = np.asarray(coulomb.g_mat, dtype=np.float64)
 

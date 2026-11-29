@@ -118,9 +118,7 @@ def _eval_point_charge_moments_and_grad_c(
         return r_sum_56, grad_rc
 
     b_blk = 2048
-    c_blk = 1024
-    r_sum_56 = np.zeros((n_p, 56), dtype=np.float64)
-    grad_rc = np.zeros((n_c, 3), dtype=np.float64)
+    c_blk = 64 if n_c <= 64 else (128 if n_c <= 128 else (256 if n_c <= 256 else 1024))
 
     c_chunks = []
     for c0 in range(0, n_c, c_blk):
@@ -130,8 +128,10 @@ def _eval_point_charge_moments_and_grad_c(
         rc_pad[:cur_c] = rc_np[c0:c1]
         q_pad = np.zeros(c_blk, dtype=np.float64)
         q_pad[:cur_c] = charges_np[c0:c1]
-        c_chunks.append((c0, c1, cur_c, jnp.asarray(rc_pad), jnp.asarray(q_pad)))
+        c_chunks.append((cur_c, jnp.asarray(rc_pad), jnp.asarray(q_pad)))
 
+    dev_r56_chunks: list[jax.Array] = []
+    dev_grad_c_accs = [jnp.zeros((c_blk, 3), dtype=jnp.float64) for _ in c_chunks]
     for s0 in range(0, n_p, b_blk):
         s1 = min(s0 + b_blk, n_p)
         cur_b = s1 - s0
@@ -147,13 +147,16 @@ def _eval_point_charge_moments_and_grad_c(
         qm_j = jnp.asarray(qm_pad)
 
         acc_r56 = jnp.zeros((b_blk, 56), dtype=jnp.float64)
-        for c0, c1, cur_c, rc_j, q_j in c_chunks:
+        for ci, (_, rc_j, q_j) in enumerate(c_chunks):
             r56_sub, grc_sub = _grad_point_charges_hermite_gpu(pos_j, exp_j, qm_j, rc_j, q_j)
             acc_r56 = acc_r56 + r56_sub
-            grad_rc[c0:c1] += np.asarray(grc_sub[:cur_c])
-        r_sum_56[s0:s1] = np.asarray(acc_r56[:cur_b])
+            dev_grad_c_accs[ci] = dev_grad_c_accs[ci] + grc_sub
+        dev_r56_chunks.append(acc_r56[:cur_b])
 
-    return r_sum_56, grad_rc
+    all_r56_j = dev_r56_chunks[0] if len(dev_r56_chunks) == 1 else jnp.concatenate(dev_r56_chunks, axis=0)
+    grad_c_slices = [dev_grad_c_accs[ci][: c_chunks[ci][0]] for ci in range(len(c_chunks))]
+    all_grc_j = grad_c_slices[0] if len(grad_c_slices) == 1 else jnp.concatenate(grad_c_slices, axis=0)
+    return np.asarray(all_r56_j, dtype=np.float64), np.asarray(all_grc_j, dtype=np.float64)
 
 
 def _extract_shell_pair_weights(
@@ -166,14 +169,13 @@ def _extract_shell_pair_weights(
     deg_b: int,
     same_l: bool,
 ) -> np.ndarray:
-    num_sp = len(sh_a)
-    out = np.empty((num_sp, deg_a, deg_b), dtype=np.float64)
-    for sp_idx in range(num_sp):
-        fa = int(fa_starts[sp_idx])
-        fb = int(fb_starts[sp_idx])
-        factor = 1.0 if (same_l and int(sh_a[sp_idx]) == int(sh_b[sp_idx])) else 2.0
-        out[sp_idx] = factor * sym_mat[fa : fa + deg_a, fb : fb + deg_b]
-    return out
+    if len(sh_a) == 0:
+        return np.empty((0, deg_a, deg_b), dtype=np.float64)
+    ia = fa_starts[:, None, None] + np.arange(deg_a, dtype=np.int32)[None, :, None]
+    ib = fb_starts[:, None, None] + np.arange(deg_b, dtype=np.int32)[None, None, :]
+    out = sym_mat[ia, ib]
+    factors = np.where(sh_a == sh_b, 1.0, 2.0)[:, None, None] if same_l else 2.0
+    return out * factors
 
 
 def build_energy_weighted_density(
@@ -665,9 +667,11 @@ def compute_all_forces(
     p_packed_j = jnp.asarray(pack_lower_density(rho_tot), dtype=jnp.float64)
     rc_vec = jnp.zeros((coulomb.md,), dtype=jnp.float64)
     if coulomb.kkind_d.shape[0] > 0:
-        rc_vec = rc_vec + jnp.dot(p_packed_j[coulomb.kkind_d], coulomb.cool_d)
+        rc_vec = rc_vec + jnp.dot(coulomb.cool_d, p_packed_j[coulomb.kkind_d])
     if coulomb.kkind_s.shape[0] > 0:
-        rc_vec = rc_vec + jnp.dot(p_packed_j[coulomb.kkind_s].astype(jnp.float32), coulomb.cool_s).astype(jnp.float64)
+        rc_vec = rc_vec + jnp.dot(
+            coulomb.cool_s, p_packed_j[coulomb.kkind_s].astype(jnp.float32), precision=jax.lax.Precision.HIGHEST
+        ).astype(jnp.float64)
     af_np = np.asarray(jnp.dot(coulomb.g_inv, rc_vec), dtype=np.float64)
 
     # 3a. 2-Center Metric Gradient (`int2G`: fast C/NumPy analytical Hermite shift, `< 8 ms`!)

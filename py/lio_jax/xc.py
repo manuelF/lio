@@ -766,13 +766,19 @@ def _gcorc(rtrs: jax.Array, a0: float, a1: float, b1: float, b2: float, b3: floa
     return gg, grrs
 
 
-def _pbe_closed_pointwise(
+def _pbe_closed_scalars(
     rho: jax.Array,
-    grad: jax.Array,
-    hess1: jax.Array,
-    hess2: jax.Array,
+    gx: jax.Array,
+    gy: jax.Array,
+    gz: jax.Array,
+    hxx: jax.Array,
+    hyy: jax.Array,
+    hzz: jax.Array,
+    hxy: jax.Array,
+    hxz: jax.Array,
+    hyz: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """Exact `pbeCS.h` + `calc_ggaCS.h` returning `(exc_per_part, v_xc)`."""
+    """Zero-stack `pbeCS.h` + `calc_ggaCS.h` returning `(exc_per_part, v_xc)`."""
     dtype = rho.dtype
     is_f32 = dtype == jnp.float32
     rho_min = jnp.asarray(1e-12 if is_f32 else 1e-18, dtype=dtype)
@@ -780,10 +786,6 @@ def _pbe_closed_pointwise(
 
     active = rho >= rho_min
     rho_s = jnp.where(active, rho, jnp.ones_like(rho))
-
-    gx, gy, gz = grad[..., 0], grad[..., 1], grad[..., 2]
-    hxx, hyy, hzz = hess1[..., 0], hess1[..., 1], hess1[..., 2]
-    hxy, hxz, hyz = hess2[..., 0], hess2[..., 1], hess2[..., 2]
 
     grad2 = jnp.maximum(gx * gx + gy * gy + gz * gz, min_prec)
     agrad = jnp.sqrt(grad2)
@@ -880,6 +882,21 @@ def _pbe_closed_pointwise(
     return expbe + ecpbe, vxpbe + vcpbe
 
 
+def _pbe_closed_pointwise(
+    rho: jax.Array,
+    grad: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Exact `pbeCS.h` + `calc_ggaCS.h` returning `(exc_per_part, v_xc)`."""
+    return _pbe_closed_scalars(
+        rho,
+        grad[..., 0], grad[..., 1], grad[..., 2],
+        hess1[..., 0], hess1[..., 1], hess1[..., 2],
+        hess2[..., 0], hess2[..., 1], hess2[..., 2],
+    )
+
+
 def _pbe_exch_spin_channel(twodens: jax.Array, dgrad_s: jax.Array, delgrad_s: jax.Array, rlap_s: jax.Array, rho_min: jax.Array) -> tuple[jax.Array, jax.Array]:
     dtype = twodens.dtype
     pi32_pbe = jnp.asarray(29.608813203268075856503472999628, dtype=dtype)
@@ -914,11 +931,18 @@ def _pbe_exch_spin_channel(twodens: jax.Array, dgrad_s: jax.Array, delgrad_s: ja
     return jnp.where(mask, ex, jnp.zeros_like(twodens)), jnp.where(mask, vx, jnp.zeros_like(twodens))
 
 
-def _invariants_from_grad_hess(grad: jax.Array, hess1: jax.Array, hess2: jax.Array, min_prec: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-    gx, gy, gz = grad[..., 0], grad[..., 1], grad[..., 2]
-    hxx, hyy, hzz = hess1[..., 0], hess1[..., 1], hess1[..., 2]
-    hxy, hxz, hyz = hess2[..., 0], hess2[..., 1], hess2[..., 2]
-
+def _invariants_from_scalar_grad_hess(
+    gx: jax.Array,
+    gy: jax.Array,
+    gz: jax.Array,
+    hxx: jax.Array,
+    hyy: jax.Array,
+    hzz: jax.Array,
+    hxy: jax.Array,
+    hxz: jax.Array,
+    hyz: jax.Array,
+    min_prec: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     grad2 = gx * gx + gy * gy + gz * gz
     dgrad = jnp.sqrt(grad2)
     safe_dgrad = jnp.sqrt(jnp.maximum(grad2, min_prec))
@@ -931,17 +955,29 @@ def _invariants_from_grad_hess(grad: jax.Array, hess1: jax.Array, hess2: jax.Arr
     return dgrad, delgrad, rlap
 
 
-def _pbe_open_pointwise(
+def _pbe_open_scalars(
     dens_a: jax.Array,
-    grad_a: jax.Array,
-    hess1_a: jax.Array,
-    hess2_a: jax.Array,
+    gxa: jax.Array,
+    gya: jax.Array,
+    gza: jax.Array,
+    hxxa: jax.Array,
+    hyya: jax.Array,
+    hzza: jax.Array,
+    hxya: jax.Array,
+    hxza: jax.Array,
+    hyza: jax.Array,
     dens_b: jax.Array,
-    grad_b: jax.Array,
-    hess1_b: jax.Array,
-    hess2_b: jax.Array,
+    gxb: jax.Array,
+    gyb: jax.Array,
+    gzb: jax.Array,
+    hxxb: jax.Array,
+    hyyb: jax.Array,
+    hzzb: jax.Array,
+    hxyb: jax.Array,
+    hxzb: jax.Array,
+    hyzb: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Exact `calc_ggaOS.h` + `pbeOS_main.h` + `pbeOS_exch.h` + `pbeOS_corr.h`."""
+    """Zero-stack `calc_ggaOS.h` + `pbeOS_main.h` + `pbeOS_exch.h` + `pbeOS_corr.h`."""
     dtype = dens_a.dtype
     is_f32 = dtype == jnp.float32
     rho_min = jnp.asarray(1e-12 if is_f32 else 1e-18, dtype=dtype)
@@ -951,10 +987,17 @@ def _pbe_open_pointwise(
     db = jnp.maximum(dens_b, jnp.zeros_like(dens_b))
     active = (dens_a > rho_min) | (dens_b > rho_min)
 
-    dgrad_a, delgrad_a, rlap_a = _invariants_from_grad_hess(grad_a, hess1_a, hess2_a, min_prec)
-    dgrad_b, delgrad_b, rlap_b = _invariants_from_grad_hess(grad_b, hess1_b, hess2_b, min_prec)
-    dgrad_t, delgrad_t, _ = _invariants_from_grad_hess(
-        grad_a + grad_b, hess1_a + hess1_b, hess2_a + hess2_b, min_prec
+    dgrad_a, delgrad_a, rlap_a = _invariants_from_scalar_grad_hess(
+        gxa, gya, gza, hxxa, hyya, hzza, hxya, hxza, hyza, min_prec
+    )
+    dgrad_b, delgrad_b, rlap_b = _invariants_from_scalar_grad_hess(
+        gxb, gyb, gzb, hxxb, hyyb, hzzb, hxyb, hxzb, hyzb, min_prec
+    )
+    dgrad_t, delgrad_t, _ = _invariants_from_scalar_grad_hess(
+        gxa + gxb, gya + gyb, gza + gzb,
+        hxxa + hxxb, hyya + hyyb, hzza + hzzb,
+        hxya + hxyb, hxza + hxzb, hyza + hyzb,
+        min_prec,
     )
 
     expbe_a, vxpbe_a = _pbe_exch_spin_channel(2.0 * da, dgrad_a, delgrad_a, rlap_a, rho_min)
@@ -1069,6 +1112,29 @@ def _pbe_open_pointwise(
     vcpbe_b = jnp.where(ec_mask, vc_b + dvc_b, jnp.zeros_like(rho))
 
     return expbe + ecpbe, vxpbe_a + vcpbe_a, vxpbe_b + vcpbe_b
+
+
+def _pbe_open_pointwise(
+    dens_a: jax.Array,
+    grad_a: jax.Array,
+    hess1_a: jax.Array,
+    hess2_a: jax.Array,
+    dens_b: jax.Array,
+    grad_b: jax.Array,
+    hess1_b: jax.Array,
+    hess2_b: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Exact `calc_ggaOS.h` + `pbeOS_main.h` + `pbeOS_exch.h` + `pbeOS_corr.h`."""
+    return _pbe_open_scalars(
+        dens_a,
+        grad_a[..., 0], grad_a[..., 1], grad_a[..., 2],
+        hess1_a[..., 0], hess1_a[..., 1], hess1_a[..., 2],
+        hess2_a[..., 0], hess2_a[..., 1], hess2_a[..., 2],
+        dens_b,
+        grad_b[..., 0], grad_b[..., 1], grad_b[..., 2],
+        hess1_b[..., 0], hess1_b[..., 1], hess1_b[..., 2],
+        hess2_b[..., 0], hess2_b[..., 1], hess2_b[..., 2],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1225,6 +1291,50 @@ def _contract_mo_open_2d_gemm(
     )
 
 
+def _spin_scalars_from_u4(
+    u4_s: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+) -> tuple[jax.Array, ...]:
+    phi, gx, gy, gz = phi4[0], phi4[1], phi4[2], phi4[3]
+    v0, bgx, bgy, bgz = u4_s[0], u4_s[1], u4_s[2], u4_s[3]
+    return (
+        jnp.sum(phi * v0, axis=-1),
+        2.0 * jnp.sum(gx * v0, axis=-1),
+        2.0 * jnp.sum(gy * v0, axis=-1),
+        2.0 * jnp.sum(gz * v0, axis=-1),
+        2.0 * jnp.sum(gx * bgx + hess1[0] * v0, axis=-1),
+        2.0 * jnp.sum(gy * bgy + hess1[1] * v0, axis=-1),
+        2.0 * jnp.sum(gz * bgz + hess1[2] * v0, axis=-1),
+        2.0 * jnp.sum(gx * bgy + hess2[0] * v0, axis=-1),
+        2.0 * jnp.sum(gx * bgz + hess2[1] * v0, axis=-1),
+        2.0 * jnp.sum(gy * bgz + hess2[2] * v0, axis=-1),
+    )
+
+
+def _scalars_from_psi4(
+    psi4_s: jax.Array,
+    c_occ_s: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+) -> tuple[jax.Array, ...]:
+    p0, gx_p, gy_p, gz_p = psi4_s[0], psi4_s[1], psi4_s[2], psi4_s[3]
+    v0 = jnp.matmul(p0, c_occ_s.T, precision=jax.lax.Precision.HIGHEST)
+    return (
+        jnp.sum(p0 * p0, axis=-1),
+        2.0 * jnp.sum(gx_p * p0, axis=-1),
+        2.0 * jnp.sum(gy_p * p0, axis=-1),
+        2.0 * jnp.sum(gz_p * p0, axis=-1),
+        2.0 * (jnp.sum(gx_p * gx_p, axis=-1) + jnp.sum(hess1[0] * v0, axis=-1)),
+        2.0 * (jnp.sum(gy_p * gy_p, axis=-1) + jnp.sum(hess1[1] * v0, axis=-1)),
+        2.0 * (jnp.sum(gz_p * gz_p, axis=-1) + jnp.sum(hess1[2] * v0, axis=-1)),
+        2.0 * (jnp.sum(gx_p * gy_p, axis=-1) + jnp.sum(hess2[0] * v0, axis=-1)),
+        2.0 * (jnp.sum(gx_p * gz_p, axis=-1) + jnp.sum(hess2[1] * v0, axis=-1)),
+        2.0 * (jnp.sum(gy_p * gz_p, axis=-1) + jnp.sum(hess2[2] * v0, axis=-1)),
+    )
+
+
 def _eval_block_closed(
     need_fock: bool,
     need_energy: bool,
@@ -1235,14 +1345,24 @@ def _eval_block_closed(
     hess2: jax.Array,
     w_c: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    m_len = phi4.shape[2]
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
     if use_mo:
-        rho, grad, dd1, dd2 = _contract_mo_closed_2d_gemm(factor_or_p, phi4, hess1, hess2)
+        psi4 = jnp.matmul(
+            phi4.reshape(4 * p_len, m_len),
+            factor_or_p,
+            precision=jax.lax.Precision.HIGHEST,
+        ).reshape(4, p_len, factor_or_p.shape[1])
+        chans = _scalars_from_psi4(psi4, factor_or_p, hess1, hess2)
     else:
-        rho, grad, dd1, dd2 = _contract_density_2d_gemm(factor_or_p, phi4, hess1, hess2)
-    exc_pp, v_xc = _pbe_closed_pointwise(rho, grad, dd1, dd2)
+        u4 = jnp.matmul(
+            phi4.reshape(4 * p_len, m_len),
+            factor_or_p,
+            precision=jax.lax.Precision.HIGHEST,
+        ).reshape(4, p_len, m_len)
+        chans = _spin_scalars_from_u4(u4, phi4, hess1, hess2)
+    exc_pp, v_xc = _pbe_closed_scalars(*chans)
 
-    e_blk = jnp.sum((w_c * rho * exc_pp).astype(jnp.float64)) if need_energy else jnp.asarray(0.0, dtype=jnp.float64)
+    e_blk = jnp.sum((w_c * chans[0] * exc_pp).astype(jnp.float64)) if need_energy else jnp.asarray(0.0, dtype=jnp.float64)
     if need_fock:
         phi = phi4[0]
         w_phi = (w_c * v_xc)[:, None] * phi
@@ -1263,20 +1383,33 @@ def _eval_block_open(
     hess2: jax.Array,
     w_c: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    m_len = phi4.shape[2]
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
     if use_mo:
-        (rho_a, grad_a, dd1_a, dd2_a), (rho_b, grad_b, dd1_b, dd2_b) = _contract_mo_open_2d_gemm(
-            fa_in, fb_in, phi4, hess1, hess2
-        )
+        na = fa_in.shape[1]
+        c_ab = jnp.concatenate([fa_in, fb_in], axis=1)
+        psi4 = jnp.matmul(
+            phi4.reshape(4 * p_len, m_len),
+            c_ab,
+            precision=jax.lax.Precision.HIGHEST,
+        ).reshape(4, p_len, na + fb_in.shape[1])
+        chans_a = _scalars_from_psi4(psi4[:, :, :na], fa_in, hess1, hess2)
+        chans_b = _scalars_from_psi4(psi4[:, :, na:], fb_in, hess1, hess2)
     else:
-        (rho_a, grad_a, dd1_a, dd2_a), (rho_b, grad_b, dd1_b, dd2_b) = _contract_density_open_2d_gemm(
-            fa_in, fb_in, phi4, hess1, hess2
-        )
-    exc_pp, vx_a, vx_b = _pbe_open_pointwise(
-        rho_a, grad_a, dd1_a, dd2_a, rho_b, grad_b, dd1_b, dd2_b
-    )
+        p_ab = jnp.concatenate([fa_in, fb_in], axis=1)
+        u4_ab = jnp.matmul(
+            phi4.reshape(4 * p_len, m_len),
+            p_ab,
+            precision=jax.lax.Precision.HIGHEST,
+        ).reshape(4, p_len, 2 * m_len)
+        chans_a = _spin_scalars_from_u4(u4_ab[:, :, :m_len], phi4, hess1, hess2)
+        chans_b = _spin_scalars_from_u4(u4_ab[:, :, m_len:], phi4, hess1, hess2)
+    exc_pp, vx_a, vx_b = _pbe_open_scalars(*chans_a, *chans_b)
 
-    e_blk = jnp.sum((w_c * (rho_a + rho_b) * exc_pp).astype(jnp.float64)) if need_energy else jnp.asarray(0.0, dtype=jnp.float64)
+    e_blk = (
+        jnp.sum((w_c * (chans_a[0] + chans_b[0]) * exc_pp).astype(jnp.float64))
+        if need_energy
+        else jnp.asarray(0.0, dtype=jnp.float64)
+    )
     if need_fock:
         phi = phi4[0]
         fa = (w_c * vx_a)[:, None] * phi
@@ -1633,6 +1766,17 @@ def evaluate_xc_closed(
         z0 = jnp.asarray(0.0, dtype=jnp.float64)
         return z0, (jnp.zeros((cache.m, cache.m), dtype=jnp.float64) if need_fock else None)
 
+    if cache.mode == "pallas_sparse":
+        assert cache.pallas_data is not None
+        return evaluate_pallas_xc_closed(
+            cache.pallas_data,
+            _pbe_closed_pointwise,
+            rho_ao,
+            need_fock=need_fock,
+            need_energy=need_energy,
+            mo_occ=mo_occ,
+        )
+
     use_mo = mo_occ is not None and mo_occ.shape[1] > 0
     in_arg = jnp.asarray(mo_occ if use_mo else rho_ao, dtype=cache.dtype)
 
@@ -1648,17 +1792,6 @@ def evaluate_xc_closed(
             need_fock, need_energy, use_mo, in_arg,
             cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
         )
-    elif cache.mode == "pallas_sparse":
-        assert cache.pallas_data is not None
-        e_tot, v_xc = evaluate_pallas_xc_closed(
-            cache.pallas_data,
-            _pbe_closed_pointwise,
-            jnp.asarray(rho_ao, dtype=cache.dtype),
-            need_fock=need_fock,
-            need_energy=need_energy,
-            mo_occ=jnp.asarray(mo_occ, dtype=cache.dtype) if use_mo else None,
-        )
-        return e_tot, v_xc
     else:
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)
         v_xc = jnp.zeros((cache.m, cache.m), dtype=jnp.float64)
@@ -1718,6 +1851,19 @@ def evaluate_xc_open(
         zm = jnp.zeros((cache.m, cache.m), dtype=jnp.float64) if need_fock else None
         return z0, zm, zm
 
+    if cache.mode == "pallas_sparse":
+        assert cache.pallas_data is not None
+        return evaluate_pallas_xc_open(
+            cache.pallas_data,
+            _pbe_open_pointwise,
+            rho_a,
+            rho_b,
+            need_fock=need_fock,
+            need_energy=need_energy,
+            mo_occ_a=mo_occ_a,
+            mo_occ_b=mo_occ_b,
+        )
+
     use_mo = (
         mo_occ_a is not None
         and mo_occ_b is not None
@@ -1738,18 +1884,6 @@ def evaluate_xc_open(
         e_tot, va, vb = _scan_xc_open_eager(
             need_fock, need_energy, use_mo, fa_in, fb_in,
             cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
-        )
-    elif cache.mode == "pallas_sparse":
-        assert cache.pallas_data is not None
-        return evaluate_pallas_xc_open(
-            cache.pallas_data,
-            _pbe_open_pointwise,
-            jnp.asarray(rho_a, dtype=cache.dtype),
-            jnp.asarray(rho_b, dtype=cache.dtype),
-            need_fock=need_fock,
-            need_energy=need_energy,
-            mo_occ_a=jnp.asarray(mo_occ_a, dtype=cache.dtype) if use_mo else None,
-            mo_occ_b=jnp.asarray(mo_occ_b, dtype=cache.dtype) if use_mo else None,
         )
     else:
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)

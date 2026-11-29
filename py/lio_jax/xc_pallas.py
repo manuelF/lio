@@ -1050,10 +1050,10 @@ def _eval_pallas_forces_jit(
 def evaluate_pallas_xc_closed(
     pdata: PallasSparseXCData,
     pbe_closed_fn: Callable[..., Any],
-    rho_ao: jax.Array,
+    rho_ao: jax.Array | np.ndarray,
     need_fock: bool = True,
     need_energy: bool = True,
-    mo_occ: jax.Array | None = None,
+    mo_occ: jax.Array | np.ndarray | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Evaluate closed-shell PBE XC energy and Fock contribution using Pallas kernels."""
     has_mo = mo_occ is not None and mo_occ.shape[1] > 0
@@ -1070,11 +1070,11 @@ def evaluate_pallas_xc_closed(
     if use_mo_path:
         assert mo_occ is not None
         k_tot = max(64, ((nco_a + 63) // 64) * 64)
-        fa_in = mo_occ
+        fa_in = jnp.asarray(mo_occ)
     else:
         nco_a = 0
         k_tot = 0
-        fa_in = rho_ao
+        fa_in = jnp.asarray(rho_ao)
 
     e_tot, v_xc, _ = _eval_pallas_xc_jit(
         pbe_closed_fn,
@@ -1120,12 +1120,12 @@ def evaluate_pallas_xc_closed(
 def evaluate_pallas_xc_open(
     pdata: PallasSparseXCData,
     pbe_open_fn: Callable[..., Any],
-    rho_a: jax.Array,
-    rho_b: jax.Array,
+    rho_a: jax.Array | np.ndarray,
+    rho_b: jax.Array | np.ndarray,
     need_fock: bool = True,
     need_energy: bool = True,
-    mo_occ_a: jax.Array | None = None,
-    mo_occ_b: jax.Array | None = None,
+    mo_occ_a: jax.Array | np.ndarray | None = None,
+    mo_occ_b: jax.Array | np.ndarray | None = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Evaluate open-shell PBE XC energy and Fock contributions using Pallas kernels."""
     has_mo = (
@@ -1149,14 +1149,14 @@ def evaluate_pallas_xc_open(
     if use_mo_path:
         assert mo_occ_a is not None and mo_occ_b is not None
         k_tot = max(64, ((nco_a + nco_b + 63) // 64) * 64)
-        fa_in = mo_occ_a
-        fb_in = mo_occ_b
+        fa_in = jnp.asarray(mo_occ_a)
+        fb_in = jnp.asarray(mo_occ_b)
     else:
         nco_a = 0
         nco_b = 0
         k_tot = 0
-        fa_in = rho_a
-        fb_in = rho_b
+        fa_in = jnp.asarray(rho_a)
+        fb_in = jnp.asarray(rho_b)
 
     return _eval_pallas_xc_jit(
         pbe_open_fn,
