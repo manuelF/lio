@@ -9,8 +9,9 @@ subroutine BChange_AOtoON_r(this, Xmat, Nsize, invert_mode)
    type(cumat_r)   , intent(in)    :: Xmat
    logical         , intent(in), optional :: invert_mode
 
-   character(len=3) :: mode = 'dir'
+   character(len=3) :: mode
 
+   mode = 'dir'
    if (present(invert_mode)) then
       if (invert_mode) mode = 'inv'
    endif
@@ -31,8 +32,9 @@ subroutine BChange_ONtoAO_r(this, Xmat, Nsize, invert_mode)
    type(cumat_r)   , intent(in)    :: Xmat
    logical         , intent(in), optional :: invert_mode
 
-   character(len=3) :: mode = 'inv'
+   character(len=3) :: mode
 
+   mode = 'inv'
    if (present(invert_mode)) then
       if (invert_mode) mode = 'dir'
    endif
@@ -51,9 +53,10 @@ subroutine BChange_ONtoAO_r(this, Xmat, Nsize, invert_mode)
    type(cumat_x)   , intent(in)    :: Xmat
    logical         , intent(in), optional :: invert_mode
 
-   character(len=3) :: mode = 'dir'
+   character(len=3) :: mode
    TDCOMPLEX   , allocatable :: DmatC(:,:)
 
+   mode = 'dir'
    if (present(invert_mode)) then
       if (invert_mode) mode = 'inv'
    endif
@@ -76,9 +79,10 @@ subroutine BChange_ONtoAO_x(this, Xmat, Nsize, invert_mode)
    type(cumat_x)   , intent(in)    :: Xmat
    logical         , intent(in), optional :: invert_mode
 
-   character(len=3) :: mode = 'inv'
+   character(len=3) :: mode
    TDCOMPLEX   , allocatable :: DmatC(:,:)
 
+   mode = 'inv'
    if (present(invert_mode)) then
       if (invert_mode) mode = 'dir'
    endif
