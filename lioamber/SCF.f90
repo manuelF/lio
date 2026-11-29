@@ -43,7 +43,7 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    use fockbias_subs , only: fockbias_loads, fockbias_setmat, fockbias_apply
    use SCF_aux       , only: seek_nan, standard_coefs, messup_densmat, fix_densmat
    use liosubs_math  , only: transform
-   use converger_data, only: Rho_LS, nMax, dens_bchange_done
+   use converger_data, only: Rho_LS, nMax
    use converger_subs, only: converger_init, converger_fock, converger_setup, &
                              converger_check, rho_ls_init, do_rho_ls,         &
                              rho_ls_switch
@@ -585,7 +585,7 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 !           'Coulomb fit + Fock' timer.
 !$omp section
             t_g2g = -omp_get_wtime()
-            call g2g_solve_groups_into_open(0, Exc, 0.0D0, fmat_xc_scratch, &
+            call g2g_solve_groups_into_open(4, Exc, 0.0D0, fmat_xc_scratch, &
                                             fmat_xc_scratch_b)
             t_g2g = t_g2g + omp_get_wtime()
 !$omp end parallel sections
@@ -600,7 +600,7 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 !           Density BChange_AOtoON is left to converger_setup (see open branch).
 !$omp section
             t_g2g = -omp_get_wtime()
-            call g2g_solve_groups_into(0, Exc, 0.0D0, fmat_xc_scratch)
+            call g2g_solve_groups_into(4, Exc, 0.0D0, fmat_xc_scratch)
             t_g2g = t_g2g + omp_get_wtime()
 !$omp end parallel sections
          endif
@@ -637,9 +637,9 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
             if (open) call SEEK_NaN(Fmat_vec2,1,MM,"FOCK B Coulomb")
          endif
 
-         ! XC integration / Fock elements
+         ! XC integration / Fock elements + variational scalar XC energy
          call g2g_timer_sum_start('Exchange-correlation Fock')
-         call g2g_solve_groups(0,Exc, 0.0D0)
+         call g2g_solve_groups(4,Exc, 0.0D0)
          call g2g_timer_sum_pause('Exchange-correlation Fock')
 
          ! Test for NaN
@@ -920,6 +920,18 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 
 
    if (MOD(npas,energy_freq).eq.0) then
+!       Evaluate E1, E2, and Exc consistently on the final converged Pmat_vec
+!       so Total energy is genuinely variational O(||dP||^2) rather than mixing
+!       E1/E2 from iter n-1 with Exc from iter n.
+        if (.not. generate_rho0) then
+           E1 = 0.0D0
+           do kk = 1, MM
+              E1 = E1 + Pmat_vec(kk) * Hmat_vec(kk)
+           enddo
+        endif
+        call int3lu(E2, Pmat_vec, Fmat_vec2, Fmat_vec, Gmat_vec, Ginv_vec, &
+                    Hmat_vec, open, MEMO, energy_only=.true.)
+
 !       Resolve with last density to get XC energy
         call g2g_timer_sum_start('Exchange-correlation energy')
         call g2g_new_grid(igrid)

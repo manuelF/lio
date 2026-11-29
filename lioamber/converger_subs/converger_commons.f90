@@ -413,13 +413,15 @@ subroutine converger_check(rho_old, rho_new, energy_old, energy_new, &
          if (rho_diff < told) is_converged = .true.
       else
          ! DIIS-family. Original tight test, OR a noise-robust stationarity
-         ! test using the commutator ||[F,P]|| (diis_error). See conv_commut_tol
-         ! / conv_rho_relax in converger_data. Whichever fires first; this only
-         ! ever converges at or before the original criterion.
+         ! test using the commutator ||[F,P]|| (diis_error) and variational
+         ! |dE_KS| when using standard (told >= 1e-6) convergence. When the
+         ! caller explicitly requests tighter told (< 1e-6, e.g. TD-DFT
+         ! ground state), enforce the requested rho_diff < told strictly.
          if ((rho_diff < told) .and. (diis_error < 1D-4)) then
             is_converged = .true.
-         elseif ((diis_error < conv_commut_tol) .and. &
-                 (rho_diff   < conv_rho_relax)  .and. &
+         elseif ((told >= 1.0D-6) .and.                                   &
+                 (diis_error < conv_commut_tol) .and.                     &
+                 (rho_diff   < min(conv_rho_relax, 5.0D0 * told)) .and.   &
                  (e_diff     < conv_ediff_tol)) then
             is_converged = .true.
          endif

@@ -52,7 +52,7 @@ module converger_data
    ! or before the original criterion -- never later.
    LIODBLE :: conv_commut_tol = 1.0D-4
    LIODBLE :: conv_rho_relax  = 5.0D-6
-   LIODBLE :: conv_ediff_tol  = 5.0D-6
+   LIODBLE :: conv_ediff_tol  = 3.0D-6
 
    ! Options for linear search. Rho_LS =1 activates
    ! linear search after failed convergence, =2 means
