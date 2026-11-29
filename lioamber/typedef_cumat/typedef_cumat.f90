@@ -48,6 +48,8 @@ module typedef_cumat
    ! For real-type matrices.
    type, extends(cumat_basic) :: cumat_r
       LIODBLE, allocatable :: matrix(:,:)
+      logical :: is_upper_tri = .false.
+      logical :: is_lower_tri = .false.
    contains
       ! Setup methods and the like.
       procedure, pass :: allocate    => allocate_r

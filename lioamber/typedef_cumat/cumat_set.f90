@@ -7,7 +7,7 @@ subroutine set_r(this, matrix_in, stat)
    class(cumat_r), intent(inout)           :: this
    integer       , intent(inout), optional :: stat
 
-   integer :: my_stat
+   integer :: my_stat, ii, jj
    my_stat = 0
 
    if (.not. this%allocated) call this%allocate(size(matrix_in,1))
@@ -22,8 +22,30 @@ subroutine set_r(this, matrix_in, stat)
    endif
 
    if (.not. this%gpu_only ) this%matrix = matrix_in
+   this%is_upper_tri = .false.
+   this%is_lower_tri = .false.
 #else
    this%matrix = matrix_in
+   this%is_upper_tri = .true.
+   do jj = 1, this%mat_size
+      do ii = jj + 1, this%mat_size
+         if (abs(this%matrix(ii, jj)) > 0.0D0) then
+            this%is_upper_tri = .false.
+            exit
+         endif
+      enddo
+      if (.not. this%is_upper_tri) exit
+   enddo
+   this%is_lower_tri = .true.
+   do jj = 2, this%mat_size
+      do ii = 1, jj - 1
+         if (abs(this%matrix(ii, jj)) > 0.0D0) then
+            this%is_lower_tri = .false.
+            exit
+         endif
+      enddo
+      if (.not. this%is_lower_tri) exit
+   enddo
 #endif
 
    if (present(stat)) stat = my_stat
@@ -39,10 +61,12 @@ subroutine set_rp(this, pointer_in, size_in, gpu_only_in, stat)
 
    integer :: my_stat
 
-   my_stat         = 0
-   this%cu_pointer = pointer_in
-   this%mat_size   = size_in
-   this%gpu_only   = .true.
+   my_stat           = 0
+   this%cu_pointer   = pointer_in
+   this%mat_size     = size_in
+   this%gpu_only     = .true.
+   this%is_upper_tri = .false.
+   this%is_lower_tri = .false.
    if (present(gpu_only_in)) this%gpu_only = gpu_only_in
 
 #ifdef CUBLAS

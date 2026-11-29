@@ -22,6 +22,8 @@ subroutine add_mat_r(this, bmat, alfa, stat)
    call daxpy(this%mat_size * this%mat_size, alfa, bmat%matrix, 1, &
               this%matrix, 1)
 #endif
+   this%is_upper_tri = .false.
+   this%is_lower_tri = .false.
 
    if (present(stat)) stat = my_stat
 end subroutine add_mat_r
@@ -45,6 +47,8 @@ subroutine mat_mul_r(this, bmat, cmat, alfa, beta, stat)
               bmat%matrix, bmat%mat_size, cmat%matrix, cmat%mat_size, beta,&
               this%matrix, this%mat_size)
 #endif
+   this%is_upper_tri = .false.
+   this%is_lower_tri = .false.
 
    if (present(stat)) stat = my_stat
 end subroutine mat_mul_r

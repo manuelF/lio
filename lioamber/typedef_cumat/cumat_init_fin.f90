@@ -51,7 +51,9 @@ subroutine destroy_r(this)
    implicit none
    class(cumat_r), intent(inout) :: this
 
-   this%mat_size = 0
+   this%mat_size     = 0
+   this%is_upper_tri = .false.
+   this%is_lower_tri = .false.
    if (allocated(this%matrix)) deallocate(this%matrix)
 #ifdef CUBLAS
    call cublas_free(this%cu_pointer)

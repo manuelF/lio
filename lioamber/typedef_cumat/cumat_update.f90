@@ -18,6 +18,8 @@ subroutine update_r(this, stat)
       write(*,'(A)') "  ERROR - CUMATRIX_R%UPDATE: CUBLAS get matrix failed."
       call cublas_shutdown()
    endif
+   this%is_upper_tri = .false.
+   this%is_lower_tri = .false.
 #else
    ! Dummy line to avoid warnings.
    my_stat = 0 * this%mat_size

@@ -80,6 +80,12 @@ module linalg_interface
          double precision :: alpha, beta, a(lda, *), c(ldc, *)
       end subroutine dsyrk
 
+      subroutine dtrmm(side, uplo, transa, diag, m, n, alpha, a, lda, b, ldb)
+         character :: side, uplo, transa, diag
+         integer :: m, n, lda, ldb
+         double precision :: alpha, a(lda, *), b(ldb, *)
+      end subroutine dtrmm
+
       subroutine cgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, &
                        c, ldc)
          character :: transa, transb

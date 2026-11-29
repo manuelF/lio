@@ -6,6 +6,7 @@ subroutine exchange_r(this, bmat)
    type(cumat_r) , intent(inout) :: bmat
    class(cumat_r), intent(inout) :: this
    LIODBLE  , allocatable   :: tmp_array(:,:)
+   logical                  :: tmp_flag
 #ifdef CUBLAS
    CUDAPTR               :: tmp_pointer
 
@@ -24,6 +25,12 @@ subroutine exchange_r(this, bmat)
    call move_alloc(bmat%matrix, this%matrix)
    call move_alloc(tmp_array,   bmat%matrix)
 #endif
+   tmp_flag          = this%is_upper_tri
+   this%is_upper_tri = bmat%is_upper_tri
+   bmat%is_upper_tri = tmp_flag
+   tmp_flag          = this%is_lower_tri
+   this%is_lower_tri = bmat%is_lower_tri
+   bmat%is_lower_tri = tmp_flag
 
 end subroutine exchange_r
 

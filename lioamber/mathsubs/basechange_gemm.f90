@@ -74,6 +74,29 @@ subroutine basechange_d_gemm_inplace(M, Mat, Umat, mode)
 end subroutine
 
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
+! In-place triangular congruence transform when Umat is upper ('U') or
+! lower ('L') triangular (e.g. Cholesky X = L^(-T), the default in LIO).
+! Computes Mat <- Umat^T * Mat * Umat ('dir') or Umat * Mat * Umat^T ('inv')
+! via two in-place BLAS-3 DTRMM calls: half the FLOPs of two DGEMMs and
+! zero intermediate scratch buffer.
+subroutine basechange_d_trmm_inplace(M, Mat, Umat, uplo, mode)
+   implicit none
+   integer         , intent(in)    :: M
+   character(len=1), intent(in)    :: uplo
+   character(len=3), intent(in)    :: mode
+   LIODBLE         , intent(in)    :: Umat(M,M)
+   LIODBLE         , intent(inout) :: Mat(M,M)
+
+   if (mode == 'inv') then
+      call DTRMM('L', uplo, 'N', 'N', M, M, 1.0D0, Umat, M, Mat, M)
+      call DTRMM('R', uplo, 'T', 'N', M, M, 1.0D0, Umat, M, Mat, M)
+   else
+      call DTRMM('L', uplo, 'T', 'N', M, M, 1.0D0, Umat, M, Mat, M)
+      call DTRMM('R', uplo, 'N', 'N', M, M, 1.0D0, Umat, M, Mat, M)
+   endif
+end subroutine
+
+!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
 function basechange_cc_gemm(M,Mati,Umat,mode) result(Mato)
    implicit none
    integer         , intent(in)  :: M
