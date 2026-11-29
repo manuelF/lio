@@ -16,7 +16,13 @@ subroutine multiply_r(this, output_matrix, input_matrix)
    mat_size2 = size(input_matrix,2)
    
 #ifdef CUBLAS
-   call cumxp_r(input_matrix, this%cu_pointer, output_matrix, mat_size1)
+   if (mat_size2 == mat_size1) then
+      call cumxp_r(input_matrix, this%cu_pointer, output_matrix, mat_size1)
+   else
+      call DGEMM('N','N', mat_size1, mat_size2, mat_size1, 1.0d0, &
+                 this%matrix, mat_size1, input_matrix, mat_size1, &
+                 0.0d0, output_matrix, mat_size1)
+   endif
 #else
    ! DGEMM beats gfortran's internal matmul by 3-5x at the M~few-hundred
    ! sizes that hit this path (SCF MOC base change, TD basechange).

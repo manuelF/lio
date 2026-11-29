@@ -92,9 +92,11 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    logical :: changed_to_LS = .false.
    integer :: igpu
 
-!  The following two variables are in a part of the code that is never
-!  used. Check if these must be taken out...
-   LIODBLE, allocatable :: morb_coefon(:,:)
+   ! Persistent ON-basis MO eigenvector buffers (avoid per-iter allocate/free
+   ! and retain the final converged ON eigenvectors for a single full MOC
+   ! transform at SCF exit).
+   LIODBLE, allocatable :: morb_coefon_a(:,:), morb_coefon_b(:,:)
+   logical :: have_morb_coefon
 
 !------------------------------------------------------------------------------!
 !  TBDFT: variables to use as input for some subroutines instead of M and NCO
@@ -234,10 +236,11 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    endif
 
    allocate(fock_a(M_f,M_f), rho_a(M_f,M_f))
-   allocate(morb_energy(M_f), morb_coefat(M_f,M_f))
+   allocate(morb_energy(M_f), morb_coefat(M_f,M_f), morb_coefon_a(M_f,M_f))
    if (OPEN) then
-      allocate(fock_b(M_f,M_f), rho_b(M_f,M_f))
+      allocate(fock_b(M_f,M_f), rho_b(M_f,M_f), morb_coefon_b(M_f,M_f))
    end if
+   have_morb_coefon = .false.
 
 !------------------------------------------------------------------------------!
 ! TODO: damp and gold should no longer be here??
@@ -781,31 +784,29 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
       call g2g_timer_sum_pause('SCF acceleration')
 
       ! Fock(ON) diagonalization
-      if ( allocated(morb_coefon) ) deallocate(morb_coefon)
-      allocate( morb_coefon(M_f,M_f) )
       call g2g_timer_sum_start('SCF - Fock Diagonalization (sum)')
       t_diag_w = t_diag_w - omp_get_wtime()
-      call fock_aop%Diagon_datamat( morb_coefon, morb_energy )
+      call fock_aop%Diagon_datamat( morb_coefon_a, morb_energy )
       call g2g_timer_sum_pause('SCF - Fock Diagonalization (sum)')
       t_diag_w = t_diag_w + omp_get_wtime()
 
-      ! Base change of coeficients ( (X^-1)*C ) and construction of new
-      ! density matrix.
+      ! Base change of occupied MO coefficients only (X * C_occ) during SCF;
+      ! virtual columns are not used by Dens_build and are transformed once
+      ! after convergence for properties/restarts.
       call g2g_timer_sum_start('SCF - MOC base change (sum)')
-      call Xmat%multiply(morb_coefat, morb_coefon)
-      call standard_coefs( morb_coefat )
+      if (NCOa_f > 0) then
+         call Xmat%multiply(morb_coefat(:, 1:NCOa_f), morb_coefon_a(:, 1:NCOa_f))
+      endif
       call g2g_timer_sum_pause('SCF - MOC base change (sum)')
 
-      ! Builds the new AO density matrix from the MO coefficients.
+      ! Builds the new AO density matrix from the occupied MO coefficients.
       call g2g_timer_sum_start('Density build')
-      if ( allocated(morb_coefon) ) deallocate(morb_coefon)
       call rho_aop%Dens_build(M_f, NCOa_f, ocupF, morb_coefat)
       call rho_aop%Gets_data_AO(rho_a)
       call messup_densmat(rho_a)
       call g2g_timer_sum_pause('Density build')
 
-      Eorbs      = morb_energy
-      MO_coef_at = morb_coefat
+      Eorbs = morb_energy
 
       if (OPEN) then
          ! In open shell, performs the previous operations for beta operators.
@@ -813,33 +814,29 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
          call converger_fock(niter, M_f, fock_bop, 2, NCOb_f, HL_gap, Xmat)
          call g2g_timer_sum_pause('SCF acceleration')
 
-         ! Fock(ON) diagonalization
-         if ( allocated(morb_coefon) ) deallocate(morb_coefon)
-         allocate( morb_coefon(M_f,M_f) )
-
+         ! Fock(ON) diagonalization (beta channel)
          call g2g_timer_sum_start('SCF - Fock Diagonalization (sum)')
          t_diag_w = t_diag_w - omp_get_wtime()
-         call fock_bop%Diagon_datamat( morb_coefon, morb_energy )
+         call fock_bop%Diagon_datamat( morb_coefon_b, morb_energy )
          call g2g_timer_sum_pause('SCF - Fock Diagonalization (sum)')
          t_diag_w = t_diag_w + omp_get_wtime()
 
-         ! Base change of coeficients ( (X^-1)*C ) and construction of new
-         ! density matrix.
+         ! Base change of occupied beta MO coefficients only during SCF.
          call g2g_timer_sum_start('SCF - MOC base change (sum)')
-         call Xmat%multiply(morb_coefat, morb_coefon)
-         call standard_coefs( morb_coefat )
+         if (NCOb_f > 0) then
+            call Xmat%multiply(morb_coefat(:, 1:NCOb_f), morb_coefon_b(:, 1:NCOb_f))
+         endif
          call g2g_timer_sum_pause('SCF - MOC base change (sum)')
 
          call g2g_timer_sum_start('Density build')
-         if ( allocated(morb_coefon) ) deallocate(morb_coefon)
          call rho_bop%Dens_build(M_f, NCOb_f, ocupF, morb_coefat)
          call rho_bop%Gets_data_AO(rho_b)
          call messup_densmat( rho_b )
          call g2g_timer_sum_pause('Density build')
 
-         Eorbs_b      = morb_energy
-         MO_coef_at_b = morb_coefat
+         Eorbs_b = morb_energy
       endif
+      have_morb_coefon = .true.
 
       ! Calculates HOMO-LUMO gap (minimum same-spin gap for open shell;
       ! level shifting only couples orbitals within the same spin channel).
@@ -935,6 +932,34 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 999 continue
 
    call g2g_timer_sum_start('Finalize SCF')
+
+   ! Perform the full M x M AO MO-coefficient transform and sign
+   ! standardization once at SCF exit for properties, forces, and restarts.
+   if (have_morb_coefon) then
+      if (allocated(MO_coef_at)) then
+         if (size(MO_coef_at, 1) /= M_f .or. size(MO_coef_at, 2) /= M_f) then
+            deallocate(MO_coef_at)
+            allocate(MO_coef_at(M_f, M_f))
+         endif
+      else
+         allocate(MO_coef_at(M_f, M_f))
+      endif
+      call Xmat%multiply(MO_coef_at, morb_coefon_a)
+      call standard_coefs(MO_coef_at)
+      if (OPEN) then
+         if (allocated(MO_coef_at_b)) then
+            if (size(MO_coef_at_b, 1) /= M_f .or. &
+                size(MO_coef_at_b, 2) /= M_f) then
+               deallocate(MO_coef_at_b)
+               allocate(MO_coef_at_b(M_f, M_f))
+            endif
+         else
+            allocate(MO_coef_at_b(M_f, M_f))
+         endif
+         call Xmat%multiply(MO_coef_at_b, morb_coefon_b)
+         call standard_coefs(MO_coef_at_b)
+      endif
+   endif
 
    ! Checks of convergence
    if (niter >= nMax) then
@@ -1195,6 +1220,8 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
          deallocate(rho_movie)
       endif
 
+      if (allocated(morb_coefon_a)) deallocate(morb_coefon_a)
+      if (allocated(morb_coefon_b)) deallocate(morb_coefon_b)
       call Xmat%destroy()
       call Ymat%destroy()
 
