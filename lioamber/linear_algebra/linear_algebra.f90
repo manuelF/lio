@@ -2,6 +2,7 @@
 #include "../datatypes/datatypes.fh"
 module linear_algebra
    use linalg_interface
+   use gpu_interface, only: g2g_gpu_dsyevd
 !------------------------------------------------------------------------------!
   implicit none
   private
