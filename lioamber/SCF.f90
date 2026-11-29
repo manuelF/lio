@@ -40,6 +40,7 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    use transport_data, only: generate_rho0
    use mask_ecp      , only: ECP_fock, ECP_energy
    use typedef_sop   , only: sop              ! Testing SOP
+   use fockbias_data , only: fockbias_is_active
    use fockbias_subs , only: fockbias_loads, fockbias_setmat, fockbias_apply
    use SCF_aux       , only: seek_nan, standard_coefs, messup_densmat, fix_densmat
    use liosubs_math  , only: transform
@@ -116,10 +117,9 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    LIODBLE, allocatable :: morb_coefat(:,:)
    LIODBLE, allocatable :: X_min(:,:)
    LIODBLE, allocatable :: Y_min(:,:)
-   LIODBLE, allocatable :: X_min_trans(:,:)
-   LIODBLE, allocatable :: Y_min_trans(:,:)
    LIODBLE, allocatable :: morb_energy(:)
    integer             :: ii, jj, kk, kkk
+   logical             :: chol_ok
 
 !------------------------------------------------------------------------------!
 ! FFR variables
@@ -327,15 +327,11 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
 ! OVERLAP DIAGONALIZATION
-! TODO: Simplify, this has too much stuff going on...
-! (maybe trans mats are not even necessary?)
 !
         if (allocated(X_min)) deallocate(X_min)
         if (allocated(Y_min)) deallocate(Y_min)
-        if (allocated(X_min_trans)) deallocate(X_min_trans)
-        if (allocated(Y_min_trans)) deallocate(Y_min_trans)
 
-        allocate(X_min(M,M), Y_min(M,M), X_min_trans(M,M), Y_min_trans(M,M))
+        allocate(X_min(M,M), Y_min(M,M))
 
         if (.not. smt_cap_initialized) then
            smt_cap_threads = 0
@@ -363,32 +359,32 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
            call omp_set_num_threads(smt_cap_threads)
            call openblas_set_num_threads(smt_cap_threads)
         endif
-        call overop%Sets_smat( Smat )
         if (do_lowdin()) then
-!          TODO: inputs insuficient; there is also the symetric orthog using
-!                3 instead of 2 or 1. Use integer for onbasis_id
-           call overop%Gets_orthog_4m( 2, 0.0d0, X_min, Y_min, X_min_trans, Y_min_trans)
+           call overop%Gets_lowdin_2m( Smat, X_min, Y_min )
+           if ( allocated(sqsm) ) deallocate(sqsm)
+           allocate( sqsm(M,M) )
+           sqsm = Y_min
         else
-           call overop%Gets_orthog_4m( 1, 0.0d0, X_min, Y_min, X_min_trans, Y_min_trans)
+           call overop%Gets_cholesky_2m( Smat, X_min, Y_min, chol_ok )
+           if (.not. chol_ok) then
+              call overop%Sets_smat( Smat )
+              call overop%Gets_orthog_2m( 1, 0.0d0, X_min, Y_min )
+           endif
+           if (fockbias_is_active) then
+              if ( allocated(sqsm) ) deallocate(sqsm)
+              if ( allocated(tmpmat) ) deallocate(tmpmat)
+              allocate( sqsm(M,M), tmpmat(M,M) )
+              call overop%Gets_lowdin_2m( Smat, tmpmat, sqsm )
+              deallocate( tmpmat )
+           endif
         end if
 
-!%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
-!
-!
-!  Fockbias setup (tmpmat holds Lowdin S^(-1/2) and is kept until
-!  scf_extrap_predict below for metric-invariant density extrapolation).
-        if ( allocated(sqsm) ) deallocate(sqsm)
-        if ( allocated(tmpmat) ) deallocate(tmpmat)
-        allocate( sqsm(M,M), tmpmat(M,M) )
-        if (do_lowdin()) then
-           tmpmat = X_min
-           sqsm   = Y_min
-        else
-           call overop%Gets_orthog_2m( 2, 0.0d0, tmpmat, sqsm )
+        if (fockbias_is_active) then
+           call fockbias_loads( natom, nuc )
+           call fockbias_setmat( sqsm )
         endif
-        call fockbias_loads( natom, nuc )
-        call fockbias_setmat( sqsm )
 
+        call overop%Destroy()
 
 !TBDFT: Dimensions of Xmat and Ymat are modified for TBDFT.
 !
@@ -402,7 +398,7 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    call Ymat%init(M_f, rho_a)
    call g2g_timer_sum_stop('Overlap diagonalization')
 
-   deallocate(X_min, Y_min, X_min_trans, Y_min_trans)
+   deallocate(X_min, Y_min)
 
 ! Generates starting guess
 !
@@ -561,12 +557,10 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
       write(*,'(A)') "Starting SCF cycles."
    endif
 
-   ! Cross-step density extrapolation (metric-invariant Lowdin ASPC). On MD /
-   ! geometry-optimization steps after the first, replace the plain VCINP guess
-   ! with an extrapolation in symmetric Lowdin space (preserving Tr(P S) = N).
+   ! Cross-step density extrapolation (metric-invariant ASPC in ON space using
+   ! Xmat/Ymat: symmetric Lowdin when do_lowdin() else smooth unique Cholesky).
    call scf_extrap_predict(M, MM, Pmat_vec, rhoalpha, rhobeta, OPEN, r, &
-                           ntatom, tmpmat)
-   deallocate(tmpmat)
+                           ntatom, Xmat%matrix(MTB+1:MTB+M, MTB+1:MTB+M))
 
    converged = .false.
    call converger_init( M_f, OPEN )
@@ -1043,10 +1037,10 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
       converge   = converge + 1
       noconverge = 0
 
-      ! Push the converged density (in symmetric Lowdin space) onto the ASPC
+      ! Push the converged density (in orthonormal space) onto the ASPC
       ! history so the next MD / geometry step can extrapolate from it.
       call scf_extrap_store(M, MM, Pmat_vec, rhoalpha, rhobeta, OPEN, r, &
-                            ntatom, sqsm)
+                            ntatom, Ymat%matrix(MTB+1:MTB+M, MTB+1:MTB+M))
    endif
 
    if (changed_to_LS) then

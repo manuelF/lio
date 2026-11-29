@@ -1,7 +1,7 @@
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
 #include "../datatypes/datatypes.fh"
 module typedef_sop
-   use linalg_interface, only: dgemm
+   use linalg_interface, only: dgemm, dpotrf, dtrtri
 !------------------------------------------------------------------------------!
 !
 !
@@ -28,6 +28,9 @@ module typedef_sop
       procedure, pass   :: Sets_orthog
       procedure, pass   :: Gets_orthog_2m
       procedure, pass   :: Gets_orthog_4m
+      procedure, pass   :: Gets_cholesky_2m
+      procedure, pass   :: Gets_lowdin_2m
+      procedure, pass   :: Destroy => Destroy_sop
       procedure, pass   :: Gets_eigens_m
       procedure, pass   :: Gets_eigens_v
 

@@ -75,30 +75,31 @@ subroutine scf_extrap_reset()
 end subroutine scf_extrap_reset
 
 ! Transforms a packed AO density vector (with LIO's 2x off-diagonal convention)
-! into packed lower-triangular Lowdin space: P_sym = sqsm * P_ao * sqsm.
-subroutine ao_vec_to_lowdin_vec(M, MM, Pvec_ao, sqsm, Pvec_sym)
+! into packed lower-triangular orthonormal space: P_on = Y^T * P_ao * Y
+! (exact for both symmetric Lowdin Y = S^(1/2) and unique Cholesky Y = L).
+subroutine ao_vec_to_lowdin_vec(M, MM, Pvec_ao, Ymat, Pvec_sym)
    implicit none
    integer, intent(in)  :: M, MM
-   LIODBLE, intent(in)  :: Pvec_ao(:), sqsm(M, M)
+   LIODBLE, intent(in)  :: Pvec_ao(:), Ymat(M, M)
    LIODBLE, intent(out) :: Pvec_sym(MM)
 
    LIODBLE, allocatable :: P_ao(:,:), tmp(:,:), P_sym(:,:)
 
    allocate(P_ao(M, M), tmp(M, M), P_sym(M, M))
    call spunpack_rho('L', M, Pvec_ao(1:MM), P_ao)
-   call dgemm('N', 'N', M, M, M, 1.0D0, sqsm, M, P_ao, M, 0.0D0, tmp, M)
-   call dgemm('N', 'N', M, M, M, 1.0D0, tmp,  M, sqsm, M, 0.0D0, P_sym, M)
+   call dgemm('T', 'N', M, M, M, 1.0D0, Ymat, M, P_ao, M, 0.0D0, tmp,   M)
+   call dgemm('N', 'N', M, M, M, 1.0D0, tmp,  M, Ymat, M, 0.0D0, P_sym, M)
    call sprepack('L', M, Pvec_sym, P_sym)
    deallocate(P_ao, tmp, P_sym)
 end subroutine ao_vec_to_lowdin_vec
 
-! Transforms a packed lower-triangular Lowdin density back to a packed AO
+! Transforms a packed lower-triangular orthonormal density back to a packed AO
 ! density vector (with LIO's 2x off-diagonal convention):
-!   P_ao = sqsm_inv * P_sym * sqsm_inv.
-subroutine lowdin_vec_to_ao_vec(M, MM, Pvec_sym, sqsm_inv, Pvec_ao)
+!   P_ao = X * P_on * X^T  (exact for both Lowdin X = S^(-1/2) and Cholesky X = L^(-T)).
+subroutine lowdin_vec_to_ao_vec(M, MM, Pvec_sym, Xmat, Pvec_ao)
    implicit none
    integer, intent(in)  :: M, MM
-   LIODBLE, intent(in)  :: Pvec_sym(MM), sqsm_inv(M, M)
+   LIODBLE, intent(in)  :: Pvec_sym(MM), Xmat(M, M)
    LIODBLE, intent(out) :: Pvec_ao(:)
 
    integer :: ii, jj, base
@@ -106,8 +107,8 @@ subroutine lowdin_vec_to_ao_vec(M, MM, Pvec_sym, sqsm_inv, Pvec_ao)
 
    allocate(P_sym(M, M), tmp(M, M), P_ao(M, M))
    call spunpack('L', M, Pvec_sym, P_sym)
-   call dgemm('N', 'N', M, M, M, 1.0D0, sqsm_inv, M, P_sym,    M, 0.0D0, tmp,  M)
-   call dgemm('N', 'N', M, M, M, 1.0D0, tmp,      M, sqsm_inv, M, 0.0D0, P_ao, M)
+   call dgemm('N', 'N', M, M, M, 1.0D0, Xmat, M, P_sym, M, 0.0D0, tmp,  M)
+   call dgemm('N', 'T', M, M, M, 1.0D0, tmp,  M, Xmat,  M, 0.0D0, P_ao, M)
 
    ! Pack lower triangle with symmetrized 2x off-diagonals (LIO RMM convention).
    do jj = 1, M
