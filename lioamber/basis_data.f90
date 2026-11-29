@@ -105,6 +105,7 @@ module basis_data
    LIODBLE, allocatable :: ad(:,:)
    LIODBLE, allocatable :: cd(:,:)
    LIODBLE, allocatable :: af(:)
+   LIODBLE, allocatable :: Gchol(:,:)
    LIODBLE, allocatable :: atmin(:)
    LIODBLE, allocatable :: cool(:)
    real            , allocatable :: cools(:)
@@ -224,8 +225,8 @@ end subroutine basis_init
 
 subroutine basis_deinit()
    use basis_data, only: Nuc, Nucd, nCont, nContd, a, c, ad, cd, atmin, nns, &
-                         nnp, nnd, af, indexii, indexiid, natomc, jatc, nnps,&
-                         nnpp, nnpd, c_raw
+                         nnp, nnd, af, Gchol, indexii, indexiid, natomc,     &
+                         jatc, nnps, nnpp, nnpd, c_raw
 
    implicit none
 
@@ -235,6 +236,7 @@ subroutine basis_deinit()
    if (allocated(cd))       deallocate(cd)
    if (allocated(ad))       deallocate(ad)
    if (allocated(af))       deallocate(af)
+   if (allocated(Gchol))    deallocate(Gchol)
    if (allocated(ncont))    deallocate(ncont)
    if (allocated(ncontd))   deallocate(ncontd)
    if (allocated(nuc))      deallocate(nuc)

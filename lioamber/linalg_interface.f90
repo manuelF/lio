@@ -51,6 +51,12 @@ module linalg_interface
          double precision :: y(*)
       end subroutine dspmv
 
+      subroutine dtrsv(uplo, trans, diag, n, a, lda, x, incx)
+         character :: uplo, trans, diag
+         integer :: n, lda, incx
+         double precision :: a(lda, *), x(*)
+      end subroutine dtrsv
+
       ! ---- BLAS level 3 ----
       subroutine sgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, &
                        c, ldc)

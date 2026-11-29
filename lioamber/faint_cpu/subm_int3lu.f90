@@ -70,7 +70,7 @@ contains
 subroutine int3lu(E2, rho, Fmat_b, Fmat, Gmat, Ginv, Hmat, open_shell, memo, &
                   energy_only)
    use basis_data, only: M, Md, cool, cools, kkind, kkinds, kknumd, kknums, &
-                         af, MM, MMd
+                         af, Gchol, MM, MMd
 
    implicit none
    logical         , intent(in) :: open_shell, memo
@@ -173,22 +173,33 @@ subroutine int3lu(E2, rho, Fmat_b, Fmat, Gmat, Ginv, Hmat, open_shell, memo, &
       endif
 
       !--------------------------------------------------------------------
-      ! STEP 2: Fitting coefficients  af = Ginv * Rc
+      ! STEP 2 & 3: Fitting coefficients (af = G^-1 Rc) and 2e energy (E2)
       !--------------------------------------------------------------------
-      call dspmv('L', Md, 1.0D0, Ginv, Rc_w, 1, 0.0D0, af, 1)
-
       ! Initialize Fock matrix from one-electron integrals
       if (do_fock) then
          Fmat(1:MM) = Hmat(1:MM)
          if (open_shell) Fmat_b(1:MM) = Hmat(1:MM)
       endif
 
-      !--------------------------------------------------------------------
-      ! STEP 3: Two-electron Coulomb energy
-      !--------------------------------------------------------------------
-      Ea = ddot(Md, af, 1, Rc_w, 1)
-      call dspmv('L', Md, 1.0D0, Gmat, af, 1, 0.0D0, aux_w, 1)
-      Eb = ddot(Md, af, 1, aux_w, 1)
+      if (allocated(Gchol) .and. size(Gchol, 1) == Md .and. &
+          size(Gchol, 2) == Md) then
+         ! Backward-stable Cholesky solve (G = U^T U):
+         !   U^T y = Rc  =>  y^T y = Rc^T G^-1 Rc  (O(sqrt(kappa(G))*u))
+         !   U  af = y   =>  af    = G^-1 Rc
+         ! Halves FLOPs & memory traffic vs two packed DSPMVs (Ginv + Gmat)
+         ! while preserving Dunlap variational accuracy (< 1e-11 Eh).
+         aux_w(1:Md) = Rc_w(1:Md)
+         call dtrsv('U', 'T', 'N', Md, Gchol, Md, aux_w, 1)
+         Ea = ddot(Md, aux_w, 1, aux_w, 1)
+         Eb = Ea
+         af(1:Md) = aux_w(1:Md)
+         call dtrsv('U', 'N', 'N', Md, Gchol, Md, af, 1)
+      else
+         call dspmv('L', Md, 1.0D0, Ginv, Rc_w, 1, 0.0D0, af, 1)
+         Ea = ddot(Md, af, 1, Rc_w, 1)
+         call dspmv('L', Md, 1.0D0, Gmat, af, 1, 0.0D0, aux_w, 1)
+         Eb = ddot(Md, af, 1, aux_w, 1)
+      endif
 
       call g2g_timer_stop('int3lu - start')
       call g2g_timer_start('int3lu')

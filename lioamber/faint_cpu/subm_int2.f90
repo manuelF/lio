@@ -32,7 +32,7 @@ module subm_int2
    use linalg_interface
 contains
 subroutine int2(Gmat, Ginv, r, d, ntatom)
-   use basis_data   , only: Md, nshelld, ncontd, ad, cd, norm, Nucd
+   use basis_data   , only: Md, nshelld, ncontd, ad, cd, norm, Nucd, Gchol
    use liosubs_math , only: FUNCT
    use constants_mod, only: pi5
 
@@ -424,6 +424,20 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
       write(*,*) 'int2: Cholesky factorization of G failed, INFO=', LA_INFO
       stop 1
    endif
+
+   ! Retain the upper-triangular Cholesky factor U (G = U^T U) for backward-
+   ! stable triangular solves in int3lu (avoids dpotri inversion error and
+   ! halves memory/FLOP traffic vs two packed DSPMVs).
+   if (allocated(Gchol)) then
+      if (size(Gchol, 1) /= Md .or. size(Gchol, 2) /= Md) deallocate(Gchol)
+   endif
+   if (.not. allocated(Gchol)) allocate(Gchol(Md, Md))
+   do jfunct = 1, Md
+      do ifunct = 1, jfunct
+         Gchol(ifunct, jfunct) = aux_mat(ifunct, jfunct)
+      enddo
+   enddo
+
    call dpotri('U', Md, aux_mat, Md, LA_INFO)
    if (LA_INFO /= 0) then
       write(*,*) 'int2: inverse from Cholesky factor failed, INFO=', LA_INFO
