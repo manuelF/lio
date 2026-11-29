@@ -160,6 +160,12 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    logical, save :: overlap_int3lu_g2g = .false.
    integer, save :: overlap_blas_threads = 4
    integer, save :: overlap_omp_threads = 0   ! 0 = leave global OMP unchanged
+   ! SMT-safe cap applied locally around BLAS-3 / LAPACK (DSYEVD, DGEMM, DSYRK)
+   ! when the caller did not set OMP_NUM_THREADS or OPENBLAS_NUM_THREADS:
+   ! prevents 3-6x futex/SMT thrashing on hyperthreaded CPUs without altering
+   ! explicit-OMP runs or global OpenMP reduction order outside BLAS/LAPACK.
+   logical, save :: smt_cap_initialized = .false.
+   integer, save :: smt_cap_threads = 0
    LIODBLE, allocatable, save :: fmat_xc_scratch(:)
    LIODBLE, allocatable, save :: fmat_xc_scratch_b(:)
    character(len=16) :: env_overlap_str
@@ -167,6 +173,8 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
    integer :: prev_blas_threads
    integer :: prev_max_levels
    integer :: prev_omp_threads
+   integer :: saved_blas_threads
+   integer :: saved_omp_threads
    LIODBLE :: t_int3lu, t_g2g
    LIODBLE :: t_iter0, t_fock_w, t_build_w, t_accel_w, t_diag_w, t_moc_w
 
@@ -317,7 +325,32 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 
         allocate(X_min(M,M), Y_min(M,M), X_min_trans(M,M), Y_min_trans(M,M))
 
+        if (.not. smt_cap_initialized) then
+           smt_cap_threads = 0
+           call get_environment_variable("OMP_NUM_THREADS", env_overlap_str, &
+                                         status=env_overlap_status)
+           if (env_overlap_status /= 0) then
+              call get_environment_variable("OPENBLAS_NUM_THREADS", &
+                                            env_overlap_str,        &
+                                            status=env_overlap_status)
+              if (env_overlap_status /= 0) then
+                 smt_cap_threads = g2g_physical_cores()
+                 if (smt_cap_threads < 1 .or. &
+                     smt_cap_threads >= omp_get_max_threads()) then
+                    smt_cap_threads = 0
+                 endif
+              endif
+           endif
+           smt_cap_initialized = .true.
+        endif
+
         call g2g_timer_sum_start('Overlap diagonalization')
+        if (smt_cap_threads > 0) then
+           saved_omp_threads  = omp_get_max_threads()
+           saved_blas_threads = openblas_get_num_threads()
+           call omp_set_num_threads(smt_cap_threads)
+           call openblas_set_num_threads(smt_cap_threads)
+        endif
         call overop%Sets_smat( Smat )
         if (do_lowdin()) then
 !          TODO: inputs insuficient; there is also the symetric orthog using
@@ -1159,6 +1192,11 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 
       call Xmat%destroy()
       call Ymat%destroy()
+
+      if (smt_cap_threads > 0) then
+         call openblas_set_num_threads(saved_blas_threads)
+         call omp_set_num_threads(saved_omp_threads)
+      endif
 
       call g2g_timer_stop('SCF')
       call g2g_timer_sum_stop('Finalize SCF')

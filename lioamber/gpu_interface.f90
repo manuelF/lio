@@ -189,6 +189,9 @@ module gpu_interface
       integer function g2g_recommended_omp_threads()
       end function g2g_recommended_omp_threads
 
+      integer function g2g_physical_cores()
+      end function g2g_physical_cores
+
       integer function g2g_gpu_threads()
       end function g2g_gpu_threads
 

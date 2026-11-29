@@ -33,6 +33,7 @@ namespace G2G {
   FortranVars fortran_vars;
   int cpu_threads=0;
   int gpu_threads=0;
+  int physical_cores=0;
   int recommended_blas_threads=0;
   int recommended_omp_threads=0;
 }
@@ -91,6 +92,7 @@ extern "C" void g2g_init_(void) {
   // the !$omp parallel sections via omp_set_num_threads/save/restore.
   {
     int phys = detect_physical_cores();
+    G2G::physical_cores           = phys;
     G2G::recommended_blas_threads = ::recommended_blas_threads(phys);
     G2G::recommended_omp_threads  = ::recommended_omp_threads(phys);
     const char* ov = getenv("LIO_OVERLAP_INT3LU_G2G");
@@ -119,6 +121,10 @@ extern "C" int g2g_recommended_blas_threads_(void) {
 }
 extern "C" int g2g_recommended_omp_threads_(void) {
   return G2G::recommended_omp_threads;
+}
+extern "C" int g2g_physical_cores_(void) {
+  return (G2G::physical_cores > 0) ? G2G::physical_cores
+                                   : detect_physical_cores();
 }
 // Number of GPU worker threads g2g will use for the XC solve. Zero on a
 // CPU-only build (GPU_KERNELS off) or when no CUDA device is present. The
