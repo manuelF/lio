@@ -28,19 +28,55 @@
 #include "../datatypes/datatypes.fh"
 module subm_int2G
 contains
-subroutine int2G(f, natom, ntatom, r, d)
+subroutine int2G(f_out, natom, ntatom, r, d)
 
    use liosubs_math , only: FUNCT
    use basis_data   , only: Md, NORM, af, nshelld, ad, Nucd, ncontd, cd
    use constants_mod, only: pi5
+   use omp_lib
 
    implicit none
    ! aux . things
    integer         , intent(in)    :: natom, ntatom
    LIODBLE, intent(in)    :: r(ntatom,3), d(natom,natom)
+   LIODBLE, intent(inout) :: f_out(natom,3)
+
+   LIODBLE, allocatable :: f_threads(:,:,:)
+   LIODBLE :: SQ3
+   integer :: nsd, npd, ndd, l1, Ll(3), tid, nthr_max, it
+
+   SQ3 = 1.0D0
+   if (NORM) SQ3 = sqrt(3.D0)
+
+   do l1 = 1, 3
+      Ll(l1) = l1 * (l1 -1) / 2
+   enddo
+   nsd = nshelld(0); npd = nshelld(1); ndd = nshelld(2)
+
+   nthr_max = 1
+   !$ nthr_max = omp_get_max_threads()
+   allocate(f_threads(natom, 3, nthr_max))
+   f_threads = 0.0D0
+
+   !$omp parallel default(shared) private(tid)
+   tid = 0
+   !$ tid = omp_get_thread_num()
+   call int2G_worker(f_threads(:, :, tid + 1))
+   !$omp end parallel
+
+   do it = 1, nthr_max
+      f_out = f_out + f_threads(:, :, it)
+   enddo
+   deallocate(f_threads)
+   return
+
+contains
+
+subroutine int2G_worker(f)
+   implicit none
    LIODBLE, intent(inout) :: f(natom,3)
 
-   LIODBLE  :: f1, f2, cci, ccj, ccoef, ccoef2, SQ3, uf,  Z2, Zij, Zc,&
+   LIODBLE  :: f1, f2, cci, ccj, ccoef, ccoef2, uf,  Z2, Zij, Zc,&
                         Zc2, Q(3)
    LIODBLE  :: sp, spj, sp1j, s1pk, s2pk, s0s, s1s, s2s, s3s, s4s, s5s
    LIODBLE  :: ps, pp, pd, pis, pip, pid, pjs, pjp, pjd, pi0s, pi0p, &
@@ -53,19 +89,11 @@ subroutine int2G(f, natom, ntatom, r, d)
                         t13b, t14, t14a, t14b, t15, t15a, t15b, t16, t16b, t17,&
                         t17b, t18, t18b, t20, t21, t22, t23, t24, t25, t26,    &
                         t27, t27a, t30, t31, t32, t33, t40, t41, t42, t43
-
-   integer           :: nsd, npd, ndd, nci, ncj, ifunct, jfunct, af_i, af_j,   &
-                        lk, lij, l1, l2, l3, l4, l5, Ll(3)
-
-   SQ3 = 1.0D0
-   if (NORM) SQ3 = sqrt(3.D0)
-
-   do l1 = 1, 3
-      Ll(l1) = l1 * (l1 -1) / 2
-   enddo
-   nsd = nshelld(0); npd = nshelld(1); ndd = nshelld(2)
+   integer           :: nci, ncj, ifunct, jfunct, af_i, af_j,   &
+                        lk, lij, l1, l2, l3, l4, l5
 
    ! (s|s)
+   !$omp do schedule(guided)
    do ifunct = 1, nsd
    do jfunct = 1, ifunct
       f1 = 2.0D0
@@ -99,8 +127,10 @@ subroutine int2G(f, natom, ntatom, r, d)
       enddo
    enddo
    enddo
+   !$omp end do
 
    ! (p|s)
+   !$omp do schedule(guided)
    do ifunct = nsd+1, nsd+npd, 3
    do jfunct = 1    , nsd
       do nci = 1, ncontd(ifunct)
@@ -146,8 +176,10 @@ subroutine int2G(f, natom, ntatom, r, d)
       enddo
    enddo
    enddo
+   !$omp end do
 
    ! (p|p)
+   !$omp do schedule(guided)
    do ifunct = nsd+1, nsd+npd, 3
    do jfunct = nsd+1, ifunct , 3
       do nci = 1, ncontd(ifunct)
@@ -222,8 +254,10 @@ subroutine int2G(f, natom, ntatom, r, d)
       enddo
    enddo
    enddo
+   !$omp end do
 
    ! (d|s)
+   !$omp do schedule(guided)
    do ifunct = nsd+npd+1, Md , 6
    do jfunct = 1        , nsd
       do nci = 1, ncontd(ifunct)
@@ -294,8 +328,10 @@ subroutine int2G(f, natom, ntatom, r, d)
       enddo
    enddo
    enddo
+   !$omp end do
 
    ! (d|p)
+   !$omp do schedule(guided)
    do ifunct = nsd+npd+1, Md     , 6
    do jfunct = nsd+1    , nsd+npd, 3
       do nci = 1, ncontd(ifunct)
@@ -411,8 +447,10 @@ subroutine int2G(f, natom, ntatom, r, d)
       enddo
    enddo
    enddo
+   !$omp end do
 
    ! (d|d)
+   !$omp do schedule(guided)
    do ifunct = nsd+npd+1, Md    , 6
    do jfunct = nsd+npd+1, ifunct, 6
          do nci = 1, ncontd(ifunct)
@@ -615,8 +653,9 @@ subroutine int2G(f, natom, ntatom, r, d)
          enddo
       enddo
    enddo
+   !$omp end do
 
-   return
+end subroutine int2G_worker
 end subroutine
 end module subm_int2G
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
