@@ -261,7 +261,7 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
 
   size_t gpu_size = factor_ac_dens_cpu.size() * 2 * sizeof(scalar_type);
   gpu_size += nuc_dens_cpu.size() * 3 * sizeof(scalar_type);
-  gpu_size += (nuc_ind_dens_cpu.size() + input_ind_cpu.size()) * sizeof(uint);
+  gpu_size += nuc_ind_dens_cpu.size() * sizeof(uint);
   gpu_size += input_size * sizeof(scalar_type);
   //  float mb_size = (float)gpu_size / 1048576.0f;
   //  cout << "Coulomb aux basis input size: " << mb_size << " MB" << endl;
@@ -271,7 +271,6 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
   factor_ac_dens_dev = factor_ac_dens_cpu;
   nuc_dens_dev = nuc_dens_cpu;
   nuc_ind_dens_dev = nuc_ind_dens_cpu;
-  input_ind_dev = input_ind_cpu;
 
   fit_dens_dev.resize(input_size);
 
@@ -282,26 +281,6 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
 
 template <class scalar_type>
 bool CoulombIntegral<scalar_type>::load_input(void) {
-  G2G::HostMatrix<double> Ginv_h(COALESCED_DIMENSION(integral_vars.m_dens),
-                                 integral_vars.m_dens);
-  for (uint i = 0; i < integral_vars.m_dens; i++) {
-    for (uint j = 0; j < i; j++) {
-      Ginv_h(i, j) = integral_vars.Ginv_input(
-          i + (2 * integral_vars.m_dens - (j + 1)) * j / 2);
-    }
-    for (uint j = i; j < integral_vars.m_dens; j++) {
-      Ginv_h(i, j) = integral_vars.Ginv_input(
-          j + (2 * integral_vars.m_dens - (i + 1)) * i / 2);
-    }
-  }
-  size_t gpu_size = Ginv_h.bytes();
-  //    float mb_size = (float)gpu_size / 1048576.0f;
-  //    cout << "Coulomb input size: " << mb_size << " MB" << endl;
-  if (GlobalMemoryPool::tryAlloc(gpu_size) && G2G::free_global_memory > 0.0)
-    return false;
-
-  Ginv_dev = Ginv_h;
-
   cudaMemcpyToSymbol(gpu_out_offsets, os_int.out_offsets,
                      NUM_TERM_TYPES * sizeof(uint), 0, cudaMemcpyHostToDevice);
 
@@ -340,20 +319,13 @@ void CoulombIntegral<scalar_type>::clear(void) {
 
   if (fit_dens_dev.is_allocated() && G2G::free_global_memory > 0.0) {
     size_t gpu_size = fit_dens_dev.bytes() + factor_ac_dens_dev.bytes() +
-                      nuc_dens_dev.bytes() + nuc_ind_dens_dev.bytes() +
-                      input_ind_dev.bytes();
+                      nuc_dens_dev.bytes() + nuc_ind_dens_dev.bytes();
     GlobalMemoryPool::dealloc(gpu_size);
   }
   fit_dens_dev.deallocate();
   factor_ac_dens_dev.deallocate();
   nuc_dens_dev.deallocate();
   nuc_ind_dens_dev.deallocate();
-  input_ind_dev.deallocate();
-  if (Ginv_dev.is_allocated() && G2G::free_global_memory > 0.0) {
-    size_t gpu_size = Ginv_dev.bytes();
-    GlobalMemoryPool::dealloc(gpu_size);
-  }
-  Ginv_dev.deallocate();
   if (rc_partial_dev.is_allocated() && G2G::free_global_memory > 0.0) {
     size_t gpu_size = rc_partial_dev.bytes();
     GlobalMemoryPool::dealloc(gpu_size);
@@ -456,22 +428,14 @@ void CoulombIntegral<scalar_type>::calc_gradient(double* qm_forces,
 }
 
 template <class scalar_type>
-void CoulombIntegral<scalar_type>::fit_aux_density(void) {
+void CoulombIntegral<scalar_type>::compute_rc(double* rc_out) {
   os_int.reload_density();
-  uint partial_out_size = 0, max_partial_size = 0;
+  uint partial_out_size = 0;
   for (uint i = 0; i < NUM_TERM_TYPES; i++) {
     uint this_count = divUp(os_int.term_type_counts[i], QMMM_BLOCK_SIZE);
-    if (this_count > max_partial_size) max_partial_size = this_count;
     partial_out_size += this_count;
   }
 
-  {
-    dim3 threads(input_size);
-    dim3 blockSize(QMMM_BLOCK_SIZE);
-    dim3 gridSize = divUp(threads, blockSize);
-    zero_fock<scalar_type>
-        <<<gridSize, blockSize>>>(fit_dens_dev.data, input_size, 1);
-  }
   {
     dim3 threads(COALESCED_DIMENSION(integral_vars.m_dens), partial_out_size);
     dim3 blockSize(32, 4);
@@ -556,25 +520,21 @@ void CoulombIntegral<scalar_type>::fit_aux_density(void) {
         rc_partial_dev.data, COALESCED_DIMENSION(integral_vars.m_dens),
         integral_vars.m_dens, NUM_TERM_TYPES);
   }
-  cudaDeviceSynchronize();
-  {
-    dim3 threads = integral_vars.m_dens;
-    dim3 blockSize(QMMM_BLOCK_SIZE);
-    dim3 gridSize = divUp(threads, blockSize);
-    gpu_coulomb_fit2<scalar_type><<<gridSize, blockSize>>>(
-        rc_partial_dev.data, fit_dens_dev.data, Ginv_dev.data,
-        input_ind_dev.data, integral_vars.m_dens);
-  }
-  cudaDeviceSynchronize();
+  cudaMemcpy(rc_out, rc_partial_dev.data,
+             integral_vars.m_dens * sizeof(double), cudaMemcpyDeviceToHost);
 
-  G2G::HostMatrix<scalar_type> fit_dens_h(fit_dens_dev);
+  cudaAssertNoError("CoulombIntegral::compute_rc");
+}
+
+template <class scalar_type>
+void CoulombIntegral<scalar_type>::set_fit_density(const double* af_in) {
+  G2G::HostMatrix<scalar_type> fit_dens_h(input_size);
+  for (uint i = 0; i < input_size; i++) fit_dens_h(i) = 0.0;
   for (uint i = 0; i < integral_vars.m_dens; i++) {
-    integral_vars.af_input_ndens1(i) = fit_dens_h(input_ind_cpu[i]);
+    fit_dens_h(input_ind_cpu[i]) = static_cast<scalar_type>(af_in[i]);
   }
-
-  // cudaUnbindTexture(str_tex);
-
-  cudaAssertNoError("CoulombIntegral::fit_aux_density");
+  fit_dens_dev = fit_dens_h;
+  cudaAssertNoError("CoulombIntegral::set_fit_density");
 }
 
 template <class scalar_type>
@@ -587,14 +547,11 @@ void CoulombIntegral<scalar_type>::calc_fock(double& Es) {
   }
 
   {
-    // I don't know why, but doing this zeroing kernel with this grid (rather
-    // than a more logical 1D grid) actually seems to speed things up...I can
-    // only guess it's due to some synchronization issue
-    dim3 threads(os_int.dens_values.size(), max_partial_size);
-    dim3 blockSize(32, 4);  // QMMM_BLOCK_SIZE);
+    dim3 threads(os_int.dens_values.size(), 1);
+    dim3 blockSize(QMMM_BLOCK_SIZE);
     dim3 gridSize = divUp(threads, blockSize);
     //
-    // Zero the partial Fock matrix on the GPU
+    // Zero the partial Fock matrix on the GPU (1D array of dens_values.size())
     //
     zero_fock<double><<<gridSize, blockSize>>>(os_int.partial_fock_dev.data,
                                                os_int.dens_values.size(), 1);

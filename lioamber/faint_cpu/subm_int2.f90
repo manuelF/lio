@@ -42,13 +42,13 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
    LIODBLE, intent(inout) :: Gmat(:), Ginv(:)
 
    ! Internal variables
-   LIODBLE, allocatable :: aux_mat(:,:)
    LIODBLE :: Q(3), ccoef, f1, f2, sq3, uf, Z2, za, zc, Zij, t0, t1,  &
                        t2, t3, t4, t5, t6, ti, tj, tn, s0s, s1s, s2s, s3s, s4s,&
                        ps, pjs, pjp, pj2s, pis, pip, pi2s, pi3s, d1s, d2s, dd, &
                        dp, ds
-   integer          :: i_ind, j_ind, k_ind, ifunct, jfunct, nci, ncj, nsd, npd,&
+   integer          :: i_ind, j_ind, ifunct, jfunct, nci, ncj, nsd, npd,&
                        ndd, l12, l34, l1, l2, l3, l4, lij, lk, Md2
+   integer(kind=8)  :: k_ind, n_packed
    ! Variables for Lapack
    integer                       :: LA_INFO
 
@@ -56,14 +56,25 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
    if (NORM) sq3 = sqrt(3.D0)
    nsd = nshelld(0); npd = nshelld(1); ndd = nshelld(2)
    Md2 = 2*Md
+   n_packed = int(Md, 8) * int(Md + 1, 8) / 2_8
 
-   do k_ind =1, Md*(Md+1)/2
+   ! Ginv is retained in the signature for compatibility; all consumers now
+   ! solve directly against Gchol via dtrsv.
+   if (size(Ginv) > 0) Ginv(1) = 0.0D0
+
+   !$omp parallel do default(none) shared(n_packed, Gmat) private(k_ind)
+   do k_ind = 1, n_packed
       Gmat(k_ind) = 0.0D0
-      Ginv(k_ind) = 0.0D0
    enddo
+   !$omp end parallel do
 
-   ! 2 index electron repulsion for density basis set
+   ! 2 index electron repulsion for density basis set.
+   ! Distinct ifunct iterations write strictly disjoint row blocks of Gmat.
    ! First loop - (s|s)
+   !$omp parallel do default(none) &
+   !$omp shared(nsd, d, Nucd, ncontd, ad, cd, Gmat, Md2) &
+   !$omp private(ifunct, jfunct, dd, nci, ncj, Zij, t0, t1, uf, ccoef, s0s, &
+   !$omp         k_ind) schedule(guided)
    do ifunct = 1, nsd
    do jfunct = 1, ifunct
       dd = d(Nucd(ifunct), Nucd(jfunct))
@@ -78,14 +89,19 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
          ccoef = cd(ifunct,nci) * cd(jfunct,ncj)
          s0s   = pi5 / t1 * FUNCT(0,uf)
 
-         k_ind = ifunct +((Md2-jfunct)*(jfunct-1))/2
+         k_ind = int(ifunct, 8) + int(Md2 - jfunct, 8) * int(jfunct - 1, 8) / 2_8
          Gmat(k_ind) = Gmat(k_ind) + ccoef * s0s
       enddo
       enddo
    enddo
    enddo
+   !$omp end parallel do
 
    ! Second loop - (p|s)
+   !$omp parallel do default(none) &
+   !$omp shared(nsd, npd, d, r, Nucd, ncontd, ad, cd, Gmat, Md2) &
+   !$omp private(ifunct, jfunct, dd, nci, ncj, Zij, t0, t1, t2, Q, uf, s1s, &
+   !$omp         ccoef, l1, tn, i_ind, k_ind) schedule(guided)
    do ifunct = nsd+1, nsd+npd, 3
    do jfunct = 1    , nsd
       dd = d(Nucd(ifunct), Nucd(jfunct))
@@ -114,15 +130,21 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
             tn = t1 * s1s
 
             i_ind = ifunct + l1 -1
-            k_ind = i_ind  + ((Md2-jfunct)*(jfunct-1))/2
+            k_ind = int(i_ind, 8) + int(Md2 - jfunct, 8) * int(jfunct - 1, 8) / 2_8
             Gmat(k_ind) = Gmat(k_ind) + tn * ccoef
          enddo
       enddo
       enddo
    enddo
    enddo
+   !$omp end parallel do
 
    ! Third loop - (p|p)
+   !$omp parallel do default(none) &
+   !$omp shared(nsd, npd, d, r, Nucd, ncontd, ad, cd, Gmat, Md2) &
+   !$omp private(ifunct, jfunct, dd, nci, ncj, Zij, Z2, t0, t1, t2, Q, uf, &
+   !$omp         s1s, s2s, ccoef, l1, ps, l2, tn, i_ind, j_ind, k_ind) &
+   !$omp schedule(guided)
    do ifunct = nsd+1, nsd+npd, 3
    do jfunct = nsd+1, ifunct , 3
       dd = d(Nucd(ifunct), Nucd(jfunct))
@@ -161,7 +183,7 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
                i_ind = ifunct + l1 -1
                j_ind = jfunct + l2 -1
                if (i_ind .ge. j_ind) then
-                  k_ind = i_ind + ((Md2-j_ind)*(j_ind-1))/2
+                  k_ind = int(i_ind, 8) + int(Md2 - j_ind, 8) * int(j_ind - 1, 8) / 2_8
                   Gmat(k_ind) = Gmat(k_ind) + tn * ccoef
                endif
             enddo
@@ -170,8 +192,14 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
       enddo
    enddo
    enddo
+   !$omp end parallel do
 
    ! Fourth loop - (d|s)
+   !$omp parallel do default(none) &
+   !$omp shared(nsd, npd, Md, d, r, Nucd, ncontd, ad, cd, Gmat, Md2, sq3) &
+   !$omp private(ifunct, jfunct, dd, nci, ncj, Zij, t0, t1, t2, Q, uf, s0s, &
+   !$omp         s1s, s2s, ccoef, l1, ps, l2, tn, f1, l12, i_ind, k_ind) &
+   !$omp schedule(guided)
    do ifunct = nsd+npd+1, Md, 6
    do jfunct = 1        , nsd
       dd = d(Nucd(ifunct), Nucd(jfunct))
@@ -211,7 +239,7 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
 
                l12   = l1 * (l1-1)/2 + l2
                i_ind = ifunct + l12 -1
-               k_ind = i_ind + ((Md2-jfunct)*(jfunct-1))/2
+               k_ind = int(i_ind, 8) + int(Md2 - jfunct, 8) * int(jfunct - 1, 8) / 2_8
                Gmat(k_ind) = Gmat(k_ind) + tn * ccoef / f1
             enddo
          enddo
@@ -219,8 +247,14 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
       enddo
    enddo
    enddo
+   !$omp end parallel do
 
    ! Fifth loop - (d|p)
+   !$omp parallel do default(none) &
+   !$omp shared(nsd, npd, Md, d, r, Nucd, ncontd, ad, cd, Gmat, Md2, sq3) &
+   !$omp private(ifunct, jfunct, dd, nci, ncj, Zij, Z2, t0, t1, t2, t3, Q, uf, &
+   !$omp         s1s, s2s, s3s, ccoef, l1, pis, pi2s, l2, pjs, ds, f1, l3, &
+   !$omp         tn, l12, i_ind, j_ind, k_ind) schedule(guided)
    do ifunct = nsd+npd+1, Md     , 6
    do jfunct = nsd+1    , nsd+npd, 3
       dd = d(Nucd(ifunct), Nucd(jfunct))
@@ -278,7 +312,7 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
                   i_ind = ifunct + l12 -1
                   j_ind = jfunct + l3  -1
 
-                  k_ind = i_ind + ((Md2-j_ind)*(j_ind-1))/2
+                  k_ind = int(i_ind, 8) + int(Md2 - j_ind, 8) * int(j_ind - 1, 8) / 2_8
                   Gmat(k_ind) = Gmat(k_ind) + tn * ccoef / f1
                enddo
             enddo
@@ -287,8 +321,16 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
       enddo
    enddo
    enddo
+   !$omp end parallel do
 
    ! Sixth and final loop - (d|d)
+   !$omp parallel do default(none) &
+   !$omp shared(nsd, npd, Md, d, r, Nucd, ncontd, ad, cd, Gmat, Md2, sq3) &
+   !$omp private(ifunct, jfunct, dd, nci, ncj, Zij, Z2, za, zc, t0, t1, t2, &
+   !$omp         ti, tj, Q, uf, s0s, s1s, s2s, s3s, s4s, t3, t4, t5, ccoef, &
+   !$omp         l1, pis, pi2s, pi3s, l2, pj2s, ds, d1s, d2s, f1, t6, lij, &
+   !$omp         l3, dp, pip, pjp, lk, l4, tn, f2, l12, l34, i_ind, j_ind, &
+   !$omp         k_ind) schedule(guided)
    do ifunct = nsd+npd+1, Md    , 6
    do jfunct = nsd+npd+1, ifunct, 6
       dd = d(Nucd(ifunct), Nucd(jfunct))
@@ -387,7 +429,7 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
                      l34 = l3 * (l3-1)/2 + l4
                      i_ind = ifunct + l12 -1
                      j_ind = jfunct + l34 -1
-                     k_ind = i_ind  + (Md2-j_ind)*(j_ind-1)/2
+                     k_ind = int(i_ind, 8) + int(Md2 - j_ind, 8) * int(j_ind - 1, 8) / 2_8
                      Gmat(k_ind) = Gmat(k_ind) + tn * ccoef / (f1 * f2)
                   enddo
                enddo
@@ -397,62 +439,35 @@ subroutine int2(Gmat, Ginv, r, d, ntatom)
       enddo
    enddo
    enddo
+   !$omp end parallel do
 
-   ! Stores and transposes G matrix
-   allocate(aux_mat(Md, Md))
-   do ifunct = 1, Md
-   do jfunct = 1, ifunct
-      k_ind = ifunct + (Md*2-jfunct) * (jfunct-1) / 2
-      aux_mat(ifunct,jfunct) = Gmat(k_ind)
-      aux_mat(jfunct,ifunct) = aux_mat(ifunct,jfunct)
-   enddo
-   enddo
-
-   k_ind = 0
-   do jfunct = 1     , Md
-   do ifunct = jfunct, Md
-      k_ind = k_ind +1
-      Gmat(k_ind) = aux_mat(ifunct,jfunct)
-   enddo
-   enddo
-
-   ! Inversion of G matrix via Cholesky (G is symmetric positive definite).
-   ! aux_mat already holds the full symmetric G from the unpack above.
+   ! Factor G = U^T U in place directly inside Gchol (upper triangle only).
+   ! Avoids allocating a second Md x Md scratch matrix and skips dpotri since
+   ! all consumers (int3lu MEMO/non-MEMO and COUgradcalc) solve against Gchol
+   ! directly via dtrsv.
    call g2g_timer_sum_start('G invert')
-   call dpotrf('U', Md, aux_mat, Md, LA_INFO)
+   if (allocated(Gchol)) then
+      if (size(Gchol, 1) /= Md .or. size(Gchol, 2) /= Md) deallocate(Gchol)
+   endif
+   if (.not. allocated(Gchol)) allocate(Gchol(Md, Md))
+
+   !$omp parallel do default(none) shared(Md, Md2, Gmat, Gchol) &
+   !$omp private(ifunct, jfunct, k_ind) schedule(guided)
+   do ifunct = 1, Md
+      do jfunct = 1, ifunct
+         k_ind = int(ifunct, 8) + int(Md2 - jfunct, 8) * int(jfunct - 1, 8) / 2_8
+         Gchol(jfunct, ifunct) = Gmat(k_ind)
+      enddo
+   enddo
+   !$omp end parallel do
+
+   call dpotrf('U', Md, Gchol, Md, LA_INFO)
    if (LA_INFO /= 0) then
       write(*,*) 'int2: Cholesky factorization of G failed, INFO=', LA_INFO
       stop 1
    endif
 
-   ! Retain the upper-triangular Cholesky factor U (G = U^T U) for backward-
-   ! stable triangular solves in int3lu (avoids dpotri inversion error and
-   ! halves memory/FLOP traffic vs two packed DSPMVs).
-   if (allocated(Gchol)) then
-      if (size(Gchol, 1) /= Md .or. size(Gchol, 2) /= Md) deallocate(Gchol)
-   endif
-   if (.not. allocated(Gchol)) allocate(Gchol(Md, Md))
-   do jfunct = 1, Md
-      do ifunct = 1, jfunct
-         Gchol(ifunct, jfunct) = aux_mat(ifunct, jfunct)
-      enddo
-   enddo
-
-   call dpotri('U', Md, aux_mat, Md, LA_INFO)
-   if (LA_INFO /= 0) then
-      write(*,*) 'int2: inverse from Cholesky factor failed, INFO=', LA_INFO
-      stop 1
-   endif
-
-   do ifunct = 1, Md
-   do jfunct = 1, ifunct
-      k_ind = ifunct + (Md*2-jfunct)*(jfunct-1)/2
-      Ginv(k_ind) = aux_mat(jfunct, ifunct)
-   enddo
-   enddo
-
    call g2g_timer_sum_stop('G invert')
-   deallocate(aux_mat)
    return
 end subroutine
 end module subm_int2

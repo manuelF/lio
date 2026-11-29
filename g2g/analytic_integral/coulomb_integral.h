@@ -39,8 +39,6 @@ class CoulombIntegral {
   G2G::CudaMatrix<G2G::vec_type<scalar_type, 2> > factor_ac_dens_dev;
   G2G::CudaMatrix<G2G::vec_type<scalar_type, 3> > nuc_dens_dev;
   G2G::CudaMatrix<uint> nuc_ind_dens_dev;
-  G2G::CudaMatrix<uint> input_ind_dev;
-  G2G::CudaMatrix<double> Ginv_dev;
   G2G::CudaMatrix<double> rc_partial_dev;
 #endif
 
@@ -58,7 +56,8 @@ class CoulombIntegral {
   bool alloc_output(void);
 
   // Main kernel calls
-  void fit_aux_density(void);
+  void compute_rc(double* rc_out);
+  void set_fit_density(const double* af_in);
   void calc_fock(double& Es);
   void calc_gradient(double* qm_forces, bool cpu_fit_dens);
 

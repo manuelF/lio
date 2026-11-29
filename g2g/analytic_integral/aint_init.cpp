@@ -323,7 +323,37 @@ extern "C" void aint_coulomb_forces_(double* qm_forces) {
   cudaSetDevice(previous_device);
 #endif
 }
-extern "C" void aint_coulomb_fock_(double& Es) {
+extern "C" void aint_coulomb_rc_(double* rc_out) {
+#if GPU_KERNELS
+  int previous_device;
+  cudaGetDevice(&previous_device);
+  if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
+    std::cout << "Error: can't set the device " << os_integral.my_device
+              << std::endl;
+
+  coulomb_integral.compute_rc(rc_out);
+
+  cudaSetDevice(previous_device);
+#else
+  (void)rc_out;
+#endif
+}
+extern "C" void aint_coulomb_set_af_(const double* af_in) {
+#if GPU_KERNELS
+  int previous_device;
+  cudaGetDevice(&previous_device);
+  if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
+    std::cout << "Error: can't set the device " << os_integral.my_device
+              << std::endl;
+
+  coulomb_integral.set_fit_density(af_in);
+
+  cudaSetDevice(previous_device);
+#else
+  (void)af_in;
+#endif
+}
+extern "C" void aint_coulomb_fock_only_(double& Es) {
   Es = 0.0;
 #if GPU_KERNELS
   int previous_device;
@@ -332,7 +362,6 @@ extern "C" void aint_coulomb_fock_(double& Es) {
     std::cout << "Error: can't set the device " << os_integral.my_device
               << std::endl;
 
-  coulomb_integral.fit_aux_density();
   coulomb_integral.calc_fock(Es);
 
   cudaSetDevice(previous_device);

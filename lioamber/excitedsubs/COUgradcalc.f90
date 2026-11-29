@@ -55,7 +55,7 @@ end subroutine COUgradcalc
 
 
 subroutine varcoef_calc(Evec,Dvec,Xvec,afE,afD,afX,Ginv,MM,MMd,Md)
-use basis_data, only: cool, cools, kkind, kkinds, kknumd, kknums
+use basis_data, only: cool, cools, kkind, kkinds, kknumd, kknums, Gchol
 ! cool: precalculated 2e terms in LIODBLE. (uv|P)                 !
 ! kkind: precalculated indexes for LIODBLE Fock matrix elements.  !
 ! kknumd: number of precalculated LIODBLE Fock matrix elements.   !
@@ -102,38 +102,53 @@ use basis_data, only: cool, cools, kkind, kkinds, kknumd, kknums
       enddo
    enddo
 
-   ! Calculation of variational coefficients with differents densities
-   do m_ind = 1, Md
-      afE(m_ind) = 0.0D0
-      afD(m_ind) = 0.0D0
-      afX(m_ind) = 0.0D0
-      do k_ind = 1, m_ind-1
-         ! total Excited Density
-         afE(m_ind) = afE(m_ind) + &
-                  RcE(k_ind) * Ginv(m_ind + (2*Md-k_ind)*(k_ind-1)/2)
+   ! Calculation of variational coefficients with differents densities.
+   ! Solve G * af = Rc directly using the Cholesky factor G = U^T U when
+   ! available (matches subm_int2/subm_int3lu; avoids forming G^-1).
+   if (allocated(Gchol) .and. size(Gchol, 1) == Md .and. &
+       size(Gchol, 2) == Md) then
+      afE(1:Md) = RcE(1:Md)
+      afD(1:Md) = RcD(1:Md)
+      afX(1:Md) = RcX(1:Md)
+      call dtrsv('U', 'T', 'N', Md, Gchol, Md, afE, 1)
+      call dtrsv('U', 'N', 'N', Md, Gchol, Md, afE, 1)
+      call dtrsv('U', 'T', 'N', Md, Gchol, Md, afD, 1)
+      call dtrsv('U', 'N', 'N', Md, Gchol, Md, afD, 1)
+      call dtrsv('U', 'T', 'N', Md, Gchol, Md, afX, 1)
+      call dtrsv('U', 'N', 'N', Md, Gchol, Md, afX, 1)
+   else
+      do m_ind = 1, Md
+         afE(m_ind) = 0.0D0
+         afD(m_ind) = 0.0D0
+         afX(m_ind) = 0.0D0
+         do k_ind = 1, m_ind-1
+            ! total Excited Density
+            afE(m_ind) = afE(m_ind) + &
+                     RcE(k_ind) * Ginv(m_ind + (2*Md-k_ind)*(k_ind-1)/2)
 
-         ! Difference relaxed Density
-         afD(m_ind) = afD(m_ind) + &
-                  RcD(k_ind) * Ginv(m_ind + (2*Md-k_ind)*(k_ind-1)/2)
+            ! Difference relaxed Density
+            afD(m_ind) = afD(m_ind) + &
+                     RcD(k_ind) * Ginv(m_ind + (2*Md-k_ind)*(k_ind-1)/2)
 
-         ! Transition Density ( LR vectors )
-         afX(m_ind) = afX(m_ind) + &
-                  RcX(k_ind) * Ginv(m_ind + (2*Md-k_ind)*(k_ind-1)/2)
+            ! Transition Density ( LR vectors )
+            afX(m_ind) = afX(m_ind) + &
+                     RcX(k_ind) * Ginv(m_ind + (2*Md-k_ind)*(k_ind-1)/2)
+         enddo
+         do k_ind = m_ind, Md
+            ! total Excited Density
+            afE(m_ind) = afE(m_ind) + &
+                     RcE(k_ind) * Ginv(k_ind + (2*Md-m_ind)*(m_ind-1)/2)
+
+            ! Difference relaxed Density
+            afD(m_ind) = afD(m_ind) + &
+                     RcD(k_ind) * Ginv(k_ind + (2*Md-m_ind)*(m_ind-1)/2)
+
+            ! Transition Density ( vectors of LR )
+            afX(m_ind) = afX(m_ind) + &
+                     RcX(k_ind) * Ginv(k_ind + (2*Md-m_ind)*(m_ind-1)/2)
+         enddo
       enddo
-      do k_ind = m_ind, Md
-         ! total Excited Density
-         afE(m_ind) = afE(m_ind) + &
-                  RcE(k_ind) * Ginv(k_ind + (2*Md-m_ind)*(m_ind-1)/2)
-
-         ! Difference relaxed Density
-         afD(m_ind) = afD(m_ind) + &
-                  RcD(k_ind) * Ginv(k_ind + (2*Md-m_ind)*(m_ind-1)/2)
-
-         ! Transition Density ( vectors of LR )
-         afX(m_ind) = afX(m_ind) + &
-                  RcX(k_ind) * Ginv(k_ind + (2*Md-m_ind)*(m_ind-1)/2)
-      enddo
-   enddo
+   endif
 
    deallocate(RcE,RcD,RcX)
 end subroutine varcoef_calc

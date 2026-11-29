@@ -13,9 +13,17 @@ module gpu_interface
 
    interface
       ! ---------------------------- aint_* --------------------------------- !
-      subroutine aint_coulomb_fock(Es)
+      subroutine aint_coulomb_rc(rc_out)
+         real(kind=8) :: rc_out(*)
+      end subroutine aint_coulomb_rc
+
+      subroutine aint_coulomb_set_af(af_in)
+         real(kind=8) :: af_in(*)
+      end subroutine aint_coulomb_set_af
+
+      subroutine aint_coulomb_fock_only(Es)
          real(kind=8) :: Es
-      end subroutine aint_coulomb_fock
+      end subroutine aint_coulomb_fock_only
 
       subroutine aint_coulomb_forces(qm_forces)
          real(kind=8) :: qm_forces(*)

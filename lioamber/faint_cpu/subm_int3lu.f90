@@ -84,7 +84,7 @@ subroutine int3lu(E2, rho, Fmat_b, Fmat, Gmat, Ginv, Hmat, open_shell, memo, &
    logical :: do_fock
 
    double precision :: Ea, Eb
-   integer          :: ll(3), k_ind, kk_ind, m_ind
+   integer          :: ll(3), k_ind, kk_ind
    integer          :: use_gpu
 
    ! BLAS function declarations
@@ -250,22 +250,44 @@ subroutine int3lu(E2, rho, Fmat_b, Fmat, Gmat, Ginv, Hmat, open_shell, memo, &
       call g2g_timer_stop('int3lu')
    else
       ! Non-MEMO path: recompute integrals on the fly via GPU analytic code.
-      do k_ind = 1, MM
-         Fmat(k_ind) = Hmat(k_ind)
-         if (open_shell) Fmat_b(k_ind) = Hmat(k_ind)
-      enddo
+      ! Split fit into: (1) GPU Rc = (uv|P) rho_uv, (2) CPU Cholesky solve
+      ! G * af = Rc with Eb = Rc^T G^-1 Rc (eliminates 1.24 GB Ginv_dev on GPU
+      ! and the single-threaded Eb loop), (3) upload af to GPU, and (4) GPU
+      ! Fock build (skipped when energy_only=.true., e.g. Finalize SCF).
+      if (.not. allocated(Rc_w) .or. size(Rc_w) /= Md) then
+         if (allocated(Rc_w))  deallocate(Rc_w)
+         if (allocated(aux_w)) deallocate(aux_w)
+         allocate(Rc_w(Md), aux_w(Md))
+         saved_Md = Md
+      endif
 
-      call aint_coulomb_fock(Ea)
-      do m_ind = 1, Md
-         do k_ind = 1, m_ind
-            Eb = Eb + af(k_ind) * af(m_ind) * &
-                      Gmat(m_ind + (2*Md-k_ind)*(k_ind-1)/2)
-         enddo
-         do k_ind = m_ind+1, Md
-            Eb = Eb + af(k_ind) * af(m_ind) * &
-                      Gmat(k_ind + (2*Md-m_ind)*(m_ind-1)/2)
-         enddo
-      enddo
+      if (do_fock) then
+         Fmat(1:MM) = Hmat(1:MM)
+         if (open_shell) Fmat_b(1:MM) = Hmat(1:MM)
+      endif
+
+      call aint_coulomb_rc(Rc_w)
+
+      if (allocated(Gchol) .and. size(Gchol, 1) == Md .and. &
+          size(Gchol, 2) == Md) then
+         aux_w(1:Md) = Rc_w(1:Md)
+         call dtrsv('U', 'T', 'N', Md, Gchol, Md, aux_w, 1)
+         Eb = ddot(Md, aux_w, 1, aux_w, 1)
+         af(1:Md) = aux_w(1:Md)
+         call dtrsv('U', 'N', 'N', Md, Gchol, Md, af, 1)
+      else
+         call dspmv('L', Md, 1.0D0, Ginv, Rc_w, 1, 0.0D0, af, 1)
+         call dspmv('L', Md, 1.0D0, Gmat, af, 1, 0.0D0, aux_w, 1)
+         Eb = ddot(Md, af, 1, aux_w, 1)
+      endif
+
+      call aint_coulomb_set_af(af)
+
+      if (do_fock) then
+         call aint_coulomb_fock_only(Ea)
+      else
+         Ea = Eb
+      endif
    endif
 
    E2 = Ea - Eb / 2.D0
