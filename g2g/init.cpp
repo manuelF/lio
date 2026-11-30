@@ -63,7 +63,6 @@ extern "C" void g2g_init_(void) {
   if (verbose > 3) cout << "G2G initialisation." << endl;
   cuInit(0);
   int devcount = cudaGetGPUCount();
-  int devnum = -1;
   cudaDeviceProp devprop;
   for (int i = 0; i < devcount; i++) {
     if (cudaGetDeviceProperties(&devprop, i) != cudaSuccess)

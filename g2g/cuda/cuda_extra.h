@@ -168,7 +168,7 @@ inline __device__ __host__ uint len2(const float3 a) {
   return (uint)a.x * (uint)a.x + (uint)a.y * (uint)a.y + (uint)a.z * (uint)a.z;
 }
 
-inline __device__ __host__ void swap(float4& a, float4& b) {
+inline __device__ __host__ void swap(float4& a, float4& b) noexcept {
   float4 tmp = a;
   a = b;
   b = tmp;

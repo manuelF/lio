@@ -42,7 +42,6 @@ void OSIntegral<scalar_type>::new_cutoff(void) {
   G2G::vec_type<double, 3> A, B, AmB;
   double ai, aj;
   double dsq, ksi, zeta;
-  uint num_terms = 0, total_num_terms = 0;
 
   this->term_type_offsets[0] = 0;  // s-s starts at 0
   uint i_begin, i_end, j_begin, j_end;
@@ -63,7 +62,7 @@ void OSIntegral<scalar_type>::new_cutoff(void) {
   uint i_orbital_vals[MAX_TERM_TYPES] = {1, 3, 3, 6, 6, 6};
   uint j_orbital_vals[MAX_TERM_TYPES] = {1, 1, 3, 1, 3, 6};
 
-  uint local_dens_ind, num_dens_terms = 0, total_dens_terms = 0;
+  uint local_dens_ind;
   this->dens_offsets[0] = 0;
   uint tmp_dens_ind = 0;
 
@@ -122,12 +121,9 @@ void OSIntegral<scalar_type>::new_cutoff(void) {
             aj = G2G::fortran_vars.a_values(j, nj);
             zeta = ai + aj;
             ksi = ai * aj / zeta;
-            total_num_terms += (i == j) ? i_orbitals * (i_orbitals + 1) / 2
-                                        : i_orbitals * j_orbitals;
 
             if (!this->apply_cutoff || dsq * ksi < integral_vars.rmax) {
               use_funcs = true;
-              num_terms++;
               this->term_type_counts[current_term_type]++;
 
               // Encoding which two primitives this thread will calculate a
@@ -160,8 +156,6 @@ void OSIntegral<scalar_type>::new_cutoff(void) {
           }
         }
 
-        total_dens_terms += (i == j) ? i_orbitals * (i_orbitals + 1) / 2
-                                     : i_orbitals * j_orbitals;
         // dens_values is a reduced density matrix that only keeps the elements
         // of functions with significant primitive pairs
         // local2globaldens maps from a reduced density/Fock index back to the
@@ -171,7 +165,6 @@ void OSIntegral<scalar_type>::new_cutoff(void) {
             uint j_orbital_finish = (i == j) ? i_orbital + 1 : j_orbitals;
             for (uint j_orbital = 0; j_orbital < j_orbital_finish;
                  j_orbital++) {
-              num_dens_terms++;
               this->dens_counts[current_term_type]++;
 
               uint dens_ind =

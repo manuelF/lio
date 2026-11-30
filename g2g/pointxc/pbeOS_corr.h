@@ -168,7 +168,6 @@ __forceinline__ __host__ __device__ void pbeOS_corr(scalar_type rho, scalar_type
   // Q4 = 1.D0+B*T2
   // Q5 = 1.D0+B*T2+B2*T4
   // H = G3*(BET/DELT)*DLOG(1.D0+DELT*Q4*T2/Q5)
-  scalar_type RS2 = rs * rs;
   scalar_type Q4 = (scalar_type)1.0f + B * T2;
   scalar_type Q5 = (scalar_type)1.0f + B * T2 + B2 * T4;
   h = G3 * (scalar_type)(EASYPBE_BETA / EASYPBE_DELTA) *

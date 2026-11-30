@@ -62,7 +62,6 @@ CXXWARN_FLAGS := \
 	-Wpointer-arith \
 	-Wcast-align \
 	-Wreturn-type \
-	-Wno-unused-function \
 	$(SPACE)
 
 CWARN_FLAGS := $(CXXWARN_FLAGS) \
@@ -72,11 +71,10 @@ CWARN_FLAGS := $(CXXWARN_FLAGS) \
 	-Wnested-externs \
 	-Wmain \
 
-# Compiler-specific flags. -Wall on the nvcc host pass is warning-only; gate it.
-NVCCFLAGS   := $(ARCHFLAGS) --compiler-options -fPIC
-ifeq ($(lint),1)
-  NVCCFLAGS += --compiler-options -Wall
-endif
+# Compiler-specific flags. Zero-warning correctness guards are on by default;
+# cross-execution-space calls are promoted to hard errors.
+NVCCFLAGS   := $(ARCHFLAGS) -Werror=cross-execution-space-call \
+               --compiler-options -fPIC,-Wall,-Wshadow,-Wduplicated-cond,-Wlogical-op,-Wnull-dereference,-Wno-sign-compare
 
 # Header dependency generation for the per-object device-compile (-dc) rules
 # only. Deliberately NOT added to NVCCFLAGS so the -dlink step does not try to

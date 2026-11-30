@@ -96,7 +96,8 @@ void OSIntegral<scalar_type>::load_params(void)
     channelDesc = cudaCreateChannelDesc<float>();
 #endif
     cudaMallocArray(&gammaArray, &channelDesc, 880, 22);
-    cudaMemcpyToArray(gammaArray,0,0,h_str.data,sizeof(scalar_type)*880*22,cudaMemcpyHostToDevice);
+    cudaMemcpy2DToArray(gammaArray, 0, 0, h_str.data, sizeof(scalar_type) * 880,
+                        sizeof(scalar_type) * 880, 22, cudaMemcpyHostToDevice);
 
     cudaResourceDesc resDesc;
     memset(&resDesc, 0, sizeof(resDesc));

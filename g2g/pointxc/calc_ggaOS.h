@@ -130,6 +130,5 @@ __forceinline__ __host__ __device__ void calc_ggaOS(scalar_type dens_a, scalar_t
   exc_corr = fexc * expbe + ecpbe;
   v_a = fexc * vxpbe_a + vcpbe_a;
   v_b = fexc * vxpbe_b + vcpbe_b;
-  return;
 }
 }

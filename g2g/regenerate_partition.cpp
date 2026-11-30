@@ -470,12 +470,6 @@ void Partition::regenerate(void) {
     fortran_vars.nearest_neighbor_dists(i) = nearest_neighbor_dist;
   }
 
-  // Computamos los puntos y los asignamos a los cubos y esferas.
-  uint puntos_totales = 0;
-  uint puntos_finales = 0;
-  uint funciones_finales = 0;
-  uint costo = 0;
-
   // Limpiamos las colecciones de las esferas y cubos que tengamos guardadas.
   this->clear();
 
@@ -487,7 +481,6 @@ void Partition::regenerate(void) {
     double t0 = M_PI / (atom_shells + 1);
     double rm = fortran_vars.rm(atom);
 
-    puntos_totales += (uint)fortran_vars.grid_size * atom_shells;
     for (uint shell = 0; shell < atom_shells; shell++) {
       double t1 = t0 * (shell + 1);
       double x = cos(t1);
@@ -544,12 +537,6 @@ void Partition::regenerate(void) {
   G2G::THRESHOLD = getintenv("LIO_SPLIT_THRESHOLD", 80);
   G2G::SPLITPOINTS = getintenv("LIO_SPLIT_POINTS", 200);
 
-  // La grilla computada ahora tiene |puntos_totales| puntos, y |fortran_vars.m|
-  // funciones.
-  uint nco_m = 0;
-  uint m_m = 0;
-
-  puntos_finales = 0;
   // Completamos los parametros de los cubos y los agregamos a la particion.
   for (uint i = 0; i < prism_size.x; i++) {
     for (uint j = 0; j < prism_size.y; j++) {
@@ -606,13 +593,6 @@ void Partition::regenerate(void) {
           continue;
         }
         cubes.push_back(cube);
-
-        puntos_finales += cube->number_of_points;
-        funciones_finales += cube->number_of_points * cube->total_functions();
-        costo += cube->number_of_points *
-                 (cube->total_functions() * cube->total_functions());
-        nco_m += cube->total_functions() * fortran_vars.nco;
-        m_m += cube->total_functions() * cube->total_functions();
       }
     }
   }
@@ -671,13 +651,6 @@ void Partition::regenerate(void) {
       }
       assert(sphere->number_of_points != 0);
       spheres.push_back(sphere);
-
-      puntos_finales += sphere->number_of_points;
-      funciones_finales += sphere->number_of_points * sphere->total_functions();
-      costo += sphere->number_of_points *
-               (sphere->total_functions() * sphere->total_functions());
-      nco_m += sphere->total_functions() * fortran_vars.nco;
-      m_m += sphere->total_functions() * sphere->total_functions();
     }
   }
 

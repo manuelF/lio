@@ -18,7 +18,6 @@ template <class scalar_type>
 void PointGroupCPU<scalar_type>::calc_W_mat(HostMatrix<double>& W_output_local,
                                             CDFTVars& my_cdft_vars){
 
-  const uint group_m = this->total_functions();
   const int npoints = this->points.size();
 
 #if CPU_RECOMPUTE or !GPU_KERNELS

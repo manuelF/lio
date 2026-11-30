@@ -37,7 +37,7 @@ using namespace std;
 
 Timer::Timer(void) : started(false) { timerspecclear(&res); }
 
-Timer::Timer(const timespec& t) : started(false) { res = t; }
+Timer::Timer(const timespec& t) : res(t), started(false) {}
 
 void Timer::start(void) {
   started = true;
@@ -306,8 +306,8 @@ extern "C" void g2g_timer_clear_(void) {
   }
 }
 
-void print_timer(string indent, string timer_name, Timer& timer, float total,
-                 string parent, set<string>& visited) {
+void print_timer(string indent, const string& timer_name, Timer& timer,
+                 float total, const string& parent, set<string>& visited) {
   float time = timer.getSec() + (float)(timer.getMicrosec()) / 1000000.0f;
   printf("%s%-35s%12.6fs (%6.2f%% of %s)\n", indent.c_str(), timer_name.c_str(),
          time, (100.0f * time / total), parent.c_str());

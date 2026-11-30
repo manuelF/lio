@@ -102,8 +102,8 @@ void PointGroupGPU<scalar_type>::calc_W_mat(HostMatrix<double>& W_output_local,
    if (my_cdft_vars.do_chrg) {
      HostMatrix<scalar_type> cdft_Vc_cpu(my_cdft_vars.regions);
      cdft_Vc.resize(my_cdft_vars.regions);
-     for (unsigned int i = 0; i < my_cdft_vars.regions; i++) {
-       cdft_Vc_cpu(i) = (scalar_type) my_cdft_vars.Vc(i);
+     for (unsigned int r = 0; r < my_cdft_vars.regions; r++) {
+       cdft_Vc_cpu(r) = (scalar_type) my_cdft_vars.Vc(r);
      }
      cdft_Vc = cdft_Vc_cpu;
   
@@ -116,8 +116,8 @@ void PointGroupGPU<scalar_type>::calc_W_mat(HostMatrix<double>& W_output_local,
    if (my_cdft_vars.do_spin) {
       HostMatrix<scalar_type> cdft_Vs_cpu(my_cdft_vars.regions);
       cdft_Vs.resize(my_cdft_vars.regions);
-      for (unsigned int i = 0; i < my_cdft_vars.regions; i++) {
-        cdft_Vs_cpu(i) = (scalar_type) -my_cdft_vars.Vs(i);
+      for (unsigned int r = 0; r < my_cdft_vars.regions; r++) {
+        cdft_Vs_cpu(r) = (scalar_type) -my_cdft_vars.Vs(r);
       }
       cdft_Vs = cdft_Vs_cpu;
 

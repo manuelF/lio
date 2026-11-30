@@ -69,7 +69,6 @@ void Partition::compute_Wmat_global(HostMatrix<double>& fort_Wmat) {
   
   // Reduces everything to the actual Wmat
   const int elements = fort_Wmat.width;
-  double Wval = 0.0;
   for (uint k = 0; k < Wmat_threads.size(); k++) {
     for (int i = 0; i < elements; i++) {
       fort_Wmat(i) += Wmat_threads[k](i);

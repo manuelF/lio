@@ -333,8 +333,6 @@ void PointGroupCPU<scalar_type>::solve_opened(
         vector<vec_type3>(this->total_nucleii(), vec_type3(0.f, 0.f, 0.f)));
   }
 
-  const int iexch = fortran_vars.iexch;
-
   /** density **/
   if (lda) {
   } else {

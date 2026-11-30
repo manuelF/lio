@@ -78,7 +78,6 @@ template<class scalar_type> void PointGroupCPU<scalar_type>::
    compute_functions(compute_forces,!lda);
 
    int M = fortran_vars.m;
-   int natom = fortran_vars.atoms;
    int local_atoms = this->total_nucleii();
    double* dens = (double*) malloc(4*sizeof(double));
    double* trad = (double*) malloc(4*sizeof(double));
@@ -142,9 +141,7 @@ template<class scalar_type> void PointGroupCPU<scalar_type>::
     for(int i=0;i<group_m;i++) {
        double z3xc, z3yc, z3zc, z; z3xc = z3yc = z3zc = z = 0.0f;
        double q3xc, q3yc, q3zc, q; q3xc = q3yc = q3zc = q = 0.0f;
-       const scalar_type* rm = rmm_input.row(i);
        for(int j=0;j<=i;j++) {
-          const scalar_type rmj = rm[j];
           // Difference Relaxed Excited State Density
           z += fv[j] * Pred(i,j);
           z3xc += gfx[j] * Pred(i,j);
