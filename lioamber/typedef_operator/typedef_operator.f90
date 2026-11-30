@@ -15,6 +15,7 @@ module typedef_operator
      procedure, pass :: Gets_dataC_AO
      procedure, pass :: Sets_data_ON
      procedure, pass :: Gets_data_ON
+     procedure, pass :: Gets_data_ON_packed
      procedure, pass :: Sets_dataC_ON
      procedure, pass :: Gets_dataC_ON
      procedure, pass :: Diagon_datamat
@@ -23,6 +24,8 @@ module typedef_operator
      procedure, pass :: Dens_build_ON
      procedure, pass :: Commut_data_r
      procedure, pass :: Commut_data_lowrank_r
+     procedure, pass :: Commut_data_packed_r
+     procedure, pass :: Commut_data_lowrank_packed_r
      procedure, pass :: Commut_data_c
      procedure, pass :: Shift_diag_ON
      procedure, pass :: Shift_diag_AO

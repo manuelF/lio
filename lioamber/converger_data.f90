@@ -69,9 +69,12 @@ module converger_data
    logical                   :: EDIIS_started = .false.
    logical                   :: bDIIS_started = .false.
 
-   ! Internal variables for DIIS (and variants)
-   LIODBLE, allocatable :: fockm(:,:,:,:)
-   LIODBLE, allocatable :: FP_PFm(:,:,:,:)
+   ! Internal variables for DIIS (and variants), stored in packed lower-triangle
+   ! form: fockm(M*(M+1)/2, ndiis, nspin) for symmetric F' and
+   ! FP_PFm(max(1, M*(M-1)/2), ndiis, nspin) for the strict lower triangle of
+   ! exact antisymmetric [F', P'] (halves DIIS host RAM and memory traffic).
+   LIODBLE, allocatable :: fockm(:,:,:)
+   LIODBLE, allocatable :: FP_PFm(:,:,:)
    LIODBLE, allocatable :: bcoef(:)
    LIODBLE, allocatable :: EMAT(:,:)
    LIODBLE, allocatable :: energy_list(:)

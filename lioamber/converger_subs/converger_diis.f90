@@ -5,20 +5,32 @@ subroutine diis_init(M_in, OPshell)
    integer, intent(in) :: M_in
    logical, intent(in) :: OPshell
 
+   integer :: nspin
+   integer(kind=8) :: ntri, nstrict
+
    if (conver_method < 1) return
+
+   nspin   = merge(2, 1, OPshell)
+   ntri    = int(M_in, 8) * int(M_in + 1, 8) / 2_8
+   nstrict = max(1_8, int(M_in, 8) * int(M_in - 1, 8) / 2_8)
 
    if (.not. allocated(bcoef)) allocate(bcoef(ndiis+1) )
    if (.not. allocated(EMAT )) allocate(EMAT (ndiis,ndiis))
 
-   if (OPshell) then
-      if (.not. allocated(fockm) ) allocate(fockm (M_in, M_in, ndiis, 2))
-      if (.not. allocated(FP_PFm)) allocate(FP_PFm(M_in, M_in, ndiis, 2))
-   else
-      if (.not. allocated(fockm) ) allocate(fockm (M_in, M_in, ndiis, 1))
-      if (.not. allocated(FP_PFm)) allocate(FP_PFm(M_in, M_in, ndiis, 1))
-   end if
-   fockm    = 0.0D0
-   FP_PFm   = 0.0D0
+   if (allocated(fockm)) then
+      if (size(fockm, 1, kind=8) /= ntri .or. size(fockm, 2) /= ndiis .or. &
+          size(fockm, 3) /= nspin) deallocate(fockm)
+   endif
+   if (allocated(FP_PFm)) then
+      if (size(FP_PFm, 1, kind=8) /= nstrict .or. size(FP_PFm, 2) /= ndiis .or. &
+          size(FP_PFm, 3) /= nspin) deallocate(FP_PFm)
+   endif
+   ! Do not zero-touch fockm / FP_PFm upfront: every slot is written by
+   ! diis_fock_commut before it is read (ndiist tracks filled slots), so
+   ! deferring page faults saves both startup time and Peak RSS when niter < ndiis.
+   if (.not. allocated(fockm) ) allocate(fockm (ntri,    ndiis, nspin))
+   if (.not. allocated(FP_PFm)) allocate(FP_PFm(nstrict, ndiis, nspin))
+
    bcoef    = 0.0D0
    EMAT     = 0.0D0
    diis_head = 0
@@ -53,7 +65,7 @@ subroutine diis_finalise()
 end subroutine diis_finalise
 
 subroutine diis_fock_commut(dens_op, fock_op, M_in, spin)
-   use converger_data  , only: fockm, FP_PFm, ndiis, diis_head, &
+   use converger_data  , only: fockm, FP_PFm, fock_work, ndiis, diis_head, &
                                have_c_on_occ, n_occ_on, f_occ_on, C_on_occ
    use typedef_operator, only: operator
 
@@ -70,48 +82,56 @@ subroutine diis_fock_commut(dens_op, fock_op, M_in, spin)
    if (spin == 1) diis_head = mod(diis_head, ndiis) + 1
    head_slot = diis_head
 
+   if (.not. allocated(fock_work)) then
+      allocate(fock_work(M_in, M_in))
+   else if (size(fock_work, 1) /= M_in .or. size(fock_work, 2) /= M_in) then
+      deallocate(fock_work)
+      allocate(fock_work(M_in, M_in))
+   endif
+
    if (have_c_on_occ .and. (2 * n_occ_on(spin) < M_in)) then
-      call fock_op%Commut_data_lowrank_r(C_on_occ(:, 1:n_occ_on(spin), spin), &
-                                         n_occ_on(spin), f_occ_on,            &
-                                         FP_PFm(:,:,head_slot,spin), M_in)
+      call fock_op%Commut_data_lowrank_packed_r(                       &
+               C_on_occ(:, 1:n_occ_on(spin), spin), n_occ_on(spin),    &
+               f_occ_on, fock_work, FP_PFm(:, head_slot, spin), M_in)
    else
       allocate(dens(M_in, M_in))
       call dens_op%Gets_data_ON(dens)
-      call fock_op%Commut_data_r(dens, FP_PFm(:,:,head_slot,spin), M_in)
+      call fock_op%Commut_data_packed_r(dens, fock_work,               &
+                                        FP_PFm(:, head_slot, spin), M_in)
       deallocate(dens)
    endif
-   call fock_op%Gets_data_ON( fockm(:,:,head_slot,spin) )
+   call fock_op%Gets_data_ON_packed(fockm(:, head_slot, spin), M_in)
 
 end subroutine diis_fock_commut
 
 subroutine diis_get_error(M_in, spin, verbose)
    use converger_data, only: FP_PFm, diis_error, diis_error_spin, diis_head
+   implicit none
    integer, intent(in)  :: M_in, spin, verbose
 
-   integer :: ii, jj, head_slot
+   integer :: head_slot
+   integer(kind=8) :: p, nstrict
    LIODBLE :: max_error, avg_error, val
 
    head_slot = diis_head
-   ! FP_PFm is exact antisymmetric (A(ii,jj) == -A(jj,ii), diagonal == 0), so
-   ! scanning only the strict lower triangle column-by-column computes both
-   ! max|A| and ||A||_F in one stride-1 OpenMP pass (vs the old row-major scan).
+   nstrict   = int(M_in, 8) * int(M_in - 1, 8) / 2_8
+   ! FP_PFm stores the strict lower triangle of exact antisymmetric [F', P']
+   ! contiguously, so one flat stride-1 OpenMP pass computes max|A| and ||A||_F.
    max_error = 0.0D0
    avg_error = 0.0D0
    if (verbose > 3) then
       !$omp parallel do default(none) &
-      !$omp shared(M_in, head_slot, spin, FP_PFm) &
-      !$omp private(jj, ii, val) reduction(max:max_error) &
-      !$omp reduction(+:avg_error) schedule(guided) if(M_in >= 128)
-      do jj = 1, M_in - 1
-         do ii = jj + 1, M_in
-            val = FP_PFm(ii, jj, head_slot, spin)
-            if (abs(val) > max_error) max_error = abs(val)
-            avg_error = avg_error + val * val
-         enddo
+      !$omp shared(nstrict, head_slot, spin, FP_PFm) &
+      !$omp private(p, val) reduction(max:max_error) &
+      !$omp reduction(+:avg_error) if(M_in >= 128)
+      do p = 1_8, nstrict
+         val = FP_PFm(p, head_slot, spin)
+         if (abs(val) > max_error) max_error = abs(val)
+         avg_error = avg_error + val * val
       enddo
       !$omp end parallel do
       diis_error_spin(spin) = max_error
-      avg_error = sqrt(2.0D0 * avg_error / M_in)
+      avg_error = sqrt(2.0D0 * avg_error / dble(M_in))
 
       if (spin == 1) write(*,'(2x,A22,ES14.7,A18,ES14.7)')        &
                            "Max Alpha DIIS error: ", max_error, &
@@ -121,14 +141,11 @@ subroutine diis_get_error(M_in, spin, verbose)
                            " | Average error: ", avg_error
    else
       !$omp parallel do default(none) &
-      !$omp shared(M_in, head_slot, spin, FP_PFm) &
-      !$omp private(jj, ii, val) reduction(max:max_error) &
-      !$omp schedule(guided) if(M_in >= 128)
-      do jj = 1, M_in - 1
-         do ii = jj + 1, M_in
-            val = abs(FP_PFm(ii, jj, head_slot, spin))
-            if (val > max_error) max_error = val
-         enddo
+      !$omp shared(nstrict, head_slot, spin, FP_PFm) &
+      !$omp private(p, val) reduction(max:max_error) if(M_in >= 128)
+      do p = 1_8, nstrict
+         val = abs(FP_PFm(p, head_slot, spin))
+         if (val > max_error) max_error = val
       enddo
       !$omp end parallel do
       diis_error_spin(spin) = max_error
@@ -163,7 +180,8 @@ subroutine diis_update_emat(niter, ndiist, M_in, open_shell)
    integer     , intent(in)  :: niter, ndiist, M_in
    logical     , intent(in)  :: open_shell
 
-   integer                   :: ii, jj, kk, k_ind, head_slot, k_slot
+   integer                   :: ii, jj, k_ind, head_slot, k_slot
+   integer(kind=8)           :: p, nstrict
    LIODBLE                   :: tr
 
    ! Before ndiis iterations, we just start from the old EMAT
@@ -177,26 +195,22 @@ subroutine diis_update_emat(niter, ndiist, M_in, open_shell)
    endif
 
    head_slot = diis_head
-   ! Commut_data_r builds FP_PFm as exact antisymmetric (A(k,j) == -A(j,k)
-   ! bit-for-bit, A(k,k) == 0), so tr(A * B) = -2 * sum_{k<j} A(j,k) * B(j,k).
-   ! Reading only the strict lower triangle halves memory traffic and FLOPs.
+   nstrict   = int(M_in, 8) * int(M_in - 1, 8) / 2_8
+   ! FP_PFm stores the packed strict lower triangle of exact antisymmetric
+   ! [F', P'], so tr(A * B) = -2 * dot(A_strict, B_strict) in contiguous 1D.
    !$omp parallel do default(none) &
-   !$omp shared(ndiist, ndiis, diis_head, head_slot, M_in, open_shell, FP_PFm, EMAT) &
-   !$omp private(ii, k_ind, k_slot, tr, kk, jj) if(M_in >= 128 .and. ndiist >= 2)
+   !$omp shared(ndiist, ndiis, diis_head, head_slot, nstrict, open_shell, FP_PFm, EMAT) &
+   !$omp private(ii, k_ind, k_slot, tr, p) if(M_in >= 128 .and. ndiist >= 2)
    do ii = 1, ndiist
       k_ind  = ii + (ndiis - ndiist)
       k_slot = mod(diis_head + k_ind - 1, ndiis) + 1
       tr = 0.0d0
-      do kk = 1, M_in - 1
-         do jj = kk + 1, M_in
-            tr = tr + FP_PFm(jj,kk,head_slot,1) * FP_PFm(jj,kk,k_slot,1)
-         enddo
+      do p = 1_8, nstrict
+         tr = tr + FP_PFm(p, head_slot, 1) * FP_PFm(p, k_slot, 1)
       enddo
       if (open_shell) then
-         do kk = 1, M_in - 1
-            do jj = kk + 1, M_in
-               tr = tr + FP_PFm(jj,kk,head_slot,2) * FP_PFm(jj,kk,k_slot,2)
-            enddo
+         do p = 1_8, nstrict
+            tr = tr + FP_PFm(p, head_slot, 2) * FP_PFm(p, k_slot, 2)
          enddo
       endif
       EMAT(ndiist,ii) = -2.0d0 * tr
@@ -216,6 +230,7 @@ subroutine diis_get_new_fock(fock, ndiist, M_in, spin, bdiis_on)
 
    integer :: ii, jj, kk, kknew, k_slot, LWORK, INFO, ib, iend, Emin_index
    integer :: slots(ndiist)
+   integer(kind=8) :: col_off, n8
    logical :: use_diag_scale
    LIODBLE :: bc, d_max, border_alpha, emat_scale
    LIODBLE, allocatable :: work(:), EMAT_aux(:,:), EMAT_work(:,:), dscale(:)
@@ -332,10 +347,12 @@ subroutine diis_get_new_fock(fock, ndiist, M_in, spin, bdiis_on)
       slots(kk) = mod(diis_head + kknew - 1, ndiis) + 1
    enddo
 
+   n8 = int(M_in, 8)
    !$omp parallel do default(none) &
-   !$omp shared(M_in, ndiist, spin, slots, bcoef, fockm, fock) &
-   !$omp private(jj, ib, iend, kk, k_slot, bc, ii) schedule(guided) if(M_in >= 128)
+   !$omp shared(M_in, n8, ndiist, spin, slots, bcoef, fockm, fock) &
+   !$omp private(jj, col_off, ib, iend, kk, k_slot, bc, ii) schedule(guided) if(M_in >= 128)
    do jj = 1, M_in
+      col_off = int(jj - 1, 8) * (2_8 * n8 - int(jj, 8)) / 2_8
       do ib = jj, M_in, 256
          iend = min(ib + 255, M_in)
          do ii = ib, iend
@@ -345,7 +362,7 @@ subroutine diis_get_new_fock(fock, ndiist, M_in, spin, bdiis_on)
             k_slot = slots(kk)
             bc     = bcoef(kk)
             do ii = ib, iend
-               fock(ii,jj) = fock(ii,jj) + bc * fockm(ii,jj,k_slot,spin)
+               fock(ii,jj) = fock(ii,jj) + bc * fockm(col_off + int(ii, 8), k_slot, spin)
             enddo
          enddo
       enddo
