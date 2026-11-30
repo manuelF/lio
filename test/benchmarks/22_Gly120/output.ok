@@ -1,0 +1,163 @@
+WELCOME TO LIO
+Mon 30 Nov 2026 12:21:58 PM CET
+Namelist &lionml not found.
+
+LIO input variables
+ ! -- General and theory level: -- !
+  Natom =   843, Nsol =        0, charge =     0, Nunp =     0, open =  F,
+  basis_set = DZVP                     fitting_set = DZVP Coulomb Fitting     ,
+  int_basis =  T, nMax =     5, Told =  1.00E-06, Etold =  1.00E-01,
+  IExch =   9, rMax =    16.000000, rMaxS =     5.000000, IGrid =  2,
+  IGrid2 =  2, initial_guess =  0DBug =  F, n_ghosts =    0
+ ! -- Convergence acceleration: -- !
+  conver_method =  2, Gold =    10.000000, DIIS =  T, NDIIS =  15,
+  hybrid_converg =  F, good_cut =  1.00E-03, DIIS_bias =     1.050000,
+  DIIS_start =  1.00E-02, bDIIS_start =  1.00E-03, level_shift =  F,
+  lvl_shift_en =     0.25000000, lvl_shift_cut =     0.00500000
+ ! -- Input and output options: -- !
+  verbose =   4, style =  F, timers =   2, writeXYZ =  F, writeForces =  T,
+  dipole =  F, mulliken =  T, lowdin =  F, fukui =  F, print_coeffs =  F,
+  VCInp =  F, FRestartIn = restart.in               , restart_freq =     0,
+  FRestart = restart.out              , TDRestart =  F, writeDens =  F,
+  TD_rst_freq =    500, gaussian_convert =  F,
+  rst_dens =   0becke =  F
+ ! -- TD-DFT and external field: -- !
+  timeDep =  0, NTDStep =          0, TDStep =     0.00200000, propagator =  1,
+  NBCH =   10, field =  F, a0 =  1000.00000000, epsilon =     1.00000000,
+  Fx =     0.00000000, Fy =     0.00000000, Fz =     0.00000000, n_fields_iso =     0,
+  n_fields_aniso =     0, field_iso_file = field.in                 ,
+  field_aniso_file = fieldaniso.in            , td_do_pop =     0, td_eu_step =     0
+  td_do_opop =     0, td_rho_purify =   0
+ ! -- Effective Core Potentials: -- !
+  ECPMode =  F, ECPTypes =   0, TipeECP = NOT-DEFINED              ,
+  Fock_ECP_read =  F, Fock_ECP_write =  F, cutECP =  T, cut2_0 =    35.00000000,
+  cut3_0 =    45.00000000, verbose_ECP =  0, ECP_debug =  F, fullTimer_ECP =  F,
+  local_nonlocal =  0, ECP_full_range_int =  F
+  ZListECP = 
+ ! -- Minimizations and restraints: -- !
+  steep =  F, minimzation_steep =     0.05000000, energy_cut =     0.00010000,
+  force_cut =     0.00001000, n_min_steeps =   500, lineal_search =  T,
+  n_points =     5, number_restr =     0
+ ! -- CubeGen: -- !
+  CubeGen_only =  F, cube_res =    40, cube_sel =     0, cube_dens =  F,
+  cube_orb =  F, cube_elec =  F, cube_dens_file = dens.cube                ,
+  cube_orb_file = orb.cube                 , cube_elec_file = dens.cube                
+ ! -- GPU Options: -- !
+  energy_all_iterations =  T, assign_all_functions =  F, remove_zero_weights =  T,
+  max_function_exponent =    10, free_global_memory =    -1.00000000,
+  sphere_radius =     0.60000002, little_cube_size =     8.00000000,
+  min_points_per_cube =     1, gpu_level =     5
+ ! -- Transport and TBDFT: -- !
+  transport_calc =  F, generate_rho0 =  F, driving_rate =     0.00100000,
+  gate_field =  T, pop_drive =   1, save_charge_freq =     1, TBDFT_calc =     0,
+  MTB =     0, alfaTB =     0.00000000, betaTB =     0.00000000,
+  gammaTB =     0.00000000, start_TDTB =     0,
+  end_TDTB =     0, n_biasTB =     0, driving_rateTB=    0.00000000,
+  nbias=    0, TB_q_tot =   10, TB_charge_ref=    0.00000000, TB_q_told=    0.00000100
+ ! -- Ehrenfest: -- !
+  ndyn_steps =      0, edyn_steps =      0, nullify_forces =  F,
+  wdip_nfreq =     0, wdip_fname = liorun.dip               , rsti_loads =  F,
+  rsto_saves =  F, rsto_nfreq =  F, rsti_fname = liorun.rsti              ,
+  rsto_fname = liorun.rsto              , eefld_on =  F, eefld_ampx =    0.00000000,
+  eefld_ampy =     0.00000000, eefld_ampz =     0.00000000,
+  eefld_timeamp =     0.20000000, eefld_timepos =     1.00000000,
+  eefld_timegfh =  F, eefld_timegih =  F, eefld_wavelen =     0.00000000
+ ! -- Fock Bias Potentials: -- !
+  fockbias_is_active =  F, fockbias_is_shaped =  F, fockbias_timeamp0 =     0.00000000,
+  fockbias_timegrow =     0.00000000, fockbias_timefall =     0.00000000,
+  fockbias_readfile = atombias.in              
+ ! -- DOS and PDOS options: -- !
+  dos_calc =  F, pdos_calc =  F, pdos_allb =  F
+ ! -- VdW interaction options: -- !
+  dftd3 =  F
+G2G initialisation.
+  GPU Device used: NVIDIA GeForce RTX 3080 Ti
+  Using 7 CPU Threads and 1 GPU Threads.
+  QM atoms: 843 - MM atoms: 0
+  Total number of basis: 7939 (s: 2167 p: 962 d: 481)
+  Closed shell calculation - Occupied MO: 1805
+AINT initialisation.
+  Density basis - s: 4815 p: 1443 d: 1443 - Total (w/contractions): 17802
+  Using device 0 for analytic integral calculations.
+  GPU cache budget: fgm=0.778 (budget: 8932.6 MB, need: 46284.6 MB, free: 11476.3 MB, headroom: 2062.8 MB [max_grp: 172.1 MB, dsyevd: 1506.7 MB], 1711 GPU groups)
+-------------------------------------------------------------------------------------------
+                   LIO TIMING INFORMATION:
+-------------------------------------------------------------------------------------------
+
+Total time: 115.879s
+Total                                115.879333s (100.00% of Total)
+  Forces                                 5.805951s (  5.01% of Total)
+    Coulomb+Exchange-correlation           1.478650s ( 25.47% of Forces)
+      Coulomb gradients                      0.398424s ( 26.95% of Coulomb+Exchange-correlation)
+      Exchange-correlation gradients         0.849363s ( 57.44% of Coulomb+Exchange-correlation)
+    DFTD3 Gradients                        0.000000s (  0.00% of Forces)
+    Nuclear attraction gradients           2.677527s ( 46.12% of Forces)
+    Overlap gradients                      1.649723s ( 28.41% of Forces)
+  Population Analysis                    0.552415s (  0.48% of Total)
+    Mulliken                               0.453945s ( 82.17% of Population Analysis)
+  SCF                                  108.894890s ( 93.97% of Total)
+    Finalize SCF                           3.153427s (  2.90% of SCF)
+      DFTD3 Energy                           0.000001s (  0.00% of Finalize SCF)
+      Exchange-correlation energy            0.465572s ( 14.76% of Finalize SCF)
+      energy-weighted density                0.678222s ( 21.51% of Finalize SCF)
+    Initialize SCF                        23.855820s ( 21.91% of SCF)
+      1-e Fock                               2.007563s (  8.42% of Initialize SCF)
+        Nuclear attraction                     1.945871s ( 96.93% of 1-e Fock)
+        QM/MM                                  0.036701s (  1.83% of 1-e Fock)
+      Coulomb G matrix                       4.822504s ( 20.22% of Initialize SCF)
+        G invert                               4.512145s ( 93.56% of Coulomb G matrix)
+      Exchange-correlation grid setup        6.713194s ( 28.14% of Initialize SCF)
+      Overlap diagonalization                2.109194s (  8.84% of Initialize SCF)
+      initial guess                          8.071847s ( 33.84% of Initialize SCF)
+    Iteration                             75.488297s ( 69.32% of SCF)
+      Density build                          2.466925s (  3.27% of Iteration)
+      Fock integrals                        10.497123s ( 13.91% of Iteration)
+        Coulomb fit + Fock                     5.391527s ( 51.36% of Fock integrals)
+        Exchange-correlation Fock              4.961459s ( 47.26% of Fock integrals)
+      Fock matrix build                      1.877135s (  2.49% of Iteration)
+      Rho update & check                     0.288744s (  0.38% of Iteration)
+        Rho linear search                      0.000002s (  0.00% of Rho update & check)
+      SCF - Fock Diagonalization (sum)      29.393122s ( 38.94% of Iteration)
+      SCF - MOC base change (sum)            1.659265s (  2.20% of Iteration)
+      SCF acceleration                       3.806650s (  5.04% of Iteration)
+      SCF acceleration setup                25.377289s ( 33.62% of Iteration)
+        Conv setup - BChange AOtoON           16.229181s ( 63.95% of SCF acceleration setup)
+        Conv setup - DIIS commut               8.881149s ( 35.00% of SCF acceleration setup)
+        Conv setup - DIIS update_emat          0.266868s (  1.05% of SCF acceleration setup)
+-------------------------------------------------------------------------------------------
+G2G Deinitialisation.
+ ! -- CEED calculation: -- !
+  ceed_calc =  F, ceed_td_step =    100, k_ceed =  1.00E+00
+
+LIO initialisation.
+
+Starting SCF cycles.
+  Convergence criteria are: 
+   1.00E-06 in Rho mean squared difference,  1.00E-01 Eh in energy differences.
+  Max Alpha DIIS error:  2.0363968E+00 | Average error:  1.4426809E+00
+  Step =    1 |Energy =  -5870.470982 Eh |ΔRho =  1.32E+00 -ΔEnergy =  5.87E+03
+  [iter]  1  fock= 2135.6 build=  632.6 accel= 7580.5 diag= 5108.2 rest=  879.0 tot=16336.0ms
+  Max Alpha DIIS error:  7.2357317E+00 | Average error:  1.8622170E+00
+  Step =    2 |Energy = 140245.348984 Eh |ΔRho =  1.32E+00 -ΔEnergy =  1.46E+05
+  [iter]  2  fock= 1661.4 build=  248.1 accel= 3546.6 diag= 4888.1 rest= 3384.5 tot=13728.7ms
+  Max Alpha DIIS error:  6.7681500E+00 | Average error:  2.9961142E+00
+  Step =    3 |Energy = 100463.710529 Eh |ΔRho =  7.45E-01 -ΔEnergy =  3.98E+04
+  [iter]  3  fock= 1675.6 build=  249.7 accel= 3531.9 diag= 4730.0 rest= 1004.0 tot=11191.2ms
+  Max Alpha DIIS error:  7.1687862E+00 | Average error:  2.6222019E+00
+  Step =    4 |Energy =  53367.687067 Eh |ΔRho =  8.22E-01 -ΔEnergy =  4.71E+04
+  [iter]  4  fock= 1675.5 build=  248.9 accel= 3554.3 diag= 4906.3 rest= 1018.4 tot=11403.5ms
+  Max Alpha DIIS error:  4.6791104E+00 | Average error:  2.2624625E+00
+  Step =    5 |Energy =  59800.293591 Eh |ΔRho =  1.15E+00 -ΔEnergy =  6.43E+03
+  [iter]  5  fock= 1681.3 build=  248.7 accel= 3577.3 diag= 4879.0 rest= 1024.8 tot=11411.0ms
+  Max Alpha DIIS error:  6.3090867E+00 | Average error:  2.6236594E+00
+  Step =    6 |Energy =  52749.049787 Eh |ΔRho =  1.04E+00 -ΔEnergy =  7.05E+03
+  [iter]  6  fock= 1667.6 build=  249.2 accel= 3586.7 diag= 4881.5 rest= 1032.8 tot=11417.8ms
+  No convergence achieved in      5 iterations. Final energy  52749.0497874 A.U.
+
+Final Energy Contributions in A.U.
+  Total energy =      5097.674730
+  One electron =   -199012.190148
+  Coulomb      =    125095.809875
+  Nuclear      =     82467.449832
+  Exch. Corr.  =     -3453.394830
+
