@@ -29,8 +29,13 @@
 
 #define FORCE_BLOCK_SIZE 256
 
-// used for "types" constant memory and per-block shared arrays
-#define MAX_ATOMS 1024
+// Upper bound on QM atoms: bounded by CUDA's 64 KB __constant__ memory bank
+// (gpu_atom_positions + gpu_atom_Z: 16 B/atom hybrid, 28 B/atom double).
+#if FULL_DOUBLE
+#define MAX_ATOMS 1536
+#else
+#define MAX_ATOMS 3072
+#endif
 
 #define COMPUTE_RMM 0
 #define COMPUTE_ENERGY_ONLY 1

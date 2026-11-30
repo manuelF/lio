@@ -452,22 +452,29 @@ __global__ void gpu_qmmm_forces(
   // TODO: (same question as for the MM forces) - should we do the per-block
   // reduction in this kernel?
   {
-    __shared__ bool nuc_flags[MAX_ATOMS];
+    constexpr int NUC_WORDS = (MAX_ATOMS + 31) / 32;
+    __shared__ uint nuc_flags[NUC_WORDS];
     __shared__ scalar_type QM_force[3][QMMM_BLOCK_SIZE];
 
     //
     // First figure out which nuclei are present in this block
     //
-    for (int i = 0; i < G2G::gpu_atoms; i += QMMM_BLOCK_SIZE) {
-      if (i + tid < G2G::gpu_atoms) nuc_flags[i + tid] = false;
+    const int active_words = (G2G::gpu_atoms + 31) / 32;
+    for (int i = 0; i < active_words; i += QMMM_BLOCK_SIZE) {
+      if (i + tid < active_words) nuc_flags[i + tid] = 0u;
     }
     __syncthreads();
-    nuc_flags[nuc1] = true;
-    nuc_flags[nuc2] = true;
+    if (valid_thread) {
+      atomicOr(&nuc_flags[nuc1 >> 5], 1u << (nuc1 & 31));
+      atomicOr(&nuc_flags[nuc2 >> 5], 1u << (nuc2 & 31));
+    }
     __syncthreads();
-    for (int i = 0; i < G2G::gpu_atoms; i++) {
-      // Only for this block's nuclei
-      if (nuc_flags[i] == true) {
+    for (int w = 0; w < active_words; w++) {
+      uint mask = nuc_flags[w];
+      while (mask) {
+        int bit = __ffs(mask) - 1;
+        mask &= mask - 1;
+        int i = (w << 5) + bit;
         //
         // Load the individual thread's force terms into the appropriate shared
         // location
@@ -516,16 +523,6 @@ __global__ void gpu_qmmm_forces(
         }
         __syncthreads();
       }
-      // At this point, the global QM array is uninitialized; since we'll
-      // accumulate all entries, it needs to be zeroed
-      // TODO: Zeroing out the partial qm array before this kernel might be
-      // better
-      // else
-      //{
-      //  if (tid == 0)       { qm_forces[global_stride*i+blockIdx.x].x = 0.0; }
-      //  else if (tid == 32) { qm_forces[global_stride*i+blockIdx.x].y = 0.0; }
-      //  else if (tid == 64) { qm_forces[global_stride*i+blockIdx.x].z = 0.0; }
-      //}
     }
   }
 }
