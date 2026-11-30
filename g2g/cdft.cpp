@@ -41,7 +41,7 @@ void Partition::compute_Wmat_global(HostMatrix<double>& fort_Wmat) {
     bool gpu_thread = false;
     if (i >= cpu_threads) {
       gpu_thread = true;
-      cudaSetDevice(i - cpu_threads);
+      CUDA_CHECK(cudaSetDevice(i - cpu_threads));
     }
 #endif
     CDFTVars cdft_vars_local;

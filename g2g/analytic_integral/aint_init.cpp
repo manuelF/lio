@@ -130,7 +130,7 @@ extern "C" void aint_parameter_init_(const unsigned int& Md,
 extern "C" void aint_deinit_(void) {
 #if GPU_KERNELS
   int previous_device;
-  cudaGetDevice(&previous_device);
+  CUDA_CHECK(cudaGetDevice(&previous_device));
   if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
     std::cout << "Error: can't set the device " << os_integral.my_device
               << std::endl;
@@ -138,7 +138,7 @@ extern "C" void aint_deinit_(void) {
   os_integral.deinit();
   coulomb_integral.clear();
 
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
 #endif
 }
 //==============================================================================================================
@@ -146,7 +146,7 @@ extern "C" void aint_new_step_(void) {
   int stat = 0;
 #if GPU_KERNELS
   int previous_device;
-  cudaGetDevice(&previous_device);
+  CUDA_CHECK(cudaGetDevice(&previous_device));
   if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
     std::cout << "Error: can't set the device " << os_integral.my_device
               << std::endl;
@@ -155,7 +155,7 @@ extern "C" void aint_new_step_(void) {
   if (!os_integral.load_input()) stat = 1;
   if (!os_integral.alloc_output()) stat = 2;
 
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
 #endif
 
   if (stat != 0) {
@@ -200,7 +200,7 @@ extern "C" void aint_qmmm_init_(const unsigned int& nclatom, double* r_all,
 extern "C" void aint_coulomb_init_(void) {
 #if GPU_KERNELS
   int previous_device;
-  cudaGetDevice(&previous_device);
+  CUDA_CHECK(cudaGetDevice(&previous_device));
   if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
     std::cout << "Error: can't set the device " << os_integral.my_device
               << std::endl;
@@ -217,7 +217,7 @@ extern "C" void aint_coulomb_init_(void) {
     exit(-1);
   }
 
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
 #endif
 }
 //===============================================================================================================
@@ -226,7 +226,7 @@ extern "C" void aint_coulomb_init_(void) {
 extern "C" void aint_qmmm_forces_(double* qm_forces, double* mm_forces) {
 #if GPU_KERNELS
   int previous_device;
-  cudaGetDevice(&previous_device);
+  CUDA_CHECK(cudaGetDevice(&previous_device));
   if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
     std::cout << "Error: can't set the device " << os_integral.my_device
               << std::endl;
@@ -261,7 +261,7 @@ extern "C" void aint_qmmm_forces_(double* qm_forces, double* mm_forces) {
 
   qmmm_integral.clear();
 
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
 #endif
 }
 extern "C" void aint_qmmm_fock_(double& Es, double& Ens) {
@@ -269,7 +269,7 @@ extern "C" void aint_qmmm_fock_(double& Es, double& Ens) {
   Es = 0.0;
 #if GPU_KERNELS
   int previous_device;
-  cudaGetDevice(&previous_device);
+  CUDA_CHECK(cudaGetDevice(&previous_device));
   if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
     std::cout << "Error: can't set the device " << os_integral.my_device
               << std::endl;
@@ -302,7 +302,7 @@ extern "C" void aint_qmmm_fock_(double& Es, double& Ens) {
 
   qmmm_integral.clear();
 
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
 #endif
 }
 //===============================================================================================================
@@ -311,7 +311,7 @@ extern "C" void aint_qmmm_fock_(double& Es, double& Ens) {
 extern "C" void aint_coulomb_forces_(double* qm_forces) {
 #if GPU_KERNELS
   int previous_device;
-  cudaGetDevice(&previous_device);
+  CUDA_CHECK(cudaGetDevice(&previous_device));
   if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
     std::cout << "Error: can't set the device " << os_integral.my_device
               << std::endl;
@@ -320,20 +320,20 @@ extern "C" void aint_coulomb_forces_(double* qm_forces) {
   } else {
     coulomb_integral.calc_gradient(qm_forces, true);
   }
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
 #endif
 }
 extern "C" void aint_coulomb_rc_(double* rc_out) {
 #if GPU_KERNELS
   int previous_device;
-  cudaGetDevice(&previous_device);
+  CUDA_CHECK(cudaGetDevice(&previous_device));
   if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
     std::cout << "Error: can't set the device " << os_integral.my_device
               << std::endl;
 
   coulomb_integral.compute_rc(rc_out);
 
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
 #else
   (void)rc_out;
 #endif
@@ -341,14 +341,14 @@ extern "C" void aint_coulomb_rc_(double* rc_out) {
 extern "C" void aint_coulomb_set_af_(const double* af_in) {
 #if GPU_KERNELS
   int previous_device;
-  cudaGetDevice(&previous_device);
+  CUDA_CHECK(cudaGetDevice(&previous_device));
   if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
     std::cout << "Error: can't set the device " << os_integral.my_device
               << std::endl;
 
   coulomb_integral.set_fit_density(af_in);
 
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
 #else
   (void)af_in;
 #endif
@@ -357,14 +357,14 @@ extern "C" void aint_coulomb_fock_only_(double& Es) {
   Es = 0.0;
 #if GPU_KERNELS
   int previous_device;
-  cudaGetDevice(&previous_device);
+  CUDA_CHECK(cudaGetDevice(&previous_device));
   if (cudaSetDevice(os_integral.my_device) != cudaSuccess)
     std::cout << "Error: can't set the device " << os_integral.my_device
               << std::endl;
 
   coulomb_integral.calc_fock(Es);
 
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
 #endif
 }
 //===============================================================================================================

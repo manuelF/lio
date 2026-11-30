@@ -36,8 +36,8 @@ namespace AINT {
 //
 template <class scalar_type>
 bool QMMMIntegral<scalar_type>::load_clatoms(void) {
-  cudaMemcpyToSymbol(gpu_clatoms, &integral_vars.clatoms,
-                     sizeof(integral_vars.clatoms), 0, cudaMemcpyHostToDevice);
+  CUDA_CHECK(cudaMemcpyToSymbol(gpu_clatoms, &integral_vars.clatoms,
+                     sizeof(integral_vars.clatoms), 0, cudaMemcpyHostToDevice));
 
   G2G::HostMatrix<G2G::vec_type<scalar_type, 3>> clatom_pos_cpu(
       integral_vars.clatoms, 1);
@@ -76,7 +76,7 @@ bool QMMMIntegral<scalar_type>::alloc_output(void) {
     return false;
 
   partial_mm_forces_dev.resize(3u * integral_vars.clatoms, 1);
-  cudaMemset(partial_mm_forces_dev.data, 0, partial_mm_forces_dev.bytes());
+  CUDA_CHECK(cudaMemset(partial_mm_forces_dev.data, 0, partial_mm_forces_dev.bytes()));
 
   cudaAssertNoError("QMMMIntegral::alloc_output");
 
@@ -127,7 +127,7 @@ void QMMMIntegral<scalar_type>::calc_fock(double& Es, bool do_cl, bool do_qm) {
   // Each term type is calculated asynchronously
   cudaStream_t stream[NUM_TERM_TYPES];
   for (uint i = 0; i < NUM_TERM_TYPES; i++) {
-    cudaStreamCreate(&stream[i]);
+    CUDA_CHECK(cudaStreamCreate(&stream[i]));
   }
   //
   // Begin launching kernels (one for each type of term, 0 = s-s, 1 = p-s, etc)
@@ -240,7 +240,7 @@ void QMMMIntegral<scalar_type>::calc_fock(double& Es, bool do_cl, bool do_qm) {
             os_int.partial_energies_dev.data + os_int.energies_offsets[i],
             os_int.dens_values.size(), max_partial_size, os_int.dens_counts[i]);
   }
-  cudaDeviceSynchronize();
+  CUDA_CHECK(cudaDeviceSynchronize());
   for (uint i = 0; i < NUM_TERM_TYPES; i++) {
     cudaStreamDestroy(stream[i]);
   }
@@ -258,10 +258,10 @@ void QMMMIntegral<scalar_type>::calc_gradient(double* qm_forces,
                                               bool do_qm) {
   os_int.reload_density();
 
-  cudaMemset(os_int.partial_qm_forces_dev.data, 0,
-             os_int.partial_qm_forces_dev.bytes());
+  CUDA_CHECK(cudaMemset(os_int.partial_qm_forces_dev.data, 0,
+             os_int.partial_qm_forces_dev.bytes()));
   if (do_cl && integral_vars.clatoms > 0) {
-    cudaMemset(partial_mm_forces_dev.data, 0, partial_mm_forces_dev.bytes());
+    CUDA_CHECK(cudaMemset(partial_mm_forces_dev.data, 0, partial_mm_forces_dev.bytes()));
   }
 
   //
@@ -278,7 +278,7 @@ void QMMMIntegral<scalar_type>::calc_gradient(double* qm_forces,
   // Each term type is calculated asynchronously
   cudaStream_t stream[NUM_TERM_TYPES];
   for (uint i = 0; i < NUM_TERM_TYPES; i++) {
-    cudaStreamCreate(&stream[i]);
+    CUDA_CHECK(cudaStreamCreate(&stream[i]));
   }
   //
   // Begin launching kernels (one for each type of term, 0 = s-s, 1 = p-s, etc)
@@ -377,7 +377,7 @@ void QMMMIntegral<scalar_type>::calc_gradient(double* qm_forces,
       }
     }
   }
-  cudaDeviceSynchronize();
+  CUDA_CHECK(cudaDeviceSynchronize());
   for (uint i = 0; i < NUM_TERM_TYPES; i++) {
     cudaStreamDestroy(stream[i]);
   }
@@ -395,8 +395,8 @@ template <class scalar_type>
 void QMMMIntegral<scalar_type>::get_gradient_output(double* mm_forces) {
   const uint ncl = integral_vars.clatoms;
   std::vector<double> h_mm(3u * ncl);
-  cudaMemcpy(h_mm.data(), partial_mm_forces_dev.data,
-             h_mm.size() * sizeof(double), cudaMemcpyDeviceToHost);
+  CUDA_CHECK(cudaMemcpy(h_mm.data(), partial_mm_forces_dev.data,
+             h_mm.size() * sizeof(double), cudaMemcpyDeviceToHost));
 
   for (uint i = 0; i < ncl; i++) {
     mm_forces[i + 0 * ncl] += h_mm[3u * i + 0];

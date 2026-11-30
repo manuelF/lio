@@ -197,7 +197,7 @@ template<class T> void HostMatrix<T>::copy_submatrix(const CudaMatrix<T>& c, uns
 	assert(_bytes <= c.bytes() && "HostMatrix::copy_submatrix: source too small");
 
   #if GPU_KERNELS
-	cudaMemcpy(this->data, c.data, _bytes, cudaMemcpyDeviceToHost);
+	CUDA_CHECK(cudaMemcpy(this->data, c.data, _bytes, cudaMemcpyDeviceToHost));
   cudaAssertNoError("HostMatrix::copy_submatrix");
   #else
   assert(false);
@@ -209,7 +209,7 @@ template<class T> void HostMatrix<T>::copy_submatrix_async(const CudaMatrix<T>& 
 	size_t _bytes = (_elements == 0 ? this->bytes() : (size_t)_elements * sizeof(T));
 	assert(_bytes <= c.bytes() && "HostMatrix::copy_submatrix_async: source too small");
 
-	cudaMemcpyAsync(this->data, c.data, _bytes, cudaMemcpyDeviceToHost, stream);
+	CUDA_CHECK(cudaMemcpyAsync(this->data, c.data, _bytes, cudaMemcpyDeviceToHost, stream));
 }
 #endif
 
@@ -261,7 +261,7 @@ template<class T> CudaMatrix<T>& CudaMatrix<T>::resize(unsigned int _width, unsi
 template<class T> CudaMatrix<T>& CudaMatrix<T>::zero(void) noexcept {
   #if GPU_KERNELS
 	assert(this->data);
-	cudaMemsetAsync(this->data, 0, this->bytes(), 0);
+	CUDA_CHECK(cudaMemsetAsync(this->data, 0, this->bytes(), 0));
   cudaAssertNoError("CudaMatrix::zero");
   #endif
 	return *this;
@@ -315,12 +315,12 @@ template<class T> void CudaMatrix<T>::copy_submatrix(const HostMatrix<T>& c, uns
   #if GPU_KERNELS
 	if (_elements == 0 && this->height > 1 && c.stride != c.width &&
 	    this->width == c.width && this->height == c.height) {
-		cudaMemcpy2D(this->data, static_cast<size_t>(this->width) * sizeof(T),
+		CUDA_CHECK(cudaMemcpy2D(this->data, static_cast<size_t>(this->width) * sizeof(T),
 		             c.data, static_cast<size_t>(c.stride) * sizeof(T),
 		             static_cast<size_t>(this->width) * sizeof(T), this->height,
-		             cudaMemcpyHostToDevice);
+		             cudaMemcpyHostToDevice));
 	} else {
-		cudaMemcpy(this->data, c.data, _bytes, cudaMemcpyHostToDevice);
+		CUDA_CHECK(cudaMemcpy(this->data, c.data, _bytes, cudaMemcpyHostToDevice));
 	}
   cudaAssertNoError("CudaMatrix::copy_submatrix");
   #endif
@@ -331,7 +331,7 @@ template<class T> void CudaMatrix<T>::copy_submatrix(const CudaMatrix<T>& c, uns
 	assert(_bytes <= c.bytes() && "CudaMatrix::copy_submatrix: source too small");
 
   #if GPU_KERNELS
-	cudaMemcpy(c.data, this->data, _bytes, cudaMemcpyDeviceToDevice);
+	CUDA_CHECK(cudaMemcpy(c.data, this->data, _bytes, cudaMemcpyDeviceToDevice));
   cudaAssertNoError("CudaMatrix::copy_submatrix");
   #endif
 }
@@ -341,7 +341,7 @@ template<class T> void CudaMatrix<T>::copy_submatrix(const std::vector<T>& v, un
 	assert(_bytes <= v.size() * sizeof(T) && "CudaMatrix::copy_submatrix: source too small");
 
   #if GPU_KERNELS
-	cudaMemcpy(this->data, (T*)&v[0], _bytes, cudaMemcpyHostToDevice);
+	CUDA_CHECK(cudaMemcpy(this->data, (T*)&v[0], _bytes, cudaMemcpyHostToDevice));
   cudaAssertNoError("CudaMatrix::copy_submatrix");
   #endif
 }
@@ -398,7 +398,7 @@ template<class T> CudaMatrix<T>& CudaMatrix<T>::operator=(const CudaMatrix<T>& c
 	}
 	else {
 		ensure_storage(c.width, c.height);
-		cudaMemcpy(this->data, c.data, this->bytes(), cudaMemcpyDeviceToDevice);
+		CUDA_CHECK(cudaMemcpy(this->data, c.data, this->bytes(), cudaMemcpyDeviceToDevice));
 	}
   cudaAssertNoError("CudaMatrix::operator=");
 	#endif

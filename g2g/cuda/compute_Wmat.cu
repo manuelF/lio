@@ -35,7 +35,7 @@ void PointGroupGPU<scalar_type>::calc_W_mat(HostMatrix<double>& W_output_local,
                                             CDFTVars& my_cdft_vars){
 
    int device;
-   cudaGetDevice(&device);
+   CUDA_CHECK(cudaGetDevice(&device));
    current_device = device;
 
    /** Compute this group's functions **/

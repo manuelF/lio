@@ -236,14 +236,14 @@ static inline void ensure_scratch_elems(CudaMatrix<T>& buf, size_t need) {
 void gpu_clear_device_scratch() {
   std::lock_guard<std::mutex> lock(s_device_scratch_mutex);
   int prev_dev = 0;
-  cudaGetDevice(&prev_dev);
+  CUDA_CHECK(cudaGetDevice(&prev_dev));
   for (size_t d = 0; d < s_device_scratch.size(); d++) {
     if (s_device_scratch[d] != nullptr) {
       if (static_cast<int>(d) != prev_dev) cudaSetDevice(static_cast<int>(d));
       s_device_scratch[d]->deallocate();
     }
   }
-  cudaSetDevice(prev_dev);
+  CUDA_CHECK(cudaSetDevice(prev_dev));
 }
 
 // CUDA Graph cache for the single-GPU-bin small-m open-shell fast path
@@ -317,7 +317,7 @@ bool gpu_try_solve_opened_single_graph(
     return false;
 
   int cur_dev = 0;
-  cudaGetDevice(&cur_dev);
+  CUDA_CHECK(cudaGetDevice(&cur_dev));
   GpuDeviceScratch<base_scalar_type>& scratch = get_device_scratch(cur_dev);
 
   // Require all per-group caches and device scratch to be initialized (step 1
@@ -395,7 +395,7 @@ bool gpu_try_solve_opened_single_graph(
     // Establish happens-before between any stream-0 cudaMallocAsync pool
     // allocations (grp caches, s_global_fock_ab_dev) and our non-blocking
     // graph stream (one-time cost on graph capture).
-    cudaDeviceSynchronize();
+    CUDA_CHECK(cudaDeviceSynchronize());
     cudaStream_t st = s_td_open_graph.stream;
     if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) !=
         cudaSuccess) {
@@ -460,8 +460,8 @@ bool gpu_try_solve_opened_single_graph(
         s_global_fock_ab_dev.data + rmm_global_size,
         grp->number_of_points, lda_f, group_m, split_k);
 
-    cudaMemcpyAsync(s_pinned_fock_ab_host.data, s_global_fock_ab_dev.data,
-                    2u * half_bytes, cudaMemcpyDeviceToHost, st);
+    CUDA_CHECK(cudaMemcpyAsync(s_pinned_fock_ab_host.data, s_global_fock_ab_dev.data,
+                    2u * half_bytes, cudaMemcpyDeviceToHost, st));
 
     cudaGraph_t graph = nullptr;
     if (cudaStreamEndCapture(st, &graph) != cudaSuccess || !graph) {
@@ -471,7 +471,7 @@ bool gpu_try_solve_opened_single_graph(
     cudaError_t inst_err = cudaGraphInstantiate(&s_td_open_graph.exec, graph, 0);
 #else
     cudaError_t inst_err =
-        cudaGraphInstantiate(&s_td_open_graph.exec, graph, nullptr, nullptr, 0);
+        CUDA_CHECK(cudaGraphInstantiate(&s_td_open_graph.exec, graph, nullptr, nullptr, 0));
 #endif
     cudaGraphDestroy(graph);
     if (inst_err != cudaSuccess) {
@@ -496,8 +496,8 @@ bool gpu_try_solve_opened_single_graph(
 
   memcpy(s_mapped_rdm_ab.host_ptr, h_rdm_a, half_bytes);
   memcpy(s_mapped_rdm_ab.host_ptr + rmm_global_size, h_rdm_b, half_bytes);
-  cudaGraphLaunch(s_td_open_graph.exec, s_td_open_graph.stream);
-  cudaStreamSynchronize(s_td_open_graph.stream);
+  CUDA_CHECK(cudaGraphLaunch(s_td_open_graph.exec, s_td_open_graph.stream));
+  CUDA_CHECK(cudaStreamSynchronize(s_td_open_graph.stream));
 
   const double* src_a = s_pinned_fock_ab_host.data;
   const double* src_b = s_pinned_fock_ab_host.data + rmm_global_size;
@@ -522,8 +522,8 @@ static std::once_flag s_cublas_init_flag;
 static CudaMatrix<base_scalar_type> s_density_gemm_scratch;
 static cublasHandle_t get_cublas_handle() {
   std::call_once(s_cublas_init_flag, []() {
-    cublasCreate(&s_cublas_handle);
-    cublasSetPointerMode(s_cublas_handle, CUBLAS_POINTER_MODE_HOST);
+    CUBLAS_CHECK(cublasCreate(&s_cublas_handle));
+    CUBLAS_CHECK(cublasSetPointerMode(s_cublas_handle, CUBLAS_POINTER_MODE_HOST));
   });
   return s_cublas_handle;
 }
@@ -674,9 +674,9 @@ void gpu_upload_global_rdm(const double* h_rdm,
         s_global_rdm_dev.width != rmm_global_size) {
       s_global_rdm_dev.resize(rmm_global_size, 1);
     }
-    cudaMemcpyAsync(s_global_rdm_dev.data, h_rdm,
+    CUDA_CHECK(cudaMemcpyAsync(s_global_rdm_dev.data, h_rdm,
                     rmm_global_size * sizeof(double),
-                    cudaMemcpyHostToDevice, 0);
+                    cudaMemcpyHostToDevice, 0));
   } else {
     const unsigned int total = 2 * rmm_global_size;
     if (!s_global_rdm_ab_dev.is_allocated() ||
@@ -691,13 +691,13 @@ void gpu_upload_global_rdm(const double* h_rdm,
       }
       memcpy(s_pinned_rdm_ab_host.data, h_rdm_a, half_bytes);
       memcpy(s_pinned_rdm_ab_host.data + rmm_global_size, h_rdm_b, half_bytes);
-      cudaMemcpyAsync(s_global_rdm_ab_dev.data, s_pinned_rdm_ab_host.data,
-                      2 * half_bytes, cudaMemcpyHostToDevice, 0);
+      CUDA_CHECK(cudaMemcpyAsync(s_global_rdm_ab_dev.data, s_pinned_rdm_ab_host.data,
+                      2 * half_bytes, cudaMemcpyHostToDevice, 0));
     } else {
-      cudaMemcpyAsync(s_global_rdm_ab_dev.data, h_rdm_a,
-                      half_bytes, cudaMemcpyHostToDevice, 0);
-      cudaMemcpyAsync(s_global_rdm_ab_dev.data + rmm_global_size, h_rdm_b,
-                      half_bytes, cudaMemcpyHostToDevice, 0);
+      CUDA_CHECK(cudaMemcpyAsync(s_global_rdm_ab_dev.data, h_rdm_a,
+                      half_bytes, cudaMemcpyHostToDevice, 0));
+      CUDA_CHECK(cudaMemcpyAsync(s_global_rdm_ab_dev.data + rmm_global_size, h_rdm_b,
+                      half_bytes, cudaMemcpyHostToDevice, 0));
     }
   }
 }
@@ -706,14 +706,14 @@ void gpu_zero_global_energy() {
   if (!s_global_energy_dev.is_allocated() || s_global_energy_dev.width != 1) {
     s_global_energy_dev.resize(1, 1);
   }
-  cudaMemsetAsync(s_global_energy_dev.data, 0, sizeof(double), 0);
+  CUDA_CHECK(cudaMemsetAsync(s_global_energy_dev.data, 0, sizeof(double), 0));
 }
 
 double gpu_download_global_energy() {
   if (!s_global_energy_dev.is_allocated()) return 0.0;
   double val = 0.0;
-  cudaMemcpy(&val, s_global_energy_dev.data, sizeof(double),
-             cudaMemcpyDeviceToHost);
+  CUDA_CHECK(cudaMemcpy(&val, s_global_energy_dev.data, sizeof(double),
+             cudaMemcpyDeviceToHost));
   return val;
 }
 
@@ -723,16 +723,16 @@ void gpu_scatter_zero_global_fock(unsigned int rmm_global_size, bool open) {
         s_global_fock_dev.width != rmm_global_size) {
       s_global_fock_dev.resize(rmm_global_size, 1);
     }
-    cudaMemsetAsync(s_global_fock_dev.data, 0,
-                    rmm_global_size * sizeof(double), 0);
+    CUDA_CHECK(cudaMemsetAsync(s_global_fock_dev.data, 0,
+                    rmm_global_size * sizeof(double), 0));
   } else {
     const unsigned int total = 2 * rmm_global_size;
     if (!s_global_fock_ab_dev.is_allocated() ||
         s_global_fock_ab_dev.width != total) {
       s_global_fock_ab_dev.resize(total, 1);
     }
-    cudaMemsetAsync(s_global_fock_ab_dev.data, 0,
-                    (size_t)total * sizeof(double), 0);
+    CUDA_CHECK(cudaMemsetAsync(s_global_fock_ab_dev.data, 0,
+                    (size_t)total * sizeof(double), 0));
   }
 }
 
@@ -745,12 +745,12 @@ void gpu_scatter_download_global_fock(double* host_dst,
         s_pinned_fock_host.width != rmm_global_size) {
       s_pinned_fock_host.resize(rmm_global_size, 1);
     }
-    cudaMemcpy(s_pinned_fock_host.data, s_global_fock_dev.data,
-               nbytes, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(s_pinned_fock_host.data, s_global_fock_dev.data,
+               nbytes, cudaMemcpyDeviceToHost));
     memcpy(host_dst, s_pinned_fock_host.data, nbytes);
   } else {
-    cudaMemcpy(host_dst, s_global_fock_dev.data,
-               nbytes, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(host_dst, s_global_fock_dev.data,
+               nbytes, cudaMemcpyDeviceToHost));
   }
 }
 
@@ -778,15 +778,15 @@ void gpu_scatter_download_global_fock_open(double* host_dst_a,
         s_pinned_fock_ab_host.width != total) {
       s_pinned_fock_ab_host.resize(total, 1);
     }
-    cudaMemcpy(s_pinned_fock_ab_host.data, s_global_fock_ab_dev.data,
-               2 * half_bytes, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(s_pinned_fock_ab_host.data, s_global_fock_ab_dev.data,
+               2 * half_bytes, cudaMemcpyDeviceToHost));
     memcpy(host_dst_a, s_pinned_fock_ab_host.data, half_bytes);
     memcpy(host_dst_b, s_pinned_fock_ab_host.data + rmm_global_size, half_bytes);
   } else {
-    cudaMemcpy(host_dst_a, s_global_fock_ab_dev.data,
-               half_bytes, cudaMemcpyDeviceToHost);
-    cudaMemcpy(host_dst_b, s_global_fock_ab_dev.data + rmm_global_size,
-               half_bytes, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(host_dst_a, s_global_fock_ab_dev.data,
+               half_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(host_dst_b, s_global_fock_ab_dev.data + rmm_global_size,
+               half_bytes, cudaMemcpyDeviceToHost));
   }
 }
 
@@ -800,8 +800,8 @@ void gpu_scatter_download_and_add_global_fock_open(
         s_pinned_fock_ab_host.width != total) {
       s_pinned_fock_ab_host.resize(total, 1);
     }
-    cudaMemcpy(s_pinned_fock_ab_host.data, s_global_fock_ab_dev.data,
-               2 * half_bytes, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(s_pinned_fock_ab_host.data, s_global_fock_ab_dev.data,
+               2 * half_bytes, cudaMemcpyDeviceToHost));
     const double* src_a = s_pinned_fock_ab_host.data;
     const double* src_b = s_pinned_fock_ab_host.data + rmm_global_size;
     for (unsigned int i = 0; i < rmm_global_size; i++) {
@@ -810,8 +810,8 @@ void gpu_scatter_download_and_add_global_fock_open(
     }
   } else {
     std::vector<double> tmp(total);
-    cudaMemcpy(tmp.data(), s_global_fock_ab_dev.data,
-               2 * half_bytes, cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(tmp.data(), s_global_fock_ab_dev.data,
+               2 * half_bytes, cudaMemcpyDeviceToHost));
     const double* src_a = tmp.data();
     const double* src_b = tmp.data() + rmm_global_size;
     for (unsigned int i = 0; i < rmm_global_size; i++) {
@@ -831,11 +831,11 @@ void gpu_set_variables(void) {
   for(int i = 0; i < gpu_devices; i++) {
     if(cudaSetDevice(i) != cudaSuccess)
       std::cout << "Error: can't set the device " << i << std::endl;
-    cudaMemcpyToSymbol(gpu_normalization_factor, &fortran_vars.normalization_factor, sizeof(fortran_vars.normalization_factor), 0, cudaMemcpyHostToDevice);
-    cudaMemcpyToSymbol(gpu_atoms, &fortran_vars.atoms, sizeof(fortran_vars.atoms), 0, cudaMemcpyHostToDevice);
-    cudaMemcpyToSymbol(gpu_Iexch, &fortran_vars.iexch, sizeof(fortran_vars.iexch), 0, cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu_normalization_factor, &fortran_vars.normalization_factor, sizeof(fortran_vars.normalization_factor), 0, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu_atoms, &fortran_vars.atoms, sizeof(fortran_vars.atoms), 0, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu_Iexch, &fortran_vars.iexch, sizeof(fortran_vars.iexch), 0, cudaMemcpyHostToDevice));
   }
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
   cudaAssertNoError("set_gpu_variables");
 }
 
@@ -846,9 +846,9 @@ template<class T> void gpu_set_atom_positions(const HostMatrix<T>& m) {
   for(int i = 0; i < gpu_devices; i++) {
     if(cudaSetDevice(i) != cudaSuccess)
       std::cout << "Error: can't set the device " << i << std::endl;
-    cudaMemcpyToSymbol(gpu_atom_positions, m.data, m.bytes(), 0, cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu_atom_positions, m.data, m.bytes(), 0, cudaMemcpyHostToDevice));
   }
-  cudaSetDevice(previous_device);
+  CUDA_CHECK(cudaSetDevice(previous_device));
 }
 
 #if FULL_DOUBLE
@@ -866,7 +866,7 @@ void PointGroupGPU<scalar_type>::solve_closed(
     HostMatrix<double>& becke_dens, CDFTVars& my_cdft_vars){
 
   int device;
-  cudaGetDevice(&device);
+  CUDA_CHECK(cudaGetDevice(&device));
   current_device = device;
 
   /*** Computo sobre cada cubo ****/
@@ -984,8 +984,8 @@ void PointGroupGPU<scalar_type>::solve_closed(
   if (!rdm_local_dev.is_allocated() ||
       rdm_local_dev.width != rmm_width || rdm_local_dev.height != rmm_height) {
     rdm_local_dev.resize(rmm_width, rmm_height);
-    cudaMemsetAsync(rdm_local_dev.data, 0,
-                    sizeof(scalar_type) * rmm_width * rmm_height, 0);
+    CUDA_CHECK(cudaMemsetAsync(rdm_local_dev.data, 0,
+                    sizeof(scalar_type) * rmm_width * rmm_height, 0));
   }
   // Lazy upload of per-group bigs/rows/cols index tables (shared with the
   // scatter side further below).
@@ -994,12 +994,12 @@ void PointGroupGPU<scalar_type>::solve_closed(
     this->rmm_bigs_gpu.resize(n_indexes, 1);
     this->rmm_rows_gpu.resize(n_indexes, 1);
     this->rmm_cols_gpu.resize(n_indexes, 1);
-    cudaMemcpy(this->rmm_bigs_gpu.data, this->rmm_bigs.data(),
-               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice);
-    cudaMemcpy(this->rmm_rows_gpu.data, this->rmm_rows.data(),
-               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice);
-    cudaMemcpy(this->rmm_cols_gpu.data, this->rmm_cols.data(),
-               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpy(this->rmm_bigs_gpu.data, this->rmm_bigs.data(),
+               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(this->rmm_rows_gpu.data, this->rmm_rows.data(),
+               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(this->rmm_cols_gpu.data, this->rmm_cols.data(),
+               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice));
   }
   if (n_indexes > 0) {
     dim3 gather_block(256);
@@ -1051,7 +1051,7 @@ void PointGroupGPU<scalar_type>::solve_closed(
     texDesc.normalizedCoords = 0;
 
     cudaTextureObject_t tex = 0;
-    cudaCreateTextureObject(&tex, &resDesc, &texDesc, NULL);
+    CUDA_CHECK(cudaCreateTextureObject(&tex, &resDesc, &texDesc, NULL));
     this->cached_tex     = static_cast<unsigned long long>(tex);
     this->cached_tex_src = src;
     this->cached_rmm_w = rmm_width;
@@ -1443,7 +1443,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
     HostMatrix<double>& becke_spin, CDFTVars& my_cdft_vars){
 
   int device;
-  cudaGetDevice(&device);
+  CUDA_CHECK(cudaGetDevice(&device));
   current_device = device;
 
   /*** Computo sobre cada cubo ****/
@@ -1583,12 +1583,12 @@ void PointGroupGPU<scalar_type>::solve_opened(
     this->rmm_bigs_gpu.resize(n_indexes, 1);
     this->rmm_rows_gpu.resize(n_indexes, 1);
     this->rmm_cols_gpu.resize(n_indexes, 1);
-    cudaMemcpy(this->rmm_bigs_gpu.data, this->rmm_bigs.data(),
-               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice);
-    cudaMemcpy(this->rmm_rows_gpu.data, this->rmm_rows.data(),
-               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice);
-    cudaMemcpy(this->rmm_cols_gpu.data, this->rmm_cols.data(),
-               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpy(this->rmm_bigs_gpu.data, this->rmm_bigs.data(),
+               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(this->rmm_rows_gpu.data, this->rmm_rows.data(),
+               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(this->rmm_cols_gpu.data, this->rmm_cols.data(),
+               n_indexes * sizeof(unsigned int), cudaMemcpyHostToDevice));
   }
 
   CudaMatrix< vec_type<scalar_type, 2> >& rdm_local_dev_ab =
@@ -1604,8 +1604,8 @@ void PointGroupGPU<scalar_type>::solve_opened(
         rdm_local_dev_ab.width != WARP_SIZE ||
         rdm_local_dev_ab.height != group_m) {
       rdm_local_dev_ab.resize(WARP_SIZE, group_m);
-      cudaMemsetAsync(rdm_local_dev_ab.data, 0,
-                      sizeof(vec_type<scalar_type, 2>) * (size_t)WARP_SIZE * group_m, 0);
+      CUDA_CHECK(cudaMemsetAsync(rdm_local_dev_ab.data, 0,
+                      sizeof(vec_type<scalar_type, 2>) * (size_t)WARP_SIZE * group_m, 0));
     }
     if (n_indexes > 0) {
       dim3 gather_block(256);
@@ -1643,8 +1643,8 @@ void PointGroupGPU<scalar_type>::solve_opened(
         rdm_local_dev_a.width != rmm_width ||
         rdm_local_dev_a.height != 2 * group_m) {
       rdm_local_dev_a.resize(rmm_width, 2 * group_m);
-      cudaMemsetAsync(rdm_local_dev_a.data, 0,
-                      sizeof(scalar_type) * (size_t)rmm_width * 2 * group_m, 0);
+      CUDA_CHECK(cudaMemsetAsync(rdm_local_dev_a.data, 0,
+                      sizeof(scalar_type) * (size_t)rmm_width * 2 * group_m, 0));
     }
     if (n_indexes > 0) {
       dim3 gather_block(256);
@@ -1663,14 +1663,14 @@ void PointGroupGPU<scalar_type>::solve_opened(
     if (!rdm_local_dev_a.is_allocated() ||
         rdm_local_dev_a.width != rmm_width || rdm_local_dev_a.height != rmm_height) {
       rdm_local_dev_a.resize(rmm_width, rmm_height);
-      cudaMemsetAsync(rdm_local_dev_a.data, 0,
-                      sizeof(scalar_type) * rmm_width * rmm_height, 0);
+      CUDA_CHECK(cudaMemsetAsync(rdm_local_dev_a.data, 0,
+                      sizeof(scalar_type) * rmm_width * rmm_height, 0));
     }
     if (!rdm_local_dev_b.is_allocated() ||
         rdm_local_dev_b.width != rmm_width || rdm_local_dev_b.height != rmm_height) {
       rdm_local_dev_b.resize(rmm_width, rmm_height);
-      cudaMemsetAsync(rdm_local_dev_b.data, 0,
-                      sizeof(scalar_type) * rmm_width * rmm_height, 0);
+      CUDA_CHECK(cudaMemsetAsync(rdm_local_dev_b.data, 0,
+                      sizeof(scalar_type) * rmm_width * rmm_height, 0));
     }
     if (n_indexes > 0) {
       dim3 gather_block(256);
@@ -1728,8 +1728,8 @@ void PointGroupGPU<scalar_type>::solve_opened(
       texDesc.normalizedCoords = 0;
 
       cudaTextureObject_t tex_a = 0, tex_b = 0;
-      cudaCreateTextureObject(&tex_a, &resDesc1, &texDesc, NULL);
-      cudaCreateTextureObject(&tex_b, &resDesc2, &texDesc, NULL);
+      CUDA_CHECK(cudaCreateTextureObject(&tex_a, &resDesc1, &texDesc, NULL));
+      CUDA_CHECK(cudaCreateTextureObject(&tex_b, &resDesc2, &texDesc, NULL));
       this->cached_tex       = static_cast<unsigned long long>(tex_a);
       this->cached_tex_b     = static_cast<unsigned long long>(tex_b);
       this->cached_tex_src   = src_a;
@@ -2070,8 +2070,8 @@ void PointGroupGPU<scalar_type>::solve_opened(
           tbl[this->rmm_rows[k] * 32 + this->rmm_cols[k]] = this->rmm_bigs[k];
         }
         this->rmm_local_to_big_gpu.resize(32 * 32, 1);
-        cudaMemcpy(this->rmm_local_to_big_gpu.data, tbl.data(),
-                   32 * 32 * sizeof(unsigned int), cudaMemcpyHostToDevice);
+        CUDA_CHECK(cudaMemcpy(this->rmm_local_to_big_gpu.data, tbl.data(),
+                   32 * 32 * sizeof(unsigned int), cudaMemcpyHostToDevice));
       }
 
       // 4x4 output-tiled + light split-K fused RMM + global Fock scatter:
@@ -2209,9 +2209,9 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
       points_position_cpu(i) = vec_type4(p->position.x, p->position.y, p->position.z, 0);
     }
     ensure_scratch_elems(points_position_gpu, this->number_of_points);
-    cudaMemcpy(points_position_gpu.data, points_position_cpu.data,
+    CUDA_CHECK(cudaMemcpy(points_position_gpu.data, points_position_cpu.data,
                static_cast<size_t>(this->number_of_points) * sizeof(vec_type4),
-               cudaMemcpyHostToDevice);
+               cudaMemcpyHostToDevice));
   }
   /* Load group functions */
   uint group_m = this->s_functions + this->p_functions * 3 + this->d_functions * 6;
@@ -2242,24 +2242,24 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
       static_cast<size_t>(COALESCED_DIMENSION(group_m)) * MAX_CONTRACTIONS;
   ensure_scratch_elems(factor_ac_gpu, fac_elems);
   if (factor_ac_cpu.stride != factor_ac_cpu.width) {
-    cudaMemcpy2D(factor_ac_gpu.data,
+    CUDA_CHECK(cudaMemcpy2D(factor_ac_gpu.data,
                  static_cast<size_t>(factor_ac_cpu.width) * sizeof(vec_type2),
                  factor_ac_cpu.data,
                  static_cast<size_t>(factor_ac_cpu.stride) * sizeof(vec_type2),
                  static_cast<size_t>(factor_ac_cpu.width) * sizeof(vec_type2),
-                 factor_ac_cpu.height, cudaMemcpyHostToDevice);
+                 factor_ac_cpu.height, cudaMemcpyHostToDevice));
   } else {
-    cudaMemcpy(factor_ac_gpu.data, factor_ac_cpu.data,
-               fac_elems * sizeof(vec_type2), cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpy(factor_ac_gpu.data, factor_ac_cpu.data,
+               fac_elems * sizeof(vec_type2), cudaMemcpyHostToDevice));
   }
   ensure_scratch_elems(nuc_gpu, group_m);
-  cudaMemcpy(nuc_gpu.data, nuc_cpu.data,
+  CUDA_CHECK(cudaMemcpy(nuc_gpu.data, nuc_cpu.data,
              static_cast<size_t>(group_m) * sizeof(uint),
-             cudaMemcpyHostToDevice);
+             cudaMemcpyHostToDevice));
   ensure_scratch_elems(contractions_gpu, group_m);
-  cudaMemcpy(contractions_gpu.data, contractions_cpu.data,
+  CUDA_CHECK(cudaMemcpy(contractions_gpu.data, contractions_cpu.data,
              static_cast<size_t>(group_m) * sizeof(uint),
-             cudaMemcpyHostToDevice);
+             cudaMemcpyHostToDevice));
 
   const bool want_open_gemm =
       (fortran_vars.OPEN && fortran_vars.gga && group_m > (uint)WARP_SIZE);
@@ -2296,7 +2296,7 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
       cudaAssertAlloc(cudaMalloc(reinterpret_cast<void**>(&hessian_raw_ptr),
                                  hbytes),
                       "hessian_values temp alloc", hbytes);
-      cudaMemsetAsync(hessian_raw_ptr, 0, hbytes, 0);
+      CUDA_CHECK(cudaMemsetAsync(hessian_raw_ptr, 0, hbytes, 0));
       hessian_out_ptr = hessian_raw_ptr;
     } else {
       hessian_values.resize(lda_p, (group_functions.w) * 2);
@@ -2324,7 +2324,7 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
       gpu_compute_functions<scalar_type, false, false><<<threadGrid, threadBlock>>>(compute_functions_parameters);
   }
 
-  cudaDeviceSynchronize();
+  CUDA_CHECK(cudaDeviceSynchronize());
 
   if (want_open_gemm) {
     // Pack function_values into gradient_values.w so gradient_values serves
@@ -2344,7 +2344,7 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
       transpose<<<transpose_grid, transpose_threads>>> (hessian_values_transposed.data,
           hessian_out_ptr, lda_p, (group_m)*2);
       if (hessian_raw_ptr != NULL) {
-        cudaStreamSynchronize(0);
+        CUDA_CHECK(cudaStreamSynchronize(0));
         cudaFree(hessian_raw_ptr);
         hessian_raw_ptr = NULL;
       } else {
@@ -2391,7 +2391,7 @@ template<class scalar_type>
 void PointGroupGPU<scalar_type>::compute_weights(void)
 {
   int device = 0;
-  cudaGetDevice(&device);
+  CUDA_CHECK(cudaGetDevice(&device));
   GpuDeviceScratch<base_scalar_type>& scratch = get_device_scratch(device);
 
   // Upload atom_position_rm once per geometry step rather than once per group.
@@ -2405,9 +2405,9 @@ void PointGroupGPU<scalar_type>::compute_weights(void)
           vec_type4(atom_pos.x, atom_pos.y, atom_pos.z, fortran_vars.rm(i));
     }
     ensure_scratch_elems(scratch.cw_atom_position_rm, fortran_vars.atoms);
-    cudaMemcpy(scratch.cw_atom_position_rm.data, atom_position_rm_cpu.data,
+    CUDA_CHECK(cudaMemcpy(scratch.cw_atom_position_rm.data, atom_position_rm_cpu.data,
                static_cast<size_t>(fortran_vars.atoms) * sizeof(vec_type4),
-               cudaMemcpyHostToDevice);
+               cudaMemcpyHostToDevice));
     scratch.cw_atom_gen = s_atom_pos_gen;
   }
 
@@ -2421,16 +2421,16 @@ void PointGroupGPU<scalar_type>::compute_weights(void)
     }
   }
   ensure_scratch_elems(scratch.cw_point_positions, this->number_of_points);
-  cudaMemcpy(scratch.cw_point_positions.data, points_positions_cpu.data,
+  CUDA_CHECK(cudaMemcpy(scratch.cw_point_positions.data, points_positions_cpu.data,
              static_cast<size_t>(this->number_of_points) * sizeof(vec_type4),
-             cudaMemcpyHostToDevice);
+             cudaMemcpyHostToDevice));
 
   const uint nuc_cnt = this->total_nucleii();
   ensure_scratch_elems(scratch.cw_nucleii, nuc_cnt);
   if (nuc_cnt > 0) {
-    cudaMemcpy(scratch.cw_nucleii.data, this->local2global_nuc.data(),
+    CUDA_CHECK(cudaMemcpy(scratch.cw_nucleii.data, this->local2global_nuc.data(),
                static_cast<size_t>(nuc_cnt) * sizeof(uint),
-               cudaMemcpyHostToDevice);
+               cudaMemcpyHostToDevice));
   }
 
   ensure_scratch_elems(scratch.cw_weights, this->number_of_points);
@@ -2444,9 +2444,9 @@ void PointGroupGPU<scalar_type>::compute_weights(void)
   cudaAssertNoError("compute_weights");
 
   HostMatrix<scalar_type> weights_cpu(this->number_of_points, 1);
-  cudaMemcpy(weights_cpu.data, scratch.cw_weights.data,
+  CUDA_CHECK(cudaMemcpy(weights_cpu.data, scratch.cw_weights.data,
              static_cast<size_t>(this->number_of_points) * sizeof(scalar_type),
-             cudaMemcpyDeviceToHost);
+             cudaMemcpyDeviceToHost));
   uint i = 0;
   for (vector<Point>::iterator p = this->points.begin(); p != this->points.end();
        ++p, ++i) {

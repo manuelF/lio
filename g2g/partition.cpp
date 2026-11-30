@@ -734,7 +734,7 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
 #if GPU_KERNELS
     const bool gpu_thread = (i >= (uint)cpu_threads);
     if (gpu_thread && gpu_threads > 1) {
-      cudaSetDevice(i - cpu_threads);
+      CUDA_CHECK(cudaSetDevice(i - cpu_threads));
     }
 #else
     const bool gpu_thread = false;

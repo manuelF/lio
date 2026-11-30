@@ -67,7 +67,7 @@ CoulombTileConfig& coulomb_tile_config() {
       if (end != env && v >= 0) c.mode = static_cast<int>(v);
     }
     int dev = 0;
-    cudaGetDevice(&dev);
+    CUDA_CHECK(cudaGetDevice(&dev));
     int sm = 0;
     // cudaDeviceGetAttribute is ABI-stable across CUDA 11/12/13, unlike
     // cudaGetDeviceProperties (which has a _v2 variant in CUDA 12+).
@@ -125,7 +125,7 @@ cudaStream_t* coulomb_streams() {
   static bool initialized = false;
   if (!initialized) {
     for (uint i = 0; i < COULOMB_MAX_TERM_TYPES; i++) {
-      cudaStreamCreate(&streams[i]);
+      CUDA_CHECK(cudaStreamCreate(&streams[i]));
     }
     initialized = true;
   }
@@ -159,8 +159,8 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
   }
 
   s_end = input_size;
-  cudaMemcpyToSymbol(gpu_s_end, &s_end, sizeof(s_end), 0,
-                     cudaMemcpyHostToDevice);
+  CUDA_CHECK(cudaMemcpyToSymbol(gpu_s_end, &s_end, sizeof(s_end), 0,
+                     cudaMemcpyHostToDevice));
 
   uint tmp_size = input_size;
   for (uint func = tmp_size; func < COALESCED_DIMENSION(tmp_size); func++) {
@@ -171,8 +171,8 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
   }
 
   p_offset = input_size;
-  cudaMemcpyToSymbol(gpu_p_offset, &p_offset, sizeof(p_offset), 0,
-                     cudaMemcpyHostToDevice);
+  CUDA_CHECK(cudaMemcpyToSymbol(gpu_p_offset, &p_offset, sizeof(p_offset), 0,
+                     cudaMemcpyHostToDevice));
 
   tmp_size = 0;
   for (uint func = integral_vars.s_funcs_dens;
@@ -208,8 +208,8 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
   }
 
   p_end = input_size;
-  cudaMemcpyToSymbol(gpu_p_end, &p_end, sizeof(p_end), 0,
-                     cudaMemcpyHostToDevice);
+  CUDA_CHECK(cudaMemcpyToSymbol(gpu_p_end, &p_end, sizeof(p_end), 0,
+                     cudaMemcpyHostToDevice));
 
   tmp_size = input_size;
   for (uint func = tmp_size; func < COALESCED_DIMENSION(tmp_size); func++) {
@@ -220,8 +220,8 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
   }
 
   d_offset = input_size;
-  cudaMemcpyToSymbol(gpu_d_offset, &d_offset, sizeof(d_offset), 0,
-                     cudaMemcpyHostToDevice);
+  CUDA_CHECK(cudaMemcpyToSymbol(gpu_d_offset, &d_offset, sizeof(d_offset), 0,
+                     cudaMemcpyHostToDevice));
 
   tmp_size = 0;
   for (uint func = integral_vars.s_funcs_dens + integral_vars.p_funcs_dens * 3;
@@ -256,8 +256,8 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
   }
 
   d_end = input_size;
-  cudaMemcpyToSymbol(gpu_d_end, &d_end, sizeof(d_end), 0,
-                     cudaMemcpyHostToDevice);
+  CUDA_CHECK(cudaMemcpyToSymbol(gpu_d_end, &d_end, sizeof(d_end), 0,
+                     cudaMemcpyHostToDevice));
 
   size_t gpu_size =
       factor_ac_dens_cpu.size() * sizeof(G2G::vec_type<scalar_type, 2>);
@@ -287,8 +287,8 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
 
 template <class scalar_type>
 bool CoulombIntegral<scalar_type>::load_input(void) {
-  cudaMemcpyToSymbol(gpu_out_offsets, os_int.out_offsets,
-                     NUM_TERM_TYPES * sizeof(uint), 0, cudaMemcpyHostToDevice);
+  CUDA_CHECK(cudaMemcpyToSymbol(gpu_out_offsets, os_int.out_offsets,
+                     NUM_TERM_TYPES * sizeof(uint), 0, cudaMemcpyHostToDevice));
 
   cudaAssertNoError("CoulombIntegral::load_input");
 
@@ -359,8 +359,8 @@ void CoulombIntegral<scalar_type>::calc_gradient(double* qm_forces,
     fit_dens_dev = fit_dens_h;
   }
 
-  cudaMemset(os_int.partial_qm_forces_dev.data, 0,
-             os_int.partial_qm_forces_dev.bytes());
+  CUDA_CHECK(cudaMemset(os_int.partial_qm_forces_dev.data, 0,
+             os_int.partial_qm_forces_dev.bytes()));
 
   //
   // The STR table for F(m,U) calculation is being accessed via texture fetches
@@ -412,7 +412,7 @@ void CoulombIntegral<scalar_type>::calc_gradient(double* qm_forces,
         break;
     }
   }
-  cudaDeviceSynchronize();
+  CUDA_CHECK(cudaDeviceSynchronize());
 
   // cudaUnbindTexture(str_tex);
 
@@ -504,7 +504,7 @@ void CoulombIntegral<scalar_type>::compute_rc(double* rc_out) {
                                     : partial_out_size),
             integral_vars.m_dens);
   }
-  cudaDeviceSynchronize();
+  CUDA_CHECK(cudaDeviceSynchronize());
 
   {
     dim3 reduceThreads = integral_vars.m_dens;
@@ -514,8 +514,8 @@ void CoulombIntegral<scalar_type>::compute_rc(double* rc_out) {
         rc_partial_dev.data, COALESCED_DIMENSION(integral_vars.m_dens),
         integral_vars.m_dens, NUM_TERM_TYPES);
   }
-  cudaMemcpy(rc_out, rc_partial_dev.data,
-             integral_vars.m_dens * sizeof(double), cudaMemcpyDeviceToHost);
+  CUDA_CHECK(cudaMemcpy(rc_out, rc_partial_dev.data,
+             integral_vars.m_dens * sizeof(double), cudaMemcpyDeviceToHost));
 
   cudaAssertNoError("CoulombIntegral::compute_rc");
 }
@@ -617,7 +617,7 @@ void CoulombIntegral<scalar_type>::calc_fock(double& Es) {
             os_int.partial_energies_dev.data + os_int.energies_offsets[i],
             os_int.dens_values.size(), max_partial_size, os_int.dens_counts[i]);
   }
-  cudaDeviceSynchronize();
+  CUDA_CHECK(cudaDeviceSynchronize());
 
   // cudaUnbindTexture(str_tex);
 

@@ -69,8 +69,8 @@ void OSIntegral<scalar_type>::load_params(void)
     int previous_device; cudaGetDevice(&previous_device);
     if(cudaSetDevice(devnum) != cudaSuccess) std::cout << "Error: can't set the device " << devnum << std::endl;
 
-    cudaMemcpyToSymbol(gpu_m, &G2G::fortran_vars.m, sizeof(G2G::fortran_vars.m), 0, cudaMemcpyHostToDevice);
-    cudaMemcpyToSymbol(gpu_atom_Z, integral_vars.atom_Z.data, integral_vars.atom_Z.bytes(), 0, cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu_m, &G2G::fortran_vars.m, sizeof(G2G::fortran_vars.m), 0, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu_atom_Z, integral_vars.atom_Z.data, integral_vars.atom_Z.bytes(), 0, cudaMemcpyHostToDevice));
     //
     // Set up arrays needed for F(m,U) calculation in QM/MM kernels (STR and FAC) and send them to device
     // FAC is small so it's put into constant memory
@@ -95,9 +95,9 @@ void OSIntegral<scalar_type>::load_params(void)
 #else
     channelDesc = cudaCreateChannelDesc<float>();
 #endif
-    cudaMallocArray(&gammaArray, &channelDesc, 880, 22);
-    cudaMemcpy2DToArray(gammaArray, 0, 0, h_str.data, sizeof(scalar_type) * 880,
-                        sizeof(scalar_type) * 880, 22, cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMallocArray(&gammaArray, &channelDesc, 880, 22));
+    CUDA_CHECK(cudaMemcpy2DToArray(gammaArray, 0, 0, h_str.data, sizeof(scalar_type) * 880,
+                        sizeof(scalar_type) * 880, 22, cudaMemcpyHostToDevice));
 
     cudaResourceDesc resDesc;
     memset(&resDesc, 0, sizeof(resDesc));
@@ -113,12 +113,12 @@ void OSIntegral<scalar_type>::load_params(void)
     texDesc.normalizedCoords = 0;
 
     cudaTextureObject_t texObj = 0;
-    cudaCreateTextureObject(&texObj, &resDesc, &texDesc, NULL);
-    cudaMemcpyToSymbol(str_tex, &texObj, sizeof(cudaTextureObject_t));
+    CUDA_CHECK(cudaCreateTextureObject(&texObj, &resDesc, &texDesc, NULL));
+    CUDA_CHECK(cudaMemcpyToSymbol(str_tex, &texObj, sizeof(cudaTextureObject_t)));
 
-    cudaMemcpyToSymbol(gpu_fac,h_fac.data,h_fac.bytes(),0,cudaMemcpyHostToDevice);
+    CUDA_CHECK(cudaMemcpyToSymbol(gpu_fac,h_fac.data,h_fac.bytes(),0,cudaMemcpyHostToDevice));
 
-    cudaSetDevice(previous_device);
+    CUDA_CHECK(cudaSetDevice(previous_device));
     cudaAssertNoError("OSIntegral::load_params");
 
 }
@@ -159,7 +159,7 @@ void OSIntegral<scalar_type>::deinit( void )
 {
     clear();
     cudaTextureObject_t texObj = 0;
-    cudaMemcpyFromSymbol(&texObj, str_tex, sizeof(cudaTextureObject_t));
+    CUDA_CHECK(cudaMemcpyFromSymbol(&texObj, str_tex, sizeof(cudaTextureObject_t)));
     cudaDestroyTextureObject(texObj);
 
     cudaFreeArray(gammaArray);
@@ -325,8 +325,8 @@ void OSIntegral<scalar_type>::get_gradient_output(double* qm_forces)
 {
     const uint natoms = G2G::fortran_vars.atoms;
     std::vector<double> h_qm(3u * natoms);
-    cudaMemcpy(h_qm.data(), partial_qm_forces_dev.data,
-               h_qm.size() * sizeof(double), cudaMemcpyDeviceToHost);
+    CUDA_CHECK(cudaMemcpy(h_qm.data(), partial_qm_forces_dev.data,
+               h_qm.size() * sizeof(double), cudaMemcpyDeviceToHost));
 
     for (uint i = 0; i < natoms; i++) {
       qm_forces[i + 0 * natoms] += h_qm[3u * i + 0];

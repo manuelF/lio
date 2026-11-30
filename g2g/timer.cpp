@@ -94,7 +94,7 @@ void Timer::sync(void) {
   // Only device sync in the timing path; level 3 only, so levels 1-2 don't
   // perturb the run.
   if (G2G::timers_gpu_exact()) {
-    cudaDeviceSynchronize();
+    CUDA_CHECK(cudaDeviceSynchronize());
   }
 #endif
 }

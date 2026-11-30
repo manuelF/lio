@@ -33,6 +33,7 @@
 #include <thread>
 
 #include "../global_memory_pool.h"
+#include "cuda_extra.h"
 
 namespace {
 
@@ -109,8 +110,8 @@ bool ensure_handle() {
     state.stream = nullptr;
     return false;
   }
-  cublasSetPointerMode(state.handle, CUBLAS_POINTER_MODE_HOST);
-  cublasSetStream(state.handle, state.stream);
+  CUBLAS_CHECK(cublasSetPointerMode(state.handle, CUBLAS_POINTER_MODE_HOST));
+  CUBLAS_CHECK(cublasSetStream(state.handle, state.stream));
   return true;
 }
 
@@ -283,22 +284,22 @@ extern "C" void int3lu_gpu_rc_(double* rho_d, float* rho_s, double* rc_d,
   const float onef = 1.0f, zerof = 0.0f;
   const int Md = state.Md;
   if (state.kknumd > 0) {
-    cudaMemcpyAsync(state.d_vec_d, rho_d, state.kknumd * sizeof(double),
-                    cudaMemcpyHostToDevice, state.stream);
-    cublasDgemv(state.handle, CUBLAS_OP_N, Md, state.kknumd, &oned,
-                state.d_cool, Md, state.d_vec_d, 1, &zerod, state.d_md_d, 1);
-    cudaMemcpyAsync(rc_d, state.d_md_d, Md * sizeof(double),
-                    cudaMemcpyDeviceToHost, state.stream);
+    CUDA_CHECK(cudaMemcpyAsync(state.d_vec_d, rho_d, state.kknumd * sizeof(double),
+                    cudaMemcpyHostToDevice, state.stream));
+    CUBLAS_CHECK(cublasDgemv(state.handle, CUBLAS_OP_N, Md, state.kknumd, &oned,
+                state.d_cool, Md, state.d_vec_d, 1, &zerod, state.d_md_d, 1));
+    CUDA_CHECK(cudaMemcpyAsync(rc_d, state.d_md_d, Md * sizeof(double),
+                    cudaMemcpyDeviceToHost, state.stream));
   }
   if (state.kknums > 0) {
-    cudaMemcpyAsync(state.d_vec_s, rho_s, state.kknums * sizeof(float),
-                    cudaMemcpyHostToDevice, state.stream);
-    cublasSgemv(state.handle, CUBLAS_OP_N, Md, state.kknums, &onef,
-                state.d_cools, Md, state.d_vec_s, 1, &zerof, state.d_md_s, 1);
-    cudaMemcpyAsync(rc_s, state.d_md_s, Md * sizeof(float),
-                    cudaMemcpyDeviceToHost, state.stream);
+    CUDA_CHECK(cudaMemcpyAsync(state.d_vec_s, rho_s, state.kknums * sizeof(float),
+                    cudaMemcpyHostToDevice, state.stream));
+    CUBLAS_CHECK(cublasSgemv(state.handle, CUBLAS_OP_N, Md, state.kknums, &onef,
+                state.d_cools, Md, state.d_vec_s, 1, &zerof, state.d_md_s, 1));
+    CUDA_CHECK(cudaMemcpyAsync(rc_s, state.d_md_s, Md * sizeof(float),
+                    cudaMemcpyDeviceToHost, state.stream));
   }
-  cudaStreamSynchronize(state.stream);
+  CUDA_CHECK(cudaStreamSynchronize(state.stream));
 }
 
 /* terms_d = cool^T * af ; terms_s = cools^T * af_s (both 'T'). */
@@ -308,20 +309,20 @@ extern "C" void int3lu_gpu_terms_(double* af, float* af_s, double* terms_d,
   const float onef = 1.0f, zerof = 0.0f;
   const int Md = state.Md;
   if (state.kknumd > 0) {
-    cudaMemcpyAsync(state.d_md_d, af, Md * sizeof(double),
-                    cudaMemcpyHostToDevice, state.stream);
-    cublasDgemv(state.handle, CUBLAS_OP_T, Md, state.kknumd, &oned,
-                state.d_cool, Md, state.d_md_d, 1, &zerod, state.d_vec_d, 1);
-    cudaMemcpyAsync(terms_d, state.d_vec_d, state.kknumd * sizeof(double),
-                    cudaMemcpyDeviceToHost, state.stream);
+    CUDA_CHECK(cudaMemcpyAsync(state.d_md_d, af, Md * sizeof(double),
+                    cudaMemcpyHostToDevice, state.stream));
+    CUBLAS_CHECK(cublasDgemv(state.handle, CUBLAS_OP_T, Md, state.kknumd, &oned,
+                state.d_cool, Md, state.d_md_d, 1, &zerod, state.d_vec_d, 1));
+    CUDA_CHECK(cudaMemcpyAsync(terms_d, state.d_vec_d, state.kknumd * sizeof(double),
+                    cudaMemcpyDeviceToHost, state.stream));
   }
   if (state.kknums > 0) {
-    cudaMemcpyAsync(state.d_md_s, af_s, Md * sizeof(float),
-                    cudaMemcpyHostToDevice, state.stream);
-    cublasSgemv(state.handle, CUBLAS_OP_T, Md, state.kknums, &onef,
-                state.d_cools, Md, state.d_md_s, 1, &zerof, state.d_vec_s, 1);
-    cudaMemcpyAsync(terms_s, state.d_vec_s, state.kknums * sizeof(float),
-                    cudaMemcpyDeviceToHost, state.stream);
+    CUDA_CHECK(cudaMemcpyAsync(state.d_md_s, af_s, Md * sizeof(float),
+                    cudaMemcpyHostToDevice, state.stream));
+    CUBLAS_CHECK(cublasSgemv(state.handle, CUBLAS_OP_T, Md, state.kknums, &onef,
+                state.d_cools, Md, state.d_md_s, 1, &zerof, state.d_vec_s, 1));
+    CUDA_CHECK(cudaMemcpyAsync(terms_s, state.d_vec_s, state.kknums * sizeof(float),
+                    cudaMemcpyDeviceToHost, state.stream));
   }
-  cudaStreamSynchronize(state.stream);
+  CUDA_CHECK(cudaStreamSynchronize(state.stream));
 }

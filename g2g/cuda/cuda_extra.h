@@ -421,6 +421,30 @@ inline void cudaAssertAlloc(cudaError_t err, const char* msg, size_t nbytes) {
     abort();
   }
 }
+
+inline void cudaCheckError(cudaError_t err, const char* expr, const char* file,
+                           int line) {
+  if (__builtin_expect(err != cudaSuccess, 0)) {
+    std::cerr << "CUDA ERROR at " << file << ":" << line << " (" << expr
+              << "): " << cudaGetErrorString(err) << " ["
+              << static_cast<int>(err) << "]" << std::endl;
+    abort();
+  }
+}
+
+#define CUDA_CHECK(call) \
+  ::cudaCheckError((call), #call, __FILE__, __LINE__)
+
+#define CUBLAS_CHECK(call)                                                     \
+  do {                                                                         \
+    cublasStatus_t _cublas_st = (call);                                        \
+    if (__builtin_expect(_cublas_st != CUBLAS_STATUS_SUCCESS, 0)) {            \
+      std::cerr << "cuBLAS ERROR at " << __FILE__ << ":" << __LINE__ << " ("   \
+                << #call << "): status=" << static_cast<int>(_cublas_st)       \
+                << std::endl;                                                  \
+      abort();                                                                 \
+    }                                                                          \
+  } while (0)
 #endif
 
 inline int cudaGetGPUCount() {
@@ -453,7 +477,8 @@ inline void cudaPrintMemoryInfo(void) {
 template <typename T>
 void to_constant(const std::string& name, const T* ptr) {
 #if GPU_KERNELS
-  cudaMemcpyToSymbol(name.c_str(), ptr, sizeof(T), 0, cudaMemcpyHostToDevice);
+  CUDA_CHECK(cudaMemcpyToSymbol(name.c_str(), ptr, sizeof(T), 0,
+                                cudaMemcpyHostToDevice));
 #endif
 }
 
