@@ -256,9 +256,7 @@ bool OSIntegral<scalar_type>::alloc_output( void )
     }
 
     size_t gpu_size =
-        static_cast<size_t>(COALESCED_DIMENSION(partial_out_size)) *
-        static_cast<size_t>(G2G::fortran_vars.atoms) *
-        sizeof(G2G::vec_type<scalar_type, 3>);
+        3u * static_cast<size_t>(G2G::fortran_vars.atoms) * sizeof(double);
     gpu_size += (dens_values.size() + static_cast<size_t>(energies_size)) *
                 sizeof(double);
     // Mandatory AINT allocation: check actual available VRAM, then inform the
@@ -266,9 +264,10 @@ bool OSIntegral<scalar_type>::alloc_output( void )
     if (GlobalMemoryPool::getActualFreeVRAM(my_device) < gpu_size) return false;
 
     //
-    // Forces: output is partial forces
+    // Forces: flat [3 * atoms] double buffer reduced via per-block atomicAdd
+    // on device (O(atoms) VRAM instead of O(blocks * atoms)).
     //
-    partial_qm_forces_dev.resize(COALESCED_DIMENSION(partial_out_size), G2G::fortran_vars.atoms);
+    partial_qm_forces_dev.resize(3u * G2G::fortran_vars.atoms, 1);
     //
     // Fock: ouptut is partial Fock elements
     //
@@ -321,30 +320,17 @@ void OSIntegral<scalar_type>::get_fock_output( double& Es, G2G::FortranMatrix<do
 }
 
 template<class scalar_type>
-void OSIntegral<scalar_type>::get_gradient_output(double* qm_forces, uint partial_out_size)
+void OSIntegral<scalar_type>::get_gradient_output(double* qm_forces)
 {
-    G2G::HostMatrix<G2G::vec_type<scalar_type,3> > cpu_partial_qm_forces(partial_qm_forces_dev);
+    const uint natoms = G2G::fortran_vars.atoms;
+    std::vector<double> h_qm(3u * natoms);
+    cudaMemcpy(h_qm.data(), partial_qm_forces_dev.data,
+               h_qm.size() * sizeof(double), cudaMemcpyDeviceToHost);
 
-    //
-    // Accumulate partial output
-    //
-    // TODO: need to think about how to accumulate individual force terms
-    // Currently, we reduce on a per-block basis in the kernel, then accumulate the block results here on the host
-    //
-    // The energy partial results are being reduced on-device and that works very well, could probably do that for forces too
-    //
-    // Index with width (CudaMatrix stride), not HostMatrix::stride which pads
-    // to 64-byte boundaries and misaligns when sizeof(T) doesn't divide 64
-    // evenly (e.g. float3 with sizeof=12 → elems_per_line=5, but width is
-    // multiple of 32).
-    uint w = cpu_partial_qm_forces.width;
-    for (uint i = 0; i < G2G::fortran_vars.atoms; i++) {
-      for (uint j = 0; j < partial_out_size; j++) {
-        const auto& v = cpu_partial_qm_forces.data[i * w + j];
-        qm_forces[i + 0 * G2G::fortran_vars.atoms] += (double)v.x;
-        qm_forces[i + 1 * G2G::fortran_vars.atoms] += (double)v.y;
-        qm_forces[i + 2 * G2G::fortran_vars.atoms] += (double)v.z;
-      }
+    for (uint i = 0; i < natoms; i++) {
+      qm_forces[i + 0 * natoms] += h_qm[3u * i + 0];
+      qm_forces[i + 1 * natoms] += h_qm[3u * i + 1];
+      qm_forces[i + 2 * natoms] += h_qm[3u * i + 2];
     }
 
     cudaAssertNoError("OSIntegral::get_gradient_output");

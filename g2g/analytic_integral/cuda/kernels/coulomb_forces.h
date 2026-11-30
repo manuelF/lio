@@ -22,8 +22,7 @@ template <class scalar_type, uint term_type>
 __global__ void gpu_coulomb_forces(
     uint num_terms, G2G::vec_type<scalar_type, 2>* ac_values, uint* func2nuc,
     scalar_type* dens_values, unsigned long long* func_code, uint* local_dens,
-    G2G::vec_type<scalar_type, 3>* qm_forces, uint global_stride,
-    G2G::vec_type<scalar_type, 2>* ac_values_dens,
+    double* qm_forces, G2G::vec_type<scalar_type, 2>* ac_values_dens,
     G2G::vec_type<scalar_type, 3>* nuc_pos_dens, uint* nuc_ind_dens,
     scalar_type* fit_dens, uint s_end, uint p_end, uint d_end, uint p_offset,
     uint d_offset) {
@@ -230,10 +229,18 @@ __global__ void gpu_coulomb_forces(
 
     for (int func_type = 0; func_type < 3; func_type++) {
       //
-      // Outer loop: read in block of MM atom information into shared memory
+      // Outer loop: read in block of auxiliary density functions into shared
+      // memory. Stagger starting tile by blockIdx.x to spread concurrent
+      // blocks across distinct nuclei and avoid L2 atomicAdd contention.
       //
-      for (int i = term_start[func_type]; i < term_end[func_type];
-           i += QMMM_BLOCK_SIZE) {
+      const int f_start = (int)term_start[func_type];
+      const int f_len = (int)term_end[func_type] - f_start;
+      const int n_tiles =
+          (f_len > 0) ? (f_len + QMMM_BLOCK_SIZE - 1) / QMMM_BLOCK_SIZE : 0;
+      const int tile_off =
+          (n_tiles > 0) ? (int)(blockIdx.x % (uint)n_tiles) : 0;
+      for (int t = 0; t < n_tiles; t++) {
+        const int i = f_start + ((t + tile_off) % n_tiles) * QMMM_BLOCK_SIZE;
         if (i + tid < term_end[func_type]) {
           nuc_ind_dens_sh[tid] = nuc_ind_dens[i + tid];
           nuc_pos_dens_sh[tid] = nuc_pos_dens[i + tid];
@@ -410,14 +417,17 @@ __global__ void gpu_coulomb_forces(
           // vector object, but didn't seem to improve performance, maybe
           // there's a better way?
           if (tid == 0) {
-            qm_forces[global_stride * nuc_ind_dens_sh[j] + blockIdx.x].x +=
-                C_force[0][0];
+            double v = (double)C_force[0][0];
+            if (v != 0.0)
+              aint_atomicAdd_double(&qm_forces[3u * nuc_ind_dens_sh[j] + 0], v);
           } else if (tid == WARP_SIZE) {
-            qm_forces[global_stride * nuc_ind_dens_sh[j] + blockIdx.x].y +=
-                C_force[1][0];
+            double v = (double)C_force[1][0];
+            if (v != 0.0)
+              aint_atomicAdd_double(&qm_forces[3u * nuc_ind_dens_sh[j] + 1], v);
           } else if (tid == WARP_SIZE2) {
-            qm_forces[global_stride * nuc_ind_dens_sh[j] + blockIdx.x].z +=
-                C_force[2][0];
+            double v = (double)C_force[2][0];
+            if (v != 0.0)
+              aint_atomicAdd_double(&qm_forces[3u * nuc_ind_dens_sh[j] + 2], v);
           }
           //
           // END reduction
@@ -498,11 +508,14 @@ __global__ void gpu_coulomb_forces(
         }
 
         if (tid == 0) {
-          qm_forces[global_stride * i + blockIdx.x].x += QM_force[0][0];
+          double v = (double)QM_force[0][0];
+          if (v != 0.0) aint_atomicAdd_double(&qm_forces[3u * i + 0], v);
         } else if (tid == WARP_SIZE) {
-          qm_forces[global_stride * i + blockIdx.x].y += QM_force[1][0];
+          double v = (double)QM_force[1][0];
+          if (v != 0.0) aint_atomicAdd_double(&qm_forces[3u * i + 1], v);
         } else if (tid == WARP_SIZE2) {
-          qm_forces[global_stride * i + blockIdx.x].z += QM_force[2][0];
+          double v = (double)QM_force[2][0];
+          if (v != 0.0) aint_atomicAdd_double(&qm_forces[3u * i + 2], v);
         }
         __syncthreads();
       }

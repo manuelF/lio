@@ -51,7 +51,7 @@ class OSIntegral {
   // Common output for O-S integral evaluation (energy or gradient)
   G2G::CudaMatrix<double> partial_fock_dev;
   G2G::CudaMatrix<double> partial_energies_dev;
-  G2G::CudaMatrix<G2G::vec_type<scalar_type, 3> > partial_qm_forces_dev;
+  G2G::CudaMatrix<double> partial_qm_forces_dev;
 
   int my_device;
   size_t input_pool_reserved = 0;
@@ -79,7 +79,7 @@ class OSIntegral {
 
   // Get common results from GPU and send to final output
   void get_fock_output(double& Es, G2G::FortranMatrix<double>& fock_out);
-  void get_gradient_output(double* qm_forces, uint partial_size);
+  void get_gradient_output(double* qm_forces);
 
   void clear(void);
   void deinit(void);

@@ -28,7 +28,7 @@ class QMMMIntegral {
   G2G::CudaMatrix<scalar_type> clatom_chg_dev;
 
   // QM/MM-only output for O-S integral evaluation (gradient)
-  G2G::CudaMatrix<G2G::vec_type<scalar_type, 3> > partial_mm_forces_dev;
+  G2G::CudaMatrix<double> partial_mm_forces_dev;
 #endif
 
   //
@@ -50,7 +50,7 @@ class QMMMIntegral {
                      bool do_qm);
 
   // Get results from GPU and send to final output
-  void get_gradient_output(double* mm_forces, uint partial_size);
+  void get_gradient_output(double* mm_forces);
 
   void clear(void);
 };

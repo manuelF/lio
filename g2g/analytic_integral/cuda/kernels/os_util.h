@@ -123,6 +123,21 @@ __device__ void warpReduce(volatile scalar_type* sdata, unsigned int tid) {
   if (tid == 0) sdata[0] = val;
 }
 
+__device__ __forceinline__ void aint_atomicAdd_double(double* addr,
+                                                      double val) {
+#if __CUDA_ARCH__ >= 600
+  atomicAdd(addr, val);
+#else
+  unsigned long long* addr_ull = reinterpret_cast<unsigned long long*>(addr);
+  unsigned long long old = *addr_ull, assumed;
+  do {
+    assumed = old;
+    old = atomicCAS(addr_ull, assumed,
+                    __double_as_longlong(val + __longlong_as_double(assumed)));
+  } while (assumed != old);
+#endif
+}
+
 //
 // Zero the partial Fock array
 //

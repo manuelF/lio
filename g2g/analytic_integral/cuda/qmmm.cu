@@ -8,6 +8,7 @@
 #include "../../matrix.h"
 #include "../../timer.h"
 #include "../../scalar_vector_types.h"
+#include "../../global_memory_pool.h"
 
 #include "../qmmm_integral.h"
 #include "../aint_init.h"
@@ -65,26 +66,17 @@ bool QMMMIntegral<scalar_type>::load_clatoms(void) {
 //
 template <class scalar_type>
 bool QMMMIntegral<scalar_type>::alloc_output(void) {
-  // Currently, each block in the kernel reduces its output, so the output
-  // arrays have length (# block)
-  uint partial_out_size = 0;
-  // Output arrays (probably) don't need to be padded for alignment as only one
-  // (or three) threads per block write to them
-  for (uint i = 0; i < NUM_TERM_TYPES; i++) {
-    uint this_count = divUp(os_int.term_type_counts[i], QMMM_BLOCK_SIZE);
-    partial_out_size += this_count;
-  }
-  //    size_t gpu_size = COALESCED_DIMENSION(partial_out_size) *
-  //    integral_vars.clatoms * 3 * sizeof(scalar_type); float mb_size =
-  //    (float)gpu_size / 1048576.0f; cout << "QM/MM output size: " << mb_size
-  //    << " MB" << endl;
+  // Flat [3 * clatoms] double buffer reduced via per-block atomicAdd on device
+  // (O(clatoms) VRAM instead of O(blocks * clatoms), preventing OOM on large
+  // QM/MM boxes after XC fills the GPU cache).
+  const size_t gpu_size =
+      3u * static_cast<size_t>(integral_vars.clatoms) * sizeof(double);
+  if (GlobalMemoryPool::ensureDriverFreeVRAM(gpu_size, os_int.my_device) <
+      gpu_size)
+    return false;
 
-  // Forces: output is partial forces
-  // Zero-initialize so the COALESCED_DIMENSION padding columns (never written
-  // by the kernel) don't cause initcheck warnings on the cudaMemcpy in
-  // get_gradient_output.
-  partial_mm_forces_dev.resize(COALESCED_DIMENSION(partial_out_size),
-                               integral_vars.clatoms).zero();
+  partial_mm_forces_dev.resize(3u * integral_vars.clatoms, 1);
+  cudaMemset(partial_mm_forces_dev.data, 0, partial_mm_forces_dev.bytes());
 
   cudaAssertNoError("QMMMIntegral::alloc_output");
 
@@ -266,20 +258,10 @@ void QMMMIntegral<scalar_type>::calc_gradient(double* qm_forces,
                                               bool do_qm) {
   os_int.reload_density();
 
-  uint partial_out_size = 0, max_partial_size = 0;
-  for (uint i = 0; i < NUM_TERM_TYPES; i++) {
-    uint this_count = divUp(os_int.term_type_counts[i], QMMM_BLOCK_SIZE);
-    if (this_count > max_partial_size) max_partial_size = this_count;
-    partial_out_size += this_count;
-  }
-  {
-    dim3 threads(COALESCED_DIMENSION(partial_out_size),
-                 G2G::fortran_vars.atoms);
-    dim3 blockSize(32, 4);
-    dim3 gridSize = divUp(threads, blockSize);
-    zero_forces<scalar_type><<<gridSize, blockSize>>>(
-        os_int.partial_qm_forces_dev.data,
-        COALESCED_DIMENSION(partial_out_size), G2G::fortran_vars.atoms);
+  cudaMemset(os_int.partial_qm_forces_dev.data, 0,
+             os_int.partial_qm_forces_dev.bytes());
+  if (do_cl && integral_vars.clatoms > 0) {
+    cudaMemset(partial_mm_forces_dev.data, 0, partial_mm_forces_dev.bytes());
   }
 
   //
@@ -291,10 +273,8 @@ void QMMMIntegral<scalar_type>::calc_gradient(double* qm_forces,
   os_int.term_type_counts[i], os_int.factor_ac_dev.data, os_int.nuc_dev.data,  \
       os_int.dens_values_dev.data + dens_offset,                               \
       os_int.func_code_dev.data + offset, os_int.local_dens_dev.data + offset, \
-      partial_mm_forces_dev.data + force_offset,                               \
-      os_int.partial_qm_forces_dev.data + force_offset,                        \
-      COALESCED_DIMENSION(partial_out_size), clatom_pos_dev.data,              \
-      clatom_chg_dev.data
+      partial_mm_forces_dev.data, os_int.partial_qm_forces_dev.data,           \
+      clatom_pos_dev.data, clatom_chg_dev.data
   // Each term type is calculated asynchronously
   cudaStream_t stream[NUM_TERM_TYPES];
   for (uint i = 0; i < NUM_TERM_TYPES; i++) {
@@ -306,7 +286,6 @@ void QMMMIntegral<scalar_type>::calc_gradient(double* qm_forces,
   for (uint i = 0; i < NUM_TERM_TYPES; i++) {
     uint offset = os_int.term_type_offsets[i];
     uint dens_offset = os_int.dens_offsets[i];
-    uint force_offset = os_int.out_offsets[i];
     dim3 threads = os_int.term_type_counts[i];
     dim3 blockSize(QMMM_BLOCK_SIZE);
     dim3 gridSize = divUp(threads, blockSize);
@@ -405,39 +384,24 @@ void QMMMIntegral<scalar_type>::calc_gradient(double* qm_forces,
 
   // cudaUnbindTexture(str_tex);
 
-  os_int.get_gradient_output(qm_forces, partial_out_size);
+  os_int.get_gradient_output(qm_forces);
   if (integral_vars.clatoms > 0)
-    get_gradient_output(mm_forces, partial_out_size);
+    get_gradient_output(mm_forces);
 
   cudaAssertNoError("QMMMIntegral::calc_gradient");
 }
 
 template <class scalar_type>
-void QMMMIntegral<scalar_type>::get_gradient_output(double* mm_forces,
-                                                    uint partial_out_size) {
-  G2G::HostMatrix<G2G::vec_type<scalar_type, 3>> cpu_partial_mm_forces(
-      partial_mm_forces_dev);
+void QMMMIntegral<scalar_type>::get_gradient_output(double* mm_forces) {
+  const uint ncl = integral_vars.clatoms;
+  std::vector<double> h_mm(3u * ncl);
+  cudaMemcpy(h_mm.data(), partial_mm_forces_dev.data,
+             h_mm.size() * sizeof(double), cudaMemcpyDeviceToHost);
 
-  //
-  // Accumulate partial output
-  //
-  // TODO: need to think about how to accumulate individual force terms
-  // Currently, we reduce on a per-block basis in the kernel, then accumulate
-  // the block results here on the host
-  //
-  // The energy partial results are being reduced on-device and that works very
-  // well, could probably do that for forces too
-  //
-  // Index with width (CudaMatrix stride), not HostMatrix::stride which pads
-  // to 64-byte boundaries and misaligns for float3 (sizeof=12).
-  uint w = cpu_partial_mm_forces.width;
-  for (uint i = 0; i < integral_vars.clatoms; i++) {
-    for (uint j = 0; j < partial_out_size; j++) {
-      const auto& v = cpu_partial_mm_forces.data[i * w + j];
-      mm_forces[i + 0 * integral_vars.clatoms] += (double)v.x;
-      mm_forces[i + 1 * integral_vars.clatoms] += (double)v.y;
-      mm_forces[i + 2 * integral_vars.clatoms] += (double)v.z;
-    }
+  for (uint i = 0; i < ncl; i++) {
+    mm_forces[i + 0 * ncl] += h_mm[3u * i + 0];
+    mm_forces[i + 1 * ncl] += h_mm[3u * i + 1];
+    mm_forces[i + 2 * ncl] += h_mm[3u * i + 2];
   }
 
   cudaAssertNoError("QMMMIntegral::get_gradient_output");

@@ -22,8 +22,7 @@ template <class scalar_type, uint term_type, bool do_cl, bool do_qm>
 __global__ void gpu_qmmm_forces(
     uint num_terms, G2G::vec_type<scalar_type, 2>* ac_values, uint* func2nuc,
     scalar_type* dens_values, unsigned long long* func_code, uint* local_dens,
-    G2G::vec_type<scalar_type, 3>* mm_forces,
-    G2G::vec_type<scalar_type, 3>* qm_forces, uint global_stride,
+    double* mm_forces, double* qm_forces,
     G2G::vec_type<scalar_type, 3>* clatom_pos, scalar_type* clatom_chg) {
   uint ffnum = index_x(blockDim, blockIdx, threadIdx);
   int tid = threadIdx.x;
@@ -211,9 +210,17 @@ __global__ void gpu_qmmm_forces(
 
     if (do_qm) {
       //
-      // Outer loop: read in block of MM atom information into shared memory
+      // Outer loop: read in block of QM nuclei into shared memory.
+      // Stagger starting tile by blockIdx.x to avoid L2 atomicAdd contention.
       //
-      for (int i = 0; i < G2G::gpu_atoms; i += QMMM_BLOCK_SIZE) {
+      const int n_tiles =
+          (G2G::gpu_atoms > 0)
+              ? (int)((G2G::gpu_atoms + QMMM_BLOCK_SIZE - 1) / QMMM_BLOCK_SIZE)
+              : 0;
+      const int tile_off =
+          (n_tiles > 0) ? (int)(blockIdx.x % (uint)n_tiles) : 0;
+      for (int t = 0; t < n_tiles; t++) {
+        const int i = ((t + tile_off) % n_tiles) * QMMM_BLOCK_SIZE;
         if (i + tid < G2G::gpu_atoms) {
           clatom_position_sh[tid].x = G2G::gpu_atom_positions[i + tid].x;
           clatom_position_sh[tid].y = G2G::gpu_atom_positions[i + tid].y;
@@ -313,11 +320,14 @@ __global__ void gpu_qmmm_forces(
           // vector object, but didn't seem to improve performance, maybe
           // there's a better way?
           if (tid == 0) {
-            qm_forces[global_stride * (i + j) + blockIdx.x].x = C_force[0][0];
+            double v = (double)C_force[0][0];
+            if (v != 0.0) aint_atomicAdd_double(&qm_forces[3u * (i + j) + 0], v);
           } else if (tid == WARP_SIZE) {
-            qm_forces[global_stride * (i + j) + blockIdx.x].y = C_force[1][0];
+            double v = (double)C_force[1][0];
+            if (v != 0.0) aint_atomicAdd_double(&qm_forces[3u * (i + j) + 1], v);
           } else if (tid == WARP_SIZE2) {
-            qm_forces[global_stride * (i + j) + blockIdx.x].z = C_force[2][0];
+            double v = (double)C_force[2][0];
+            if (v != 0.0) aint_atomicAdd_double(&qm_forces[3u * (i + j) + 2], v);
           }
           //
           // END reduction
@@ -330,9 +340,17 @@ __global__ void gpu_qmmm_forces(
 
     if (do_cl) {
       //
-      // Outer loop: read in block of MM atom information into shared memory
+      // Outer loop: read in block of MM atom information into shared memory.
+      // Stagger starting tile by blockIdx.x to avoid L2 atomicAdd contention.
       //
-      for (int i = 0; i < gpu_clatoms; i += QMMM_BLOCK_SIZE) {
+      const int n_tiles =
+          (gpu_clatoms > 0)
+              ? (int)((gpu_clatoms + QMMM_BLOCK_SIZE - 1) / QMMM_BLOCK_SIZE)
+              : 0;
+      const int tile_off =
+          (n_tiles > 0) ? (int)(blockIdx.x % (uint)n_tiles) : 0;
+      for (int t = 0; t < n_tiles; t++) {
+        const int i = ((t + tile_off) % n_tiles) * QMMM_BLOCK_SIZE;
         if (i + tid < gpu_clatoms) {
           clatom_position_sh[tid] = clatom_pos[i + tid];
           clatom_charge_sh[tid] = clatom_chg[i + tid];
@@ -430,11 +448,14 @@ __global__ void gpu_qmmm_forces(
           // vector object, but didn't seem to improve performance, maybe
           // there's a better way?
           if (tid == 0) {
-            mm_forces[global_stride * (i + j) + blockIdx.x].x = C_force[0][0];
+            double v = (double)C_force[0][0];
+            if (v != 0.0) aint_atomicAdd_double(&mm_forces[3u * (i + j) + 0], v);
           } else if (tid == WARP_SIZE) {
-            mm_forces[global_stride * (i + j) + blockIdx.x].y = C_force[1][0];
+            double v = (double)C_force[1][0];
+            if (v != 0.0) aint_atomicAdd_double(&mm_forces[3u * (i + j) + 1], v);
           } else if (tid == WARP_SIZE2) {
-            mm_forces[global_stride * (i + j) + blockIdx.x].z = C_force[2][0];
+            double v = (double)C_force[2][0];
+            if (v != 0.0) aint_atomicAdd_double(&mm_forces[3u * (i + j) + 2], v);
           }
           //
           // END reduction
@@ -515,11 +536,14 @@ __global__ void gpu_qmmm_forces(
         }
 
         if (tid == 0) {
-          qm_forces[global_stride * i + blockIdx.x].x += QM_force[0][0];
+          double v = (double)QM_force[0][0];
+          if (v != 0.0) aint_atomicAdd_double(&qm_forces[3u * i + 0], v);
         } else if (tid == WARP_SIZE) {
-          qm_forces[global_stride * i + blockIdx.x].y += QM_force[1][0];
+          double v = (double)QM_force[1][0];
+          if (v != 0.0) aint_atomicAdd_double(&qm_forces[3u * i + 1], v);
         } else if (tid == WARP_SIZE2) {
-          qm_forces[global_stride * i + blockIdx.x].z += QM_force[2][0];
+          double v = (double)QM_force[2][0];
+          if (v != 0.0) aint_atomicAdd_double(&qm_forces[3u * i + 2], v);
         }
         __syncthreads();
       }

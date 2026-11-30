@@ -359,22 +359,8 @@ void CoulombIntegral<scalar_type>::calc_gradient(double* qm_forces,
     fit_dens_dev = fit_dens_h;
   }
 
-  uint partial_out_size = 0, max_partial_size = 0;
-  for (uint i = 0; i < NUM_TERM_TYPES; i++) {
-    uint this_count = divUp(os_int.term_type_counts[i], QMMM_BLOCK_SIZE);
-    if (this_count > max_partial_size) max_partial_size = this_count;
-    partial_out_size += this_count;
-  }
-
-  {
-    dim3 threads(COALESCED_DIMENSION(partial_out_size),
-                 G2G::fortran_vars.atoms);
-    dim3 blockSize(32, 4);
-    dim3 gridSize = divUp(threads, blockSize);
-    zero_forces<scalar_type><<<gridSize, blockSize>>>(
-        os_int.partial_qm_forces_dev.data,
-        COALESCED_DIMENSION(partial_out_size), G2G::fortran_vars.atoms);
-  }
+  cudaMemset(os_int.partial_qm_forces_dev.data, 0,
+             os_int.partial_qm_forces_dev.bytes());
 
   //
   // The STR table for F(m,U) calculation is being accessed via texture fetches
@@ -385,8 +371,7 @@ void CoulombIntegral<scalar_type>::calc_gradient(double* qm_forces,
   os_int.term_type_counts[i], os_int.factor_ac_dev.data, os_int.nuc_dev.data,  \
       os_int.dens_values_dev.data + dens_offset,                               \
       os_int.func_code_dev.data + offset, os_int.local_dens_dev.data + offset, \
-      os_int.partial_qm_forces_dev.data + force_offset,                        \
-      COALESCED_DIMENSION(partial_out_size), factor_ac_dens_dev.data,          \
+      os_int.partial_qm_forces_dev.data, factor_ac_dens_dev.data,              \
       nuc_dens_dev.data, nuc_ind_dens_dev.data, fit_dens_dev.data, s_end,      \
       p_end, d_end, p_offset, d_offset
   // Each term type is calculated asynchronously on a persistent stream.
@@ -397,7 +382,6 @@ void CoulombIntegral<scalar_type>::calc_gradient(double* qm_forces,
   for (uint i = 0; i < NUM_TERM_TYPES; i++) {
     uint offset = os_int.term_type_offsets[i];
     uint dens_offset = os_int.dens_offsets[i];
-    uint force_offset = os_int.out_offsets[i];
     dim3 threads = os_int.term_type_counts[i];
     dim3 blockSize(QMMM_BLOCK_SIZE);
     dim3 gridSize = divUp(threads, blockSize);
@@ -432,7 +416,7 @@ void CoulombIntegral<scalar_type>::calc_gradient(double* qm_forces,
 
   // cudaUnbindTexture(str_tex);
 
-  os_int.get_gradient_output(qm_forces, partial_out_size);
+  os_int.get_gradient_output(qm_forces);
 
   cudaAssertNoError("CoulombIntegral::calc_gradient");
 }
