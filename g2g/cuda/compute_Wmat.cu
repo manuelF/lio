@@ -16,7 +16,8 @@
 #include "../scalar_vector_types.h"
 #include "../global_memory_pool.h"
 
-#include "gpu_variables.h"
+// gpu_variables.h not needed here (removing it avoids duplicating
+// gpu_atom_positions in the 64 KB __constant__ bank).
 #include "kernels/rmm.h"
 #include "kernels/becke.h"
 
