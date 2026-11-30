@@ -929,6 +929,27 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
          call converger_check(Pmat_vec, rho_a, Evieja, E, niter, converged, &
                               open, changed_to_LS)
          call sprepack('L', M, Pmat_vec, rho_a)
+      elseif (tbdft_calc == 0 .and. OPEN .and. &
+              .not. ((rho_LS > 1) .and. (niter > 10))) then
+         ! Open-shell DFT without active rho_LS: pack alpha/beta first, then
+         ! accumulate rho_a + rho_b in place on the lower triangle (only
+         ! triangle read by converger_check and sprepack) to avoid allocating
+         ! and page-faulting an M x M xnano temporary every iteration.
+         call sprepack('L', M, rhoalpha, rho_a)
+         call sprepack('L', M, rhobeta , rho_b)
+         !$omp parallel do default(none) shared(M, rho_a, rho_b) &
+         !$omp private(jj, ii) schedule(guided) if(M >= 128)
+         do jj = 1, M
+            do ii = jj, M
+               rho_a(ii, jj) = rho_a(ii, jj) + rho_b(ii, jj)
+            enddo
+         enddo
+         !$omp end parallel do
+
+         E = E + Eexact
+         call converger_check(Pmat_vec, rho_a, Evieja, E, niter, converged, &
+                              open, changed_to_LS)
+         call sprepack('L', M, Pmat_vec, rho_a)
       else
          allocate ( xnano(M,M) )
 
