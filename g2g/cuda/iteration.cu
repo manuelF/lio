@@ -1490,7 +1490,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
   CudaMatrix<vec_type<scalar_type,4> >& dd1_b_gpu               = scratch.dd1_b;
   CudaMatrix<vec_type<scalar_type,4> >& dd2_b_gpu               = scratch.dd2_b;
 
-  const bool use_gemm_density = (this->open_gemm_layout && !compute_forces);
+  const bool use_gemm_density = this->open_gemm_layout;
   const bool use_warp_density = (!use_gemm_density && group_m <= (uint)WARP_SIZE && !compute_forces);
 
   // Matrix transpose is only needed by the warp / legacy density kernels; the
@@ -1907,57 +1907,114 @@ void PointGroupGPU<scalar_type>::solve_opened(
 
   /* compute forces */
   if (compute_forces) {
-    // The open-shell gather kernel wrote symmetric buffers and the cuArrays
-    // are populated above via D2D — no re-pack / re-upload needed for
-    // density_derivs.
+    if (use_gemm_density) {
+      // Open-shell GEMM forces path: rdm_local_dev_a already holds true
+      // symmetric [S_a | S_b] = [P_a | P_b] of shape (rmm_width x 2*group_m).
+      // Since RDM'' = 2 * P, compute W_ab = 2 * F * [S_a | S_b] in point chunks
+      // bounded to <= 32 MB scratch and scatter alpha+beta in one fused pass.
+      timers.density_derivs.start_and_sync();
+      const uint pts = this->number_of_points;
+      CudaMatrixUInt nuc_gpu(this->func2local_nuc);
+      CudaMatrix<vec_type4> forces_gpu(this->total_nucleii());
+      forces_gpu.zero();
 
-    dim3 threads;
-    timers.density_derivs.start_and_sync();
-    threads = dim3(this->number_of_points);
-    threadBlock = dim3(DENSITY_DERIV_BLOCK_SIZE);
-    threadGrid = divUp(threads, threadBlock);
+      cublasHandle_t h = get_cublas_handle();
+      const scalar_type alpha2 = (scalar_type)2.0;
+      const scalar_type beta = (scalar_type)0.0;
+      const unsigned int max_scratch_bytes = 32u * 1024u * 1024u;
+      unsigned int f_p_chunk =
+          max_scratch_bytes / (2u * group_m * (unsigned int)sizeof(scalar_type));
+      f_p_chunk &= ~31u;
+      if (f_p_chunk < 128u) f_p_chunk = 128u;
 
-    CudaMatrix<vec_type4> dd_gpu_a(COALESCED_DIMENSION(this->number_of_points), this->total_nucleii());
-    CudaMatrix<vec_type4> dd_gpu_b(COALESCED_DIMENSION(this->number_of_points), this->total_nucleii());
-    dd_gpu_a.zero();
-    dd_gpu_b.zero();
-    CudaMatrixUInt nuc_gpu(this->func2local_nuc);
+      for (unsigned int p_start = 0; p_start < pts; p_start += f_p_chunk) {
+        unsigned int chunk_pts = pts - p_start;
+        if (chunk_pts > f_p_chunk) chunk_pts = f_p_chunk;
+        const unsigned int ldc_pts = COALESCED_DIMENSION(chunk_pts);
+        const size_t need_elems = (size_t)ldc_pts * 2u * group_m;
+        if (!s_density_gemm_scratch.is_allocated() ||
+            s_density_gemm_scratch.elements() < need_elems) {
+          s_density_gemm_scratch.resize((unsigned int)need_elems, 1);
+        }
+        cublas_gemm(h, CUBLAS_OP_N, CUBLAS_OP_N,
+                    (int)chunk_pts, (int)(2u * group_m), (int)group_m,
+                    &alpha2,
+                    function_values.data + p_start, (int)lda_p,
+                    rdm_local_dev_a.data, (int)rmm_width,
+                    &beta,
+                    s_density_gemm_scratch.data, (int)ldc_pts);
+        gpu_forces_fused_gemm_open<scalar_type><<<group_m, FORCE_BLOCK_SIZE>>>(
+            s_density_gemm_scratch.data, gradient_values.data,
+            factors_a_gpu.data, factors_b_gpu.data,
+            nuc_gpu.data, forces_gpu.data,
+            p_start, chunk_pts, lda_p, ldc_pts, group_m);
+      }
+      cudaAssertNoError("forces_fused_open");
+      timers.density_derivs.pause_and_sync();
 
-    // Kernel
-    gpu_compute_density_derivs_open<<<threadGrid, threadBlock>>>(rmm_input_gpu_tex, rmm_input_gpu_tex2, function_values.data, gradient_values.data, nuc_gpu.data, dd_gpu_a.data, dd_gpu_b.data, this->number_of_points, group_m, this->total_nucleii());
+      timers.forces.start_and_sync();
+      HostMatrix<vec_type4> forces_cpu(forces_gpu);
+      for (uint i = 0; i < this->total_nucleii(); ++i) {
+        vec_type4 atom_force = forces_cpu(i);
+        uint global_nuc = this->local2global_nuc[i];
+        fort_forces_ms(global_nuc, 0) += atom_force.x;
+        fort_forces_ms(global_nuc, 1) += atom_force.y;
+        fort_forces_ms(global_nuc, 2) += atom_force.z;
+      }
+      timers.forces.pause_and_sync();
+    } else {
+      // The open-shell gather kernel wrote symmetric buffers and the cuArrays
+      // are populated above via D2D — no re-pack / re-upload needed for
+      // density_derivs.
 
-    cudaAssertNoError("density_derivs");
-    timers.density_derivs.pause_and_sync();
+      dim3 threads;
+      timers.density_derivs.start_and_sync();
+      threads = dim3(this->number_of_points);
+      threadBlock = dim3(DENSITY_DERIV_BLOCK_SIZE);
+      threadGrid = divUp(threads, threadBlock);
 
-    timers.forces.start_and_sync();
-    CudaMatrix<vec_type4> forces_gpu_a(this->total_nucleii());
-    CudaMatrix<vec_type4> forces_gpu_b(this->total_nucleii());
-    forces_gpu_a.zero();
-    forces_gpu_b.zero();
+      CudaMatrix<vec_type4> dd_gpu_a(COALESCED_DIMENSION(this->number_of_points), this->total_nucleii());
+      CudaMatrix<vec_type4> dd_gpu_b(COALESCED_DIMENSION(this->number_of_points), this->total_nucleii());
+      dd_gpu_a.zero();
+      dd_gpu_b.zero();
+      CudaMatrixUInt nuc_gpu(this->func2local_nuc);
 
-    threads = dim3(this->total_nucleii());
-    threadBlock = dim3(FORCE_BLOCK_SIZE);
-    threadGrid = divUp(threads, threadBlock);
-    // Kernel
-    gpu_compute_forces<<<threadGrid, threadBlock>>>(this->number_of_points, factors_a_gpu.data, dd_gpu_a.data, forces_gpu_a.data, this->total_nucleii());
-    gpu_compute_forces<<<threadGrid, threadBlock>>>(this->number_of_points, factors_b_gpu.data, dd_gpu_b.data, forces_gpu_b.data, this->total_nucleii());
+      // Kernel
+      gpu_compute_density_derivs_open<<<threadGrid, threadBlock>>>(rmm_input_gpu_tex, rmm_input_gpu_tex2, function_values.data, gradient_values.data, nuc_gpu.data, dd_gpu_a.data, dd_gpu_b.data, this->number_of_points, group_m, this->total_nucleii());
 
-    cudaAssertNoError("forces");
+      cudaAssertNoError("density_derivs");
+      timers.density_derivs.pause_and_sync();
 
-    HostMatrix<vec_type4> forces_cpu_a(forces_gpu_a);
-    HostMatrix<vec_type4> forces_cpu_b(forces_gpu_b);
+      timers.forces.start_and_sync();
+      CudaMatrix<vec_type4> forces_gpu_a(this->total_nucleii());
+      CudaMatrix<vec_type4> forces_gpu_b(this->total_nucleii());
+      forces_gpu_a.zero();
+      forces_gpu_b.zero();
 
-    for (uint i = 0; i < this->total_nucleii(); ++i) {
-      vec_type4 atom_force_a = forces_cpu_a(i);
-      vec_type4 atom_force_b = forces_cpu_b(i);
-      uint global_nuc = this->local2global_nuc[i];
+      threads = dim3(this->total_nucleii());
+      threadBlock = dim3(FORCE_BLOCK_SIZE);
+      threadGrid = divUp(threads, threadBlock);
+      // Kernel
+      gpu_compute_forces<<<threadGrid, threadBlock>>>(this->number_of_points, factors_a_gpu.data, dd_gpu_a.data, forces_gpu_a.data, this->total_nucleii());
+      gpu_compute_forces<<<threadGrid, threadBlock>>>(this->number_of_points, factors_b_gpu.data, dd_gpu_b.data, forces_gpu_b.data, this->total_nucleii());
 
-      fort_forces_ms(global_nuc, 0) += atom_force_a.x + atom_force_b.x;
-      fort_forces_ms(global_nuc, 1) += atom_force_a.y + atom_force_b.y;
-      fort_forces_ms(global_nuc, 2) += atom_force_a.z + atom_force_b.z;
+      cudaAssertNoError("forces");
+
+      HostMatrix<vec_type4> forces_cpu_a(forces_gpu_a);
+      HostMatrix<vec_type4> forces_cpu_b(forces_gpu_b);
+
+      for (uint i = 0; i < this->total_nucleii(); ++i) {
+        vec_type4 atom_force_a = forces_cpu_a(i);
+        vec_type4 atom_force_b = forces_cpu_b(i);
+        uint global_nuc = this->local2global_nuc[i];
+
+        fort_forces_ms(global_nuc, 0) += atom_force_a.x + atom_force_b.x;
+        fort_forces_ms(global_nuc, 1) += atom_force_a.y + atom_force_b.y;
+        fort_forces_ms(global_nuc, 2) += atom_force_a.z + atom_force_b.z;
+      }
+
+      timers.forces.pause_and_sync();
     }
-
-    timers.forces.pause_and_sync();
   }
 
   /* compute RMM */
@@ -2205,8 +2262,7 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
              cudaMemcpyHostToDevice);
 
   const bool want_open_gemm =
-      (fortran_vars.OPEN && !fortran_vars.do_forces && fortran_vars.gga &&
-       group_m > (uint)WARP_SIZE);
+      (fortran_vars.OPEN && fortran_vars.gga && group_m > (uint)WARP_SIZE);
   this->open_gemm_layout = want_open_gemm;
 
   // For inGlobal groups, allocate temporary untransposed hessian_values via

@@ -274,8 +274,7 @@ size_t PointGroup<scalar_type>::size_in_gpu() const {
   const size_t group_m = static_cast<size_t>(total_functions());
   const size_t single_matrix_elems = lda_p * group_m;
   const bool want_open_gemm =
-      (fortran_vars.OPEN && !fortran_vars.do_forces && fortran_vars.gga &&
-       group_m > 32u);
+      (fortran_vars.OPEN && fortran_vars.gga && group_m > 32u);
 
   size_t total_bytes = 0;
   // Persistent basis arrays (function_values, gradient_values, hessian_values_transposed).
@@ -327,8 +326,7 @@ size_t PointGroup<scalar_type>::transient_work_in_gpu() const {
   const size_t group_m = static_cast<size_t>(total_functions());
   const size_t single_matrix_bytes = lda_p * group_m * sizeof(scalar_type);
   const bool want_open_gemm =
-      (fortran_vars.OPEN && !fortran_vars.do_forces && fortran_vars.gga &&
-       group_m > 32u);
+      (fortran_vars.OPEN && fortran_vars.gga && group_m > 32u);
 
   // Peak VRAM inside compute_functions() for a non-cached group:
   // function_values (1x) + gradient_values (4x) + temporary hessian_values (8x,

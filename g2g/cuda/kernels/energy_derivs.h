@@ -139,6 +139,64 @@ __global__ void gpu_forces_fused_gemm(
   }
 }
 
+// Open-shell fused gradient-apply + point-reduction + per-nucleus scatter.
+// Consumes a point chunk [p_start, p_start + chunk_pts) of
+//   W_ab = 2 * F_chunk * [S_a | S_b]
+// where W_a occupies columns [0..m) and W_b occupies columns [m..2*m) with
+// leading dimension ldc_pts. Accumulates alpha+beta directly into one forces
+// buffer without allocating any [points x nuc] dd intermediate.
+template <class scalar_type>
+__global__ void gpu_forces_fused_gemm_open(
+    const scalar_type* __restrict__ wmat_ab,
+    const vec_type<scalar_type, 4>* __restrict__ gradient_values,
+    const scalar_type* __restrict__ factors_a,
+    const scalar_type* __restrict__ factors_b,
+    const uint* __restrict__ nuc,
+    vec_type<scalar_type, 4>* __restrict__ forces,
+    uint p_start, uint chunk_pts, uint ld_full, uint ldc_pts, uint m) {
+  const uint i = blockIdx.x;
+  if (i >= m) return;
+  const scalar_type* __restrict__ wrow_a = wmat_ab + (size_t)ldc_pts * i;
+  const scalar_type* __restrict__ wrow_b =
+      wmat_ab + (size_t)ldc_pts * (m + i);
+  const vec_type<scalar_type, 4>* __restrict__ grow =
+      gradient_values + (size_t)ld_full * i + p_start;
+  const scalar_type* __restrict__ fa = factors_a + p_start;
+  const scalar_type* __restrict__ fb = factors_b + p_start;
+
+  scalar_type sx = 0, sy = 0, sz = 0;
+  for (uint p = threadIdx.x; p < chunk_pts; p += blockDim.x) {
+    scalar_type fw = fa[p] * wrow_a[p] + fb[p] * wrow_b[p];
+    vec_type<scalar_type, 4> g = grow[p];
+    sx += fw * g.x;
+    sy += fw * g.y;
+    sz += fw * g.z;
+  }
+
+  __shared__ scalar_type rx[FORCE_BLOCK_SIZE];
+  __shared__ scalar_type ry[FORCE_BLOCK_SIZE];
+  __shared__ scalar_type rz[FORCE_BLOCK_SIZE];
+  rx[threadIdx.x] = sx;
+  ry[threadIdx.x] = sy;
+  rz[threadIdx.x] = sz;
+  __syncthreads();
+  for (uint s = blockDim.x >> 1; s > 0; s >>= 1) {
+    if (threadIdx.x < s) {
+      rx[threadIdx.x] += rx[threadIdx.x + s];
+      ry[threadIdx.x] += ry[threadIdx.x + s];
+      rz[threadIdx.x] += rz[threadIdx.x + s];
+    }
+    __syncthreads();
+  }
+
+  if (threadIdx.x == 0) {
+    uint nuci = nuc[i];
+    atomicAdd(&forces[nuci].x, -rx[0]);
+    atomicAdd(&forces[nuci].y, -ry[0]);
+    atomicAdd(&forces[nuci].z, -rz[0]);
+  }
+}
+
 //===================================================================================================================
 template <class scalar_type>
 __global__ void gpu_compute_density_derivs_open(
