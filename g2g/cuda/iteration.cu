@@ -164,6 +164,14 @@ struct GpuDeviceScratch {
   CudaMatrixUInt cf_nuc;
   CudaMatrixUInt cf_contractions;
 
+  // Shared buffers for PointGroupGPU::compute_weights(): avoids re-uploading
+  // atom_position_rm and cudaMallocAsync/cudaFreeAsync churn for every group.
+  CudaMatrix<vec_type4> cw_atom_position_rm;
+  CudaMatrix<vec_type4> cw_point_positions;
+  CudaMatrixUInt cw_nucleii;
+  CudaMatrix<scalar_type> cw_weights;
+  unsigned long long cw_atom_gen = 0;
+
   void deallocate() {
     partial_densities_a.deallocate();
     partial_densities_b.deallocate();
@@ -183,8 +191,15 @@ struct GpuDeviceScratch {
     cf_factor_ac.deallocate();
     cf_nuc.deallocate();
     cf_contractions.deallocate();
+    cw_atom_position_rm.deallocate();
+    cw_point_positions.deallocate();
+    cw_nucleii.deallocate();
+    cw_weights.deallocate();
+    cw_atom_gen = 0;
   }
 };
+
+static unsigned long long s_atom_pos_gen = 1;
 
 static std::mutex s_device_scratch_mutex;
 static std::vector<GpuDeviceScratch<base_scalar_type>*> s_device_scratch;
@@ -825,6 +840,7 @@ void gpu_set_variables(void) {
 }
 
 template<class T> void gpu_set_atom_positions(const HostMatrix<T>& m) {
+  ++s_atom_pos_gen;
   int previous_device; cudaGetDevice(&previous_device);
   int gpu_devices = cudaGetGPUCount();
   for(int i = 0; i < gpu_devices; i++) {
@@ -2318,39 +2334,68 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
 template<class scalar_type>
 void PointGroupGPU<scalar_type>::compute_weights(void)
 {
-  CudaMatrix<vec_type4> point_positions_gpu;
-  CudaMatrix<vec_type4> atom_position_rm_gpu;
-  {
-    HostMatrix<vec_type4> points_positions_cpu(this->number_of_points, 1);
-		uint i = 0;
-		for (vector<Point>::const_iterator p = this->points.begin(); p != this->points.end(); ++p, ++i) {
-			points_positions_cpu(i) = vec_type4(p->position.x, p->position.y, p->position.z, p->atom);
-		}
-    point_positions_gpu = points_positions_cpu;
+  int device = 0;
+  cudaGetDevice(&device);
+  GpuDeviceScratch<base_scalar_type>& scratch = get_device_scratch(device);
 
+  // Upload atom_position_rm once per geometry step rather than once per group.
+  if (scratch.cw_atom_gen != s_atom_pos_gen ||
+      scratch.cw_atom_position_rm.data == nullptr ||
+      scratch.cw_atom_position_rm.width < fortran_vars.atoms) {
     HostMatrix<vec_type4> atom_position_rm_cpu(fortran_vars.atoms, 1);
     for (uint i = 0; i < fortran_vars.atoms; i++) {
       double3 atom_pos = fortran_vars.atom_positions(i);
-      atom_position_rm_cpu(i) = vec_type4(atom_pos.x, atom_pos.y, atom_pos.z, fortran_vars.rm(i));
+      atom_position_rm_cpu(i) =
+          vec_type4(atom_pos.x, atom_pos.y, atom_pos.z, fortran_vars.rm(i));
     }
-    atom_position_rm_gpu = atom_position_rm_cpu;
+    ensure_scratch_elems(scratch.cw_atom_position_rm, fortran_vars.atoms);
+    cudaMemcpy(scratch.cw_atom_position_rm.data, atom_position_rm_cpu.data,
+               static_cast<size_t>(fortran_vars.atoms) * sizeof(vec_type4),
+               cudaMemcpyHostToDevice);
+    scratch.cw_atom_gen = s_atom_pos_gen;
   }
 
-  CudaMatrixUInt nucleii_gpu(this->local2global_nuc);
+  HostMatrix<vec_type4> points_positions_cpu(this->number_of_points, 1);
+  {
+    uint i = 0;
+    for (vector<Point>::const_iterator p = this->points.begin();
+         p != this->points.end(); ++p, ++i) {
+      points_positions_cpu(i) =
+          vec_type4(p->position.x, p->position.y, p->position.z, p->atom);
+    }
+  }
+  ensure_scratch_elems(scratch.cw_point_positions, this->number_of_points);
+  cudaMemcpy(scratch.cw_point_positions.data, points_positions_cpu.data,
+             static_cast<size_t>(this->number_of_points) * sizeof(vec_type4),
+             cudaMemcpyHostToDevice);
 
-  CudaMatrix<scalar_type> weights_gpu(this->number_of_points);
+  const uint nuc_cnt = this->total_nucleii();
+  ensure_scratch_elems(scratch.cw_nucleii, nuc_cnt);
+  if (nuc_cnt > 0) {
+    cudaMemcpy(scratch.cw_nucleii.data, this->local2global_nuc.data(),
+               static_cast<size_t>(nuc_cnt) * sizeof(uint),
+               cudaMemcpyHostToDevice);
+  }
+
+  ensure_scratch_elems(scratch.cw_weights, this->number_of_points);
   dim3 threads(this->number_of_points);
   dim3 blockSize(WEIGHT_BLOCK_SIZE);
   dim3 gridSize = divUp(threads, blockSize);
-  gpu_compute_weights<scalar_type><<<gridSize,blockSize>>>(
-      this->number_of_points, point_positions_gpu.data, atom_position_rm_gpu.data, weights_gpu.data, nucleii_gpu.data, this->total_nucleii());
+  gpu_compute_weights<scalar_type><<<gridSize, blockSize>>>(
+      this->number_of_points, scratch.cw_point_positions.data,
+      scratch.cw_atom_position_rm.data, scratch.cw_weights.data,
+      scratch.cw_nucleii.data, nuc_cnt);
   cudaAssertNoError("compute_weights");
 
-  HostMatrix<scalar_type> weights_cpu(weights_gpu);
+  HostMatrix<scalar_type> weights_cpu(this->number_of_points, 1);
+  cudaMemcpy(weights_cpu.data, scratch.cw_weights.data,
+             static_cast<size_t>(this->number_of_points) * sizeof(scalar_type),
+             cudaMemcpyDeviceToHost);
   uint i = 0;
-  for (vector<Point>::iterator p =this->points.begin(); p != this->points.end(); ++p, ++i) {
+  for (vector<Point>::iterator p = this->points.begin(); p != this->points.end();
+       ++p, ++i) {
     p->weight *= weights_cpu(i);
-    }
+  }
 }
 
 #if FULL_DOUBLE

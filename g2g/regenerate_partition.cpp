@@ -555,6 +555,7 @@ void Partition::regenerate(void) {
     for (uint j = 0; j < prism_size.y; j++) {
       for (uint k = 0; k < prism_size.z; k++) {
         Group& points_ijk = prism[i][j][k];
+        if (points_ijk.size() < min_points_per_cube) continue;
 
         double3 cube_coord_abs = x0 + make_uint3(i, j, k) * little_cube_size;
         PointGroup<base_scalar_type>* cube_funcs;
