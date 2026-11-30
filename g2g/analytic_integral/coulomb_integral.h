@@ -1,6 +1,7 @@
 #ifndef __COULOMB_H__
 #define __COULOMB_H__
 
+#include <cstdint>
 #include <vector>
 #include <set>
 #include <algorithm>
@@ -40,6 +41,10 @@ class CoulombIntegral {
   G2G::CudaMatrix<G2G::vec_type<scalar_type, 3> > nuc_dens_dev;
   G2G::CudaMatrix<uint> nuc_ind_dens_dev;
   G2G::CudaMatrix<double> rc_partial_dev;
+  size_t aux_pool_reserved = 0;
+  uint64_t aux_pool_gen = 0;
+  size_t out_pool_reserved = 0;
+  uint64_t out_pool_gen = 0;
 #endif
 
   //

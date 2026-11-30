@@ -1,6 +1,7 @@
 #ifndef __OS_H__
 #define __OS_H__
 
+#include <cstdint>
 #include <vector>
 #include <set>
 #include <algorithm>
@@ -53,6 +54,10 @@ class OSIntegral {
   G2G::CudaMatrix<G2G::vec_type<scalar_type, 3> > partial_qm_forces_dev;
 
   int my_device;
+  size_t input_pool_reserved = 0;
+  uint64_t input_pool_gen = 0;
+  size_t output_pool_reserved = 0;
+  uint64_t output_pool_gen = 0;
 #endif
 
   //

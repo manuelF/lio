@@ -48,6 +48,7 @@ void gpu_upload_global_rdm(const double* h_rdm,
 // Free the per-group cuArray + cudaTextureObject cache. Defined in
 // cuda/iteration.cu to keep CUDA runtime headers out of partition.cpp.
 void gpu_release_group_rmm_texture(unsigned long long& tex, void*& tex_src);
+void gpu_clear_device_scratch();
 #endif
 
 ostream& operator<<(ostream& io, const Timers& t) {
@@ -269,24 +270,130 @@ int PointGroup<scalar_type>::elements() const {
 
 template <class scalar_type>
 size_t PointGroup<scalar_type>::size_in_gpu() const {
-  size_t total_cost = 0;
-  size_t single_matrix_cost =
-      static_cast<size_t>(COALESCED_DIMENSION(number_of_points)) *
-      static_cast<size_t>(total_functions());
+  const size_t lda_p = static_cast<size_t>(COALESCED_DIMENSION(number_of_points));
+  const size_t group_m = static_cast<size_t>(total_functions());
+  const size_t single_matrix_elems = lda_p * group_m;
+  const bool want_open_gemm =
+      (fortran_vars.OPEN && !fortran_vars.do_forces && fortran_vars.gga &&
+       group_m > 32u);
 
-  total_cost += single_matrix_cost;  // 1 scalar_type functions
+  size_t total_bytes = 0;
+  // Persistent basis arrays (function_values, gradient_values, hessian_values_transposed).
+  total_bytes += single_matrix_elems * sizeof(scalar_type);
   if (fortran_vars.do_forces || fortran_vars.gga)
-    total_cost += (single_matrix_cost * 4);  // 4 vec_type gradient
+    total_bytes += single_matrix_elems * 4 * sizeof(scalar_type);
   if (fortran_vars.gga)
-    total_cost += (single_matrix_cost * 8);  // 2*4 vec_type hessian
-  // Transposed views of function_values + gradient_values cached on the
-  // PointGroupGPU when inGlobal=true (see partition.h and cuda/iteration.cu).
-  // Counted here so the auto-detect cache budget reflects the true footprint.
-  total_cost += single_matrix_cost;          // function_values_transposed (1 scalar)
+    total_bytes += single_matrix_elems * 8 * sizeof(scalar_type);
+
+  // Cached transposed views (skipped when open_gemm_layout is active).
+  if (!want_open_gemm) {
+    total_bytes += single_matrix_elems * sizeof(scalar_type);
+    if (fortran_vars.do_forces || fortran_vars.gga)
+      total_bytes += single_matrix_elems * 4 * sizeof(scalar_type);
+  }
+
+  // Quadrature point weights (uploaded once per group).
+  total_bytes += static_cast<size_t>(number_of_points) * sizeof(scalar_type);
+
+  // Gather/scatter index tables (rmm_bigs_gpu, rmm_rows_gpu, rmm_cols_gpu).
+  // Use rmm_bigs.size() once compute_indexes() has run, else exact upper bound.
+  const size_t n_indexes =
+      rmm_bigs.empty() ? (group_m * (group_m + 1) / 2) : rmm_bigs.size();
+  total_bytes += 3 * n_indexes * sizeof(unsigned int);
+  if (fortran_vars.OPEN && group_m <= 32u && n_indexes > 0) {
+    total_bytes += 32u * 32u * sizeof(unsigned int);  // rmm_local_to_big_gpu
+  }
+
+  // Per-group local RDM texture backing buffer(s).
+  const size_t rmm_width = static_cast<size_t>(COALESCED_DIMENSION(group_m));
+  const size_t rmm_height = group_m + DENSITY_BLOCK_SIZE;
+  if (!fortran_vars.OPEN) {
+    total_bytes += rmm_width * rmm_height * sizeof(scalar_type);
+  } else if (want_open_gemm) {
+    total_bytes += rmm_width * (2 * group_m) * sizeof(scalar_type);
+  } else if (group_m <= 32u && !fortran_vars.do_forces) {
+    total_bytes += 32u * group_m * 2 * sizeof(scalar_type);
+  } else {
+    total_bytes += 2 * rmm_width * rmm_height * sizeof(scalar_type);
+  }
+
+  return total_bytes;
+}
+
+template <class scalar_type>
+size_t PointGroup<scalar_type>::transient_work_in_gpu() const {
+  const size_t pts = static_cast<size_t>(number_of_points);
+  const size_t lda_p = static_cast<size_t>(COALESCED_DIMENSION(number_of_points));
+  const size_t group_m = static_cast<size_t>(total_functions());
+  const size_t single_matrix_bytes = lda_p * group_m * sizeof(scalar_type);
+  const bool want_open_gemm =
+      (fortran_vars.OPEN && !fortran_vars.do_forces && fortran_vars.gga &&
+       group_m > 32u);
+
+  // Peak VRAM inside compute_functions() for a non-cached group:
+  // function_values (1x) + gradient_values (4x) + temporary hessian_values (8x,
+  // freed immediately after transpose) + hessian_values_transposed (8x) + inputs.
+  size_t cf_peak = single_matrix_bytes;
   if (fortran_vars.do_forces || fortran_vars.gga)
-    total_cost += (single_matrix_cost * 4);  // gradient_values_transposed (4 scalars)
-  return total_cost *
-         sizeof(scalar_type);  // size in bytes according to precision
+    cf_peak += 4 * single_matrix_bytes;
+  if (fortran_vars.gga) {
+    cf_peak += 8 * single_matrix_bytes;  // hessian_values_transposed
+    if (!want_open_gemm)
+      cf_peak += 8 * single_matrix_bytes;  // untransposed hessian_values
+  }
+  cf_peak += pts * 4 * sizeof(scalar_type) +
+             static_cast<size_t>(COALESCED_DIMENSION(group_m)) *
+                 MAX_CONTRACTIONS * 2 * sizeof(scalar_type) +
+             2 * group_m * sizeof(unsigned int);
+
+  // Shared per-device GpuDeviceScratch peak for this group.
+  const size_t spins = fortran_vars.OPEN ? 2u : 1u;
+  const size_t block_height =
+      (group_m + 2 * DENSITY_BLOCK_SIZE - 1) / (2 * DENSITY_BLOCK_SIZE);
+  const size_t eff_bh =
+      (want_open_gemm && block_height < 8u) ? 8u : block_height;
+  size_t scratch_bytes = 0;
+  // partial_densities (1) + dxyz (4) + dd1 (4) + dd2 (4) = 13 scalars per spin
+  scratch_bytes += spins * 13 * lda_p * eff_bh * sizeof(scalar_type);
+  // factors + optional energy
+  scratch_bytes += (spins + 1) * pts * sizeof(scalar_type);
+  // rmm_output[_ab]
+  const size_t rmm_width = static_cast<size_t>(COALESCED_DIMENSION(group_m));
+  scratch_bytes += spins * rmm_width * group_m * sizeof(scalar_type);
+  // rmm_scaled_scratch for multi-block cuBLAS update_rmm
+  if ((group_m + RMM_BLOCK_SIZE_XY - 1) / RMM_BLOCK_SIZE_XY > 1) {
+    scratch_bytes += spins * single_matrix_bytes;
+  }
+
+  // Optional forces temporaries (wmat + rdmpp or dd_gpu).
+  size_t forces_bytes = 0;
+  if (fortran_vars.do_forces) {
+    if (!fortran_vars.OPEN && pts >= 1024u && group_m >= 32u) {
+      forces_bytes += group_m * group_m * sizeof(scalar_type) +
+                      single_matrix_bytes;  // rdmpp + wmat
+    } else {
+      forces_bytes += spins * lda_p * static_cast<size_t>(total_nucleii()) *
+                      4 * sizeof(scalar_type);  // dd_gpu[_a/_b]
+    }
+    forces_bytes +=
+        spins * static_cast<size_t>(total_nucleii()) * 4 * sizeof(scalar_type);
+  }
+
+  // Optional Becke / CDFT temporaries.
+  size_t becke_bytes = 0;
+  if (fortran_vars.becke) {
+    becke_bytes +=
+        (spins + 1) * static_cast<size_t>(fortran_vars.atoms) * pts *
+        sizeof(scalar_type);
+  }
+
+  // Peak during solve_closed / solve_opened (including non-cached group arrays).
+  const size_t group_resident = size_in_gpu();
+  const size_t solve_peak =
+      group_resident + scratch_bytes + forces_bytes + becke_bytes;
+  // Also account for compute_functions peak + already-allocated shared scratch
+  // (from a prior group in the same iteration).
+  return std::max(cf_peak + scratch_bytes, solve_peak);
 }
 
 template<class scalar_type>
@@ -316,37 +423,32 @@ void PointGroupCPU<scalar_type>::deallocate() {
 
 template <class scalar_type>
 void PointGroupGPU<scalar_type>::deallocate() {
+#if GPU_KERNELS
   gpu_invalidate_td_graph();
+#endif
   if (this->inGlobal) {
-    GlobalMemoryPool::dealloc(this->size_in_gpu(), current_device);
-    function_values.deallocate();
-    gradient_values.deallocate();
-    hessian_values_transposed.deallocate();
-    function_values_transposed_cached.deallocate();
-    gradient_values_transposed_cached.deallocate();
+    if (this->cached_gpu_bytes > 0) {
+      GlobalMemoryPool::dealloc(this->cached_gpu_bytes, current_device);
+      this->cached_gpu_bytes = 0;
+    }
     this->inGlobal = false;
   }
+  function_values.deallocate();
+  gradient_values.deallocate();
+  hessian_values_transposed.deallocate();
+  function_values_transposed_cached.deallocate();
+  gradient_values_transposed_cached.deallocate();
   this->open_gemm_layout = false;
   rmm_accum_gpu.deallocate();
   dxyz_accum_gpu.deallocate();
   point_weights_gpu_cached.deallocate();
-  partial_densities_a_cached.deallocate();
-  partial_densities_b_cached.deallocate();
-  dxyz_a_cached.deallocate();
-  dd1_a_cached.deallocate();
-  dd2_a_cached.deallocate();
-  dxyz_b_cached.deallocate();
-  dd1_b_cached.deallocate();
-  dd2_b_cached.deallocate();
-  factors_a_cached.deallocate();
-  factors_b_cached.deallocate();
-  energy_cached.deallocate();
-  rmm_output_cached.deallocate();
-  rmm_output_ab_cached.deallocate();
+  rmm_bigs_gpu.deallocate();
+  rmm_rows_gpu.deallocate();
+  rmm_cols_gpu.deallocate();
+  rmm_local_to_big_gpu.deallocate();
   rdm_local_dev_a_cached.deallocate();
   rdm_local_dev_b_cached.deallocate();
   rdm_local_dev_ab_cached.deallocate();
-  rmm_local_to_big_gpu.deallocate();
 #if GPU_KERNELS
   gpu_release_group_rmm_texture(this->cached_tex,   this->cached_tex_src);
   gpu_release_group_rmm_texture(this->cached_tex_b, this->cached_tex_src_b);
@@ -384,6 +486,9 @@ void Partition::clear() {
   cubes.clear();
   spheres.clear();
   work.clear();
+#if GPU_KERNELS
+  gpu_clear_device_scratch();
+#endif
 }
 
 void Partition::rebalance(vector<double>& times, vector<double>& finishes) {

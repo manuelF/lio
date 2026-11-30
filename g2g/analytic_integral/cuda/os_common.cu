@@ -132,23 +132,25 @@ void OSIntegral<scalar_type>::clear( void )
     dens_values.clear();
     local2globaldens.clear();
 
-    if (factor_ac_dev.is_allocated() && G2G::free_global_memory > 0.0) {
-      size_t gpu_size = factor_ac_dev.bytes() + nuc_dev.bytes() + func_code_dev.bytes() + local_dens_dev.bytes() + dens_values_dev.bytes();
-      GlobalMemoryPool::dealloc(gpu_size);
-    }
     factor_ac_dev.deallocate();
     nuc_dev.deallocate();
     func_code_dev.deallocate();
     local_dens_dev.deallocate();
     dens_values_dev.deallocate();
-
-    if (partial_qm_forces_dev.is_allocated() && G2G::free_global_memory > 0.0) {
-      size_t gpu_size = partial_fock_dev.bytes() + partial_energies_dev.bytes() + partial_qm_forces_dev.bytes();
-      GlobalMemoryPool::dealloc(gpu_size);
+    if (input_pool_reserved > 0) {
+      GlobalMemoryPool::releaseExternalAlloc(input_pool_reserved, my_device,
+                                             input_pool_gen);
+      input_pool_reserved = 0;
     }
+
     partial_fock_dev.deallocate();
     partial_energies_dev.deallocate();
     partial_qm_forces_dev.deallocate();
+    if (output_pool_reserved > 0) {
+      GlobalMemoryPool::releaseExternalAlloc(output_pool_reserved, my_device,
+                                             output_pool_gen);
+      output_pool_reserved = 0;
+    }
 
     cudaAssertNoError("OSIntegral::clear");
 }
@@ -190,9 +192,9 @@ bool OSIntegral<scalar_type>::load_input( void )
     gpu_size += func_code.size() * sizeof(unsigned long long) +
                 local_dens.size() * sizeof(uint);
     gpu_size += dens_values.size() * sizeof(scalar_type);
-//    float mb_size = (float)gpu_size / 1048576.0f;
-//    cout << "O-S common input size: " << mb_size << " MB" << endl;
-    if (GlobalMemoryPool::tryAlloc(gpu_size) && G2G::free_global_memory > 0.0) return false;
+    // Mandatory AINT allocation: fail only if physical GPU VRAM cannot fit it,
+    // never because the XC cache budget (free_global_memory) is small or zero.
+    if (GlobalMemoryPool::getActualFreeVRAM(my_device) < gpu_size) return false;
 
     factor_ac_dev = factor_ac_cpu;
     nuc_dev = nuc_cpu;
@@ -206,6 +208,12 @@ bool OSIntegral<scalar_type>::load_input( void )
     // Send reduced density matrix to the device
     //
     dens_values_dev = dens_values;
+
+    const size_t actual_bytes = factor_ac_dev.bytes() + nuc_dev.bytes() +
+                                func_code_dev.bytes() + local_dens_dev.bytes() +
+                                dens_values_dev.bytes();
+    input_pool_reserved = GlobalMemoryPool::accountExternalAlloc(
+        actual_bytes, my_device, input_pool_gen);
 
     cudaAssertNoError("OSIntegral::load_input");
 
@@ -249,11 +257,15 @@ bool OSIntegral<scalar_type>::alloc_output( void )
       energies_size += divUp(dens_counts[i],QMMM_REDUCE_BLOCK_SIZE);
     }
 
-    size_t gpu_size = COALESCED_DIMENSION(partial_out_size) * G2G::fortran_vars.atoms * 3 * sizeof(scalar_type);
-    gpu_size += (dens_values.size() /* max_partial_size*/ + energies_size) * sizeof(double);
-//    float mb_size = (float)gpu_size / 1048576.0f;
-//    cout << "O-S common output size: " << mb_size << " MB" << endl;
-    if (GlobalMemoryPool::tryAlloc(gpu_size) && G2G::free_global_memory > 0.0) return false;
+    size_t gpu_size =
+        static_cast<size_t>(COALESCED_DIMENSION(partial_out_size)) *
+        static_cast<size_t>(G2G::fortran_vars.atoms) *
+        sizeof(G2G::vec_type<scalar_type, 3>);
+    gpu_size += (dens_values.size() + static_cast<size_t>(energies_size)) *
+                sizeof(double);
+    // Mandatory AINT allocation: check actual available VRAM, then inform the
+    // pool so XC caching trims around this persistent footprint.
+    if (GlobalMemoryPool::getActualFreeVRAM(my_device) < gpu_size) return false;
 
     //
     // Forces: output is partial forces
@@ -266,6 +278,12 @@ bool OSIntegral<scalar_type>::alloc_output( void )
     partial_fock_dev.resize(dens_values.size(),1);//max_partial_size);
 
     partial_energies_dev.resize(energies_size,1);
+
+    const size_t actual_bytes = partial_fock_dev.bytes() +
+                                partial_energies_dev.bytes() +
+                                partial_qm_forces_dev.bytes();
+    output_pool_reserved = GlobalMemoryPool::accountExternalAlloc(
+        actual_bytes, my_device, output_pool_gen);
 
     cudaAssertNoError("OSIntegral::alloc_output");
 

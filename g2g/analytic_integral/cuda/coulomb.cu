@@ -259,13 +259,13 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
   cudaMemcpyToSymbol(gpu_d_end, &d_end, sizeof(d_end), 0,
                      cudaMemcpyHostToDevice);
 
-  size_t gpu_size = factor_ac_dens_cpu.size() * 2 * sizeof(scalar_type);
-  gpu_size += nuc_dens_cpu.size() * 3 * sizeof(scalar_type);
+  size_t gpu_size =
+      factor_ac_dens_cpu.size() * sizeof(G2G::vec_type<scalar_type, 2>);
+  gpu_size += nuc_dens_cpu.size() * sizeof(G2G::vec_type<scalar_type, 3>);
   gpu_size += nuc_ind_dens_cpu.size() * sizeof(uint);
-  gpu_size += input_size * sizeof(scalar_type);
-  //  float mb_size = (float)gpu_size / 1048576.0f;
-  //  cout << "Coulomb aux basis input size: " << mb_size << " MB" << endl;
-  if (GlobalMemoryPool::tryAlloc(gpu_size) && G2G::free_global_memory > 0.0)
+  gpu_size += static_cast<size_t>(input_size) * sizeof(scalar_type);
+  // Mandatory AINT allocation: fail only if physical GPU VRAM cannot fit it.
+  if (GlobalMemoryPool::getActualFreeVRAM(os_int.my_device) < gpu_size)
     return false;
 
   factor_ac_dens_dev = factor_ac_dens_cpu;
@@ -273,6 +273,12 @@ bool CoulombIntegral<scalar_type>::load_aux_basis(void) {
   nuc_ind_dens_dev = nuc_ind_dens_cpu;
 
   fit_dens_dev.resize(input_size);
+
+  const size_t actual_bytes = fit_dens_dev.bytes() +
+                              factor_ac_dens_dev.bytes() +
+                              nuc_dens_dev.bytes() + nuc_ind_dens_dev.bytes();
+  aux_pool_reserved = GlobalMemoryPool::accountExternalAlloc(
+      actual_bytes, os_int.my_device, aux_pool_gen);
 
   cudaAssertNoError("CoulombIntegral::load_aux_basis");
 
@@ -298,15 +304,18 @@ bool CoulombIntegral<scalar_type>::alloc_output(void) {
     uint this_count = divUp(os_int.term_type_counts[i], QMMM_BLOCK_SIZE);
     partial_out_size += this_count;
   }
-  size_t gpu_size = COALESCED_DIMENSION(integral_vars.m_dens) *
-                    partial_out_size * sizeof(double);
-  //    float mb_size = (float)gpu_size / 1048576.0f;
-  //    cout << "Coulomb output size: " << mb_size << " MB" << endl;
-  if (GlobalMemoryPool::tryAlloc(gpu_size) && G2G::free_global_memory > 0.0)
+  size_t gpu_size =
+      static_cast<size_t>(COALESCED_DIMENSION(integral_vars.m_dens)) *
+      static_cast<size_t>(partial_out_size) * sizeof(double);
+  // Mandatory AINT allocation: check actual available VRAM, then account it.
+  if (GlobalMemoryPool::getActualFreeVRAM(os_int.my_device) < gpu_size)
     return false;
 
   rc_partial_dev.resize(COALESCED_DIMENSION(integral_vars.m_dens),
                         partial_out_size);
+
+  out_pool_reserved = GlobalMemoryPool::accountExternalAlloc(
+      rc_partial_dev.bytes(), os_int.my_device, out_pool_gen);
 
   cudaAssertNoError("CoulombIntegral::alloc_output");
 
@@ -317,20 +326,21 @@ template <class scalar_type>
 void CoulombIntegral<scalar_type>::clear(void) {
   input_ind_cpu.clear();
 
-  if (fit_dens_dev.is_allocated() && G2G::free_global_memory > 0.0) {
-    size_t gpu_size = fit_dens_dev.bytes() + factor_ac_dens_dev.bytes() +
-                      nuc_dens_dev.bytes() + nuc_ind_dens_dev.bytes();
-    GlobalMemoryPool::dealloc(gpu_size);
-  }
   fit_dens_dev.deallocate();
   factor_ac_dens_dev.deallocate();
   nuc_dens_dev.deallocate();
   nuc_ind_dens_dev.deallocate();
-  if (rc_partial_dev.is_allocated() && G2G::free_global_memory > 0.0) {
-    size_t gpu_size = rc_partial_dev.bytes();
-    GlobalMemoryPool::dealloc(gpu_size);
+  if (aux_pool_reserved > 0) {
+    GlobalMemoryPool::releaseExternalAlloc(aux_pool_reserved, os_int.my_device,
+                                           aux_pool_gen);
+    aux_pool_reserved = 0;
   }
   rc_partial_dev.deallocate();
+  if (out_pool_reserved > 0) {
+    GlobalMemoryPool::releaseExternalAlloc(out_pool_reserved, os_int.my_device,
+                                           out_pool_gen);
+    out_pool_reserved = 0;
+  }
 
   cudaAssertNoError("CoulombIntegral::clear");
 }

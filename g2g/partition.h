@@ -152,6 +152,7 @@ class PointGroup {
 
   bool operator<(const PointGroup<scalar_type>& T) const;
   size_t size_in_gpu() const;
+  size_t transient_work_in_gpu() const;
   int elements() const;
 
   bool inGlobal;
@@ -262,12 +263,10 @@ class PointGroupGPU: public PointGroup<scalar_type> {
     G2G::CudaMatrix<scalar_type> point_weights_gpu_cached;
     G2G::CudaMatrix<scalar_type> rmm_accum_gpu;
     G2G::CudaMatrix< vec_type<scalar_type,4> > dxyz_accum_gpu;
-    // Scratch buffer for the cuBLAS-based update_rmm path: holds
-    // diag(factors) * function_values, sized identically to function_values
-    // (lda = COALESCED_DIM(points), height = group_m). Allocated lazily on
-    // first multi-block update_rmm call and reused across iterations.
-    G2G::CudaMatrix<scalar_type> rmm_scaled_scratch;
     int current_device;
+    // Exact byte count reserved in GlobalMemoryPool when inGlobal == true,
+    // so deallocate() always releases the identical amount with zero drift.
+    size_t cached_gpu_bytes = 0;
 
     // Device-side scatter indexes (lazy uploaded from host rmm_bigs/rows/cols
     // on the first solve_*; reused on every iteration). Used by the
@@ -293,26 +292,6 @@ class PointGroupGPU: public PointGroup<scalar_type> {
     unsigned int cached_rmm_h = 0;
     void* cached_tex_src   = 0;        // device ptr backing cached_tex
     void* cached_tex_src_b = 0;        // device ptr backing cached_tex_b
-
-    // Per-group cached scratch reused across SCF/TD iterations. Sizes depend
-    // only on number_of_points and group_m (both constant for the lifetime
-    // of the group), so resize() is a no-op after the first call. The _a
-    // buffers serve closed-shell; open-shell uses both _a and _b plus
-    // rmm_output_ab. Avoids ~10 cudaMallocAsync + cudaFreeAsync calls per
-    // group per iteration.
-    G2G::CudaMatrix<scalar_type>               partial_densities_a_cached;
-    G2G::CudaMatrix<scalar_type>               partial_densities_b_cached;
-    G2G::CudaMatrix< vec_type<scalar_type,4> > dxyz_a_cached;
-    G2G::CudaMatrix< vec_type<scalar_type,4> > dd1_a_cached;
-    G2G::CudaMatrix< vec_type<scalar_type,4> > dd2_a_cached;
-    G2G::CudaMatrix< vec_type<scalar_type,4> > dxyz_b_cached;
-    G2G::CudaMatrix< vec_type<scalar_type,4> > dd1_b_cached;
-    G2G::CudaMatrix< vec_type<scalar_type,4> > dd2_b_cached;
-    G2G::CudaMatrix<scalar_type>               factors_a_cached;
-    G2G::CudaMatrix<scalar_type>               factors_b_cached;
-    G2G::CudaMatrix<scalar_type>               energy_cached;
-    G2G::CudaMatrix<scalar_type>               rmm_output_cached;     // closed-shell
-    G2G::CudaMatrix<scalar_type>               rmm_output_ab_cached;  // open-shell fused [a|b]
 
     // Per-group dense scratch holding the local P submatrix fed to the
     // density-kernel texture. Populated each iteration by an on-GPU gather

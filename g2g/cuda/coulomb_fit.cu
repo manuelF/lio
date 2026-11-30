@@ -29,6 +29,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstdint>
 #include <thread>
 
 #include "../global_memory_pool.h"
@@ -60,6 +61,8 @@ struct CoulombFitGpu {
   void* pinned_cool = nullptr;  // host arrays registered with the driver
   void* pinned_cools = nullptr;
   size_t pool_reserved = 0;  // bytes reserved out of the XC cache budget
+  uint64_t pool_gen = 0;     // GlobalMemoryPool generation of the reservation
+  int pool_device = 0;       // device on which buffers & reservation live
   cublasHandle_t handle = nullptr;
   cudaStream_t stream = nullptr;
 };
@@ -88,7 +91,8 @@ void release_resources() {
   state.d_md_d = nullptr;
   state.d_md_s = nullptr;
   if (state.pool_reserved > 0) {
-    GlobalMemoryPool::dealloc(state.pool_reserved);
+    GlobalMemoryPool::releaseExternalAlloc(state.pool_reserved,
+                                           state.pool_device, state.pool_gen);
     state.pool_reserved = 0;
   }
   state.active = false;
@@ -185,41 +189,48 @@ extern "C" void int3lu_gpu_prefetch_(double* cool, float* cools, int* md,
   const size_t cools_bytes = (size_t)Md * ns * sizeof(float);
   if (cool_bytes + cools_bytes < MIN_GPU_BYTES) return;
 
-  size_t free_mem = 0, total_mem = 0;
-  if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) return;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return;
   const size_t need = cool_bytes + cools_bytes + nd * sizeof(double) +
                       ns * sizeof(float) + Md * (sizeof(double) + sizeof(float));
 
-  // Mirror regenerate_partition's empirical headroom for the per-group XC
-  // temporaries (partial densities, gradients, textures, ...) which are
-  // allocated outside GlobalMemoryPool accounting: ~20% of free VRAM.
-  // Undercutting it starves those allocations and crashes solve_opened
-  // (observed on multiZn with a flat 256 MB margin).
+  // Honor GlobalMemoryPool's exact runtime headroom (largest transient XC
+  // group + cuSOLVER DSYEVD + driver cushion) so cool/cools never starves
+  // XC workspaces or GPU eigensolves.
+  const size_t pool_headroom = GlobalMemoryPool::getMinHeadroom(dev);
   const size_t headroom =
-      (free_mem / 5 > VRAM_MARGIN) ? free_mem / 5 : VRAM_MARGIN;
+      (pool_headroom > VRAM_MARGIN) ? pool_headroom : VRAM_MARGIN;
+  // Reclaim cached cudaMallocAsync pool blocks if driver-level free VRAM looks
+  // short for our synchronous cudaMalloc buffers.
+  const size_t free_mem =
+      GlobalMemoryPool::ensureDriverFreeVRAM(need + headroom, dev);
   if (need + headroom > free_mem) return;
 
   // Coordinate with the XC function-cache budget (GlobalMemoryPool was
-  // already sized by the fgm auto-detect at SCF grid setup, before int3mem
-  // runs). Memory the pool still plans to hand out is NOT ours to take:
-  // claim unreserved VRAM first, and if that is not enough, carve the
-  // shortfall out of the pool budget — the XC side then simply caches
-  // fewer groups (partial caching) instead of both sides over-committing
-  // the device.
+  // already sized at SCF grid setup, before int3mem runs). Memory the pool
+  // still plans to hand out is NOT ours to take: claim unreserved VRAM first,
+  // and if that is not enough, carve the shortfall out of the pool budget —
+  // the XC side then simply caches fewer groups (partial caching) instead of
+  // both sides over-committing the device.
   const size_t pool_remaining = GlobalMemoryPool::getFreeMemory();
   const size_t unclaimed = (free_mem > pool_remaining + headroom)
                                ? free_mem - pool_remaining - headroom
                                : 0;
   size_t shortfall = 0;
+  uint64_t reserved_gen = 0;
   if (need > unclaimed) {
     shortfall = need - unclaimed;
-    if (GlobalMemoryPool::tryAlloc(shortfall) != 0) return;
+    if (GlobalMemoryPool::tryReserveExternal(shortfall, dev, reserved_gen) != 0)
+      return;
     state.pool_reserved = shortfall;
+    state.pool_gen = reserved_gen;
+    state.pool_device = dev;
   }
 
   if (!ensure_handle()) {
     if (state.pool_reserved > 0) {
-      GlobalMemoryPool::dealloc(state.pool_reserved);
+      GlobalMemoryPool::releaseExternalAlloc(state.pool_reserved,
+                                             state.pool_device, state.pool_gen);
       state.pool_reserved = 0;
     }
     return;

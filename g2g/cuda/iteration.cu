@@ -135,6 +135,102 @@ void gpu_clear_fused_open_step() {
   s_fused_zero_and_mapped_rdm = false;
 }
 
+// Per-GPU-device shared transient scratch for XC density / RMM kernels.
+// Only one group runs at a time per GPU device, so sharing these transient
+// buffers per device instead of per PointGroupGPU eliminates O(#groups)
+// duplication (gigabytes of VRAM on large systems like Crambin) while
+// monotonic growth keeps zero cudaMallocAsync/cudaFreeAsync churn per iter.
+template <class scalar_type>
+struct GpuDeviceScratch {
+  typedef vec_type<scalar_type, 4> vec_type4;
+  CudaMatrix<scalar_type> partial_densities_a;
+  CudaMatrix<scalar_type> partial_densities_b;
+  CudaMatrix<vec_type4>   dxyz_a;
+  CudaMatrix<vec_type4>   dd1_a;
+  CudaMatrix<vec_type4>   dd2_a;
+  CudaMatrix<vec_type4>   dxyz_b;
+  CudaMatrix<vec_type4>   dd1_b;
+  CudaMatrix<vec_type4>   dd2_b;
+  CudaMatrix<scalar_type> factors_a;
+  CudaMatrix<scalar_type> factors_b;
+  CudaMatrix<scalar_type> energy;
+  CudaMatrix<scalar_type> rmm_output;
+  CudaMatrix<scalar_type> rmm_output_ab;
+  CudaMatrix<scalar_type> rmm_scaled_scratch;
+  // Shared transient inputs for compute_functions() so long-lived inGlobal
+  // allocations in cudaMemPool are never interleaved with short-lived buffers.
+  CudaMatrix<vec_type4> cf_points_position;
+  CudaMatrix<vec_type<scalar_type, 2> > cf_factor_ac;
+  CudaMatrixUInt cf_nuc;
+  CudaMatrixUInt cf_contractions;
+
+  void deallocate() {
+    partial_densities_a.deallocate();
+    partial_densities_b.deallocate();
+    dxyz_a.deallocate();
+    dd1_a.deallocate();
+    dd2_a.deallocate();
+    dxyz_b.deallocate();
+    dd1_b.deallocate();
+    dd2_b.deallocate();
+    factors_a.deallocate();
+    factors_b.deallocate();
+    energy.deallocate();
+    rmm_output.deallocate();
+    rmm_output_ab.deallocate();
+    rmm_scaled_scratch.deallocate();
+    cf_points_position.deallocate();
+    cf_factor_ac.deallocate();
+    cf_nuc.deallocate();
+    cf_contractions.deallocate();
+  }
+};
+
+static std::mutex s_device_scratch_mutex;
+static std::vector<GpuDeviceScratch<base_scalar_type>*> s_device_scratch;
+
+static GpuDeviceScratch<base_scalar_type>& get_device_scratch(int device) {
+  if (device < 0) device = 0;
+  std::lock_guard<std::mutex> lock(s_device_scratch_mutex);
+  if (static_cast<size_t>(device) >= s_device_scratch.size()) {
+    s_device_scratch.resize(static_cast<size_t>(device) + 1, nullptr);
+  }
+  if (s_device_scratch[device] == nullptr) {
+    s_device_scratch[device] = new GpuDeviceScratch<base_scalar_type>();
+  }
+  return *s_device_scratch[device];
+}
+
+template <class T>
+static inline void ensure_scratch_elems(CudaMatrix<T>& buf, size_t need) {
+  if (need == 0) return;
+  const size_t have = static_cast<size_t>(buf.width) * buf.height;
+  if (buf.data == nullptr || have < need) {
+    const size_t kMax1D =
+        static_cast<size_t>(std::numeric_limits<unsigned int>::max());
+    if (need <= kMax1D) {
+      buf.resize(static_cast<unsigned int>(need), 1);
+    } else {
+      const unsigned int w = (1u << 24);
+      const unsigned int h = static_cast<unsigned int>((need + w - 1) / w);
+      buf.resize(w, h);
+    }
+  }
+}
+
+void gpu_clear_device_scratch() {
+  std::lock_guard<std::mutex> lock(s_device_scratch_mutex);
+  int prev_dev = 0;
+  cudaGetDevice(&prev_dev);
+  for (size_t d = 0; d < s_device_scratch.size(); d++) {
+    if (s_device_scratch[d] != nullptr) {
+      if (static_cast<int>(d) != prev_dev) cudaSetDevice(static_cast<int>(d));
+      s_device_scratch[d]->deallocate();
+    }
+  }
+  cudaSetDevice(prev_dev);
+}
+
 // CUDA Graph cache for the single-GPU-bin small-m open-shell fast path
 // (e.g. RT-TDDFT merged cube): captures the 4-kernel sequence
 //   gpu_gather_rdm_open_vec2<true> -> gpu_compute_density_opened_warp ->
@@ -152,6 +248,8 @@ struct TdOpenGraphCache {
   const void* rdm_dev_ptr = nullptr;
   const void* fock_dev_ptr = nullptr;
   const void* fock_host_ptr = nullptr;
+  const void* scratch_pd_a_ptr = nullptr;
+  const void* scratch_fac_a_ptr = nullptr;
   unsigned int rmm_global_size = 0;
   unsigned int npoints = 0;
   unsigned int group_m = 0;
@@ -169,6 +267,8 @@ struct TdOpenGraphCache {
     rdm_dev_ptr = nullptr;
     fock_dev_ptr = nullptr;
     fock_host_ptr = nullptr;
+    scratch_pd_a_ptr = nullptr;
+    scratch_fac_a_ptr = nullptr;
     rmm_global_size = 0;
     npoints = 0;
     group_m = 0;
@@ -201,8 +301,12 @@ bool gpu_try_solve_opened_single_graph(
   if (group_m == 0 || group_m > (unsigned int)WARP_SIZE || n_indexes == 0)
     return false;
 
-  // Require all per-group caches to be initialized (step 1 populates them via
-  // the standard solve_opened path; step 2+ captures and replays the graph).
+  int cur_dev = 0;
+  cudaGetDevice(&cur_dev);
+  GpuDeviceScratch<base_scalar_type>& scratch = get_device_scratch(cur_dev);
+
+  // Require all per-group caches and device scratch to be initialized (step 1
+  // populates them via solve_opened; step 2+ captures and replays the graph).
   if (!grp->inGlobal ||
       grp->function_values.data == nullptr ||
       grp->function_values_transposed_cached.data == nullptr ||
@@ -215,8 +319,16 @@ bool gpu_try_solve_opened_single_graph(
       grp->rdm_local_dev_ab_cached.data == nullptr ||
       grp->rdm_local_dev_ab_cached.width != (unsigned int)WARP_SIZE ||
       grp->rdm_local_dev_ab_cached.height != group_m ||
-      grp->partial_densities_a_cached.data == nullptr ||
-      grp->factors_a_cached.data == nullptr) {
+      scratch.partial_densities_a.data == nullptr ||
+      scratch.partial_densities_b.data == nullptr ||
+      scratch.dxyz_a.data == nullptr ||
+      scratch.dxyz_b.data == nullptr ||
+      scratch.dd1_a.data == nullptr ||
+      scratch.dd1_b.data == nullptr ||
+      scratch.dd2_a.data == nullptr ||
+      scratch.dd2_b.data == nullptr ||
+      scratch.factors_a.data == nullptr ||
+      scratch.factors_b.data == nullptr) {
     return false;
   }
 
@@ -238,6 +350,8 @@ bool gpu_try_solve_opened_single_graph(
   const void* rdm_dev_ptr = s_mapped_rdm_ab.dev_ptr;
   const void* fock_dev_ptr = s_global_fock_ab_dev.data;
   const void* fock_host_ptr = s_pinned_fock_ab_host.data;
+  const void* scratch_pd_a_ptr = scratch.partial_densities_a.data;
+  const void* scratch_fac_a_ptr = scratch.factors_a.data;
 
   const bool cache_hit =
       (s_td_open_graph.exec != nullptr &&
@@ -248,6 +362,8 @@ bool gpu_try_solve_opened_single_graph(
        s_td_open_graph.rdm_dev_ptr == rdm_dev_ptr &&
        s_td_open_graph.fock_dev_ptr == fock_dev_ptr &&
        s_td_open_graph.fock_host_ptr == fock_host_ptr &&
+       s_td_open_graph.scratch_pd_a_ptr == scratch_pd_a_ptr &&
+       s_td_open_graph.scratch_fac_a_ptr == scratch_fac_a_ptr &&
        s_td_open_graph.rmm_global_size == rmm_global_size &&
        s_td_open_graph.npoints == grp->number_of_points &&
        s_td_open_graph.group_m == group_m &&
@@ -294,21 +410,21 @@ bool gpu_try_solve_opened_single_graph(
         grp->gradient_values_transposed_cached.data,
         grp->hessian_values_transposed.data,
         group_m,
-        grp->partial_densities_a_cached.data, grp->dxyz_a_cached.data,
-        grp->dd1_a_cached.data, grp->dd2_a_cached.data,
-        grp->partial_densities_b_cached.data, grp->dxyz_b_cached.data,
-        grp->dd1_b_cached.data, grp->dd2_b_cached.data);
+        scratch.partial_densities_a.data, scratch.dxyz_a.data,
+        scratch.dd1_a.data, scratch.dd2_a.data,
+        scratch.partial_densities_b.data, scratch.dxyz_b.data,
+        scratch.dd1_b.data, scratch.dd2_b.data);
 
     const dim3 accum_block(DENSITY_ACCUM_BLOCK_SIZE, 1, 1);
     const dim3 accum_grid(divUp(grp->number_of_points, DENSITY_ACCUM_BLOCK_SIZE), 1, 1);
     gpu_accumulate_point_open<scalar_type, false, true, false><<<accum_grid, accum_block, 0, st>>>(
         NULL,
-        grp->factors_a_cached.data, grp->factors_b_cached.data,
+        scratch.factors_a.data, scratch.factors_b.data,
         grp->point_weights_gpu_cached.data, grp->number_of_points, 1,
-        grp->partial_densities_a_cached.data, grp->dxyz_a_cached.data,
-        grp->dd1_a_cached.data, grp->dd2_a_cached.data,
-        grp->partial_densities_b_cached.data, grp->dxyz_b_cached.data,
-        grp->dd1_b_cached.data, grp->dd2_b_cached.data,
+        scratch.partial_densities_a.data, scratch.dxyz_a.data,
+        scratch.dd1_a.data, scratch.dd2_a.data,
+        scratch.partial_densities_b.data, scratch.dxyz_b.data,
+        scratch.dd1_b.data, scratch.dd2_b.data,
         fortran_vars.fexc);
 
     const unsigned int lda_f = COALESCED_DIMENSION(grp->number_of_points);
@@ -323,7 +439,7 @@ bool gpu_try_solve_opened_single_graph(
     const dim3 tiled_grid(n_tri_tiles, split_k, 1);
     const dim3 tiled_block(128, 1, 1);
     gpu_update_rmm_scatter_open_tiled<scalar_type><<<tiled_grid, tiled_block, 0, st>>>(
-        grp->factors_a_cached.data, grp->factors_b_cached.data,
+        scratch.factors_a.data, scratch.factors_b.data,
         grp->function_values.data, grp->rmm_local_to_big_gpu.data,
         s_global_fock_ab_dev.data,
         s_global_fock_ab_dev.data + rmm_global_size,
@@ -355,6 +471,8 @@ bool gpu_try_solve_opened_single_graph(
     s_td_open_graph.rdm_dev_ptr = rdm_dev_ptr;
     s_td_open_graph.fock_dev_ptr = fock_dev_ptr;
     s_td_open_graph.fock_host_ptr = fock_host_ptr;
+    s_td_open_graph.scratch_pd_a_ptr = scratch_pd_a_ptr;
+    s_td_open_graph.scratch_fac_a_ptr = scratch_fac_a_ptr;
     s_td_open_graph.rmm_global_size = rmm_global_size;
     s_td_open_graph.npoints = grp->number_of_points;
     s_td_open_graph.group_m = group_m;
@@ -400,12 +518,24 @@ extern "C" void g2g_destroy_cublas() {
     cublasDestroy(s_cublas_handle);
     s_cublas_handle = nullptr;
   }
+  gpu_clear_device_scratch();
+  {
+    std::lock_guard<std::mutex> lock(s_device_scratch_mutex);
+    for (size_t d = 0; d < s_device_scratch.size(); d++) {
+      delete s_device_scratch[d];
+    }
+    s_device_scratch.clear();
+  }
   s_mapped_rdm_ab.deallocate();
   if (s_density_gemm_scratch.is_allocated()) s_density_gemm_scratch.deallocate();
   if (s_pinned_fock_host.is_allocated()) s_pinned_fock_host.deallocate();
   if (s_pinned_fock_ab_host.is_allocated()) s_pinned_fock_ab_host.deallocate();
   if (s_pinned_rdm_ab_host.is_allocated()) s_pinned_rdm_ab_host.deallocate();
   if (s_global_energy_dev.is_allocated()) s_global_energy_dev.deallocate();
+  if (s_global_fock_dev.is_allocated()) s_global_fock_dev.deallocate();
+  if (s_global_fock_ab_dev.is_allocated()) s_global_fock_ab_dev.deallocate();
+  if (s_global_rdm_dev.is_allocated()) s_global_rdm_dev.deallocate();
+  if (s_global_rdm_ab_dev.is_allocated()) s_global_rdm_ab_dev.deallocate();
 }
 
 // dgmm(LEFT) wrapper: B[r,c] = d[r] * A[r,c]. Column-major view, lda>=m.
@@ -461,10 +591,7 @@ static void gpu_update_rmm_cublas(const scalar_type* factors, int points,
                                   CudaMatrix<scalar_type>& scaled_scratch) {
   cublasHandle_t h = get_cublas_handle();
   // scaled = diag(factors) * function_values (column-major view)
-  if (!scaled_scratch.is_allocated() || (int)scaled_scratch.width != lda ||
-      (int)scaled_scratch.height < group_m) {
-    scaled_scratch.resize(lda, group_m);
-  }
+  ensure_scratch_elems(scaled_scratch, static_cast<size_t>(lda) * group_m);
   cublas_dgmm_left(h, points, group_m, function_values, lda, factors,
                    scaled_scratch.data, lda);
   const scalar_type alpha = (scalar_type)1.0;
@@ -492,11 +619,8 @@ static void gpu_update_rmm_cublas_open(
     int group_m, int lda, int ldc,
     CudaMatrix<scalar_type>& scaled_scratch_combined) {
   cublasHandle_t h = get_cublas_handle();
-  if (!scaled_scratch_combined.is_allocated() ||
-      (int)scaled_scratch_combined.width != lda ||
-      (int)scaled_scratch_combined.height < 2 * group_m) {
-    scaled_scratch_combined.resize(lda, 2 * group_m);
-  }
+  ensure_scratch_elems(scaled_scratch_combined,
+                       static_cast<size_t>(lda) * 2 * group_m);
   // First half: scaled_a = diag(factors_a) * function_values
   cublas_dgmm_left(h, points, group_m, function_values, lda, factors_a,
                    scaled_scratch_combined.data, lda);
@@ -758,18 +882,21 @@ void PointGroupGPU<scalar_type>::solve_closed(
   threadBlock = dim3(DENSITY_BLOCK_SIZE,1,1); // Hay que asegurarse que la cantidad de funciones este en rango
   threadGrid = dim3(this->number_of_points,block_height,1);
 
-  // Reuse per-group cached scratch. Sizes only depend on number_of_points +
-  // block_height which are constant for the group, so resize() is a no-op
-  // after the first iteration.
-  CudaMatrix<scalar_type>&               partial_densities_gpu = this->partial_densities_a_cached;
-  CudaMatrix< vec_type<scalar_type,4> >& dxyz_gpu              = this->dxyz_a_cached;
-  CudaMatrix< vec_type<scalar_type,4> >& dd1_gpu               = this->dd1_a_cached;
-  CudaMatrix< vec_type<scalar_type,4> >& dd2_gpu               = this->dd2_a_cached;
+  // Reuse shared per-GPU-device scratch (monotonically sized so zero
+  // per-group duplication and zero per-iter malloc/free churn).
+  GpuDeviceScratch<base_scalar_type>& scratch = get_device_scratch(device);
+  CudaMatrix<scalar_type>&               partial_densities_gpu = scratch.partial_densities_a;
+  CudaMatrix< vec_type<scalar_type,4> >& dxyz_gpu              = scratch.dxyz_a;
+  CudaMatrix< vec_type<scalar_type,4> >& dd1_gpu               = scratch.dd1_a;
+  CudaMatrix< vec_type<scalar_type,4> >& dd2_gpu               = scratch.dd2_a;
 
-  partial_densities_gpu.resize(COALESCED_DIMENSION(this->number_of_points), block_height);
-  dxyz_gpu.resize(COALESCED_DIMENSION(this->number_of_points),block_height);
-  dd1_gpu.resize(COALESCED_DIMENSION(this->number_of_points),block_height );
-  dd2_gpu.resize(COALESCED_DIMENSION(this->number_of_points),block_height );
+  const size_t pd_elems =
+      static_cast<size_t>(COALESCED_DIMENSION(this->number_of_points)) *
+      static_cast<size_t>(block_height);
+  ensure_scratch_elems(partial_densities_gpu, pd_elems);
+  ensure_scratch_elems(dxyz_gpu, pd_elems);
+  ensure_scratch_elems(dd1_gpu, pd_elems);
+  ensure_scratch_elems(dd2_gpu, pd_elems);
 
 #if USE_LIBXC
   CudaMatrix<scalar_type> accumulated_densities_gpu;
@@ -787,12 +914,12 @@ void PointGroupGPU<scalar_type>::solve_closed(
   const dim3 threadGrid_accumulate(divUp(this->number_of_points,DENSITY_ACCUM_BLOCK_SIZE),1,1);
   const dim3 threadBlock_accumulate(DENSITY_ACCUM_BLOCK_SIZE,1,1);
 
-  CudaMatrix<scalar_type>& factors_gpu = this->factors_a_cached;
+  CudaMatrix<scalar_type>& factors_gpu = scratch.factors_a;
   if (compute_rmm || compute_forces) {
     // gpu_accumulate_point unconditionally writes every factor[0..points-1]
     // (and the Libxc path writes every element via exchange_correlation +
     // accumulate_energy_and_forces), so pre-zeroing is dead work.
-    factors_gpu.resize(this->number_of_points);
+    ensure_scratch_elems(factors_gpu, this->number_of_points);
   }
 
   int transposed_width = COALESCED_DIMENSION(this->number_of_points);
@@ -948,7 +1075,7 @@ void PointGroupGPU<scalar_type>::solve_closed(
 
   if (compute_energy) {
 #if USE_LIBXC
-    CudaMatrix<scalar_type>& energy_gpu = this->energy_cached;
+    CudaMatrix<scalar_type>& energy_gpu = scratch.energy;
     if (fortran_vars.use_libxc) {
       energy_gpu.resize(this->number_of_points);
     }
@@ -1122,6 +1249,10 @@ void PointGroupGPU<scalar_type>::solve_closed(
 #undef accumulate_parameters
 
   timers.density.pause_and_sync();
+  // Release local streaming transposes before forces/RMM allocate their own
+  // buffers (reduces streaming peak VRAM by 5x single_matrix_cost).
+  function_values_transposed_local.deallocate();
+  gradient_values_transposed_local.deallocate();
   /* compute forces */
   if (compute_forces) {
     // The gather kernel wrote a symmetric buffer, so the cuArray copy made
@@ -1205,8 +1336,10 @@ void PointGroupGPU<scalar_type>::solve_closed(
     // Only use enough blocks for lower triangle
     threadGrid = dim3(blocksPerRow*(blocksPerRow+1)/2);
 
-    CudaMatrix<scalar_type>& rmm_output_gpu = this->rmm_output_cached;
-    rmm_output_gpu.resize(COALESCED_DIMENSION(group_m), group_m);
+    CudaMatrix<scalar_type>& rmm_output_gpu = scratch.rmm_output;
+    ensure_scratch_elems(
+        rmm_output_gpu,
+        static_cast<size_t>(COALESCED_DIMENSION(group_m)) * group_m);
     // Both gpu_update_rmm and cublas_gemm (beta=0) overwrite all entries read
     // by gpu_scatter_rmm, so pre-zeroing is dead work.
 
@@ -1240,7 +1373,7 @@ void PointGroupGPU<scalar_type>::solve_closed(
                                            rmm_output_gpu.data, function_values.data,
                                            group_m, COALESCED_DIMENSION(this->number_of_points),
                                            COALESCED_DIMENSION(group_m),
-                                           this->rmm_scaled_scratch);
+                                           scratch.rmm_scaled_scratch);
       }
     } else {
         gpu_update_rmm<scalar_type,false><<<threadGrid, threadBlock>>>(factors_gpu.data, this->number_of_points,
@@ -1264,19 +1397,11 @@ void PointGroupGPU<scalar_type>::solve_closed(
   }
   timers.rmm.pause_and_sync();
 
-  /* clear functions and per-group scratch when not cached in global memory */
+  /* clear per-group buffers when not cached in global memory */
   if (!(this->inGlobal)) {
     function_values.deallocate();
     gradient_values.deallocate();
     hessian_values_transposed.deallocate();
-    rmm_scaled_scratch.deallocate();
-    partial_densities_a_cached.deallocate();
-    dxyz_a_cached.deallocate();
-    dd1_a_cached.deallocate();
-    dd2_a_cached.deallocate();
-    factors_a_cached.deallocate();
-    energy_cached.deallocate();
-    rmm_output_cached.deallocate();
     rmm_bigs_gpu.deallocate();
     rmm_rows_gpu.deallocate();
     rmm_cols_gpu.deallocate();
@@ -1333,22 +1458,21 @@ void PointGroupGPU<scalar_type>::solve_opened(
   threadBlock = dim3(DENSITY_BLOCK_SIZE,1,1);
   threadGrid = dim3(this->number_of_points,block_height,1);
 
-  // Reuse per-group cached scratch (closed-shell mirror — see solve_closed).
-  // Sizes are fixed per group; the resize() calls below are no-ops after
-  // the first iteration.
-  CudaMatrix<scalar_type>& factors_a_gpu = this->factors_a_cached;
-  CudaMatrix<scalar_type>& factors_b_gpu = this->factors_b_cached;
+  // Reuse shared per-GPU-device scratch (closed-shell mirror — see solve_closed).
+  GpuDeviceScratch<base_scalar_type>& scratch = get_device_scratch(device);
+  CudaMatrix<scalar_type>& factors_a_gpu = scratch.factors_a;
+  CudaMatrix<scalar_type>& factors_b_gpu = scratch.factors_b;
 
   // Gradients (dxyz) and Hessians (dd1,dd2) for alpha/beta.
-  CudaMatrix<scalar_type>&              partial_densities_a_gpu = this->partial_densities_a_cached;
-  CudaMatrix<vec_type<scalar_type,4> >& dxyz_a_gpu              = this->dxyz_a_cached;
-  CudaMatrix<vec_type<scalar_type,4> >& dd1_a_gpu               = this->dd1_a_cached;
-  CudaMatrix<vec_type<scalar_type,4> >& dd2_a_gpu               = this->dd2_a_cached;
+  CudaMatrix<scalar_type>&              partial_densities_a_gpu = scratch.partial_densities_a;
+  CudaMatrix<vec_type<scalar_type,4> >& dxyz_a_gpu              = scratch.dxyz_a;
+  CudaMatrix<vec_type<scalar_type,4> >& dd1_a_gpu               = scratch.dd1_a;
+  CudaMatrix<vec_type<scalar_type,4> >& dd2_a_gpu               = scratch.dd2_a;
 
-  CudaMatrix<scalar_type>&              partial_densities_b_gpu = this->partial_densities_b_cached;
-  CudaMatrix<vec_type<scalar_type,4> >& dxyz_b_gpu              = this->dxyz_b_cached;
-  CudaMatrix<vec_type<scalar_type,4> >& dd1_b_gpu               = this->dd1_b_cached;
-  CudaMatrix<vec_type<scalar_type,4> >& dd2_b_gpu               = this->dd2_b_cached;
+  CudaMatrix<scalar_type>&              partial_densities_b_gpu = scratch.partial_densities_b;
+  CudaMatrix<vec_type<scalar_type,4> >& dxyz_b_gpu              = scratch.dxyz_b;
+  CudaMatrix<vec_type<scalar_type,4> >& dd1_b_gpu               = scratch.dd1_b;
+  CudaMatrix<vec_type<scalar_type,4> >& dd2_b_gpu               = scratch.dd2_b;
 
   const bool use_gemm_density = (this->open_gemm_layout && !compute_forces);
   const bool use_warp_density = (!use_gemm_density && group_m <= (uint)WARP_SIZE && !compute_forces);
@@ -1409,15 +1533,17 @@ void PointGroupGPU<scalar_type>::solve_opened(
     eff_block_height = (int)split_m;
   }
 
-  partial_densities_a_gpu.resize(lda_p, eff_block_height);
-  dxyz_a_gpu.resize(lda_p, eff_block_height);
-  dd1_a_gpu.resize(lda_p, eff_block_height);
-  dd2_a_gpu.resize(lda_p, eff_block_height);
+  const size_t pd_elems =
+      static_cast<size_t>(lda_p) * static_cast<size_t>(eff_block_height);
+  ensure_scratch_elems(partial_densities_a_gpu, pd_elems);
+  ensure_scratch_elems(dxyz_a_gpu, pd_elems);
+  ensure_scratch_elems(dd1_a_gpu, pd_elems);
+  ensure_scratch_elems(dd2_a_gpu, pd_elems);
 
-  partial_densities_b_gpu.resize(lda_p, eff_block_height);
-  dxyz_b_gpu.resize(lda_p, eff_block_height);
-  dd1_b_gpu.resize(lda_p, eff_block_height);
-  dd2_b_gpu.resize(lda_p, eff_block_height);
+  ensure_scratch_elems(partial_densities_b_gpu, pd_elems);
+  ensure_scratch_elems(dxyz_b_gpu, pd_elems);
+  ensure_scratch_elems(dd1_b_gpu, pd_elems);
+  ensure_scratch_elems(dd2_b_gpu, pd_elems);
 
   const dim3 threadGrid_accumulate(divUp(this->number_of_points,DENSITY_ACCUM_BLOCK_SIZE),1,1);
   const dim3 threadBlock_accumulate(DENSITY_ACCUM_BLOCK_SIZE,1,1);
@@ -1425,8 +1551,8 @@ void PointGroupGPU<scalar_type>::solve_opened(
   if (compute_rmm || compute_forces) {
     // gpu_accumulate_point_open unconditionally writes every
     // factor_a/b[0..points-1], so pre-zeroing is dead work.
-    factors_a_gpu.resize(this->number_of_points);
-    factors_b_gpu.resize(this->number_of_points);
+    ensure_scratch_elems(factors_a_gpu, this->number_of_points);
+    ensure_scratch_elems(factors_b_gpu, this->number_of_points);
   }
 
   // GPU-side fused alpha+beta gather from the once-per-solve global P
@@ -1757,6 +1883,10 @@ void PointGroupGPU<scalar_type>::solve_opened(
   }
 
   timers.density.pause_and_sync();
+  // Release local streaming transposes before forces/RMM allocate their own
+  // buffers (reduces streaming peak VRAM by 5x single_matrix_cost).
+  function_values_transposed_local.deallocate();
+  gradient_values_transposed_local.deallocate();
 
 
   /* compute forces */
@@ -1903,8 +2033,9 @@ void PointGroupGPU<scalar_type>::solve_opened(
       // Combined alpha+beta output: columns [0..group_m) hold rmm_a,
       // columns [group_m..2*group_m) hold rmm_b.
       const unsigned int ldc_out = COALESCED_DIMENSION(group_m);
-      CudaMatrix<scalar_type>& rmm_output_ab_gpu = this->rmm_output_ab_cached;
-      rmm_output_ab_gpu.resize(ldc_out, 2 * group_m);
+      CudaMatrix<scalar_type>& rmm_output_ab_gpu = scratch.rmm_output_ab;
+      ensure_scratch_elems(rmm_output_ab_gpu,
+                           static_cast<size_t>(ldc_out) * 2 * group_m);
       scalar_type* const rmm_out_a_ptr = rmm_output_ab_gpu.data;
       scalar_type* const rmm_out_b_ptr =
           rmm_output_ab_gpu.data + (size_t)ldc_out * group_m;
@@ -1920,7 +2051,7 @@ void PointGroupGPU<scalar_type>::solve_opened(
               factors_a_gpu.data, factors_b_gpu.data, this->number_of_points,
               rmm_out_a_ptr, function_values.data,
               group_m, COALESCED_DIMENSION(this->number_of_points), ldc_out,
-              this->rmm_scaled_scratch);
+              scratch.rmm_scaled_scratch);
         }
       } else {
         gpu_update_rmm_open<scalar_type,false><<<threadGrid, threadBlock>>>(
@@ -1946,27 +2077,15 @@ void PointGroupGPU<scalar_type>::solve_opened(
   }
   timers.rmm.pause_and_sync();
 
-  /* clear functions and per-group scratch when not cached in global memory */
+  /* clear per-group buffers when not cached in global memory */
   if (!(this->inGlobal)) {
     function_values.deallocate();
     gradient_values.deallocate();
     hessian_values_transposed.deallocate();
-    rmm_scaled_scratch.deallocate();
-    partial_densities_a_cached.deallocate();
-    partial_densities_b_cached.deallocate();
-    dxyz_a_cached.deallocate();
-    dd1_a_cached.deallocate();
-    dd2_a_cached.deallocate();
-    dxyz_b_cached.deallocate();
-    dd1_b_cached.deallocate();
-    dd2_b_cached.deallocate();
-    factors_a_cached.deallocate();
-    factors_b_cached.deallocate();
-    energy_cached.deallocate();
-    rmm_output_ab_cached.deallocate();
     rmm_bigs_gpu.deallocate();
     rmm_rows_gpu.deallocate();
     rmm_cols_gpu.deallocate();
+    rmm_local_to_big_gpu.deallocate();
     point_weights_gpu_cached.deallocate();
     gpu_release_group_rmm_texture(this->cached_tex, this->cached_tex_src);
     gpu_release_group_rmm_texture(this->cached_tex_b, this->cached_tex_src_b);
@@ -1997,12 +2116,17 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
   if(this->inGlobal) //Ya las tengo en memoria? entonces salgo porque ya estan las 3 calculadas
     return;
 
-  if(0 == GlobalMemoryPool::tryAlloc(this->size_in_gpu())) //1 si hubo error, 0 si pude reservar la memoria
-    this->inGlobal=true;
-  CudaMatrix<vec_type4> points_position_gpu;
-  CudaMatrix<vec_type2> factor_ac_gpu;
-  CudaMatrixUInt nuc_gpu;
-  CudaMatrixUInt contractions_gpu;
+  const size_t cache_bytes = this->size_in_gpu();
+  if (0 == GlobalMemoryPool::tryAlloc(cache_bytes)) {  // 1 if error, 0 if reserved
+    this->inGlobal = true;
+    this->cached_gpu_bytes = cache_bytes;
+  }
+  GpuDeviceScratch<base_scalar_type>& scratch =
+      get_device_scratch(this->current_device);
+  CudaMatrix<vec_type4>& points_position_gpu = scratch.cf_points_position;
+  CudaMatrix<vec_type2>& factor_ac_gpu = scratch.cf_factor_ac;
+  CudaMatrixUInt& nuc_gpu = scratch.cf_nuc;
+  CudaMatrixUInt& contractions_gpu = scratch.cf_contractions;
 
   /** Load points from group **/
   {
@@ -2011,7 +2135,10 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
     for (vector<Point>::const_iterator p = this->points.begin(); p != this->points.end(); ++p, ++i) {
       points_position_cpu(i) = vec_type4(p->position.x, p->position.y, p->position.z, 0);
     }
-    points_position_gpu = points_position_cpu;
+    ensure_scratch_elems(points_position_gpu, this->number_of_points);
+    cudaMemcpy(points_position_gpu.data, points_position_cpu.data,
+               static_cast<size_t>(this->number_of_points) * sizeof(vec_type4),
+               cudaMemcpyHostToDevice);
   }
   /* Load group functions */
   uint group_m = this->s_functions + this->p_functions * 3 + this->d_functions * 6;
@@ -2038,16 +2165,40 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
       ii++;
     }
   }
-  factor_ac_gpu = factor_ac_cpu;
-  nuc_gpu = nuc_cpu;
-  contractions_gpu = contractions_cpu;
+  const size_t fac_elems =
+      static_cast<size_t>(COALESCED_DIMENSION(group_m)) * MAX_CONTRACTIONS;
+  ensure_scratch_elems(factor_ac_gpu, fac_elems);
+  if (factor_ac_cpu.stride != factor_ac_cpu.width) {
+    cudaMemcpy2D(factor_ac_gpu.data,
+                 static_cast<size_t>(factor_ac_cpu.width) * sizeof(vec_type2),
+                 factor_ac_cpu.data,
+                 static_cast<size_t>(factor_ac_cpu.stride) * sizeof(vec_type2),
+                 static_cast<size_t>(factor_ac_cpu.width) * sizeof(vec_type2),
+                 factor_ac_cpu.height, cudaMemcpyHostToDevice);
+  } else {
+    cudaMemcpy(factor_ac_gpu.data, factor_ac_cpu.data,
+               fac_elems * sizeof(vec_type2), cudaMemcpyHostToDevice);
+  }
+  ensure_scratch_elems(nuc_gpu, group_m);
+  cudaMemcpy(nuc_gpu.data, nuc_cpu.data,
+             static_cast<size_t>(group_m) * sizeof(uint),
+             cudaMemcpyHostToDevice);
+  ensure_scratch_elems(contractions_gpu, group_m);
+  cudaMemcpy(contractions_gpu.data, contractions_cpu.data,
+             static_cast<size_t>(group_m) * sizeof(uint),
+             cudaMemcpyHostToDevice);
 
   const bool want_open_gemm =
       (fortran_vars.OPEN && !fortran_vars.do_forces && fortran_vars.gga &&
        group_m > (uint)WARP_SIZE);
   this->open_gemm_layout = want_open_gemm;
 
+  // For inGlobal groups, allocate temporary untransposed hessian_values via
+  // synchronous cudaMalloc/cudaFree instead of the stream-ordered cudaMemPool
+  // so it never punches large fragmented holes between long-lived cached
+  // matrices. Streaming groups keep cudaMallocAsync for low per-iter overhead.
   CudaMatrix<vec_type<scalar_type,4> > hessian_values;
+  vec_type<scalar_type,4>* hessian_raw_ptr = NULL;
   vec_type<scalar_type,4>* hessian_out_ptr = NULL;
   const unsigned int lda_p = COALESCED_DIMENSION(this->number_of_points);
   /** Compute Functions **/
@@ -2065,6 +2216,16 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
       hessian_values_transposed.resize(lda_p, (group_functions.w) * 2);
       hessian_values_transposed.zero();
       hessian_out_ptr = hessian_values_transposed.data;
+    } else if (this->inGlobal) {
+      const size_t hbytes = static_cast<size_t>(lda_p) *
+                            static_cast<size_t>(group_functions.w * 2u) *
+                            sizeof(vec_type<scalar_type, 4>);
+      GlobalMemoryPool::ensureDriverFreeVRAM(hbytes, this->current_device);
+      cudaAssertAlloc(cudaMalloc(reinterpret_cast<void**>(&hessian_raw_ptr),
+                                 hbytes),
+                      "hessian_values temp alloc", hbytes);
+      cudaMemsetAsync(hessian_raw_ptr, 0, hbytes, 0);
+      hessian_out_ptr = hessian_raw_ptr;
     } else {
       hessian_values.resize(lda_p, (group_functions.w) * 2);
       hessian_values.zero();
@@ -2109,7 +2270,17 @@ void PointGroupGPU<scalar_type>::compute_functions(bool forces, bool gga)
       dim3 transpose_grid=dim3(transposed_width / BLOCK_DIM, divUp((group_m)*2, BLOCK_DIM), 1);
       hessian_values_transposed.resize((group_m) * 2, lda_p);
       transpose<<<transpose_grid, transpose_threads>>> (hessian_values_transposed.data,
-          hessian_values.data, lda_p, (group_m)*2);
+          hessian_out_ptr, lda_p, (group_m)*2);
+      if (hessian_raw_ptr != NULL) {
+        cudaStreamSynchronize(0);
+        cudaFree(hessian_raw_ptr);
+        hessian_raw_ptr = NULL;
+      } else {
+        // Stream-ordered free immediately returns hessian_values (8x
+        // single_matrix_cost) to the cudaMallocAsync pool so subsequent
+        // allocations reuse it instead of inflating peak VRAM to 26x.
+        hessian_values.deallocate();
+      }
     }
 
     // Populate cached transposes of function_values / gradient_values when this

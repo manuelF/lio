@@ -12,8 +12,11 @@
 
 #include <cstddef>
 
+#include "../global_memory_pool.h"
+
 namespace {
 
+const int GPU_DSYEVD_MIN_N = 1024;
 const size_t VRAM_HEADROOM = 64 * 1024 * 1024;
 cusolverDnHandle_t g_cusolver_handle = nullptr;
 bool g_cusolver_failed = false;
@@ -36,6 +39,15 @@ bool ensure_handle() {
 
 }  // namespace
 
+extern "C" size_t g2g_gpu_dsyevd_workspace_bytes(int n) {
+  if (n < GPU_DSYEVD_MIN_N) return 0;
+  const size_t n_sz = static_cast<size_t>(n);
+  const size_t mat_bytes = n_sz * n_sz * sizeof(double);
+  // Conservative estimate covering d_a (n^2), d_work (~1.5-2.0 * n^2 in
+  // cusolverDnDsyevd), d_w, and cuSOLVER handle scratch.
+  return mat_bytes * 3 + n_sz * sizeof(double) + VRAM_HEADROOM;
+}
+
 extern "C" void g2g_gpu_dsyevd_finalize_(void) {
   if (g_cusolver_handle != nullptr) {
     cusolverDnDestroy(g_cusolver_handle);
@@ -56,10 +68,11 @@ extern "C" void g2g_gpu_dsyevd_(int* n_ptr, double* a, double* w, int* ok) {
   const size_t mat_bytes = n_sz * n_sz * sizeof(double);
   const size_t vec_bytes = n_sz * sizeof(double);
 
-  size_t free_mem = 0, total_mem = 0;
-  if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) return;
-  // Bail out early if even 2x the matrix plus headroom won't fit.
-  if (mat_bytes * 2 + vec_bytes + VRAM_HEADROOM > free_mem) return;
+  // Reclaim blocks cached in the stream-ordered cudaMemPool (from streaming
+  // XC groups) if driver-level free VRAM looks short for synchronous cudaMalloc.
+  const size_t min_initial_need = mat_bytes * 2 + vec_bytes + VRAM_HEADROOM;
+  size_t free_mem = GlobalMemoryPool::ensureDriverFreeVRAM(min_initial_need);
+  if (min_initial_need > free_mem) return;
 
   double* d_a = nullptr;
   double* d_w = nullptr;
@@ -91,8 +104,9 @@ extern "C" void g2g_gpu_dsyevd_(int* n_ptr, double* a, double* w, int* ok) {
   }
 
   const size_t work_bytes = static_cast<size_t>(lwork) * sizeof(double);
-  if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess ||
-      work_bytes + VRAM_HEADROOM > free_mem) {
+  free_mem =
+      GlobalMemoryPool::ensureDriverFreeVRAM(work_bytes + VRAM_HEADROOM);
+  if (work_bytes + VRAM_HEADROOM > free_mem) {
     cleanup();
     return;
   }
