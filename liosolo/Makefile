@@ -32,7 +32,7 @@ else ifeq ($(intel),2)
   LIBS += -module ../lioamber/obj -I../lioamber/obj
 else
   FC    = gfortran
-  FLAGS+= -cpp
+  FLAGS+= -cpp -fimplicit-none -Wimplicit-interface -Wunused-variable -Wunused-label
   LIBS += -I../lioamber/obj -J../lioamber/obj
 endif
 

@@ -87,10 +87,10 @@ subroutine TD(fock_aop, rho_aop, fock_bop, rho_bop)
    type(operator), intent(inout)           :: rho_aop, fock_aop
    type(operator), intent(inout), optional :: rho_bop, fock_bop
 
-   LIODBLE  :: E, En, E1, E2, E1s, Eexact, Es, Ens = 0.0D0, Ex, t, dt_magnus, dt_lpfrg
+   LIODBLE  :: E, En, E1, E2, E1s, Eexact, Es, Ens, Ex, t, dt_magnus, dt_lpfrg
    integer :: M2, igpu, istep
-   integer :: lpfrg_steps = 200, chkpntF1a = 185, chkpntF1b = 195
-   logical :: is_lpfrg = .false. , fock_restart = .false.
+   integer :: lpfrg_steps, chkpntF1a, chkpntF1b
+   logical :: is_lpfrg, fock_restart
    character(len=20) :: restart_filename
    integer :: prev_blas_threads, td_blas_threads, prev_omp_threads
 
@@ -123,6 +123,12 @@ subroutine TD(fock_aop, rho_aop, fock_bop, rho_bop)
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
    call g2g_timer_start('TD')
    call g2g_timer_start('td-inicio')
+   Ens          = 0.0D0
+   lpfrg_steps  = 200
+   chkpntF1a    = 185
+   chkpntF1b    = 195
+   is_lpfrg     = .false.
+   fock_restart = .false.
 
 !------------------------------------------------------------------------------!
 !TBDFT: defining TBDFT matrix size

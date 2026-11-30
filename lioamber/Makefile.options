@@ -152,6 +152,8 @@ ifeq ($(intel),0)
   # `implicit real*8(a-h,o-z)` legacy rule are unaffected).
   FFLAGS += -Wimplicit-interface -Waliasing
   FFLAGS += -Wcompare-reals -Wunused-dummy-argument -Wunused-variable
+  FFLAGS += -Wunused-parameter -Wunused-label -Wunused-function
+  FFLAGS += -Wshadow -Winteger-division -Wtabs -Wunderflow
   FFLAGS += -Wline-truncation -Wcharacter-truncation -Wsurprising
   FFLAGS += -Wreturn-type -Wzerotrip -Wundefined-do-loop -Wdo-subscript
   FFLAGS += -Wintrinsic-shadow -Wconversion -Wreal-q-constant

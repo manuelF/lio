@@ -17,14 +17,15 @@ subroutine CDFT(fock_a, rho_a, fock_b, rho_b, Pmat_v, coefs, coefs_b, overlap, &
    type(operator), intent(inout)       :: fock_a, rho_a, fock_b, rho_b
 
    integer :: cdft_iter, max_cdft_iter
-   logical :: cdft_converged = .false.
+   logical :: cdft_converged
    LIODBLE :: energ, energ2, Sab
    LIODBLE, allocatable :: Pmat_old(:), Hmat(:,:), Pmat_gnd(:)
    LIODBLE, allocatable :: Wmat_vec(:), Wmat(:,:)
    LIODBLE, allocatable :: Wmat_vec_b(:), Wmat_b(:,:) ! For open shell...
 
 
-   max_cdft_iter = 100
+   cdft_converged = .false.
+   max_cdft_iter  = 100
    cdft_iter     = 0
    allocate(Pmat_old(size(Pmat_v,1)), Pmat_gnd(size(Pmat_v,1)))
 

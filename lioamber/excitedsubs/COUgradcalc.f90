@@ -105,19 +105,24 @@ use basis_data, only: cool, cools, kkind, kkinds, kknumd, kknums, Gchol
    ! Calculation of variational coefficients with differents densities.
    ! Solve G * af = Rc directly using the Cholesky factor G = U^T U when
    ! available (matches subm_int2/subm_int3lu; avoids forming G^-1).
-   if (allocated(Gchol) .and. size(Gchol, 1) == Md .and. &
-       size(Gchol, 2) == Md) then
-      afE(1:Md) = RcE(1:Md)
-      afD(1:Md) = RcD(1:Md)
-      afX(1:Md) = RcX(1:Md)
-      call dtrsv('U', 'T', 'N', Md, Gchol, Md, afE, 1)
-      call dtrsv('U', 'N', 'N', Md, Gchol, Md, afE, 1)
-      call dtrsv('U', 'T', 'N', Md, Gchol, Md, afD, 1)
-      call dtrsv('U', 'N', 'N', Md, Gchol, Md, afD, 1)
-      call dtrsv('U', 'T', 'N', Md, Gchol, Md, afX, 1)
-      call dtrsv('U', 'N', 'N', Md, Gchol, Md, afX, 1)
-   else
-      do m_ind = 1, Md
+   use_gchol_cou: block
+      logical :: has_gchol
+      has_gchol = .false.
+      if (allocated(Gchol)) then
+         has_gchol = (size(Gchol, 1) == Md .and. size(Gchol, 2) == Md)
+      endif
+      if (has_gchol) then
+         afE(1:Md) = RcE(1:Md)
+         afD(1:Md) = RcD(1:Md)
+         afX(1:Md) = RcX(1:Md)
+         call dtrsv('U', 'T', 'N', Md, Gchol, Md, afE, 1)
+         call dtrsv('U', 'N', 'N', Md, Gchol, Md, afE, 1)
+         call dtrsv('U', 'T', 'N', Md, Gchol, Md, afD, 1)
+         call dtrsv('U', 'N', 'N', Md, Gchol, Md, afD, 1)
+         call dtrsv('U', 'T', 'N', Md, Gchol, Md, afX, 1)
+         call dtrsv('U', 'N', 'N', Md, Gchol, Md, afX, 1)
+      else
+         do m_ind = 1, Md
          afE(m_ind) = 0.0D0
          afD(m_ind) = 0.0D0
          afX(m_ind) = 0.0D0
@@ -148,7 +153,8 @@ use basis_data, only: cool, cools, kkind, kkinds, kknumd, kknums, Gchol
                      RcX(k_ind) * Ginv(k_ind + (2*Md-m_ind)*(m_ind-1)/2)
          enddo
       enddo
-   endif
+      endif
+   end block use_gchol_cou
 
    deallocate(RcE,RcD,RcX)
 end subroutine varcoef_calc

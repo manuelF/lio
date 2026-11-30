@@ -181,25 +181,31 @@ subroutine int3lu(E2, rho, Fmat_b, Fmat, Gmat, Ginv, Hmat, open_shell, memo, &
          if (open_shell) Fmat_b(1:MM) = Hmat(1:MM)
       endif
 
-      if (allocated(Gchol) .and. size(Gchol, 1) == Md .and. &
-          size(Gchol, 2) == Md) then
-         ! Backward-stable Cholesky solve (G = U^T U):
-         !   U^T y = Rc  =>  y^T y = Rc^T G^-1 Rc  (O(sqrt(kappa(G))*u))
-         !   U  af = y   =>  af    = G^-1 Rc
-         ! Halves FLOPs & memory traffic vs two packed DSPMVs (Ginv + Gmat)
-         ! while preserving Dunlap variational accuracy (< 1e-11 Eh).
-         aux_w(1:Md) = Rc_w(1:Md)
-         call dtrsv('U', 'T', 'N', Md, Gchol, Md, aux_w, 1)
-         Ea = ddot(Md, aux_w, 1, aux_w, 1)
-         Eb = Ea
-         af(1:Md) = aux_w(1:Md)
-         call dtrsv('U', 'N', 'N', Md, Gchol, Md, af, 1)
-      else
-         call dspmv('L', Md, 1.0D0, Ginv, Rc_w, 1, 0.0D0, af, 1)
-         Ea = ddot(Md, af, 1, Rc_w, 1)
-         call dspmv('L', Md, 1.0D0, Gmat, af, 1, 0.0D0, aux_w, 1)
-         Eb = ddot(Md, af, 1, aux_w, 1)
-      endif
+      cholesky_memo: block
+         logical :: has_gchol
+         has_gchol = .false.
+         if (allocated(Gchol)) then
+            has_gchol = (size(Gchol, 1) == Md .and. size(Gchol, 2) == Md)
+         endif
+         if (has_gchol) then
+            ! Backward-stable Cholesky solve (G = U^T U):
+            !   U^T y = Rc  =>  y^T y = Rc^T G^-1 Rc  (O(sqrt(kappa(G))*u))
+            !   U  af = y   =>  af    = G^-1 Rc
+            ! Halves FLOPs & memory traffic vs two packed DSPMVs (Ginv + Gmat)
+            ! while preserving Dunlap variational accuracy (< 1e-11 Eh).
+            aux_w(1:Md) = Rc_w(1:Md)
+            call dtrsv('U', 'T', 'N', Md, Gchol, Md, aux_w, 1)
+            Ea = ddot(Md, aux_w, 1, aux_w, 1)
+            Eb = Ea
+            af(1:Md) = aux_w(1:Md)
+            call dtrsv('U', 'N', 'N', Md, Gchol, Md, af, 1)
+         else
+            call dspmv('L', Md, 1.0D0, Ginv, Rc_w, 1, 0.0D0, af, 1)
+            Ea = ddot(Md, af, 1, Rc_w, 1)
+            call dspmv('L', Md, 1.0D0, Gmat, af, 1, 0.0D0, aux_w, 1)
+            Eb = ddot(Md, af, 1, aux_w, 1)
+         endif
+      end block cholesky_memo
 
       call g2g_timer_stop('int3lu - start')
       call g2g_timer_start('int3lu')
@@ -254,12 +260,17 @@ subroutine int3lu(E2, rho, Fmat_b, Fmat, Gmat, Ginv, Hmat, open_shell, memo, &
       ! G * af = Rc with Eb = Rc^T G^-1 Rc (eliminates 1.24 GB Ginv_dev on GPU
       ! and the single-threaded Eb loop), (3) upload af to GPU, and (4) GPU
       ! Fock build (skipped when energy_only=.true., e.g. Finalize SCF).
-      if (.not. allocated(Rc_w) .or. size(Rc_w) /= Md) then
-         if (allocated(Rc_w))  deallocate(Rc_w)
-         if (allocated(aux_w)) deallocate(aux_w)
-         allocate(Rc_w(Md), aux_w(Md))
-         saved_Md = Md
-      endif
+      alloc_rcw: block
+         logical :: need_rcw
+         need_rcw = .true.
+         if (allocated(Rc_w)) need_rcw = (size(Rc_w) /= Md)
+         if (need_rcw) then
+            if (allocated(Rc_w))  deallocate(Rc_w)
+            if (allocated(aux_w)) deallocate(aux_w)
+            allocate(Rc_w(Md), aux_w(Md))
+            saved_Md = Md
+         endif
+      end block alloc_rcw
 
       if (do_fock) then
          Fmat(1:MM) = Hmat(1:MM)
@@ -268,18 +279,24 @@ subroutine int3lu(E2, rho, Fmat_b, Fmat, Gmat, Ginv, Hmat, open_shell, memo, &
 
       call aint_coulomb_rc(Rc_w)
 
-      if (allocated(Gchol) .and. size(Gchol, 1) == Md .and. &
-          size(Gchol, 2) == Md) then
-         aux_w(1:Md) = Rc_w(1:Md)
-         call dtrsv('U', 'T', 'N', Md, Gchol, Md, aux_w, 1)
-         Eb = ddot(Md, aux_w, 1, aux_w, 1)
-         af(1:Md) = aux_w(1:Md)
-         call dtrsv('U', 'N', 'N', Md, Gchol, Md, af, 1)
-      else
-         call dspmv('L', Md, 1.0D0, Ginv, Rc_w, 1, 0.0D0, af, 1)
-         call dspmv('L', Md, 1.0D0, Gmat, af, 1, 0.0D0, aux_w, 1)
-         Eb = ddot(Md, af, 1, aux_w, 1)
-      endif
+      cholesky_nomemo: block
+         logical :: has_gchol
+         has_gchol = .false.
+         if (allocated(Gchol)) then
+            has_gchol = (size(Gchol, 1) == Md .and. size(Gchol, 2) == Md)
+         endif
+         if (has_gchol) then
+            aux_w(1:Md) = Rc_w(1:Md)
+            call dtrsv('U', 'T', 'N', Md, Gchol, Md, aux_w, 1)
+            Eb = ddot(Md, aux_w, 1, aux_w, 1)
+            af(1:Md) = aux_w(1:Md)
+            call dtrsv('U', 'N', 'N', Md, Gchol, Md, af, 1)
+         else
+            call dspmv('L', Md, 1.0D0, Ginv, Rc_w, 1, 0.0D0, af, 1)
+            call dspmv('L', Md, 1.0D0, Gmat, af, 1, 0.0D0, aux_w, 1)
+            Eb = ddot(Md, af, 1, aux_w, 1)
+         endif
+      end block cholesky_nomemo
 
       call aint_coulomb_set_af(af)
 

@@ -4,8 +4,9 @@ subroutine cdft_initialise(n_atoms, atom_z)
 
    implicit none
    integer, intent(in) :: n_atoms, atom_Z(:)
-   integer             :: J_size = 0, ii, jj
+   integer             :: J_size, ii, jj
 
+   J_size = 0
    if (cdft_c%do_chrg .and. cdft_c%do_spin) then
       J_size = 2 * cdft_c%n_regions -2
       cdft_c%sp_idx = cdft_c%n_regions -1

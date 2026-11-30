@@ -39,8 +39,9 @@ subroutine lionml_read(file_unit, extern_stat )
    integer, intent(in)            :: file_unit
    integer, intent(out), optional :: extern_stat
    integer                        :: intern_stat
-   logical                        :: main_nml_found = .true.
+   logical                        :: main_nml_found
 
+   main_nml_found = .true.
    if ( present(extern_stat) ) extern_stat = 0
 
    ! Old lio namelist.

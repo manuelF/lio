@@ -691,8 +691,9 @@ subroutine tbdft_calibration(E, fock_aop, rho_aop, fock_bop, rho_bop)
    LIODBLE :: q(natom)
    LIODBLE :: escale_f
    integer :: niter, ii
-   logical :: converged=.false.
+   logical :: converged
 
+   converged = .false.
    escale_f=1.0d0
 
    write(*,'(A)') "INITIATING TB CHARGE CONVERGENCY"

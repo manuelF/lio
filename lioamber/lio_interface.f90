@@ -67,12 +67,19 @@ module lio_interface
          integer, optional, intent(inout) :: extern_stat
       end subroutine read_options
 
+      subroutine read_coords(inputCoord)
+         character(len=20), intent(in) :: inputCoord
+      end subroutine read_coords
+
       subroutine lio_defaults()
       end subroutine lio_defaults
 
       subroutine init_lio_common(natomin, Izin, nclatom, callfrom)
          integer, intent(in) :: natomin, nclatom, callfrom, Izin(natomin)
       end subroutine init_lio_common
+
+      subroutine lio_finalize()
+      end subroutine lio_finalize
 
       subroutine dft_get_qm_forces(dxyzqm)
          LIODBLE :: dxyzqm(3, *)

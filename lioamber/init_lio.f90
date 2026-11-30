@@ -162,8 +162,7 @@ subroutine init_lio_common(natomin, Izin, nclatom, callfrom)
 
     if (iostat > 0) then
       stop
-      return
-   endif
+    endif
 
     allocate(d(natom, natom), v(ntatom,3), Em(ntatom), Rm(ntatom))
     allocate(Fmat_vec(MM), Fmat_vec2(MM), Pmat_vec(MM), Hmat_vec(MM), &
@@ -185,7 +184,6 @@ subroutine init_lio_common(natomin, Izin, nclatom, callfrom)
     call drive(iostat)
     if (iostat > 0) then
       stop
-      return
     endif
     call dftd3_setup(natom, Iz)
 

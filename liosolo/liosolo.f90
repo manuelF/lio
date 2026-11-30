@@ -3,15 +3,16 @@
 !---------------------------------------------------------------------
 program liosolo
 
-    use garcha_mod , only : natom, nsol, Iz, writeforces, writexyz
-    use basis_data , only : basis_set, fitting_set, int_basis
-    use ECP_mod    , only : ecpmode
-    use fileio_data, only : verbose
-    use fileio     , only : lio_logo
+    use garcha_mod   , only : natom, nsol, Iz, writexyz
+    use basis_data   , only : basis_set, fitting_set, int_basis
+    use fileio_data  , only : verbose
+    use fileio       , only : lio_logo
+    use lio_interface, only : lio_defaults, read_options, read_coords, &
+                              init_lio_common, liomain, lio_finalize
 
     implicit none
-    character(len=20) :: argument, inpfile, inpbasis, inpcoords
-    integer           :: ifind, ierr, i, k, narg, ios
+    character(len=20) :: argument, inpfile, inpcoords
+    integer           :: ierr, i, narg
     real*8            :: dipxyz(3), escf
 
     ! Calls default values for variables.

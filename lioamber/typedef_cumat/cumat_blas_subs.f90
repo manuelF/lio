@@ -13,7 +13,9 @@ subroutine add_mat_r(this, bmat, alfa, stat)
    class(cumat_r), intent(inout)           :: this
    integer       , intent(inout), optional :: stat
 
-   integer :: my_stat = 0
+   integer :: my_stat
+
+   my_stat = 0
 
 #ifdef CUBLAS
    my_stat = cublas_daxpy(this%mat_size * this%mat_size, alfa, &
@@ -35,7 +37,9 @@ subroutine mat_mul_r(this, bmat, cmat, alfa, beta, stat)
    class(cumat_r), intent(inout)           :: this
    integer       , intent(inout), optional :: stat
 
-   integer :: my_stat = 0
+   integer :: my_stat
+
+   my_stat = 0
 
 #ifdef CUBLAS
    my_stat = cublas_dgemm('N', 'N', this%mat_size, this%mat_size,        &
@@ -61,7 +65,9 @@ subroutine add_mat_x(this, bmat, alfa, stat)
    class(cumat_x), intent(inout)           :: this
    integer       , intent(inout), optional :: stat
 
-   integer :: my_stat = 0
+   integer :: my_stat
+
+   my_stat = 0
 
 #ifdef CUBLAS
    my_stat = cublas_xaxpy(this%mat_size * this%mat_size, alfa, &
@@ -81,7 +87,9 @@ subroutine mat_mul_x(this, bmat, cmat, alfa, beta, stat)
    class(cumat_x), intent(inout)           :: this
    integer       , intent(inout), optional :: stat
 
-   integer :: my_stat = 0
+   integer :: my_stat
+
+   my_stat = 0
 
 #ifdef CUBLAS
    my_stat = cublas_xgemm('N', 'N', this%mat_size, this%mat_size,        &

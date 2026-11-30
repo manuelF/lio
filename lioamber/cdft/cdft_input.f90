@@ -4,13 +4,17 @@ subroutine cdft_input_read(input_UID)
    implicit none
    integer, intent(in) :: input_UID
    
-   character(len=10) :: buffer = " "
-   integer           :: ios = 0
-   integer           :: inp_spin  = 0
-   integer           :: inp_chrg  = 0
-   integer           :: inp_mixed = 0
+   character(len=10) :: buffer
+   integer           :: ios
+   integer           :: inp_spin
+   integer           :: inp_chrg
+   integer           :: inp_mixed
    integer           :: ii
-   
+
+   buffer    = " "
+   inp_spin  = 0
+   inp_chrg  = 0
+   inp_mixed = 0
    rewind(input_UID)
    ios = 0
    do while ((trim(buffer) /= "{CDFT}") .and. (ios == 0) )

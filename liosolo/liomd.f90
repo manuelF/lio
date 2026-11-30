@@ -3,21 +3,22 @@ program liomd
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!
 ! Make an NVE ensamble MD.
 
-    use garcha_mod, only : natom, ntatom, nsol, Iz, r, rqm
-    use liosubs   , only : write_energy, write_geom, set_masses, nuclear_verlet
-    use basis_data , only : basis_set, fitting_set, int_basis
-    use fileio_data, only: verbose
-    use ehrensubs
+    use garcha_mod   , only : natom, nsol, Iz, r, rqm
+    use liosubs      , only : write_energy, write_geom, set_masses, nuclear_verlet
+    use basis_data   , only : basis_set, fitting_set, int_basis
+    use fileio_data  , only : verbose
+    use lio_interface, only : lio_defaults, read_options, read_coords, &
+                              init_lio_common, liomain, dft_get_qm_forces, &
+                              lio_finalize
 
     implicit none
-    real*8  :: escf, dipxyz(3), timeStep, Kenergy, Uenergy
-    integer :: ii, kk, narg, nqnuc, ios, nn, md_steps, charge
-    logical :: filexist
+    real*8  :: escf, dipxyz(3), timeStep, Kenergy
+    integer :: ii, kk, narg, nn, md_steps, ierr
 
-    character(len=20)   :: argument, inpfile, inpbasis, inpcoords
+    character(len=20)   :: argument, inpfile, inpcoords
     real*8, allocatable :: oldpos(:,:), nowpos(:,:), newpos(:,:),  &
                            nowvel(:,:), nowfrc(:,:), atom_mass(:), &
-                           dxyzqm(:,:), dxyzcl(:,:)
+                           dxyzqm(:,:)
 
     ! Loads default variable values.
     call lio_defaults()
@@ -46,11 +47,12 @@ program liomd
     enddo
 
     ! Reads runtime options and input coordinates.
-    call read_options(inpfile, charge)
+    ierr = 0
+    call read_options(inpfile, ierr)
     call read_coords(inpcoords)
 
     ! Initializes variables.
-    call init_lio_common(natom, Iz, nsol, charge, 0)
+    call init_lio_common(natom, Iz, nsol, 0)
 
     ! ALLOCATION AND INITIALIZATION
     if (allocated(dxyzqm)) deallocate (dxyzqm)
@@ -72,6 +74,8 @@ program liomd
         enddo
     enddo
 
+    escf      = 0.0d0
+    Kenergy   = 0.0d0
     md_steps  = 0
     timeStep = 0.0001                 ! In ps.
     timeStep = timeStep * 41341.0d0  ! In A.U.
@@ -81,7 +85,6 @@ program liomd
 
     do nn = 1, md_steps + 1
         call liomain(escf, dipxyz)
-        Uenergy = escf
         call dft_get_qm_forces(dxyzqm)
         do kk = 1, 3
             do ii= 1, natom
@@ -107,6 +110,5 @@ program liomd
 
     call lio_finalize()
 
-100 format (I5, 2x, f10.6, 2x, f10.6, 2x, f10.6)
 end program
 !%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%!

@@ -16,6 +16,9 @@ subroutine BChange_AOtoON_r(this, Xmat, Nsize, invert_mode)
       if (invert_mode) mode = 'inv'
    endif
 
+   ! Nsize is kept for interface parity with BChange_AOtoON_x.
+   if (Nsize < 0) continue
+
    ! Seed data_ON with data_AO (handles (re)allocation), then transform it in
    ! place — drops the separate Dmat scratch (one M*M allocation + copy) that
    ! the old path used. Numerically identical: same DGEMMs on the same data.
@@ -38,6 +41,9 @@ subroutine BChange_ONtoAO_r(this, Xmat, Nsize, invert_mode)
    if (present(invert_mode)) then
       if (invert_mode) mode = 'dir'
    endif
+
+   ! Nsize is kept for interface parity with BChange_ONtoAO_x.
+   if (Nsize < 0) continue
 
    ! Seed data_AO with data_ON, transform in place (see BChange_AOtoON_r).
    call this%Sets_data_AO(this%data_ON)

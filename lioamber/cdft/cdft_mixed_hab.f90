@@ -139,12 +139,13 @@ subroutine orthog_Hab(Hab, Sab, Ea, Eb, Wab, Hortho)
    LIODBLE, intent(in)  :: Sab, Ea, Eb, Hab, Wab
    LIODBLE, intent(out) :: Hortho(2,2)
 
-   logical :: easy_orthog  = .true.
+   logical :: easy_orthog
    LIODBLE, allocatable :: Smat(:,:), Hmat(:,:)
    LIODBLE, allocatable :: Umat(:,:), tmpmat(:,:)
    LIODBLE, allocatable :: evals(:), work(:)
    integer :: info, ii
 
+   easy_orthog = .true.
    ! Yet another orthogonalisation. We do W*C = S*C*n, where
    ! n is a diagonal matrix containing the eigenvalues. 
    ! We use DSYGV to solve the generalised eigenvalue problem.

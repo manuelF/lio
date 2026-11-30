@@ -90,8 +90,8 @@ subroutine SCF(E, fock_aop, rho_aop, fock_bop, rho_bop)
 
 
    integer :: niter
-   logical :: converged     = .false.
-   logical :: changed_to_LS = .false.
+   logical :: converged
+   logical :: changed_to_LS
    integer :: igpu
 
    ! Persistent ON-basis MO eigenvector buffers (avoid per-iter allocate/free
