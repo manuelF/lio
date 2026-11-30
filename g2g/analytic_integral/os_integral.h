@@ -53,7 +53,7 @@ class OSIntegral {
   G2G::CudaMatrix<double> partial_energies_dev;
   G2G::CudaMatrix<double> partial_qm_forces_dev;
 
-  int my_device;
+  int my_device = 0;
   size_t input_pool_reserved = 0;
   uint64_t input_pool_gen = 0;
   size_t output_pool_reserved = 0;

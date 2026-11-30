@@ -5,7 +5,7 @@
 #include <cassert>
 
 // TODO: para cuando es multiplo, le suma igual y no deberia
-#define COALESCED_DIMENSION(d) (d + 32 - (d % 32))
+#define COALESCED_DIMENSION(d) ((d) + 32 - ((d) % 32))
 
 #include "cuda_includes.h"
 #include "scalar_vector_types.h"

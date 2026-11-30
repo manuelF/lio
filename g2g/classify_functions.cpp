@@ -11,7 +11,7 @@ using namespace G2G;
 
 template <class scalar_type>
 void PointGroup<scalar_type>::assign_functions(
-    HostMatrix<double> dists, const std::vector<double>& min_exps,
+    const HostMatrix<double>& dists, const std::vector<double>& min_exps,
     const std::vector<double>& min_coeff) {
   uint func = 0;
   set<uint> functions_set;
@@ -140,8 +140,10 @@ void PointGroup<scalar_type>::assign_functions_as_sphere(
   compute_nucleii_maps();
 }
 
+namespace G2G {
 #if FULL_DOUBLE
 template class PointGroup<double>;
 #else
 template class PointGroup<float>;
 #endif
+}  // namespace G2G

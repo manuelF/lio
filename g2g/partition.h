@@ -147,7 +147,7 @@ class PointGroup {
                                   const std::vector<double>&);
   void assign_functions_as_cube(const double3&, const std::vector<double>&,
                                 const std::vector<double>&);
-  void assign_functions(HostMatrix<double>, const std::vector<double>&,
+  void assign_functions(const HostMatrix<double>&, const std::vector<double>&,
                         const std::vector<double>&);
 
   bool operator<(const PointGroup<scalar_type>& T) const;

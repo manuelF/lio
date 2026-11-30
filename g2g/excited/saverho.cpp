@@ -58,8 +58,6 @@ template<class scalar_type> void PointGroupCPU<scalar_type>::
    bool compute_forces = false;
    compute_functions(compute_forces,!lda);
    HostMatrix<scalar_type> rmm_input(group_m,group_m);
-   int* numeros = new int[group_m];
-   int M = fortran_vars.m;
    get_rmm_input(rmm_input);
    rho_values.resize(4, npoints);
 

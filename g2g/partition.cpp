@@ -495,6 +495,8 @@ void Partition::rebalance(vector<double>& times, vector<double>& finishes) {
   const int kRebalanceRounds = 5;
   const double kImbalanceTolerance = 0.02;  // stop when skew < 2% of finish time
   for (int device = 0; device < kDeviceClasses; device++) {
+    if (device == 0 && cpu_threads < 2) continue;
+    if (device == 1 && gpu_threads < 2) continue;
     for (int rondas = 0; rondas < kRebalanceRounds; rondas++) {
       int largest = 0;
       int smallest = 0;
@@ -775,31 +777,37 @@ void Partition::solve(Timers& timers, bool compute_rmm, bool lda,
       int ind = work[i][j];
       Timer element;
       element.start_and_sync();
+      HostMatrix<double> dummy_becke_dens;
+      HostMatrix<double> dummy_becke_spin;
+      HostMatrix<double>& b_dens =
+          fortran_vars.becke ? becke_dens[i] : dummy_becke_dens;
+      HostMatrix<double>& b_spin =
+          (fortran_vars.becke && OPEN) ? becke_spin[i] : dummy_becke_spin;
       if (OPEN) {
         if (ind >= cubes.size()) {
           spheres[ind - cubes.size()]->solve_opened(
               ts, compute_rmm, lda, compute_forces, compute_energy,
               local_energy, fort_forces_ms[i],
-              rmm_outputs_a[i], rmm_outputs_b[i], becke_dens[i],
-              becke_spin[i], cdft_vars_local);
+              rmm_outputs_a[i], rmm_outputs_b[i], b_dens, b_spin,
+              cdft_vars_local);
         } else {
           cubes[ind]->solve_opened(
               ts, compute_rmm, lda, compute_forces, compute_energy,
               local_energy, fort_forces_ms[i],
-              rmm_outputs_a[i], rmm_outputs_b[i], becke_dens[i],
-              becke_spin[i], cdft_vars_local);
+              rmm_outputs_a[i], rmm_outputs_b[i], b_dens, b_spin,
+              cdft_vars_local);
         }
       } else {
         if (ind >= cubes.size()) {
           spheres[ind - cubes.size()]->solve_closed(
               ts, compute_rmm, lda, compute_forces, compute_energy,
-              local_energy, fort_forces_ms[i], 1, rmm_outputs[i],
-              becke_dens[i], cdft_vars_local);
+              local_energy, fort_forces_ms[i], 1, rmm_outputs[i], b_dens,
+              cdft_vars_local);
         } else {
           cubes[ind]->solve_closed(ts, compute_rmm, lda, compute_forces,
                                    compute_energy, local_energy,
                                    fort_forces_ms[i], 1, rmm_outputs[i],
-                                   becke_dens[i], cdft_vars_local);
+                                   b_dens, cdft_vars_local);
         }
       }
 
