@@ -860,6 +860,28 @@ def _post_diag_open_gpu(
     )
 
 
+@partial(jax.jit, static_argnames=("n_occ_max",))
+def _initial_guess_gpu_f32(
+    f_guess: jax.Array,
+    x_mat: jax.Array,
+    n_occ_max: int,
+) -> jax.Array:
+    """Fast FP32 GPU Extended-Huckel/core initial guess (only occupied MOs transformed)."""
+    x32 = x_mat.astype(jnp.float32)
+    f32 = f_guess.astype(jnp.float32)
+    f_on = jnp.matmul(
+        x32.T,
+        jnp.matmul(f32, x32, precision=jax.lax.Precision.HIGHEST),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    f_sym = jnp.float32(0.5) * (f_on + f_on.T)
+    _, c_on = jnp.linalg.eigh(f_sym)
+    c_occ = c_on[:, :n_occ_max]
+    c_ao = jnp.matmul(x32, c_occ, precision=jax.lax.Precision.HIGHEST)
+    signs = jnp.where(c_ao[0, :] < 0.0, jnp.float32(-1.0), jnp.float32(1.0))
+    return (c_ao * signs[None, :]).astype(jnp.float64)
+
+
 def _build_initial_density(
     cfg: LioConfig,
     geom: SystemGeometry,
@@ -952,9 +974,25 @@ def _build_initial_density(
         c_ao_np = c_ao_np * signs[None, :]
     else:
         assert x_mat_j is not None
-        f_on_j = jnp.matmul(x_mat_j.T, jnp.matmul(jnp.asarray(f_guess), x_mat_j))
-        _, c_on_j = _diag_fock_on_gpu(f_on_j)
-        c_ao_np = np.asarray(_moc_basechange_gpu(x_mat_j, c_on_j))
+        n_occ_max = max(nco, nco_b) if cfg.open_shell else nco
+        if n_occ_max > 0:
+            c_ao_occ_j = _initial_guess_gpu_f32(jnp.asarray(f_guess, dtype=jnp.float32), x_mat_j, n_occ_max)
+            if not cfg.open_shell:
+                p_tot_j = (
+                    jnp.float32(2.0)
+                    * jnp.matmul(
+                        c_ao_occ_j.astype(jnp.float32),
+                        c_ao_occ_j.astype(jnp.float32).T,
+                        precision=jax.lax.Precision.HIGHEST,
+                    )
+                ).astype(jnp.float64)
+                return np.asarray(p_tot_j, dtype=np.float64), None, math.sqrt(2.0) * np.asarray(c_ao_occ_j, dtype=np.float64), None
+            ca_j = c_ao_occ_j[:, :nco].astype(jnp.float32)
+            cb_j = c_ao_occ_j[:, :nco_b].astype(jnp.float32)
+            pa_np = np.asarray(jnp.matmul(ca_j, ca_j.T, precision=jax.lax.Precision.HIGHEST), dtype=np.float64) if nco > 0 else np.zeros((m, m), dtype=np.float64)
+            pb_np = np.asarray(jnp.matmul(cb_j, cb_j.T, precision=jax.lax.Precision.HIGHEST), dtype=np.float64) if nco_b > 0 else np.zeros((m, m), dtype=np.float64)
+            return pa_np, pb_np, (np.asarray(c_ao_occ_j[:, :nco], dtype=np.float64) if nco > 0 else None), (np.asarray(c_ao_occ_j[:, :nco_b], dtype=np.float64) if nco_b > 0 else None)
+        c_ao_np = np.zeros((m, 0), dtype=np.float64)
 
     if not cfg.open_shell:
         ca_raw = c_ao_np[:, :nco]
