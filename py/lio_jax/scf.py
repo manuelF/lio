@@ -247,7 +247,7 @@ def _diis_commut_and_err_gpu(
 
 @jax.jit
 def _diis_emat_row_closed_gpu(err_ring: jax.Array, comm: jax.Array) -> jax.Array:
-    return -jnp.einsum("ijk,jk->i", err_ring, comm)
+    return -jnp.matmul(err_ring.reshape(err_ring.shape[0], -1), comm.reshape(-1))
 
 
 @jax.jit
@@ -257,12 +257,18 @@ def _diis_emat_row_open_gpu(
     err_ring_b: jax.Array,
     comm_b: jax.Array,
 ) -> jax.Array:
-    return -(jnp.einsum("ijk,jk->i", err_ring_a, comm_a) + jnp.einsum("ijk,jk->i", err_ring_b, comm_b))
+    return -(
+        jnp.matmul(err_ring_a.reshape(err_ring_a.shape[0], -1), comm_a.reshape(-1))
+        + jnp.matmul(err_ring_b.reshape(err_ring_b.shape[0], -1), comm_b.reshape(-1))
+    )
 
 
 @jax.jit
 def _diis_extrapolate_fock_gpu(w_ring: jax.Array, fock_ring: jax.Array) -> jax.Array:
-    return jnp.einsum("k,kij->ij", w_ring, fock_ring)
+    acc0 = jnp.zeros((fock_ring.shape[1], fock_ring.shape[2]), dtype=fock_ring.dtype)
+    return jax.lax.fori_loop(
+        0, fock_ring.shape[0], lambda k, acc: acc + w_ring[k] * fock_ring[k], acc0
+    )
 
 
 @jax.jit
@@ -501,7 +507,7 @@ def _diis_setup_occ_closed_gpu(
     f_on_a, comm_a, max_a, avg_a = _diis_commut_occ_impl(f_ao_a, c_on_occ_a, occ_f, x_mat)
     fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
     err_ring_a = err_ring_a.at[diis_head].set(comm_a)
-    all_dots = -jnp.einsum("ijk,jk->i", err_ring_a, comm_a)
+    all_dots = -jnp.matmul(err_ring_a.reshape(err_ring_a.shape[0], -1), comm_a.reshape(-1))
     host_pack = jnp.concatenate([jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a]), all_dots])
     return fock_ring_a, err_ring_a, host_pack
 
@@ -522,7 +528,7 @@ def _diis_setup_ao_closed_gpu(
     f_on_a, comm_a, max_a, avg_a = _diis_commut_ao_impl(f_ao_a, rho_a, x_mat, y_mat)
     fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
     err_ring_a = err_ring_a.at[diis_head].set(comm_a)
-    all_dots = -jnp.einsum("ijk,jk->i", err_ring_a, comm_a)
+    all_dots = -jnp.matmul(err_ring_a.reshape(err_ring_a.shape[0], -1), comm_a.reshape(-1))
     host_pack = jnp.concatenate([jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a]), all_dots])
     return fock_ring_a, err_ring_a, host_pack
 
@@ -551,8 +557,8 @@ def _diis_setup_occ_open_gpu(
     fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b)
     err_ring_b = err_ring_b.at[diis_head].set(comm_b)
     all_dots = -(
-        jnp.einsum("ijk,jk->i", err_ring_a, comm_a)
-        + jnp.einsum("ijk,jk->i", err_ring_b, comm_b)
+        jnp.matmul(err_ring_a.reshape(err_ring_a.shape[0], -1), comm_a.reshape(-1))
+        + jnp.matmul(err_ring_b.reshape(err_ring_b.shape[0], -1), comm_b.reshape(-1))
     )
     host_pack = jnp.concatenate([
         jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b]),
@@ -585,8 +591,8 @@ def _diis_setup_ao_open_gpu(
     fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b)
     err_ring_b = err_ring_b.at[diis_head].set(comm_b)
     all_dots = -(
-        jnp.einsum("ijk,jk->i", err_ring_a, comm_a)
-        + jnp.einsum("ijk,jk->i", err_ring_b, comm_b)
+        jnp.matmul(err_ring_a.reshape(err_ring_a.shape[0], -1), comm_a.reshape(-1))
+        + jnp.matmul(err_ring_b.reshape(err_ring_b.shape[0], -1), comm_b.reshape(-1))
     )
     host_pack = jnp.concatenate([
         jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b]),
@@ -601,10 +607,14 @@ def _diis_extrapolate_fock_open_gpu(
     fock_ring_a: jax.Array,
     fock_ring_b: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    return (
-        jnp.einsum("k,kij->ij", w_ring, fock_ring_a),
-        jnp.einsum("k,kij->ij", w_ring, fock_ring_b),
+    acc0 = jnp.zeros((fock_ring_a.shape[1], fock_ring_a.shape[2]), dtype=fock_ring_a.dtype)
+    fa = jax.lax.fori_loop(
+        0, fock_ring_a.shape[0], lambda k, acc: acc + w_ring[k] * fock_ring_a[k], acc0
     )
+    fb = jax.lax.fori_loop(
+        0, fock_ring_b.shape[0], lambda k, acc: acc + w_ring[k] * fock_ring_b[k], acc0
+    )
+    return fa, fb
 
 
 @jax.jit
