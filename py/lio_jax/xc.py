@@ -682,11 +682,13 @@ def build_xc_cache(
             pallas_data=p_data,
         )
 
-    # Tier-2 Hybrid `PointGroup`-Pruned Multi-Tier Sparse (`M_cap=256`, `M_cap=768`) + Core Dense (`M`) Cache!
+    # Tier-2 Hybrid `PointGroup`-Pruned Multi-Tier Sparse (`M_cap=256`, `768`, `1280`) + Core Dense (`M`) Cache!
     sparse_groups_1: list[GridGroup] = []
     sparse_groups_2: list[GridGroup] = []
+    sparse_groups_3: list[GridGroup] = []
     core_groups: list[GridGroup] = []
     m_cap2, s_cap2, tile_pts2 = 768, 384, 1024
+    m_cap3, s_cap3, tile_pts3 = 1280, 640, 512
     if m > M_SPARSE_CAP:
         for g in groups:
             if len(g.func_indices) == 0:
@@ -695,6 +697,8 @@ def build_xc_cache(
                 sparse_groups_1.append(g)
             elif m >= 1024 and len(g.func_indices) <= m_cap2 and len(g.shell_indices) <= s_cap2:
                 sparse_groups_2.append(g)
+            elif m >= 2048 and len(g.func_indices) <= m_cap3 and len(g.shell_indices) <= s_cap3:
+                sparse_groups_3.append(g)
             else:
                 core_groups.append(g)
     else:
@@ -705,6 +709,7 @@ def build_xc_cache(
     for grp_list, t_pts, m_c, s_c in (
         (sparse_groups_1, SPARSE_TILE_PTS, M_SPARSE_CAP, S_SPARSE_CAP),
         (sparse_groups_2, tile_pts2, m_cap2, s_cap2),
+        (sparse_groups_3, tile_pts3, m_cap3, s_cap3),
     ):
         if not grp_list:
             continue
