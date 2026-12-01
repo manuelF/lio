@@ -24,6 +24,7 @@ from .basis import BasisSetData
 from .constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
 from .integrals import (
     CoulombFitData,
+    compute_coulomb_rc,
     TUV_INDEX_L4,
     TUV_LIST_L4,
     _comp_axial_scales,
@@ -719,13 +720,7 @@ def compute_all_forces(
         timer.start("Coulomb gradients")
 
     p_packed_j = jnp.asarray(pack_lower_density(rho_tot), dtype=jnp.float64)
-    rc_vec = jnp.zeros((coulomb.md,), dtype=jnp.float64)
-    if coulomb.kkind_d.shape[0] > 0:
-        rc_vec = rc_vec + jnp.dot(coulomb.cool_d, p_packed_j[coulomb.kkind_d])
-    if coulomb.kkind_s.shape[0] > 0:
-        rc_vec = rc_vec + jnp.dot(
-            coulomb.cool_s, p_packed_j[coulomb.kkind_s].astype(jnp.float32), precision=jax.lax.Precision.HIGHEST
-        ).astype(jnp.float64)
+    rc_vec = compute_coulomb_rc(coulomb, p_packed_j)
     af_np = np.asarray(jnp.dot(coulomb.g_inv, rc_vec), dtype=np.float64)
 
     # 3a. 2-Center Metric Gradient (`int2G`: fast C/NumPy analytical Hermite shift, `< 8 ms`!)

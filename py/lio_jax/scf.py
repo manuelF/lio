@@ -38,6 +38,7 @@ from .input_parser import LioConfig, SystemGeometry
 from .integrals import (
     CoulombFitData,
     build_coulomb_fit_data,
+    compute_coulomb_rc,
     compute_nuclear_repulsion,
     compute_one_electron_integrals,
     solve_coulomb_ri_j,
@@ -289,7 +290,7 @@ def _damp_fock_to_on_gpu(
 
 
 @jax.jit
-def _coulomb_e1_e2_endpoints_gpu(
+def _coulomb_e1_e2_endpoints_precomp_gpu(
     coulomb: CoulombFitData,
     p0: jax.Array,
     p1: jax.Array,
@@ -309,6 +310,30 @@ def _coulomb_e1_e2_endpoints_gpu(
     af_0d = jnp.matmul(coulomb.g_inv, rc_0d)
     gaf_0d = jnp.matmul(coulomb.g_mat, af_0d)
     rc0, drc = rc_0d[:, 0], rc_0d[:, 1]
+    af0, daf = af_0d[:, 0], af_0d[:, 1]
+    g0, dg = gaf_0d[:, 0], gaf_0d[:, 1]
+    e2_0 = jnp.dot(af0, rc0) - 0.5 * jnp.dot(af0, g0)
+    de2_lin = jnp.dot(daf, rc0) + jnp.dot(af0, drc) - 0.5 * (jnp.dot(daf, g0) + jnp.dot(af0, dg))
+    de2_quad = jnp.dot(daf, drc) - 0.5 * jnp.dot(daf, dg)
+    return jnp.stack([e1_0, de1, e2_0, de2_lin, de2_quad])
+
+
+def _coulomb_e1_e2_endpoints_gpu(
+    coulomb: CoulombFitData,
+    p0: jax.Array,
+    p1: jax.Array,
+    h_tot: jax.Array,
+) -> jax.Array:
+    if coulomb.direct is None:
+        return _coulomb_e1_e2_endpoints_precomp_gpu(coulomb, p0, p1, h_tot)
+    dp = p1 - p0
+    e1_0 = jnp.dot(p0, h_tot)
+    de1 = jnp.dot(dp, h_tot)
+    rc0 = compute_coulomb_rc(coulomb, p0)
+    drc = compute_coulomb_rc(coulomb, dp)
+    rc_0d = jnp.stack([rc0, drc], axis=1)
+    af_0d = jnp.matmul(coulomb.g_inv, rc_0d)
+    gaf_0d = jnp.matmul(coulomb.g_mat, af_0d)
     af0, daf = af_0d[:, 0], af_0d[:, 1]
     g0, dg = gaf_0d[:, 0], gaf_0d[:, 1]
     e2_0 = jnp.dot(af0, rc0) - 0.5 * jnp.dot(af0, g0)

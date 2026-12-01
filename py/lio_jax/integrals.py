@@ -39,10 +39,44 @@ TUV_LIST_L4: tuple[tuple[int, int, int], ...] = tuple(
 TUV_INDEX_L4: dict[tuple[int, int, int], int] = {tuv: idx for idx, tuv in enumerate(TUV_LIST_L4)}
 
 
+GPU_COULOMB_VRAM_BUDGET: int = 2_000_000_000        # 2.0 GiB cap for dense (Md, N) 3c tensors
+GPU_DIRECT_BUCKET_VRAM_BUDGET: int = 512 * 1024 * 1024  # 512 MiB cap for GPU-resident direct 3c pair buckets
+
+
+@dataclass(eq=False)
+class DirectCoulomb3cData:
+    """Memory-bounded matrix-free mixed-precision 3-center RI-J data for large molecules (`cool_d + cool_s > 2 GiB`)."""
+
+    normalize: bool
+    has_s: bool
+    has_p: bool
+    has_d: bool
+    sp_s: bool
+    sp_p: bool
+    sp_d: bool
+    n_sh_s: int
+    n_sh_p: int
+    n_sh_d: int
+    rc_s: jax.Array
+    g_s: jax.Array
+    cc_s: jax.Array
+    psh_s: jax.Array
+    rc_p: jax.Array
+    g_p: jax.Array
+    cc_p: jax.Array
+    psh_p: jax.Array
+    rc_d: jax.Array
+    g_d: jax.Array
+    cc_d: jax.Array
+    psh_d: jax.Array
+    # Each entry: (l_ab_max, work_dtype, on_gpu, [(p_pos_ch, p_exp_ch, e_ab_ch, kk_ch), ...])
+    buckets: tuple[tuple[int, jnp.dtype, bool, tuple[tuple[np.ndarray | jax.Array, ...], ...]], ...]
+
+
 @partial(
     jax.tree_util.register_dataclass,
     data_fields=["g_mat", "g_inv", "kkind_d", "cool_d", "kkind_s", "cool_s"],
-    meta_fields=["m", "md"],
+    meta_fields=["m", "md", "direct"],
 )
 @dataclass
 class CoulombFitData:
@@ -56,6 +90,7 @@ class CoulombFitData:
     cool_d: jax.Array      # (Md, N_tight) float64 near-field 3-center integrals
     kkind_s: jax.Array     # (N_loose,) int32 packed lower-tri AO indices for rmaxs <= rexp < rmax
     cool_s: jax.Array      # (Md, N_loose) float32 far-field 3-center integrals
+    direct: DirectCoulomb3cData | None = None
 
 
 def compute_nuclear_repulsion(
@@ -1455,6 +1490,19 @@ def build_coulomb_fit_data(
         has_p, sp_p, n_sh_p, rc_p, g_p, cc_p, psh_p = _prep_aux(1)
         has_d, sp_d, n_sh_d, rc_d, g_d, cc_d, psh_d = _prep_aux(2)
 
+        def _count_unique(reg_name: str) -> int:
+            buckets = gpu_buckets[reg_name]
+            valid_chunks = [kk[kk >= 0] for lst in buckets.values() for (_, _, _, kk) in lst]
+            valid_chunks = [v for v in valid_chunks if len(v) > 0]
+            if not valid_chunks:
+                return 0
+            return int(len(np.unique(np.concatenate(valid_chunks))))
+
+        n_u_tight = _count_unique("tight")
+        n_u_loose = _count_unique("loose")
+        est_tight_bytes = n_u_tight * md * 8
+        est_dense_bytes = est_tight_bytes + n_u_loose * md * 4
+
         def _build_region_gpu(reg_name: str, out_dtype: jnp.dtype) -> tuple[jax.Array, jax.Array]:
             buckets = gpu_buckets[reg_name]
             valid_chunks = [kk[kk >= 0] for lst in buckets.values() for (_, _, _, kk) in lst]
@@ -1509,8 +1557,98 @@ def build_coulomb_fit_data(
             del cool_acc
             return kkind_j, cool_t
 
-        kkind_d_j, cool_d_j = _build_region_gpu("tight", jnp.float64)
-        kkind_s_j, cool_s_j = _build_region_gpu("loose", jnp.float32)
+        def _pack_direct_regions_fp32(reg_names: tuple[str, ...]) -> DirectCoulomb3cData:
+            k_max = max(int(rc_s.shape[0]), int(rc_p.shape[0]), int(rc_d.shape[0]), 1)
+            direct_b_map = {
+                1: 128 if k_max > 2500 else 256,
+                2: 128 if k_max > 2500 else 256,
+                4: 64 if k_max > 2500 else 128,
+            }
+            raw_regions: list[tuple[int, jnp.dtype, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+            total_bucket_bytes = 0
+            for l_ab_max in (1, 2, 4):
+                entries = [e for rn in reg_names for e in gpu_buckets[rn][l_ab_max]]
+                if not entries:
+                    continue
+                p_pos_c = np.concatenate([e[0] for e in entries], axis=0).astype(np.float32, copy=False)
+                p_exp_c = np.concatenate([e[1] for e in entries], axis=0).astype(np.float32, copy=False)
+                e_ab_c = np.concatenate([e[2] for e in entries], axis=0).astype(np.float32, copy=False)
+                kk_c = np.concatenate([e[3] for e in entries], axis=0)
+                total_bucket_bytes += p_pos_c.nbytes + p_exp_c.nbytes + e_ab_c.nbytes + kk_c.nbytes
+                raw_regions.append((l_ab_max, jnp.float32, p_pos_c, p_exp_c, e_ab_c, kk_c))
+
+            keep_on_gpu = total_bucket_bytes <= GPU_DIRECT_BUCKET_VRAM_BUDGET
+            packed_buckets: list[tuple[int, jnp.dtype, bool, tuple[tuple[np.ndarray | jax.Array, ...], ...]]] = []
+            for l_ab_max, work_dt, p_pos_c, p_exp_c, e_ab_c, kk_c in raw_regions:
+                b_size = direct_b_map[l_ab_max]
+                n_tot = len(p_pos_c)
+                n_chunks = (n_tot + b_size - 1) // b_size
+                pad = n_chunks * b_size - n_tot
+                if pad > 0:
+                    p_pos_c = np.pad(p_pos_c, ((0, pad), (0, 0)), constant_values=0.0)
+                    p_exp_c = np.pad(p_exp_c, (0, pad), constant_values=1.0)
+                    e_ab_c = np.pad(e_ab_c, ((0, pad), (0, 0), (0, 0)), constant_values=0.0)
+                    kk_c = np.pad(kk_c, ((0, pad), (0, 0)), constant_values=-1)
+                q_b = e_ab_c.shape[1]
+                m_b = e_ab_c.shape[2]
+                p_pos_r = p_pos_c.reshape(n_chunks, b_size, 3)
+                p_exp_r = p_exp_c.reshape(n_chunks, b_size)
+                e_ab_r = e_ab_c.reshape(n_chunks, b_size, q_b, m_b)
+                kk_r = kk_c.reshape(n_chunks, b_size, q_b)
+
+                if keep_on_gpu:
+                    super_chunks: tuple[tuple[np.ndarray | jax.Array, ...], ...] = (
+                        (
+                            jnp.asarray(p_pos_r, dtype=work_dt),
+                            jnp.asarray(p_exp_r, dtype=work_dt),
+                            jnp.asarray(e_ab_r, dtype=work_dt),
+                            jnp.asarray(kk_r, dtype=jnp.int32),
+                        ),
+                    )
+                else:
+                    bytes_per_chunk = max(1, (p_pos_r[0].nbytes + p_exp_r[0].nbytes + e_ab_r[0].nbytes + kk_r[0].nbytes))
+                    s_step = max(1, min(n_chunks, (64 * 1024 * 1024) // bytes_per_chunk))
+                    sc_list = []
+                    for s0 in range(0, n_chunks, s_step):
+                        s1 = min(n_chunks, s0 + s_step)
+                        sc_list.append((
+                            np.ascontiguousarray(p_pos_r[s0:s1]),
+                            np.ascontiguousarray(p_exp_r[s0:s1]),
+                            np.ascontiguousarray(e_ab_r[s0:s1]),
+                            np.ascontiguousarray(kk_r[s0:s1], dtype=np.int32),
+                        ))
+                    super_chunks = tuple(sc_list)
+                packed_buckets.append((l_ab_max, work_dt, keep_on_gpu, super_chunks))
+
+            return DirectCoulomb3cData(
+                normalize=normalize,
+                has_s=has_s, has_p=has_p, has_d=has_d,
+                sp_s=sp_s, sp_p=sp_p, sp_d=sp_d,
+                n_sh_s=n_sh_s, n_sh_p=n_sh_p, n_sh_d=n_sh_d,
+                rc_s=rc_s, g_s=g_s, cc_s=cc_s, psh_s=psh_s,
+                rc_p=rc_p, g_p=g_p, cc_p=cc_p, psh_p=psh_p,
+                rc_d=rc_d, g_d=g_d, cc_d=cc_d, psh_d=psh_d,
+                buckets=tuple(packed_buckets),
+            )
+
+        direct_3c: DirectCoulomb3cData | None = None
+        if est_dense_bytes <= GPU_COULOMB_VRAM_BUDGET:
+            # Tier 1: Both tight (FP64) and loose (FP32) precomputed in VRAM
+            kkind_d_j, cool_d_j = _build_region_gpu("tight", jnp.float64)
+            kkind_s_j, cool_s_j = _build_region_gpu("loose", jnp.float32)
+        elif est_tight_bytes <= GPU_COULOMB_VRAM_BUDGET:
+            # Tier 2: Precomputed tight (FP64) in VRAM + matrix-free direct FP32 loose
+            kkind_d_j, cool_d_j = _build_region_gpu("tight", jnp.float64)
+            kkind_s_j = jnp.zeros((0,), dtype=jnp.int32)
+            cool_s_j = jnp.zeros((md, 0), dtype=jnp.float32)
+            direct_3c = _pack_direct_regions_fp32(("loose",))
+        else:
+            # Tier 3: Full matrix-free direct FP32 (matching g2g AINT_MP=1 CoulombIntegral<float>)
+            kkind_d_j = jnp.zeros((0,), dtype=jnp.int32)
+            cool_d_j = jnp.zeros((md, 0), dtype=jnp.float64)
+            kkind_s_j = jnp.zeros((0,), dtype=jnp.int32)
+            cool_s_j = jnp.zeros((md, 0), dtype=jnp.float32)
+            direct_3c = _pack_direct_regions_fp32(("tight", "loose"))
 
     if timer is not None:
         timer.pause("Coulomb precalc", sync_after=(cool_d_j, cool_s_j))
@@ -1524,17 +1662,312 @@ def build_coulomb_fit_data(
         cool_d=cool_d_j,
         kkind_s=kkind_s_j,
         cool_s=cool_s_j,
+        direct=direct_3c if not use_cpu_3c else None,
     )
 
 
+@partial(
+    jax.jit,
+    static_argnames=(
+        "l_ab_max", "work_dtype", "normalize",
+        "has_s", "has_p", "has_d",
+        "sp_s", "sp_p", "sp_d",
+        "n_sh_s", "n_sh_p", "n_sh_d",
+    ),
+)
+def _direct_3c_rc_scan_gpu(
+    l_ab_max: int,
+    work_dtype: jnp.dtype,
+    normalize: bool,
+    has_s: bool, has_p: bool, has_d: bool,
+    sp_s: bool, sp_p: bool, sp_d: bool,
+    n_sh_s: int, n_sh_p: int, n_sh_d: int,
+    p_packed: jax.Array,
+    p_pos_ch: jax.Array,
+    p_exp_ch: jax.Array,
+    e_ab_ch: jax.Array,
+    kk_ch: jax.Array,
+    rc_s: jax.Array, g_s: jax.Array, cc_s: jax.Array, psh_s: jax.Array,
+    rc_p: jax.Array, g_p: jax.Array, cc_p: jax.Array, psh_p: jax.Array,
+    rc_d: jax.Array, g_d: jax.Array, cc_d: jax.Array, psh_d: jax.Array,
+) -> jax.Array:
+    """Matrix-free mixed-precision forward contraction `rc[k] = sum_{ab} (ab|k) * p_packed[ab]`."""
+    tuv_list = _TUV_LIST_BY_L[l_ab_max]
+    scales_d = _comp_axial_scales(2, normalize)
+    md_s = n_sh_s if has_s else 0
+    md_p = 3 * n_sh_p if has_p else 0
+    md_d = 6 * n_sh_d if has_d else 0
+    rc_init = jnp.zeros((md_s + md_p + md_d,), dtype=jnp.float64)
+    p_w = p_packed.astype(work_dtype)
+    pi5_w = jnp.asarray(PI5, dtype=work_dtype)
+    rc_sw, g_sw, cc_sw = rc_s.astype(work_dtype), g_s.astype(work_dtype), cc_s.astype(work_dtype)
+    rc_pw, g_pw, cc_pw = rc_p.astype(work_dtype), g_p.astype(work_dtype), cc_p.astype(work_dtype)
+    rc_dw, g_dw, cc_dw = rc_d.astype(work_dtype), g_d.astype(work_dtype), cc_d.astype(work_dtype)
+
+    def _finish_vec(raw_v: jax.Array, sp_c: bool, n_sh_c: int, psh_c: jax.Array, deg_c: int) -> jax.Array:
+        raw_64 = raw_v.astype(jnp.float64)
+        if sp_c:
+            return raw_64.reshape(n_sh_c * deg_c)
+        sh_buf = jnp.zeros((n_sh_c, deg_c), dtype=jnp.float64)
+        sh_buf = sh_buf.at[psh_c, :].add(raw_64)
+        return sh_buf.reshape(n_sh_c * deg_c)
+
+    def body_fn(rc_acc: jax.Array, xs: tuple[jax.Array, jax.Array, jax.Array, jax.Array]):
+        p_pos, p_exp, e_ab, kk_ab = xs
+        p_vals = jnp.where(kk_ab >= 0, p_w[jnp.maximum(kk_ab, 0)], jnp.asarray(0.0, dtype=work_dtype))
+        w_tuv = jnp.einsum("bq,bqm->bm", p_vals, e_ab, precision=jax.lax.Precision.HIGHEST)
+        w_sc = (pi5_w / p_exp)[:, None] * w_tuv
+        parts: list[jax.Array] = []
+
+        if has_s:
+            p_plus_g = p_exp[:, None] + g_sw[None, :]
+            eta = (p_exp[:, None] * g_sw[None, :]) / p_plus_g
+            r_tab = hermite_r_3d(
+                l_ab_max, eta, p_pos[:, None, 0] - rc_sw[None, :, 0],
+                p_pos[:, None, 1] - rc_sw[None, :, 1], p_pos[:, None, 2] - rc_sw[None, :, 2],
+            )
+            inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
+            acc_s = jnp.zeros((g_sw.shape[0],), dtype=work_dtype)
+            for idx_tuv, tuv in enumerate(tuv_list):
+                acc_s = acc_s + jnp.dot(w_sc[:, idx_tuv], r_tab[tuv] * inv_sq, precision=jax.lax.Precision.HIGHEST)
+            raw_s = (acc_s * (cc_sw / g_sw))[:, None]
+            parts.append(_finish_vec(raw_s, sp_s, n_sh_s, psh_s, 1))
+
+        if has_p:
+            p_plus_g = p_exp[:, None] + g_pw[None, :]
+            eta = (p_exp[:, None] * g_pw[None, :]) / p_plus_g
+            r_tab = hermite_r_3d(
+                l_ab_max + 1, eta, p_pos[:, None, 0] - rc_pw[None, :, 0],
+                p_pos[:, None, 1] - rc_pw[None, :, 1], p_pos[:, None, 2] - rc_pw[None, :, 2],
+            )
+            inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
+            r_sc = {k: v * inv_sq for k, v in r_tab.items()}
+            acc_px = jnp.zeros((g_pw.shape[0],), dtype=work_dtype)
+            acc_py = jnp.zeros((g_pw.shape[0],), dtype=work_dtype)
+            acc_pz = jnp.zeros((g_pw.shape[0],), dtype=work_dtype)
+            for idx_tuv, (t, u, v) in enumerate(tuv_list):
+                wi = w_sc[:, idx_tuv]
+                acc_px = acc_px + jnp.dot(wi, r_sc[(t + 1, u, v)], precision=jax.lax.Precision.HIGHEST)
+                acc_py = acc_py + jnp.dot(wi, r_sc[(t, u + 1, v)], precision=jax.lax.Precision.HIGHEST)
+                acc_pz = acc_pz + jnp.dot(wi, r_sc[(t, u, v + 1)], precision=jax.lax.Precision.HIGHEST)
+            c_p = -(jnp.asarray(0.5, dtype=work_dtype) * cc_pw / (g_pw * g_pw))
+            raw_p = jnp.stack([acc_px * c_p, acc_py * c_p, acc_pz * c_p], axis=-1)
+            parts.append(_finish_vec(raw_p, sp_p, n_sh_p, psh_p, 3))
+
+        if has_d:
+            p_plus_g = p_exp[:, None] + g_dw[None, :]
+            eta = (p_exp[:, None] * g_dw[None, :]) / p_plus_g
+            r_tab = hermite_r_3d(
+                l_ab_max + 2, eta, p_pos[:, None, 0] - rc_dw[None, :, 0],
+                p_pos[:, None, 1] - rc_dw[None, :, 1], p_pos[:, None, 2] - rc_dw[None, :, 2],
+            )
+            inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
+            r_sc = {k: v * inv_sq for k, v in r_tab.items()}
+            acc_0 = jnp.zeros((g_dw.shape[0],), dtype=work_dtype)
+            acc_2 = [jnp.zeros((g_dw.shape[0],), dtype=work_dtype) for _ in range(6)]
+            for idx_tuv, (t, u, v) in enumerate(tuv_list):
+                wi = w_sc[:, idx_tuv]
+                acc_0 = acc_0 + jnp.dot(wi, r_sc[(t, u, v)], precision=jax.lax.Precision.HIGHEST)
+                acc_2[0] = acc_2[0] + jnp.dot(wi, r_sc[(t + 2, u, v)], precision=jax.lax.Precision.HIGHEST)
+                acc_2[1] = acc_2[1] + jnp.dot(wi, r_sc[(t, u + 2, v)], precision=jax.lax.Precision.HIGHEST)
+                acc_2[2] = acc_2[2] + jnp.dot(wi, r_sc[(t, u, v + 2)], precision=jax.lax.Precision.HIGHEST)
+                acc_2[3] = acc_2[3] + jnp.dot(wi, r_sc[(t + 1, u + 1, v)], precision=jax.lax.Precision.HIGHEST)
+                acc_2[4] = acc_2[4] + jnp.dot(wi, r_sc[(t + 1, u, v + 1)], precision=jax.lax.Precision.HIGHEST)
+                acc_2[5] = acc_2[5] + jnp.dot(wi, r_sc[(t, u + 1, v + 1)], precision=jax.lax.Precision.HIGHEST)
+            c_d0 = jnp.asarray(0.5, dtype=work_dtype) * cc_dw / (g_dw * g_dw)
+            c_d2 = jnp.asarray(0.25, dtype=work_dtype) * cc_dw / (g_dw * g_dw * g_dw)
+            cols = []
+            for idx_c, (kx, ky, kz) in enumerate(CARTESIAN_POWERS[2]):
+                sc = jnp.asarray(scales_d[idx_c], dtype=work_dtype)
+                if kx == 2 or ky == 2 or kz == 2:
+                    c_idx = 0 if kx == 2 else (1 if ky == 2 else 2)
+                    cols.append(sc * (c_d0 * acc_0 + c_d2 * acc_2[c_idx]))
+                else:
+                    c_idx = 3 if (kx == 1 and ky == 1) else (4 if (kx == 1 and kz == 1) else 5)
+                    cols.append(sc * (c_d2 * acc_2[c_idx]))
+            raw_d = jnp.stack(cols, axis=-1)
+            parts.append(_finish_vec(raw_d, sp_d, n_sh_d, psh_d, 6))
+
+        rc_step = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+        return rc_acc + rc_step, None
+
+    rc_out, _ = jax.lax.scan(body_fn, rc_init, (p_pos_ch, p_exp_ch, e_ab_ch, kk_ch))
+    return rc_out
+
+
+@partial(
+    jax.jit,
+    static_argnames=(
+        "l_ab_max", "work_dtype", "normalize",
+        "has_s", "has_p", "has_d",
+        "sp_s", "sp_p", "sp_d",
+        "n_sh_s", "n_sh_p", "n_sh_d",
+    ),
+    donate_argnames=("f_acc",),
+)
+def _direct_3c_fock_scan_gpu(
+    l_ab_max: int,
+    work_dtype: jnp.dtype,
+    normalize: bool,
+    has_s: bool, has_p: bool, has_d: bool,
+    sp_s: bool, sp_p: bool, sp_d: bool,
+    n_sh_s: int, n_sh_p: int, n_sh_d: int,
+    f_acc: jax.Array,
+    af: jax.Array,
+    p_pos_ch: jax.Array,
+    p_exp_ch: jax.Array,
+    e_ab_ch: jax.Array,
+    kk_ch: jax.Array,
+    rc_s: jax.Array, g_s: jax.Array, cc_s: jax.Array, psh_s: jax.Array,
+    rc_p: jax.Array, g_p: jax.Array, cc_p: jax.Array, psh_p: jax.Array,
+    rc_d: jax.Array, g_d: jax.Array, cc_d: jax.Array, psh_d: jax.Array,
+) -> jax.Array:
+    """Matrix-free mixed-precision backward contraction `f_acc[ab] += sum_k (ab|k) * af[k]`."""
+    tuv_list = _TUV_LIST_BY_L[l_ab_max]
+    n_tuv = len(tuv_list)
+    scales_d = _comp_axial_scales(2, normalize)
+    n_packed = f_acc.shape[0] - 1
+    pi5_w = jnp.asarray(PI5, dtype=work_dtype)
+    rc_sw, g_sw = rc_s.astype(work_dtype), g_s.astype(work_dtype)
+    rc_pw, g_pw = rc_p.astype(work_dtype), g_p.astype(work_dtype)
+    rc_dw, g_dw = rc_d.astype(work_dtype), g_d.astype(work_dtype)
+
+    off = 0
+    if has_s:
+        af_s_sh = af[off : off + n_sh_s]
+        off += n_sh_s
+        af_s_pr = ((af_s_sh if sp_s else af_s_sh[psh_s]) * (cc_s / g_s)).astype(work_dtype)
+    if has_p:
+        af_p_sh = af[off : off + 3 * n_sh_p].reshape(n_sh_p, 3)
+        off += 3 * n_sh_p
+        af_p_pr = ((af_p_sh if sp_p else af_p_sh[psh_p, :]) * (-(0.5 * cc_p / (g_p * g_p)))[:, None]).astype(work_dtype)
+    if has_d:
+        af_d_sh = af[off : off + 6 * n_sh_d].reshape(n_sh_d, 6)
+        af_d_pr = (af_d_sh if sp_d else af_d_sh[psh_d, :]) * jnp.asarray(scales_d, dtype=jnp.float64)[None, :]
+        c_d0 = 0.5 * cc_d / (g_d * g_d)
+        c_d2 = 0.25 * cc_d / (g_d * g_d * g_d)
+        diag_idx = [i for i, (kx, ky, kz) in enumerate(CARTESIAN_POWERS[2]) if kx == 2 or ky == 2 or kz == 2]
+        af_d0 = ((af_d_pr[:, diag_idx[0]] + af_d_pr[:, diag_idx[1]] + af_d_pr[:, diag_idx[2]]) * c_d0).astype(work_dtype)
+        idx_map = {}
+        for i, (kx, ky, kz) in enumerate(CARTESIAN_POWERS[2]):
+            if kx == 2:
+                idx_map[0] = i
+            elif ky == 2:
+                idx_map[1] = i
+            elif kz == 2:
+                idx_map[2] = i
+            elif kx == 1 and ky == 1:
+                idx_map[3] = i
+            elif kx == 1 and kz == 1:
+                idx_map[4] = i
+            else:
+                idx_map[5] = i
+        af_d2 = [(af_d_pr[:, idx_map[k]] * c_d2).astype(work_dtype) for k in range(6)]
+
+    def body_fn(f_buf: jax.Array, xs: tuple[jax.Array, jax.Array, jax.Array, jax.Array]):
+        p_pos, p_exp, e_ab, kk_ab = xs
+        b_len = p_pos.shape[0]
+        v_list = [jnp.zeros((b_len,), dtype=work_dtype) for _ in range(n_tuv)]
+
+        if has_s:
+            p_plus_g = p_exp[:, None] + g_sw[None, :]
+            eta = (p_exp[:, None] * g_sw[None, :]) / p_plus_g
+            r_tab = hermite_r_3d(
+                l_ab_max, eta, p_pos[:, None, 0] - rc_sw[None, :, 0],
+                p_pos[:, None, 1] - rc_sw[None, :, 1], p_pos[:, None, 2] - rc_sw[None, :, 2],
+            )
+            inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
+            for idx_tuv, tuv in enumerate(tuv_list):
+                v_list[idx_tuv] = v_list[idx_tuv] + jnp.dot(r_tab[tuv] * inv_sq, af_s_pr, precision=jax.lax.Precision.HIGHEST)
+
+        if has_p:
+            p_plus_g = p_exp[:, None] + g_pw[None, :]
+            eta = (p_exp[:, None] * g_pw[None, :]) / p_plus_g
+            r_tab = hermite_r_3d(
+                l_ab_max + 1, eta, p_pos[:, None, 0] - rc_pw[None, :, 0],
+                p_pos[:, None, 1] - rc_pw[None, :, 1], p_pos[:, None, 2] - rc_pw[None, :, 2],
+            )
+            inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
+            r_sc = {k: v * inv_sq for k, v in r_tab.items()}
+            for idx_tuv, (t, u, v) in enumerate(tuv_list):
+                v_list[idx_tuv] = (
+                    v_list[idx_tuv]
+                    + jnp.dot(r_sc[(t + 1, u, v)], af_p_pr[:, 0], precision=jax.lax.Precision.HIGHEST)
+                    + jnp.dot(r_sc[(t, u + 1, v)], af_p_pr[:, 1], precision=jax.lax.Precision.HIGHEST)
+                    + jnp.dot(r_sc[(t, u, v + 1)], af_p_pr[:, 2], precision=jax.lax.Precision.HIGHEST)
+                )
+
+        if has_d:
+            p_plus_g = p_exp[:, None] + g_dw[None, :]
+            eta = (p_exp[:, None] * g_dw[None, :]) / p_plus_g
+            r_tab = hermite_r_3d(
+                l_ab_max + 2, eta, p_pos[:, None, 0] - rc_dw[None, :, 0],
+                p_pos[:, None, 1] - rc_dw[None, :, 1], p_pos[:, None, 2] - rc_dw[None, :, 2],
+            )
+            inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
+            r_sc = {k: v * inv_sq for k, v in r_tab.items()}
+            for idx_tuv, (t, u, v) in enumerate(tuv_list):
+                v_list[idx_tuv] = (
+                    v_list[idx_tuv]
+                    + jnp.dot(r_sc[(t, u, v)], af_d0, precision=jax.lax.Precision.HIGHEST)
+                    + jnp.dot(r_sc[(t + 2, u, v)], af_d2[0], precision=jax.lax.Precision.HIGHEST)
+                    + jnp.dot(r_sc[(t, u + 2, v)], af_d2[1], precision=jax.lax.Precision.HIGHEST)
+                    + jnp.dot(r_sc[(t, u, v + 2)], af_d2[2], precision=jax.lax.Precision.HIGHEST)
+                    + jnp.dot(r_sc[(t + 1, u + 1, v)], af_d2[3], precision=jax.lax.Precision.HIGHEST)
+                    + jnp.dot(r_sc[(t + 1, u, v + 1)], af_d2[4], precision=jax.lax.Precision.HIGHEST)
+                    + jnp.dot(r_sc[(t, u + 1, v + 1)], af_d2[5], precision=jax.lax.Precision.HIGHEST)
+                )
+
+        v_tuv = jnp.stack(v_list, axis=1) * (pi5_w / p_exp)[:, None]
+        j_bq = jnp.einsum("bqm,bm->bq", e_ab, v_tuv, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
+        dst = jnp.where(kk_ab >= 0, kk_ab, n_packed)
+        val = jnp.where(kk_ab >= 0, j_bq, 0.0)
+        f_buf = f_buf.at[dst].add(val)
+        return f_buf, None
+
+    f_out, _ = jax.lax.scan(body_fn, f_acc, (p_pos_ch, p_exp_ch, e_ab_ch, kk_ch))
+    return f_out
+
+
+def compute_coulomb_rc(coulomb: CoulombFitData, p_packed: jax.Array) -> jax.Array:
+    """Compute auxiliary Coulomb projection `rc[k] = sum_{ab} (ab|k) P_{ab}` (precomputed, hybrid, or direct)."""
+    rc = jnp.zeros((coulomb.md,), dtype=jnp.float64)
+    if coulomb.kkind_d.shape[0] > 0:
+        rc = rc + jnp.dot(coulomb.cool_d, p_packed[coulomb.kkind_d])
+    if coulomb.kkind_s.shape[0] > 0:
+        rc = rc + jnp.dot(
+            coulomb.cool_s, p_packed[coulomb.kkind_s].astype(jnp.float32), precision=jax.lax.Precision.HIGHEST
+        ).astype(jnp.float64)
+    if coulomb.direct is None:
+        return rc
+
+    d = coulomb.direct
+    for l_ab_max, work_dt, on_gpu, super_chunks in d.buckets:
+        for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
+            if not on_gpu:
+                p_pos_sc = jnp.asarray(p_pos_sc, dtype=work_dt)
+                p_exp_sc = jnp.asarray(p_exp_sc, dtype=work_dt)
+                e_ab_sc = jnp.asarray(e_ab_sc, dtype=work_dt)
+                kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
+            rc = rc + _direct_3c_rc_scan_gpu(
+                l_ab_max, work_dt, d.normalize,
+                d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
+                p_packed, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
+                d.rc_s, d.g_s, d.cc_s, d.psh_s,
+                d.rc_p, d.g_p, d.cc_p, d.psh_p,
+                d.rc_d, d.g_d, d.cc_d, d.psh_d,
+            )
+    return rc
+
+
 @partial(jax.jit, static_argnames=("energy_only",))
-def solve_coulomb_ri_j(
+def _solve_coulomb_ri_j_precomputed(
     coulomb: CoulombFitData,
     p_packed: jax.Array,
     h_packed: jax.Array,
     energy_only: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Dunlap variational Coulomb fit using transposed `(Md, N)` GPU tensors."""
+    """Dunlap variational Coulomb fit using precomputed transposed `(Md, N)` GPU tensors."""
     rc = jnp.zeros((coulomb.md,), dtype=jnp.float64)
     if coulomb.kkind_d.shape[0] > 0:
         p_d = p_packed[coulomb.kkind_d]
@@ -1560,3 +1993,49 @@ def solve_coulomb_ri_j(
         f_hj = f_hj.at[coulomb.kkind_s].add(j_s)
 
     return e2, f_hj
+
+
+def solve_coulomb_ri_j(
+    coulomb: CoulombFitData,
+    p_packed: jax.Array,
+    h_packed: jax.Array,
+    energy_only: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Dunlap variational Coulomb fit (precomputed GPU tensors or matrix-free direct 3c)."""
+    if coulomb.direct is None:
+        return _solve_coulomb_ri_j_precomputed(coulomb, p_packed, h_packed, energy_only=energy_only)
+
+    rc = compute_coulomb_rc(coulomb, p_packed)
+    af = jnp.dot(coulomb.g_inv, rc)
+    ea = jnp.dot(af, rc)
+    eb = jnp.dot(af, jnp.dot(coulomb.g_mat, af))
+    e2 = ea - 0.5 * eb
+    if energy_only:
+        return e2, h_packed
+
+    f_hj = h_packed
+    if coulomb.kkind_d.shape[0] > 0:
+        f_hj = f_hj.at[coulomb.kkind_d].add(jnp.dot(af, coulomb.cool_d))
+    if coulomb.kkind_s.shape[0] > 0:
+        f_hj = f_hj.at[coulomb.kkind_s].add(
+            jnp.dot(af.astype(jnp.float32), coulomb.cool_s, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
+        )
+
+    d = coulomb.direct
+    f_acc = jnp.concatenate([f_hj, jnp.zeros((1,), dtype=jnp.float64)], axis=0)
+    for l_ab_max, work_dt, on_gpu, super_chunks in d.buckets:
+        for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
+            if not on_gpu:
+                p_pos_sc = jnp.asarray(p_pos_sc, dtype=work_dt)
+                p_exp_sc = jnp.asarray(p_exp_sc, dtype=work_dt)
+                e_ab_sc = jnp.asarray(e_ab_sc, dtype=work_dt)
+                kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
+            f_acc = _direct_3c_fock_scan_gpu(
+                l_ab_max, work_dt, d.normalize,
+                d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
+                f_acc, af, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
+                d.rc_s, d.g_s, d.cc_s, d.psh_s,
+                d.rc_p, d.g_p, d.cc_p, d.psh_p,
+                d.rc_d, d.g_d, d.cc_d, d.psh_d,
+            )
+    return e2, f_acc[:-1]
