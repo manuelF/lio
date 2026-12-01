@@ -136,9 +136,9 @@ def _eval_point_charge_moments_and_grad_c(
     for c0 in range(0, n_c, c_blk):
         c1 = min(c0 + c_blk, n_c)
         cur_c = c1 - c0
-        rc_pad = np.zeros((c_blk, 3), dtype=np.float64)
+        rc_pad = np.zeros((c_blk, 3), dtype=np.float32)
         rc_pad[:cur_c] = rc_np[c0:c1]
-        q_pad = np.zeros(c_blk, dtype=np.float64)
+        q_pad = np.zeros(c_blk, dtype=np.float32)
         q_pad[:cur_c] = charges_np[c0:c1]
         c_chunks.append((cur_c, jnp.asarray(rc_pad), jnp.asarray(q_pad)))
 
@@ -163,11 +163,11 @@ def _eval_point_charge_moments_and_grad_c(
         for s0 in range(0, n_sub, b_blk):
             s1 = min(s0 + b_blk, n_sub)
             cur_b = s1 - s0
-            pos_pad = np.zeros((b_blk, 3), dtype=np.float64)
+            pos_pad = np.zeros((b_blk, 3), dtype=np.float32)
             pos_pad[:cur_b] = sub_pos[s0:s1]
-            exp_pad = np.ones(b_blk, dtype=np.float64)
+            exp_pad = np.ones(b_blk, dtype=np.float32)
             exp_pad[:cur_b] = sub_exp[s0:s1]
-            qm_pad = np.zeros((b_blk, q_dim), dtype=np.float64)
+            qm_pad = np.zeros((b_blk, q_dim), dtype=np.float32)
             qm_pad[:cur_b] = sub_qm[s0:s1]
 
             pos_j = jnp.asarray(pos_pad)
@@ -177,8 +177,8 @@ def _eval_point_charge_moments_and_grad_c(
             acc_r = jnp.zeros((b_blk, r_dim), dtype=jnp.float64)
             for ci, (_, rc_j, q_j) in enumerate(c_chunks):
                 r_sub, grc_sub = _grad_point_charges_hermite_gpu(l_ab_max, pos_j, exp_j, qm_j, rc_j, q_j)
-                acc_r = acc_r + r_sub
-                dev_grad_c_accs[ci] = dev_grad_c_accs[ci] + grc_sub
+                acc_r = acc_r + r_sub.astype(jnp.float64)
+                dev_grad_c_accs[ci] = dev_grad_c_accs[ci] + grc_sub.astype(jnp.float64)
             dev_r_chunks.append(acc_r[:cur_b])
 
         all_r_j = dev_r_chunks[0] if len(dev_r_chunks) == 1 else jnp.concatenate(dev_r_chunks, axis=0)
@@ -1177,13 +1177,10 @@ def compute_all_forces(
                 np.add.at(dxyzqm, sub_ata, np.asarray(all_ga_j, dtype=np.float64))
                 np.add.at(dxyzqm, sub_atb, np.asarray(all_gb_j, dtype=np.float64))
 
-            # Bucketed by l_ab <= 2 (500 GEMVs, l_max=5) vs > 2 (1610 GEMVs, l_max=7) + l_c=0/2 + mixed FP64/FP32!
+            # Bucketed by l_ab <= 2 (500 GEMVs, l_max=5) vs > 2 (1610 GEMVs, l_max=7) + l_c=0/2, exact FP32 + FP64 acc!
             is_low = all_lab <= 2
-            is_tight = all_rexp < rmaxs
-            _eval_3c_grad_subset(is_low & is_tight, l_ab_max=2, use_f32=False)
-            _eval_3c_grad_subset(is_low & (~is_tight), l_ab_max=2, use_f32=True)
-            _eval_3c_grad_subset((~is_low) & is_tight, l_ab_max=4, use_f32=False)
-            _eval_3c_grad_subset((~is_low) & (~is_tight), l_ab_max=4, use_f32=True)
+            _eval_3c_grad_subset(is_low, l_ab_max=2, use_f32=True)
+            _eval_3c_grad_subset(~is_low, l_ab_max=4, use_f32=True)
 
             grc_slices = [dev_grc_accs[ci][: aux_chunks[ci][1]] for ci in range(len(aux_chunks))]
             all_grc_j = grc_slices[0] if len(grc_slices) == 1 else jnp.concatenate(grc_slices, axis=0)
