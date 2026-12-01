@@ -11,29 +11,32 @@ from scipy.special import erf as sp_erf
 
 
 def boys_all(t: jax.Array, n_max: int) -> jax.Array:
-    """Compute [F_0(T), F_1(T), ..., F_{n_max}(T)] in float64 with <1e-15 error everywhere.
+    """Compute [F_0(T), F_1(T), ..., F_{n_max}(T)] in float64 (<1e-15) or float32 (<1e-6).
 
     Strategy:
-      - For T >= 18.0: exact erf-based F_0(T) = 0.5 * sqrt(pi / T) * erf(sqrt(T))
-        followed by stable UPWARD recursion F_{k+1}(T) = ((2k + 1) F_k(T) - exp(-T)) / (2T)
-        (for T >= 18 and k <= 8, (2k+1)/(2T) < 0.5 so upward recursion has ZERO amplification!).
-      - For T < 18.0: 30-term series expansion at n_max:
-            F_{n_max}(T) = exp(-T) * sum_{m=0}^{35} (2T)^m / ((2*n_max + 1)(2*n_max + 3)...(2*n_max + 2m + 1))
-        (at T = 18, (36)^36 / (73!! / ...) < 1e-17) followed by unconditionally stable
+      - For T >= T_cut: exact erf-based F_0(T) = 0.5 * sqrt(pi / T) * erf(sqrt(T))
+        followed by stable UPWARD recursion F_{k+1}(T) = ((2k + 1) F_k(T) - exp(-T)) / (2T).
+      - For T < T_cut: power series expansion at n_max followed by unconditionally stable
         DOWNWARD recursion F_k(T) = (2T * F_{k+1}(T) + exp(-T)) / (2k + 1).
-    Both branches are pure elementwise JAX tensor ops (autodiff-safe at T = 0!).
+    Preserves `float32` when `t.dtype == jnp.float32` so mixed-precision GPU kernels stay in FP32.
     """
-    t = jnp.asarray(t, dtype=jnp.float64)
-    exp_neg_t = jnp.exp(-jnp.minimum(t, 700.0))
+    is_f32 = jnp.asarray(t).dtype == jnp.float32
+    dt = jnp.float32 if is_f32 else jnp.float64
+    t_cut = 10.0 if is_f32 else 14.0
+    n_terms = 32 if is_f32 else 65
+    exp_cap = 80.0 if is_f32 else 700.0
 
-    # --- Small/medium T branch (T < 14.0): power series for F_{n_max}(T) + downward recursion ---
-    t_small = jnp.minimum(t, 14.0)
-    two_t = 2.0 * t_small
-    denom0 = float(2 * n_max + 1)
+    t = jnp.asarray(t, dtype=dt)
+    exp_neg_t = jnp.exp(-jnp.minimum(t, jnp.asarray(exp_cap, dtype=dt)))
+
+    # --- Small/medium T branch (T < t_cut): power series for F_{n_max}(T) + downward recursion ---
+    t_small = jnp.minimum(t, jnp.asarray(t_cut, dtype=dt))
+    two_t = jnp.asarray(2.0, dtype=dt) * t_small
+    denom0 = jnp.asarray(float(2 * n_max + 1), dtype=dt)
     term = jnp.ones_like(t_small) / denom0
     f_top = term
-    for m in range(1, 65):
-        term = term * two_t / float(2 * n_max + 2 * m + 1)
+    for m in range(1, n_terms):
+        term = term * two_t / jnp.asarray(float(2 * n_max + 2 * m + 1), dtype=dt)
         f_top = f_top + term
     f_top = exp_neg_t * f_top
 
@@ -41,23 +44,23 @@ def boys_all(t: jax.Array, n_max: int) -> jax.Array:
     down_list[n_max] = f_top
     cur = f_top
     for k in range(n_max - 1, -1, -1):
-        cur = (2.0 * t_small * cur + exp_neg_t) / float(2 * k + 1)
+        cur = (jnp.asarray(2.0, dtype=dt) * t_small * cur + exp_neg_t) / jnp.asarray(float(2 * k + 1), dtype=dt)
         down_list[k] = cur
     f_down = jnp.stack(down_list, axis=-1)
 
-    # --- Large T branch (T >= 14.0): F_0 via erf + upward recursion ---
-    t_safe = jnp.maximum(t, 14.0)
+    # --- Large T branch (T >= t_cut): F_0 via erf + upward recursion ---
+    t_safe = jnp.maximum(t, jnp.asarray(t_cut, dtype=dt))
     sqrt_t = jnp.sqrt(t_safe)
-    f0_large = 0.5 * math.sqrt(math.pi) * jax.scipy.special.erf(sqrt_t) / sqrt_t
+    f0_large = jnp.asarray(0.5 * math.sqrt(math.pi), dtype=dt) * jax.scipy.special.erf(sqrt_t) / sqrt_t
     up_list = [f0_large]
     cur_up = f0_large
-    inv_2t = 0.5 / t_safe
+    inv_2t = jnp.asarray(0.5, dtype=dt) / t_safe
     for k in range(n_max):
-        cur_up = (float(2 * k + 1) * cur_up - exp_neg_t) * inv_2t
+        cur_up = (jnp.asarray(float(2 * k + 1), dtype=dt) * cur_up - exp_neg_t) * inv_2t
         up_list.append(cur_up)
     f_up = jnp.stack(up_list, axis=-1)
 
-    use_large = (t >= 14.0)[..., None]
+    use_large = (t >= jnp.asarray(t_cut, dtype=dt))[..., None]
     return jnp.where(use_large, f_up, f_down)
 
 
