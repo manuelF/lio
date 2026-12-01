@@ -533,6 +533,13 @@ def compute_one_electron_integrals(
     z_f64 = iz.astype(np.float64)
     grps = _shell_prims_by_l(ao_basis, rqm)
 
+    nuc_batches: list[dict[str, Any]] = []
+    nuc_pos_parts: list[np.ndarray] = []
+    nuc_exp_parts: list[np.ndarray] = []
+    mm_batches: list[dict[str, Any]] = []
+    mm_pos_parts: list[np.ndarray] = []
+    mm_exp_parts: list[np.ndarray] = []
+
     for l_a in (0, 1, 2):
         for l_b in range(l_a + 1):
             ga, gb = grps[l_a], grps[l_b]
@@ -541,25 +548,35 @@ def compute_one_electron_integrals(
             same_l = l_a == l_b
             pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
             num_sp = len(sh_a)
-            num_prims = len(pa_idx)
+            if len(pa_idx) == 0:
+                continue
+
+            ra_all = ga["prim_pos"][pa_idx]
+            rb_all = gb["prim_pos"][pb_idx]
+            al_all = ga["prim_exp"][pa_idx]
+            be_all = gb["prim_exp"][pb_idx]
+            p_all = al_all + be_all
+            inv_p_all = 1.0 / p_all
+            mu_d2_all = (al_all * be_all * inv_p_all) * np.sum((ra_all - rb_all) ** 2, axis=-1)
+            keep_45 = np.where(mu_d2_all < 45.0)[0]
+            num_prims = len(keep_45)
             if num_prims == 0:
                 continue
 
             deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
-            ra = ga["prim_pos"][pa_idx]
-            rb = gb["prim_pos"][pb_idx]
-            al = ga["prim_exp"][pa_idx]
-            be = gb["prim_exp"][pb_idx]
-            ca = ga["prim_coef"][pa_idx]
-            cb = gb["prim_coef"][pb_idx]
+            ra = ra_all[keep_45]
+            rb = rb_all[keep_45]
+            al = al_all[keep_45]
+            be = be_all[keep_45]
+            ca = ga["prim_coef"][pa_idx[keep_45]]
+            cb = gb["prim_coef"][pb_idx[keep_45]]
+            sp_k = sp_id[keep_45]
 
-            p = al + be
-            inv_p = 1.0 / p
+            p = p_all[keep_45]
+            inv_p = inv_p_all[keep_45]
             inv_2p = 0.5 * inv_p
-            mu = al * be * inv_p
-            rab = ra - rb
-            d2 = np.sum(rab * rab, axis=-1)
-            kab = np.exp(-mu * d2)
+            mu_d2 = mu_d2_all[keep_45]
+            kab = np.exp(-mu_d2)
             p_pos = (al[:, None] * ra + be[:, None] * rb) * inv_p[:, None]
 
             ex = hermite_e_1d_np(l_a, l_b + 2, p_pos[:, 0] - ra[:, 0], p_pos[:, 0] - rb[:, 0], inv_2p)
@@ -595,80 +612,124 @@ def compute_one_electron_integrals(
                     tz = be * float(2 * jz + 1) * sz - 2.0 * (be * be) * sz_p2 - 0.5 * float(jz * (jz - 1)) * sz_m2
                     t_prim[:, idx_a, idx_b] = w * (tx * sy * sz + sx * ty * sz + sx * sy * tz)
 
-            # Nuclear attraction via unified single-kernel GPU/CPU Hermite moments (screened at mu*d2 < 45)
-            if timer is not None:
-                timer.start("Nuclear attraction")
-            keep_nuc = np.where((mu * d2) < 45.0)[0]
-            h_sp = np.zeros((num_sp, deg_a, deg_b), dtype=np.float64)
-            np.add.at(h_sp, sp_id, t_prim)
-            if len(keep_nuc) > 0:
-                r_nuc_35 = _sum_point_charges_hermite_batched(p_pos[keep_nuc], p[keep_nuc], rqm, z_f64)
-                v_prim = np.zeros((len(keep_nuc), deg_a, deg_b), dtype=np.float64)
-                for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
-                    sa = scales_a[idx_a]
-                    for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
-                        acc = np.zeros(len(keep_nuc), dtype=np.float64)
-                        for t in range(ix + jx + 1):
-                            ext = ex.get((ix, jx, t))
-                            if ext is None:
-                                continue
-                            ext_k = ext[keep_nuc]
-                            for u in range(iy + jy + 1):
-                                eyu = ey.get((iy, jy, u))
-                                if eyu is None:
-                                    continue
-                                exy_k = ext_k * eyu[keep_nuc]
-                                for v in range(iz_p + jz + 1):
-                                    ezv = ez.get((iz_p, jz, v))
-                                    if ezv is None:
-                                        continue
-                                    acc += exy_k * ezv[keep_nuc] * r_nuc_35[:, TUV_INDEX_L4[(t, u, v)]]
-                        v_prim[:, idx_a, idx_b] = pref_v[keep_nuc] * (sa * scales_b[idx_b]) * acc
-                np.add.at(h_sp, sp_id[keep_nuc], v_prim)
-            if timer is not None:
-                timer.pause("Nuclear attraction")
-
             s_sp = np.zeros((num_sp, deg_a, deg_b), dtype=np.float64)
-            np.add.at(s_sp, sp_id, s_prim)
+            np.add.at(s_sp, sp_k, s_prim)
+            h_sp = np.zeros((num_sp, deg_a, deg_b), dtype=np.float64)
+            np.add.at(h_sp, sp_k, t_prim)
 
             fa_starts = ga["shell_func_start"][sh_a]
             fb_starts = gb["shell_func_start"][sh_b]
             _scatter_shell_blocks_to_matrix(s_mat, s_sp, fa_starts, fb_starts, deg_a, deg_b, same_l)
             _scatter_shell_blocks_to_matrix(h_gas, h_sp, fa_starts, fb_starts, deg_a, deg_b, same_l)
 
+            nuc_pos_parts.append(p_pos)
+            nuc_exp_parts.append(p)
+            nuc_batches.append({
+                "n": num_prims, "l_a": l_a, "l_b": l_b, "deg_a": deg_a, "deg_b": deg_b,
+                "same_l": same_l, "num_sp": num_sp, "sp_k": sp_k, "ex": ex, "ey": ey, "ez": ez,
+                "pref_v": pref_v, "scales_a": scales_a, "scales_b": scales_b,
+                "fa_starts": fa_starts, "fb_starts": fb_starts,
+            })
+
             if has_mm:
-                assert rmm is not None and pc_mm is not None
-                if timer is not None:
-                    timer.start("QM/MM")
-                keep = np.where((mu * d2) < rmax)[0]
-                if len(keep) > 0:
-                    r_mm_35 = _sum_point_charges_hermite_batched(p_pos[keep], p[keep], rmm, pc_mm)
-                    vmm_prim = np.zeros((len(keep), deg_a, deg_b), dtype=np.float64)
-                    for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
-                        sa = scales_a[idx_a]
-                        for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
-                            acc_m = np.zeros(len(keep), dtype=np.float64)
-                            for t in range(ix + jx + 1):
-                                ext = ex.get((ix, jx, t))
-                                if ext is None:
+                keep_mm = np.where(mu_d2 < rmax)[0]
+                if len(keep_mm) > 0:
+                    mm_pos_parts.append(p_pos[keep_mm])
+                    mm_exp_parts.append(p[keep_mm])
+                    mm_batches.append({
+                        "n": len(keep_mm), "keep": keep_mm, "l_a": l_a, "l_b": l_b,
+                        "deg_a": deg_a, "deg_b": deg_b, "same_l": same_l, "num_sp": num_sp,
+                        "sp_k": sp_k[keep_mm], "ex": ex, "ey": ey, "ez": ez,
+                        "pref_v": pref_v[keep_mm], "scales_a": scales_a, "scales_b": scales_b,
+                        "fa_starts": fa_starts, "fb_starts": fb_starts,
+                    })
+
+    # Batched QM nuclear attraction across all (l_a, l_b) -> ONE GPU/CPU Hermite call
+    if nuc_exp_parts:
+        if timer is not None:
+            timer.start("Nuclear attraction")
+        r_nuc_all = _sum_point_charges_hermite_batched(
+            np.concatenate(nuc_pos_parts, axis=0), np.concatenate(nuc_exp_parts, axis=0), rqm, z_f64
+        )
+        off = 0
+        for b in nuc_batches:
+            n_b = b["n"]
+            r_nuc_35 = r_nuc_all[off : off + n_b]
+            off += n_b
+            l_a, l_b, deg_a, deg_b = b["l_a"], b["l_b"], b["deg_a"], b["deg_b"]
+            ex, ey, ez = b["ex"], b["ey"], b["ez"]
+            scales_a, scales_b, pref_v = b["scales_a"], b["scales_b"], b["pref_v"]
+            v_prim = np.zeros((n_b, deg_a, deg_b), dtype=np.float64)
+            for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
+                sa = scales_a[idx_a]
+                for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
+                    acc = np.zeros(n_b, dtype=np.float64)
+                    for t in range(ix + jx + 1):
+                        ext = ex.get((ix, jx, t))
+                        if ext is None:
+                            continue
+                        for u in range(iy + jy + 1):
+                            eyu = ey.get((iy, jy, u))
+                            if eyu is None:
+                                continue
+                            exy = ext * eyu
+                            for v in range(iz_p + jz + 1):
+                                ezv = ez.get((iz_p, jz, v))
+                                if ezv is None:
                                     continue
-                                ext_k = ext[keep]
-                                for u in range(iy + jy + 1):
-                                    eyu = ey.get((iy, jy, u))
-                                    if eyu is None:
-                                        continue
-                                    exy_k = ext_k * eyu[keep]
-                                    for v in range(iz_p + jz + 1):
-                                        ezv = ez.get((iz_p, jz, v))
-                                        if ezv is None:
-                                            continue
-                                        acc_m += exy_k * ezv[keep] * r_mm_35[:, TUV_INDEX_L4[(t, u, v)]]
-                            vmm_prim[:, idx_a, idx_b] = pref_v[keep] * (sa * scales_b[idx_b]) * acc_m
-                    vmm_sp = np.zeros((num_sp, deg_a, deg_b), dtype=np.float64)
-                    np.add.at(vmm_sp, sp_id[keep], vmm_prim)
-                    _scatter_shell_blocks_to_matrix(v_mm_mat, vmm_sp, fa_starts, fb_starts, deg_a, deg_b, same_l)
-                if timer is not None:
-                    timer.pause("QM/MM")
+                                acc += exy * ezv * r_nuc_35[:, TUV_INDEX_L4[(t, u, v)]]
+                    v_prim[:, idx_a, idx_b] = pref_v * (sa * scales_b[idx_b]) * acc
+            v_sp = np.zeros((b["num_sp"], deg_a, deg_b), dtype=np.float64)
+            np.add.at(v_sp, b["sp_k"], v_prim)
+            v_mat_blk = np.zeros((m, m), dtype=np.float64)
+            _scatter_shell_blocks_to_matrix(v_mat_blk, v_sp, b["fa_starts"], b["fb_starts"], deg_a, deg_b, b["same_l"])
+            h_gas += v_mat_blk
+        if timer is not None:
+            timer.pause("Nuclear attraction")
+
+    # Batched QM/MM point-charge attraction across all (l_a, l_b) -> ONE GPU/CPU Hermite call
+    if has_mm and mm_exp_parts:
+        assert rmm is not None and pc_mm is not None
+        if timer is not None:
+            timer.start("QM/MM")
+        r_mm_all = _sum_point_charges_hermite_batched(
+            np.concatenate(mm_pos_parts, axis=0), np.concatenate(mm_exp_parts, axis=0), rmm, pc_mm
+        )
+        off = 0
+        for b in mm_batches:
+            n_b = b["n"]
+            keep = b["keep"]
+            r_mm_35 = r_mm_all[off : off + n_b]
+            off += n_b
+            l_a, l_b, deg_a, deg_b = b["l_a"], b["l_b"], b["deg_a"], b["deg_b"]
+            ex, ey, ez = b["ex"], b["ey"], b["ez"]
+            scales_a, scales_b, pref_v = b["scales_a"], b["scales_b"], b["pref_v"]
+            vmm_prim = np.zeros((n_b, deg_a, deg_b), dtype=np.float64)
+            for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
+                sa = scales_a[idx_a]
+                for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
+                    acc_m = np.zeros(n_b, dtype=np.float64)
+                    for t in range(ix + jx + 1):
+                        ext = ex.get((ix, jx, t))
+                        if ext is None:
+                            continue
+                        ext_k = ext[keep]
+                        for u in range(iy + jy + 1):
+                            eyu = ey.get((iy, jy, u))
+                            if eyu is None:
+                                continue
+                            exy_k = ext_k * eyu[keep]
+                            for v in range(iz_p + jz + 1):
+                                ezv = ez.get((iz_p, jz, v))
+                                if ezv is None:
+                                    continue
+                                acc_m += exy_k * ezv[keep] * r_mm_35[:, TUV_INDEX_L4[(t, u, v)]]
+                    vmm_prim[:, idx_a, idx_b] = pref_v * (sa * scales_b[idx_b]) * acc_m
+            vmm_sp = np.zeros((b["num_sp"], deg_a, deg_b), dtype=np.float64)
+            np.add.at(vmm_sp, b["sp_k"], vmm_prim)
+            _scatter_shell_blocks_to_matrix(v_mm_mat, vmm_sp, b["fa_starts"], b["fb_starts"], deg_a, deg_b, b["same_l"])
+        if timer is not None:
+            timer.pause("QM/MM")
 
     h_gas_packed = pack_lower_operator(h_gas)
     h_tot_packed = pack_lower_operator(h_gas + v_mm_mat) if has_mm else h_gas_packed.copy()
