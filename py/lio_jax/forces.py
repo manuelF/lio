@@ -64,24 +64,24 @@ def _grad_point_charges_hermite_gpu(
     rc: jax.Array,         # (N_c, 3)
     charges: jax.Array,    # (N_c,)
 ) -> tuple[jax.Array, jax.Array]:
-    """ONE unified GPU kernel returning `(r_sum_56 (B, 56), grad_rc (N_c, 3))` across all `(s,p,d)`!"""
+    """ONE unified GPU kernel returning `(r_sum_56 (B, 56), grad_rc (N_c, 3))` without 3D stacking."""
     rx = p_pos[:, None, 0] - rc[None, :, 0]
     ry = p_pos[:, None, 1] - rc[None, :, 1]
     rz = p_pos[:, None, 2] - rc[None, :, 2]
     r_tab = hermite_r_3d(5, p_exp[:, None], rx, ry, rz)
 
-    r56 = jnp.stack([r_tab[tuv] for tuv in TUV_LIST_L5], axis=0)  # (56, B, N_c)
-    r_sum_56 = -jnp.einsum("mbc,c->bm", r56, charges)             # (B, 56)
+    r_sum_56 = jnp.stack([-jnp.dot(r_tab[tuv], charges) for tuv in TUV_LIST_L5], axis=-1)
 
     # Operator derivative wrt R_C: d/dC_x [-q_C R_{t,u,v}(P - C)] = +q_C R_{t+1, u, v}(P - C)!
-    rx_shift = r56[jnp.asarray(SHIFT_X_L4_TO_L5), :, :]  # (35, B, N_c)
-    ry_shift = r56[jnp.asarray(SHIFT_Y_L4_TO_L5), :, :]
-    rz_shift = r56[jnp.asarray(SHIFT_Z_L4_TO_L5), :, :]
-
-    gx_c = charges * jnp.einsum("bm,mbc->c", q_mult35, rx_shift)
-    gy_c = charges * jnp.einsum("bm,mbc->c", q_mult35, ry_shift)
-    gz_c = charges * jnp.einsum("bm,mbc->c", q_mult35, rz_shift)
-    return r_sum_56, jnp.stack([gx_c, gy_c, gz_c], axis=-1)
+    gx_c = jnp.zeros_like(charges)
+    gy_c = jnp.zeros_like(charges)
+    gz_c = jnp.zeros_like(charges)
+    for m_idx, (t, u, v) in enumerate(TUV_LIST_L4):
+        qm = q_mult35[:, m_idx]
+        gx_c = gx_c + jnp.dot(qm, r_tab[(t + 1, u, v)])
+        gy_c = gy_c + jnp.dot(qm, r_tab[(t, u + 1, v)])
+        gz_c = gz_c + jnp.dot(qm, r_tab[(t, u, v + 1)])
+    return r_sum_56, charges[:, None] * jnp.stack([gx_c, gy_c, gz_c], axis=-1)
 
 
 def _eval_point_charge_moments_and_grad_c(
@@ -354,7 +354,7 @@ def _grad_3c_unified_hermite_gpu(
     cc: jax.Array,      # (K_c,)
     q_ec10: jax.Array,  # (K_c, 10) `tp+up+vp <= 2`
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """ONE SINGLE UNIFIED GPU KERNEL for ALL `(l_a, l_b, l_c)` 3-center RI-J forces!"""
+    """ONE SINGLE UNIFIED GPU KERNEL for ALL `(l_a, l_b, l_c)` 3-center RI-J forces via DGEMV."""
     tuv_c_list = tuple(
         (tp, up, tot - tp - up)
         for tot in range(3)
@@ -369,25 +369,33 @@ def _grad_3c_unified_hermite_gpu(
     rz = p_pos[:, None, 2] - rc[None, :, 2]
     r_tab = hermite_r_3d(7, eta, rx, ry, rz)
 
-    pref = pref_b[:, None] * (cc / gamma)[None, :] / jnp.sqrt(p_plus_g)  # (B, K_c)
+    inv_sqrt = 1.0 / jnp.sqrt(p_plus_g)
+    r_scaled = {k: inv_sqrt * v for k, v in r_tab.items()}
+    cc_over_g = cc / gamma
+    q_e0_pref = q_e0 * pref_b[:, None]
 
-    # Accumulate `S_dA[0..55]` over B and `grc_pair` over `(B, K_c)`!
     s56_list = [jnp.zeros_like(p_exp) for _ in range(56)]
-    gx_bk = jnp.zeros_like(eta)
-    gy_bk = jnp.zeros_like(eta)
-    gz_bk = jnp.zeros_like(eta)
+    grc_x = jnp.zeros_like(gamma)
+    grc_y = jnp.zeros_like(gamma)
+    grc_z = jnp.zeros_like(gamma)
 
     for c_idx, (tp, up, vp) in enumerate(tuv_c_list):
-        pwc = pref * q_ec10[None, :, c_idx]
+        wc_k = cc_over_g * q_ec10[:, c_idx]
         for m5, (t, u, v) in enumerate(TUV_LIST_L5):
-            s56_list[m5] = s56_list[m5] + jnp.sum(pwc * r_tab[(t + tp, u + up, v + vp)], axis=1)
+            s56_list[m5] = s56_list[m5] + jnp.dot(r_scaled[(t + tp, u + up, v + vp)], wc_k)
+        gx_c = jnp.zeros_like(gamma)
+        gy_c = jnp.zeros_like(gamma)
+        gz_c = jnp.zeros_like(gamma)
         for m4, (t, u, v) in enumerate(TUV_LIST_L4):
-            w_bk = q_e0[:, m4 : m4 + 1] * pwc
-            gx_bk = gx_bk - w_bk * r_tab[(t + tp + 1, u + up, v + vp)]
-            gy_bk = gy_bk - w_bk * r_tab[(t + tp, u + up + 1, v + vp)]
-            gz_bk = gz_bk - w_bk * r_tab[(t + tp, u + up, v + vp + 1)]
+            qm = q_e0_pref[:, m4]
+            gx_c = gx_c + jnp.dot(qm, r_scaled[(t + tp + 1, u + up, v + vp)])
+            gy_c = gy_c + jnp.dot(qm, r_scaled[(t + tp, u + up + 1, v + vp)])
+            gz_c = gz_c + jnp.dot(qm, r_scaled[(t + tp, u + up, v + vp + 1)])
+        grc_x = grc_x - wc_k * gx_c
+        grc_y = grc_y - wc_k * gy_c
+        grc_z = grc_z - wc_k * gz_c
 
-    s56 = jnp.stack(s56_list, axis=-1)  # (B, 56)
+    s56 = jnp.stack(s56_list, axis=-1) * pref_b[:, None]  # (B, 56)
     gra = jnp.stack(
         [
             jnp.sum(q_dax * s56, axis=-1),
@@ -396,9 +404,16 @@ def _grad_3c_unified_hermite_gpu(
         ],
         axis=-1,
     )
-    grc_per_b = jnp.stack([jnp.sum(gx_bk, axis=1), jnp.sum(gy_bk, axis=1), jnp.sum(gz_bk, axis=1)], axis=-1)
+    grc_per_b = -jnp.stack(
+        [
+            jnp.sum(q_e0 * s56[:, jnp.asarray(SHIFT_X_L4_TO_L5)], axis=-1),
+            jnp.sum(q_e0 * s56[:, jnp.asarray(SHIFT_Y_L4_TO_L5)], axis=-1),
+            jnp.sum(q_e0 * s56[:, jnp.asarray(SHIFT_Z_L4_TO_L5)], axis=-1),
+        ],
+        axis=-1,
+    )
     grb = -(gra + grc_per_b)
-    grc = jnp.stack([jnp.sum(gx_bk, axis=0), jnp.sum(gy_bk, axis=0), jnp.sum(gz_bk, axis=0)], axis=-1)
+    grc = jnp.stack([grc_x, grc_y, grc_z], axis=-1)
     return gra, grb, grc
 
 
@@ -463,6 +478,16 @@ def compute_all_forces(
 
     # 2. 1e Overlap Pulay (`intSG`), Kinetic + QM Nuclear Attraction (`int1G`), & QM/MM (`intsolG`)
     ao_grps = _shell_prims_by_l(ao_basis, rqm)
+    nuc_pos_parts: list[np.ndarray] = []
+    nuc_exp_parts: list[np.ndarray] = []
+    nuc_q35_parts: list[np.ndarray] = []
+    nuc_qx56_parts: list[np.ndarray] = []
+    nuc_qy56_parts: list[np.ndarray] = []
+    nuc_qz56_parts: list[np.ndarray] = []
+    nuc_ata_parts: list[np.ndarray] = []
+    nuc_atb_parts: list[np.ndarray] = []
+    nuc_mud2_parts: list[np.ndarray] = []
+
     for l_a in (0, 1, 2):
         for l_b in range(l_a + 1):
             ga, gb = ao_grps[l_a], ao_grps[l_b]
@@ -470,7 +495,18 @@ def compute_all_forces(
                 continue
             same_l = l_a == l_b
             pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
-            num_p = len(pa_idx)
+            if len(pa_idx) == 0:
+                continue
+
+            ra_all = ga["prim_pos"][pa_idx]
+            rb_all = gb["prim_pos"][pb_idx]
+            al_all = ga["prim_exp"][pa_idx]
+            be_all = gb["prim_exp"][pb_idx]
+            p_all = al_all + be_all
+            inv_p_all = 1.0 / p_all
+            mu_d2_all = (al_all * be_all * inv_p_all) * np.sum((ra_all - rb_all) ** 2, axis=-1)
+            keep_45 = np.where(mu_d2_all < 45.0)[0]
+            num_p = len(keep_45)
             if num_p == 0:
                 continue
 
@@ -480,24 +516,25 @@ def compute_all_forces(
             p_sp_all = _extract_shell_pair_weights(rho_tot, sh_a, sh_b, fa_starts, fb_starts, deg_a, deg_b, same_l)
             w_sp_all = _extract_shell_pair_weights(neg_w, sh_a, sh_b, fa_starts, fb_starts, deg_a, deg_b, same_l)
 
-            ra = ga["prim_pos"][pa_idx]
-            rb = gb["prim_pos"][pb_idx]
-            al = ga["prim_exp"][pa_idx]
-            be = gb["prim_exp"][pb_idx]
-            ca = ga["prim_coef"][pa_idx]
-            cb = gb["prim_coef"][pb_idx]
-            at_a = ga["shell_atom"][sh_a][sp_id]
-            at_b = gb["shell_atom"][sh_b][sp_id]
-            p_prim = p_sp_all[sp_id]
-            w_prim = w_sp_all[sp_id]
+            sp_k = sp_id[keep_45]
+            pa_k = pa_idx[keep_45]
+            pb_k = pb_idx[keep_45]
+            ra = ra_all[keep_45]
+            rb = rb_all[keep_45]
+            al = al_all[keep_45]
+            be = be_all[keep_45]
+            ca = ga["prim_coef"][pa_k]
+            cb = gb["prim_coef"][pb_k]
+            at_a = ga["shell_atom"][sh_a][sp_k]
+            at_b = gb["shell_atom"][sh_b][sp_k]
+            p_prim = p_sp_all[sp_k]
+            w_prim = w_sp_all[sp_k]
 
-            p = al + be
-            inv_p = 1.0 / p
+            p = p_all[keep_45]
+            inv_p = inv_p_all[keep_45]
             inv_2p = 0.5 * inv_p
-            mu = al * be * inv_p
-            rab = ra - rb
-            d2 = np.sum(rab * rab, axis=-1)
-            kab = np.exp(-mu * d2)
+            mu_d2 = mu_d2_all[keep_45]
+            kab = np.exp(-mu_d2)
             p_pos = (al[:, None] * ra + be[:, None] * rb) * inv_p[:, None]
 
             ex = hermite_e_1d_np(l_a + 1, l_b + 2, p_pos[:, 0] - ra[:, 0], p_pos[:, 0] - rb[:, 0], inv_2p)
@@ -595,69 +632,86 @@ def compute_all_forces(
             if timer is not None:
                 timer.pause("Overlap gradients")
 
-            # 2b. QM Nuclear Attraction Gradients (Bra + Ket + Operator!)
-            if timer is not None:
-                timer.start("Nuclear attraction gradients")
-            r56_nuc, grc_nuc = _eval_point_charge_moments_and_grad_c(p_pos, p, q_mult35, rqm, z_f64)
-            gra_vn = np.stack(
-                [
-                    np.sum(q_dax56 * r56_nuc, axis=-1),
-                    np.sum(q_day56 * r56_nuc, axis=-1),
-                    np.sum(q_daz56 * r56_nuc, axis=-1),
-                ],
-                axis=-1,
-            )
-            # By translational invariance of each pair (a, b, {C}), grad_b = -grad_a - grad_C_of_pair!
-            # Wait: `r56_nuc` ALREADY contains `-sum_C Z_C R_{t,u,v}(P - C)`, so:
-            # `d/dP_x [-sum_C Z_C R_{t,u,v}] = -sum_C Z_C R_{t+1, u, v} == r56_nuc[shift_x]`,
-            # which equals `-sum_C dV_pair/dC_x`!!
-            neg_grc_per_pair = np.stack(
-                [
-                    np.sum(q_mult35 * r56_nuc[:, SHIFT_X_L4_TO_L5], axis=-1),
-                    np.sum(q_mult35 * r56_nuc[:, SHIFT_Y_L4_TO_L5], axis=-1),
-                    np.sum(q_mult35 * r56_nuc[:, SHIFT_Z_L4_TO_L5], axis=-1),
-                ],
-                axis=-1,
-            )
-            grb_vn = -gra_vn + neg_grc_per_pair
-            np.add.at(dxyzqm, at_a, gra_vn)
-            np.add.at(dxyzqm, at_b, grb_vn)
-            dxyzqm += grc_nuc
-            if timer is not None:
-                timer.pause("Nuclear attraction gradients")
+            nuc_pos_parts.append(p_pos)
+            nuc_exp_parts.append(p)
+            nuc_q35_parts.append(q_mult35)
+            nuc_qx56_parts.append(q_dax56)
+            nuc_qy56_parts.append(q_day56)
+            nuc_qz56_parts.append(q_daz56)
+            nuc_ata_parts.append(at_a)
+            nuc_atb_parts.append(at_b)
+            nuc_mud2_parts.append(mu_d2)
 
-            # 2c. QM/MM Point-Charge Attraction Gradients (`intsolG`, ONE GPU kernel for all MM atoms!)
-            if has_mm:
-                assert rmm is not None and pc_mm is not None
-                if timer is not None:
-                    timer.start("QM/MM gradients")
-                keep = np.where((mu * d2) < rmax)[0]
-                if len(keep) > 0:
-                    r56_mm, grc_mm = _eval_point_charge_moments_and_grad_c(
-                        p_pos[keep], p[keep], q_mult35[keep], rmm, pc_mm
-                    )
-                    gra_mm = np.stack(
-                        [
-                            np.sum(q_dax56[keep] * r56_mm, axis=-1),
-                            np.sum(q_day56[keep] * r56_mm, axis=-1),
-                            np.sum(q_daz56[keep] * r56_mm, axis=-1),
-                        ],
-                        axis=-1,
-                    )
-                    neg_grc_mm_pair = np.stack(
-                        [
-                            np.sum(q_mult35[keep] * r56_mm[:, SHIFT_X_L4_TO_L5], axis=-1),
-                            np.sum(q_mult35[keep] * r56_mm[:, SHIFT_Y_L4_TO_L5], axis=-1),
-                            np.sum(q_mult35[keep] * r56_mm[:, SHIFT_Z_L4_TO_L5], axis=-1),
-                        ],
-                        axis=-1,
-                    )
-                    grb_mm = -gra_mm + neg_grc_mm_pair
-                    np.add.at(dxyzqm, at_a[keep], gra_mm)
-                    np.add.at(dxyzqm, at_b[keep], grb_mm)
-                    dxyzcl += grc_mm
-                if timer is not None:
-                    timer.pause("QM/MM gradients")
+    if nuc_exp_parts:
+        all_p_pos = np.concatenate(nuc_pos_parts, axis=0)
+        all_p_exp = np.concatenate(nuc_exp_parts, axis=0)
+        all_q35 = np.concatenate(nuc_q35_parts, axis=0)
+        all_qx56 = np.concatenate(nuc_qx56_parts, axis=0)
+        all_qy56 = np.concatenate(nuc_qy56_parts, axis=0)
+        all_qz56 = np.concatenate(nuc_qz56_parts, axis=0)
+        all_ata_1e = np.concatenate(nuc_ata_parts, axis=0)
+        all_atb_1e = np.concatenate(nuc_atb_parts, axis=0)
+        all_mud2 = np.concatenate(nuc_mud2_parts, axis=0)
+
+        # 2b. Batched QM Nuclear Attraction Gradients across all (l_a, l_b)
+        if timer is not None:
+            timer.start("Nuclear attraction gradients")
+        r56_nuc, grc_nuc = _eval_point_charge_moments_and_grad_c(all_p_pos, all_p_exp, all_q35, rqm, z_f64)
+        gra_vn = np.stack(
+            [
+                np.sum(all_qx56 * r56_nuc, axis=-1),
+                np.sum(all_qy56 * r56_nuc, axis=-1),
+                np.sum(all_qz56 * r56_nuc, axis=-1),
+            ],
+            axis=-1,
+        )
+        neg_grc_per_pair = np.stack(
+            [
+                np.sum(all_q35 * r56_nuc[:, SHIFT_X_L4_TO_L5], axis=-1),
+                np.sum(all_q35 * r56_nuc[:, SHIFT_Y_L4_TO_L5], axis=-1),
+                np.sum(all_q35 * r56_nuc[:, SHIFT_Z_L4_TO_L5], axis=-1),
+            ],
+            axis=-1,
+        )
+        grb_vn = -gra_vn + neg_grc_per_pair
+        np.add.at(dxyzqm, all_ata_1e, gra_vn)
+        np.add.at(dxyzqm, all_atb_1e, grb_vn)
+        dxyzqm += grc_nuc
+        if timer is not None:
+            timer.pause("Nuclear attraction gradients")
+
+        # 2c. Batched QM/MM Point-Charge Attraction Gradients across all (l_a, l_b)
+        if has_mm:
+            assert rmm is not None and pc_mm is not None
+            if timer is not None:
+                timer.start("QM/MM gradients")
+            keep = np.where(all_mud2 < rmax)[0]
+            if len(keep) > 0:
+                r56_mm, grc_mm = _eval_point_charge_moments_and_grad_c(
+                    all_p_pos[keep], all_p_exp[keep], all_q35[keep], rmm, pc_mm
+                )
+                gra_mm = np.stack(
+                    [
+                        np.sum(all_qx56[keep] * r56_mm, axis=-1),
+                        np.sum(all_qy56[keep] * r56_mm, axis=-1),
+                        np.sum(all_qz56[keep] * r56_mm, axis=-1),
+                    ],
+                    axis=-1,
+                )
+                neg_grc_mm_pair = np.stack(
+                    [
+                        np.sum(all_q35[keep] * r56_mm[:, SHIFT_X_L4_TO_L5], axis=-1),
+                        np.sum(all_q35[keep] * r56_mm[:, SHIFT_Y_L4_TO_L5], axis=-1),
+                        np.sum(all_q35[keep] * r56_mm[:, SHIFT_Z_L4_TO_L5], axis=-1),
+                    ],
+                    axis=-1,
+                )
+                grb_mm = -gra_mm + neg_grc_mm_pair
+                np.add.at(dxyzqm, all_ata_1e[keep], gra_mm)
+                np.add.at(dxyzqm, all_atb_1e[keep], grb_mm)
+                dxyzcl += grc_mm
+            if timer is not None:
+                timer.pause("QM/MM gradients")
 
     # 3. Auxiliary RI-J Coulomb Forces (`int2G` + `int3G_cou`)
     if timer is not None:
@@ -991,7 +1045,9 @@ def compute_all_forces(
 
             b_blk = 1024
             n_tot_b = len(all_exp)
-            grc_tot = np.zeros((k_tot, 3), dtype=np.float64)
+            dev_ga_chunks: list[jax.Array] = []
+            dev_gb_chunks: list[jax.Array] = []
+            dev_grc_accs = [jnp.zeros((k_blk, 3), dtype=jnp.float64) for _ in aux_chunks]
             for s0 in range(0, n_tot_b, b_blk):
                 s1 = min(s0 + b_blk, n_tot_b)
                 cur_b = s1 - s0
@@ -1006,18 +1062,25 @@ def compute_all_forces(
                 pos_j, exp_j, prb_j = jnp.asarray(pos_p), jnp.asarray(exp_p), jnp.asarray(prb_p)
                 qe0_j, qdx_j, qdy_j, qdz_j = jnp.asarray(qe0_p), jnp.asarray(qdx_p), jnp.asarray(qdy_p), jnp.asarray(qdz_p)
 
-                gra_acc = np.zeros((cur_b, 3), dtype=np.float64)
-                grb_acc = np.zeros((cur_b, 3), dtype=np.float64)
-                for k0, k1, cur_k, rc_j, gm_j, cc_j, qec_j in aux_chunks:
+                ga_acc = jnp.zeros((b_blk, 3), dtype=jnp.float64)
+                gb_acc = jnp.zeros((b_blk, 3), dtype=jnp.float64)
+                for ci, (_, _, _, rc_j, gm_j, cc_j, qec_j) in enumerate(aux_chunks):
                     ga_j, gb_j, gc_j = _grad_3c_unified_hermite_gpu(
                         pos_j, exp_j, prb_j, qe0_j, qdx_j, qdy_j, qdz_j, rc_j, gm_j, cc_j, qec_j
                     )
-                    gra_acc += np.asarray(ga_j[:cur_b])
-                    grb_acc += np.asarray(gb_j[:cur_b])
-                    grc_tot[k0:k1] += np.asarray(gc_j[:cur_k])
-                np.add.at(dxyzqm, all_ata[s0:s1], gra_acc)
-                np.add.at(dxyzqm, all_atb[s0:s1], grb_acc)
-            np.add.at(dxyzqm, atc_all_aux, grc_tot)
+                    ga_acc = ga_acc + ga_j
+                    gb_acc = gb_acc + gb_j
+                    dev_grc_accs[ci] = dev_grc_accs[ci] + gc_j
+                dev_ga_chunks.append(ga_acc[:cur_b])
+                dev_gb_chunks.append(gb_acc[:cur_b])
+
+            all_ga_j = dev_ga_chunks[0] if len(dev_ga_chunks) == 1 else jnp.concatenate(dev_ga_chunks, axis=0)
+            all_gb_j = dev_gb_chunks[0] if len(dev_gb_chunks) == 1 else jnp.concatenate(dev_gb_chunks, axis=0)
+            grc_slices = [dev_grc_accs[ci][: aux_chunks[ci][2]] for ci in range(len(aux_chunks))]
+            all_grc_j = grc_slices[0] if len(grc_slices) == 1 else jnp.concatenate(grc_slices, axis=0)
+            np.add.at(dxyzqm, all_ata, np.asarray(all_ga_j, dtype=np.float64))
+            np.add.at(dxyzqm, all_atb, np.asarray(all_gb_j, dtype=np.float64))
+            np.add.at(dxyzqm, atc_all_aux, np.asarray(all_grc_j, dtype=np.float64))
 
     if timer is not None:
         timer.pause("Coulomb gradients")
