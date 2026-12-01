@@ -1721,9 +1721,11 @@ def run_scf(
             tmr.start("Exchange-correlation Fock")
             need_exc_iter = cfg.energy_all_iterations
             early_f32_la = (not use_cpu_eigh) and (not f64_eigh_latched)
+            xc_dot_prec = "bf16" if early_f32_la else "highest"
             if not cfg.open_shell:
                 exc_iter_j, v_xc_a = evaluate_xc_closed(
                     xc_cache_scf, rho_a_j, need_fock=True, need_energy=need_exc_iter, mo_occ=cur_mo_occ_a,
+                    dot_prec=xc_dot_prec,
                 )
                 v_xc_b = None
             else:
@@ -1736,6 +1738,7 @@ def run_scf(
                     need_energy=need_exc_iter,
                     mo_occ_a=cur_mo_occ_a,
                     mo_occ_b=cur_mo_occ_b,
+                    dot_prec=xc_dot_prec,
                 )
             if sync_sub:
                 sync_jax((exc_iter_j, v_xc_a, v_xc_b))

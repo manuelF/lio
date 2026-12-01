@@ -456,6 +456,14 @@ def build_pallas_sparse_data(
 # Five Pallas Triton Evaluation Kernels (`Precision.HIGHEST`, Zero TF32)
 # ---------------------------------------------------------------------------
 
+def _pallas_dot(a: jax.Array, b: jax.Array, *, trans_a: bool = False, dot_prec: str = "highest") -> jax.Array:
+    if dot_prec == "bf16":
+        return pltriton.dot(a.astype(jnp.bfloat16), b.astype(jnp.bfloat16), trans_a=trans_a).astype(jnp.float32)
+    if dot_prec == "tf32":
+        return pltriton.dot(a, b, trans_a=trans_a, precision=jax.lax.Precision.DEFAULT)
+    return pltriton.dot(a, b, trans_a=trans_a, precision=jax.lax.Precision.HIGHEST)
+
+
 def _run_k1a_mo(
     is_open: bool,
     nco_a: int,
@@ -470,6 +478,7 @@ def _run_k1a_mo(
     b32_mc: jax.Array,
     gidx_flat: jax.Array,
     c_pad: jax.Array,
+    dot_prec: str = "highest",
 ) -> tuple[jax.Array, jax.Array]:
     """MO `(psi, gx, gy, gz)` contraction (`128x64x32`) + 10-channel density/grad moments."""
     n_spins = 2 if is_open else 1
@@ -496,7 +505,7 @@ def _run_k1a_mo(
             gi = pltriton.load(gi_r.at[pl.dslice(f0, 32)])
             ct = pltriton.load(c_r.at[gi[:, None], k_idx])
             p4 = pltriton.load(phi4_r.at[cid, pl.dslice(0, 128), pl.dslice(0, 32)])
-            return acc + pltriton.dot(p4, ct, precision=jax.lax.Precision.HIGHEST)
+            return acc + _pallas_dot(p4, ct, dot_prec=dot_prec)
 
         acc = jax.lax.fori_loop(i0_c, mc, body, jnp.zeros((128, 64), dtype=jnp.float32))
         a0, ax, ay, az = jnp.split(acc, 4, axis=0)
@@ -546,6 +555,7 @@ def _run_k1b_mo(
     h_64: tuple[jax.Array, ...],
     c_t: jax.Array,
     p0: jax.Array,
+    dot_prec: str = "highest",
 ) -> jax.Array:
     """MO second-derivative Hessian contraction (`64x64x32`) into coalesced `(n_spins, 6, P)`."""
     n_spins = 2 if is_open else 1
@@ -593,7 +603,7 @@ def _run_k1b_mo(
                     ).astype(jnp.float32)
                 else:
                     m_k = (k_v[None, :] < ncoa_c).astype(jnp.float32)
-                return acc + pltriton.dot(pt * m_k, ct, precision=jax.lax.Precision.HIGHEST)
+                return acc + _pallas_dot(pt * m_k, ct, dot_prec=dot_prec)
 
             v0 = jax.lax.fori_loop(i0_c, nk, lk, jnp.zeros((64, 64), dtype=jnp.float32))
             a0 = a0 + jnp.sum(pltriton.load(h0_r.at[cid, pl.dslice(0, 64), pl.dslice(0, 64)]) * v0, axis=1)
@@ -634,6 +644,7 @@ def _run_k1_ao(
     p_pad: jax.Array,
     phi4_32: jax.Array,
     h_64: tuple[jax.Array, ...],
+    dot_prec: str = "highest",
 ) -> jax.Array:
     """Direct AO density, gradient, and Hessian moments (`128x32x32`)."""
 
@@ -665,7 +676,7 @@ def _run_k1_ao(
                 gl = pltriton.load(gi_r.at[pl.dslice(fo + l_idx * i32_c, 32)])
                 pt = pltriton.load(p_r.at[spin, gl[:, None], gj[None, :]])
                 p4 = pltriton.load(phi4_r.at[cb + l_idx, pl.dslice(0, 128), pl.dslice(0, 32)])
-                return acc + pltriton.dot(p4, pt, precision=jax.lax.Precision.HIGHEST)
+                return acc + _pallas_dot(p4, pt, dot_prec=dot_prec)
 
             u4 = jax.lax.fori_loop(i0_c, mc, inner_l, jnp.zeros((128, 32), dtype=jnp.float32))
             v0, bgx, bgy, bgz = jnp.split(u4, 4, axis=0)
@@ -725,6 +736,7 @@ def _run_k2_fock(
     t64_p0: jax.Array,
     t64_fi: jax.Array,
     t64_fj: jax.Array,
+    dot_prec: str = "highest",
 ) -> jax.Array:
     """Lower-triangular `64x64x32` XC Fock matrix accumulation & FP64 scatter."""
 
@@ -756,12 +768,12 @@ def _run_k2_fock(
             f0 = pltriton.load(f_r.at[spin, pl.dslice(p0, 32)])[:, None]
             pi0 = pltriton.load(phi_r.at[c_i, pl.dslice(0, 32), pl.dslice(0, 64)])
             pj0 = pltriton.load(phi_r.at[c_j, pl.dslice(0, 32), pl.dslice(0, 64)])
-            acc = acc + pltriton.dot(pi0 * f0, pj0, trans_a=True, precision=jax.lax.Precision.HIGHEST)
+            acc = acc + _pallas_dot(pi0 * f0, pj0, trans_a=True, dot_prec=dot_prec)
 
             f1 = pltriton.load(f_r.at[spin, pl.dslice(p0 + i32_c, 32)])[:, None]
             pi1 = pltriton.load(phi_r.at[c_i, pl.dslice(32, 32), pl.dslice(0, 64)])
             pj1 = pltriton.load(phi_r.at[c_j, pl.dslice(32, 32), pl.dslice(0, 64)])
-            return acc + pltriton.dot(pi1 * f1, pj1, trans_a=True, precision=jax.lax.Precision.HIGHEST)
+            return acc + _pallas_dot(pi1 * f1, pj1, trans_a=True, dot_prec=dot_prec)
 
         acc = jax.lax.fori_loop(i0_c, ns, bp, jnp.zeros((64, 64), dtype=jnp.float32))
         valid = (gi[:, None] < m_c) & (gj[None, :] < m_c) & (gi[:, None] >= gj[None, :])
@@ -877,7 +889,7 @@ def _pad_mo_coeffs(
     static_argnames=(
         "pbe_fn", "is_open", "need_fock", "need_energy", "use_mo_path",
         "m", "tot_pts_pad", "n_blks32", "n_blks64", "n_t64",
-        "nco_a", "nco_b", "k_tot",
+        "nco_a", "nco_b", "k_tot", "dot_prec",
     ),
 )
 def _eval_pallas_xc_jit(
@@ -894,6 +906,7 @@ def _eval_pallas_xc_jit(
     nco_a: int,
     nco_b: int,
     k_tot: int,
+    dot_prec: str,
     w_flat: jax.Array,
     gidx_flat: jax.Array,
     b32_cb: jax.Array,
@@ -935,12 +948,12 @@ def _eval_pallas_xc_jit(
         c_pad = _pad_mo_coeffs(m, nco_a, nco_b, k_tot, fa_in, fb_in)
         p0, dpk = _run_k1a_mo(
             is_open, nco_a, nco_b, k_tot, tot_pts_pad, n_k64, n_blks32,
-            phi4_32, b32_cb, b32_fo, b32_mc, gidx_flat, c_pad,
+            phi4_32, b32_cb, b32_fo, b32_mc, gidx_flat, c_pad, dot_prec=dot_prec,
         )
         c_t = jnp.asarray(c_pad.T, copy=True)
         h_out = _run_k1b_mo(
             is_open, nco_a, nco_b, tot_pts_pad, n_blks64,
-            b64_cb, b64_fo, b64_mc, gidx_flat, h_64, c_t, p0,
+            b64_cb, b64_fo, b64_mc, gidx_flat, h_64, c_t, p0, dot_prec=dot_prec,
         )
         dp = jnp.sum(dpk, axis=1)
         dd1_src = dp[:, 4:7] + h_out[:, 0:3]
@@ -950,7 +963,7 @@ def _eval_pallas_xc_jit(
         dp = _run_k1_ao(
             n_spins, tot_pts_pad, n_blks32,
             b32_cb, b32_fo, b32_mc, b32_cb64, b32_hp,
-            gidx_flat, p_pad, phi4_32, h_64,
+            gidx_flat, p_pad, phi4_32, h_64, dot_prec=dot_prec,
         )
         dd1_src = dp[:, 4:7]
         dd2_src = dp[:, 7:10]
@@ -967,7 +980,7 @@ def _eval_pallas_xc_jit(
         f_sp = (w_flat * v_xc)[None, :]
         v_mat = _run_k2_fock(
             1, m, n_t64, phi_64, f_sp, gidx_flat,
-            t64_cb, t64_ns, t64_nm, t64_ti, t64_tj, t64_p0, t64_fi, t64_fj,
+            t64_cb, t64_ns, t64_nm, t64_ti, t64_tj, t64_p0, t64_fi, t64_fj, dot_prec=dot_prec,
         )
         return e_tot, v_mat[0], None
 
@@ -985,7 +998,7 @@ def _eval_pallas_xc_jit(
     f_sp = jnp.stack([w_flat * vx_a, w_flat * vx_b], axis=0)
     v_ab = _run_k2_fock(
         2, m, n_t64, phi_64, f_sp, gidx_flat,
-        t64_cb, t64_ns, t64_nm, t64_ti, t64_tj, t64_p0, t64_fi, t64_fj,
+        t64_cb, t64_ns, t64_nm, t64_ti, t64_tj, t64_p0, t64_fi, t64_fj, dot_prec=dot_prec,
     )
     return e_tot, v_ab[0], v_ab[1]
 
@@ -1054,6 +1067,7 @@ def evaluate_pallas_xc_closed(
     need_fock: bool = True,
     need_energy: bool = True,
     mo_occ: jax.Array | np.ndarray | None = None,
+    dot_prec: str = "highest",
 ) -> tuple[jax.Array, jax.Array | None]:
     """Evaluate closed-shell PBE XC energy and Fock contribution using Pallas kernels."""
     has_mo = mo_occ is not None and mo_occ.shape[1] > 0
@@ -1090,6 +1104,7 @@ def evaluate_pallas_xc_closed(
         nco_a,
         0,
         k_tot,
+        dot_prec,
         pdata.w_flat,
         pdata.gidx_flat,
         pdata.b32_cb,
@@ -1126,6 +1141,7 @@ def evaluate_pallas_xc_open(
     need_energy: bool = True,
     mo_occ_a: jax.Array | np.ndarray | None = None,
     mo_occ_b: jax.Array | np.ndarray | None = None,
+    dot_prec: str = "highest",
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Evaluate open-shell PBE XC energy and Fock contributions using Pallas kernels."""
     has_mo = (
@@ -1172,6 +1188,7 @@ def evaluate_pallas_xc_open(
         nco_a,
         nco_b,
         k_tot,
+        dot_prec,
         pdata.w_flat,
         pdata.gidx_flat,
         pdata.b32_cb,
