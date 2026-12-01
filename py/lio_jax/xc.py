@@ -1934,6 +1934,207 @@ def evaluate_xc_open(
 
 
 # ---------------------------------------------------------------------------
+# Endpoint-Interpolated Multi-Lambda XC Energy (Rho Linear Search Fast Path)
+# ---------------------------------------------------------------------------
+
+def _density_grad_from_v0(
+    v0: jax.Array,
+    phi4: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    return (
+        jnp.sum(phi4[0] * v0, axis=-1),
+        2.0 * jnp.sum(phi4[1] * v0, axis=-1),
+        2.0 * jnp.sum(phi4[2] * v0, axis=-1),
+        2.0 * jnp.sum(phi4[3] * v0, axis=-1),
+    )
+
+
+def _prep_ls_block_closed(
+    p0: jax.Array, dp: jax.Array, phi4: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    m_len = phi4.shape[2]
+    p0d = jnp.concatenate([p0, dp], axis=1)
+    v0_0d = jnp.matmul(phi4[0], p0d, precision=jax.lax.Precision.HIGHEST)
+    c0 = jnp.stack(_density_grad_from_v0(v0_0d[:, :m_len], phi4), axis=0)
+    dc = jnp.stack(_density_grad_from_v0(v0_0d[:, m_len:], phi4), axis=0)
+    return c0, dc
+
+
+def _prep_ls_block_open(
+    pa0: jax.Array, pb0: jax.Array, dpa: jax.Array, dpb: jax.Array, phi4: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    m_len = phi4.shape[2]
+    p0d = jnp.concatenate([pa0, pb0, dpa, dpb], axis=1)
+    v0_0d = jnp.matmul(phi4[0], p0d, precision=jax.lax.Precision.HIGHEST)
+    ca0 = jnp.stack(_density_grad_from_v0(v0_0d[:, 0:m_len], phi4), axis=0)
+    cb0 = jnp.stack(_density_grad_from_v0(v0_0d[:, m_len : 2 * m_len], phi4), axis=0)
+    dca = jnp.stack(_density_grad_from_v0(v0_0d[:, 2 * m_len : 3 * m_len], phi4), axis=0)
+    dcb = jnp.stack(_density_grad_from_v0(v0_0d[:, 3 * m_len : 4 * m_len], phi4), axis=0)
+    return ca0, cb0, dca, dcb
+
+
+def _eval_ls_scalars_closed(
+    c0: jax.Array, dc: jax.Array, w_c: jax.Array, lambdas: jax.Array, use_f64: bool = False
+) -> jax.Array:
+    dt = jnp.float64 if use_f64 else c0.dtype
+    lam_b = lambdas[:, None].astype(dt)
+    c_lam = tuple(c0[i][None, :].astype(dt) + lam_b * dc[i][None, :].astype(dt) for i in range(4))
+    z = jnp.zeros_like(c_lam[0])
+    exc_pp, _ = _pbe_closed_scalars(*c_lam, z, z, z, z, z, z)
+    return jnp.sum((w_c[None, :].astype(jnp.float64) * c_lam[0].astype(jnp.float64) * exc_pp.astype(jnp.float64)), axis=1)
+
+
+def _eval_ls_scalars_open(
+    ca0: jax.Array, cb0: jax.Array, dca: jax.Array, dcb: jax.Array, w_c: jax.Array, lambdas: jax.Array,
+    use_f64: bool = False,
+) -> jax.Array:
+    dt = jnp.float64 if use_f64 else ca0.dtype
+    lam_b = lambdas[:, None].astype(dt)
+    ca_lam = tuple(ca0[i][None, :].astype(dt) + lam_b * dca[i][None, :].astype(dt) for i in range(4))
+    cb_lam = tuple(cb0[i][None, :].astype(dt) + lam_b * dcb[i][None, :].astype(dt) for i in range(4))
+    z = jnp.zeros_like(ca_lam[0])
+    exc_pp, _, _ = _pbe_open_scalars(*ca_lam, z, z, z, z, z, z, *cb_lam, z, z, z, z, z, z)
+    return jnp.sum(
+        w_c[None, :].astype(jnp.float64) * (ca_lam[0].astype(jnp.float64) + cb_lam[0].astype(jnp.float64)) * exc_pp.astype(jnp.float64),
+        axis=1,
+    )
+
+
+@jax.jit
+def _prep_xc_ls_closed_single(p0: jax.Array, dp: jax.Array, phi4: jax.Array) -> tuple[jax.Array, jax.Array]:
+    return _prep_ls_block_closed(p0, dp, phi4)
+
+
+@jax.jit
+def _prep_xc_ls_open_single(
+    pa0: jax.Array, pb0: jax.Array, dpa: jax.Array, dpb: jax.Array, phi4: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    return _prep_ls_block_open(pa0, pb0, dpa, dpb, phi4)
+
+
+@jax.jit
+def _prep_xc_ls_closed_scan(p0: jax.Array, dp: jax.Array, phi4_blks: jax.Array) -> tuple[jax.Array, jax.Array]:
+    def step_fn(_, p4):
+        return None, _prep_ls_block_closed(p0, dp, p4)
+
+    _, (c0_blks, dc_blks) = jax.lax.scan(step_fn, None, phi4_blks)
+    return c0_blks, dc_blks
+
+
+@jax.jit
+def _prep_xc_ls_open_scan(
+    pa0: jax.Array, pb0: jax.Array, dpa: jax.Array, dpb: jax.Array, phi4_blks: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    def step_fn(_, p4):
+        return None, _prep_ls_block_open(pa0, pb0, dpa, dpb, p4)
+
+    _, (ca0_blks, cb0_blks, dca_blks, dcb_blks) = jax.lax.scan(step_fn, None, phi4_blks)
+    return ca0_blks, cb0_blks, dca_blks, dcb_blks
+
+
+@partial(jax.jit, static_argnames=("use_f64",))
+def _eval_xc_ls_closed_prepared_single(
+    c0: jax.Array, dc: jax.Array, w_c: jax.Array, lambdas: jax.Array, use_f64: bool = False
+) -> jax.Array:
+    return _eval_ls_scalars_closed(c0, dc, w_c, lambdas, use_f64=use_f64)
+
+
+@partial(jax.jit, static_argnames=("use_f64",))
+def _eval_xc_ls_open_prepared_single(
+    ca0: jax.Array, cb0: jax.Array, dca: jax.Array, dcb: jax.Array, w_c: jax.Array, lambdas: jax.Array,
+    use_f64: bool = False,
+) -> jax.Array:
+    return _eval_ls_scalars_open(ca0, cb0, dca, dcb, w_c, lambdas, use_f64=use_f64)
+
+
+@partial(jax.jit, static_argnames=("use_f64",))
+def _eval_xc_ls_closed_prepared_scan(
+    c0_blks: jax.Array, dc_blks: jax.Array, w_blks: jax.Array, lambdas: jax.Array, use_f64: bool = False
+) -> jax.Array:
+    e0 = jnp.zeros((lambdas.shape[0],), dtype=jnp.float64)
+
+    def step_fn(e_acc, xs):
+        c0, dc, wc = xs
+        return e_acc + _eval_ls_scalars_closed(c0, dc, wc, lambdas, use_f64=use_f64), None
+
+    e_out, _ = jax.lax.scan(step_fn, e0, (c0_blks, dc_blks, w_blks))
+    return e_out
+
+
+@partial(jax.jit, static_argnames=("use_f64",))
+def _eval_xc_ls_open_prepared_scan(
+    ca0_blks: jax.Array, cb0_blks: jax.Array, dca_blks: jax.Array, dcb_blks: jax.Array,
+    w_blks: jax.Array, lambdas: jax.Array, use_f64: bool = False,
+) -> jax.Array:
+    e0 = jnp.zeros((lambdas.shape[0],), dtype=jnp.float64)
+
+    def step_fn(e_acc, xs):
+        ca0, cb0, dca, dcb, wc = xs
+        return e_acc + _eval_ls_scalars_open(ca0, cb0, dca, dcb, wc, lambdas, use_f64=use_f64), None
+
+    e_out, _ = jax.lax.scan(step_fn, e0, (ca0_blks, cb0_blks, dca_blks, dcb_blks, w_blks))
+    return e_out
+
+
+def prepare_xc_line_search_closed(
+    cache: XCCache,
+    rho0: jax.Array,
+    rho1: jax.Array,
+) -> tuple[str, tuple[jax.Array, ...]] | None:
+    """Precompute `(c0, dc)` density/gradient scalars once per SCF step for fast multi-lambda XC line search."""
+    if cache.mode not in ("eager_single", "eager_scan"):
+        return None
+    assert cache.eager_phi4 is not None and cache.eager_weights is not None
+    p0 = jnp.asarray(rho0, dtype=cache.dtype)
+    dp = jnp.asarray(rho1 - rho0, dtype=cache.dtype)
+    if cache.mode == "eager_single":
+        c0, dc = _prep_xc_ls_closed_single(p0, dp, cache.eager_phi4)
+        return ("single", (c0, dc, cache.eager_weights))
+    c0, dc = _prep_xc_ls_closed_scan(p0, dp, cache.eager_phi4)
+    return ("scan", (c0, dc, cache.eager_weights))
+
+
+def prepare_xc_line_search_open(
+    cache: XCCache,
+    rho_a0: jax.Array,
+    rho_b0: jax.Array,
+    rho_a1: jax.Array,
+    rho_b1: jax.Array,
+) -> tuple[str, tuple[jax.Array, ...]] | None:
+    """Precompute open-shell `(ca0, cb0, dca, dcb)` scalars once per SCF step for fast multi-lambda XC line search."""
+    if cache.mode not in ("eager_single", "eager_scan"):
+        return None
+    assert cache.eager_phi4 is not None and cache.eager_weights is not None
+    pa0 = jnp.asarray(rho_a0, dtype=cache.dtype)
+    pb0 = jnp.asarray(rho_b0, dtype=cache.dtype)
+    dpa = jnp.asarray(rho_a1 - rho_a0, dtype=cache.dtype)
+    dpb = jnp.asarray(rho_b1 - rho_b0, dtype=cache.dtype)
+    if cache.mode == "eager_single":
+        ca0, cb0, dca, dcb = _prep_xc_ls_open_single(pa0, pb0, dpa, dpb, cache.eager_phi4)
+        return ("single", (ca0, cb0, dca, dcb, cache.eager_weights))
+    ca0, cb0, dca, dcb = _prep_xc_ls_open_scan(pa0, pb0, dpa, dpb, cache.eager_phi4)
+    return ("scan", (ca0, cb0, dca, dcb, cache.eager_weights))
+
+
+def eval_xc_line_search_prepared(
+    prepared: tuple[str, tuple[jax.Array, ...]],
+    lambdas: jax.Array,
+    use_f64: bool = False,
+) -> jax.Array:
+    """Evaluate `Exc(rho0 + lam*(rho1 - rho0))` from precomputed line-search scalars (zero GEMMs)."""
+    kind, arrays = prepared
+    if len(arrays) == 3:
+        c0, dc, w = arrays
+        if kind == "single":
+            return _eval_xc_ls_closed_prepared_single(c0, dc, w, lambdas, use_f64=use_f64)
+        return _eval_xc_ls_closed_prepared_scan(c0, dc, w, lambdas, use_f64=use_f64)
+    ca0, cb0, dca, dcb, w = arrays
+    if kind == "single":
+        return _eval_xc_ls_open_prepared_single(ca0, cb0, dca, dcb, w, lambdas, use_f64=use_f64)
+    return _eval_xc_ls_open_prepared_scan(ca0, cb0, dca, dcb, w, lambdas, use_f64=use_f64)
+
+
+# ---------------------------------------------------------------------------
 # Fixed-Grid White-Bird PBE XC Forces (`g2g` Mode 2 — Eager, Sparse & Core)
 # ---------------------------------------------------------------------------
 

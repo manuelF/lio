@@ -49,7 +49,15 @@ from .restart import (
     write_restart,
 )
 from .timers import HierarchicalTimer, IterTimingRecord, sync_jax
-from .xc import XCCache, build_xc_cache, evaluate_xc_closed, evaluate_xc_open
+from .xc import (
+    XCCache,
+    build_xc_cache,
+    eval_xc_line_search_prepared,
+    evaluate_xc_closed,
+    evaluate_xc_open,
+    prepare_xc_line_search_closed,
+    prepare_xc_line_search_open,
+)
 
 
 CPU_LINALG_M_CUTOFF: int = 96
@@ -272,6 +280,35 @@ def _damp_fock_to_on_gpu(
     )
     f_on = jnp.matmul(x_mat.T, jnp.matmul(f_damped, x_mat))
     return f_damped, f_on
+
+
+@jax.jit
+def _coulomb_e1_e2_endpoints_gpu(
+    coulomb: CoulombFitData,
+    p0: jax.Array,
+    p1: jax.Array,
+    h_tot: jax.Array,
+) -> jax.Array:
+    """Cancellation-free linear E1(lam) and quadratic E2(lam) coeffs `[e1_0, de1, e2_0, de2_lin, de2_quad]`."""
+    dp = p1 - p0
+    e1_0 = jnp.dot(p0, h_tot)
+    de1 = jnp.dot(dp, h_tot)
+    rc_0d = jnp.zeros((coulomb.md, 2), dtype=jnp.float64)
+    if coulomb.kkind_d.shape[0] > 0:
+        p0d_d = jnp.stack([p0[coulomb.kkind_d], dp[coulomb.kkind_d]], axis=1)
+        rc_0d = rc_0d + jnp.matmul(coulomb.cool_d, p0d_d)
+    if coulomb.kkind_s.shape[0] > 0:
+        p0d_s = jnp.stack([p0[coulomb.kkind_s], dp[coulomb.kkind_s]], axis=1).astype(jnp.float32)
+        rc_0d = rc_0d + jnp.matmul(coulomb.cool_s, p0d_s, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
+    af_0d = jnp.matmul(coulomb.g_inv, rc_0d)
+    gaf_0d = jnp.matmul(coulomb.g_mat, af_0d)
+    rc0, drc = rc_0d[:, 0], rc_0d[:, 1]
+    af0, daf = af_0d[:, 0], af_0d[:, 1]
+    g0, dg = gaf_0d[:, 0], gaf_0d[:, 1]
+    e2_0 = jnp.dot(af0, rc0) - 0.5 * jnp.dot(af0, g0)
+    de2_lin = jnp.dot(daf, rc0) + jnp.dot(af0, drc) - 0.5 * (jnp.dot(daf, g0) + jnp.dot(af0, dg))
+    de2_quad = jnp.dot(daf, drc) - 0.5 * jnp.dot(daf, dg)
+    return jnp.stack([e1_0, de1, e2_0, de2_lin, de2_quad])
 
 
 @jax.jit
@@ -1506,6 +1543,7 @@ def run_scf(
         bdiis_started = False
 
         ls_first_call = True
+        ls_f64_latched = False
         ls_pstepsize = 1.0
         ls_elast = 0.0
 
@@ -1817,10 +1855,26 @@ def run_scf(
             tmr.start("Rho update & check")
             tmr.start("Rho linear search")
             if rho_ls_mode > 1 and niter > 10:
+                ep_np = np.asarray(
+                    _coulomb_e1_e2_endpoints_gpu(coulomb, p_tot_j, p_tot_new_j, h_tot_j),
+                    dtype=np.float64,
+                )
+                e1_0, de1, e2_0, de2_lin, de2_quad = (
+                    float(ep_np[0]), float(ep_np[1]), float(ep_np[2]), float(ep_np[3]), float(ep_np[4])
+                )
+
+                def _e12_nuc_at_lambda(lam: float | np.ndarray):
+                    return (e1_0 + e2_0 + enuc + ens) + lam * (de1 + de2_lin) + (lam * lam) * de2_quad
+
+                if not cfg.open_shell:
+                    xc_ls_prep = prepare_xc_line_search_closed(xc_cache_scf, rho_a_j, rho_a_new_j)
+                else:
+                    assert rho_b_j is not None and rho_b_new_j is not None
+                    xc_ls_prep = prepare_xc_line_search_open(
+                        xc_cache_scf, rho_a_j, rho_b_j, rho_a_new_j, rho_b_new_j
+                    )
+
                 def _full_energy_at_lambda(lam: float) -> float:
-                    pt_l = (1.0 - lam) * p_tot_j + lam * p_tot_new_j
-                    e1_l = float(jnp.dot(pt_l, h_tot_j))
-                    e2_l, _ = solve_coulomb_ri_j(coulomb, pt_l, h_tot_j, energy_only=True)
                     if not cfg.open_shell:
                         ra_l = (1.0 - lam) * rho_a_j + lam * rho_a_new_j
                         exc_l, _ = evaluate_xc_closed(xc_cache_scf, ra_l, need_fock=False, need_energy=True)
@@ -1829,23 +1883,33 @@ def run_scf(
                         ra_l = (1.0 - lam) * rho_a_j + lam * rho_a_new_j
                         rb_l = (1.0 - lam) * rho_b_j + lam * rho_b_new_j
                         exc_l, _, _ = evaluate_xc_open(xc_cache_scf, ra_l, rb_l, need_fock=False, need_energy=True)
-                    return e1_l + float(e2_l) + enuc + ens + float(exc_l)
+                    return float(_e12_nuc_at_lambda(lam)) + float(exc_l)
+
+                just_latched_ls_f64 = (not ls_f64_latched) and (rho_diff < 1.0e-4)
+                if just_latched_ls_f64:
+                    ls_f64_latched = True
+
+                def _full_energies_at_lambdas(lams_np: np.ndarray) -> np.ndarray:
+                    if xc_ls_prep is not None:
+                        lams_j = jnp.asarray(lams_np, dtype=jnp.float64)
+                        exc_vec = eval_xc_line_search_prepared(xc_ls_prep, lams_j, use_f64=ls_f64_latched)
+                        return _e12_nuc_at_lambda(lams_np) + np.asarray(exc_vec, dtype=np.float64)
+                    return np.array([_full_energy_at_lambda(float(lv)) for lv in lams_np], dtype=np.float64)
 
                 if ls_first_call:
                     ls_pstepsize = 1.0
-                    ls_elast = _full_energy_at_lambda(0.0)
                     ls_first_call = False
+                e01 = _full_energies_at_lambdas(np.array([0.0, 1.0], dtype=np.float64))
+                ls_elast = float(e01[0])
+                e_lam1 = float(e01[1])
 
-                e_lam1 = _full_energy_at_lambda(1.0)
                 if ls_elast < e_lam1:
                     n_cycles = 0
                     best_lam = 1.0
                     while True:
                         n_cycles += 1
-                        e_grid = np.array(
-                            [_full_energy_at_lambda(ls_pstepsize * k / 10.0) for k in range(11)],
-                            dtype=np.float64,
-                        )
+                        lams_grid = ls_pstepsize * (np.arange(11, dtype=np.float64) / 10.0)
+                        e_grid = _full_energies_at_lambdas(lams_grid)
                         b_idx = _parabolic_line_search_11(e_grid)
                         best_lam = b_idx * ls_pstepsize / 10.0
                         if 0.2 * ls_pstepsize < best_lam < 0.8 * ls_pstepsize:
@@ -1856,7 +1920,7 @@ def run_scf(
                             ls_pstepsize = min(1.0, ls_pstepsize * 1.5)
                         if n_cycles > 5:
                             break
-                    ls_elast = _full_energy_at_lambda(best_lam)
+                    ls_elast = float(_full_energies_at_lambdas(np.array([best_lam], dtype=np.float64))[0])
                 else:
                     best_lam = 1.0
                     ls_elast = e_lam1
