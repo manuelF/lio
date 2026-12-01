@@ -601,6 +601,36 @@ def _fock_build_open_gpu(
     return e1, f_ao_a, f_ao_b
 
 
+@partial(jax.jit, static_argnames=("use_f32",))
+def _diis_commut_occ_host_gpu(
+    f_ao: jax.Array,
+    c_on_occ: jax.Array,
+    occ_f: jax.Array,
+    x_mat: jax.Array,
+    e1_j: jax.Array,
+    e2_j: jax.Array,
+    exc_j: jax.Array,
+    use_f32: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    f_on, comm, max_e, avg_e = _diis_commut_occ_impl(f_ao, c_on_occ, occ_f, x_mat, use_f32=use_f32)
+    return f_on.astype(jnp.float32), comm.astype(jnp.float32), jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
+
+
+@partial(jax.jit, static_argnames=("use_f32",))
+def _diis_commut_ao_host_gpu(
+    f_ao: jax.Array,
+    rho_ao: jax.Array,
+    x_mat: jax.Array,
+    y_mat: jax.Array,
+    e1_j: jax.Array,
+    e2_j: jax.Array,
+    exc_j: jax.Array,
+    use_f32: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    f_on, comm, max_e, avg_e = _diis_commut_ao_impl(f_ao, rho_ao, x_mat, y_mat, use_f32=use_f32)
+    return f_on.astype(jnp.float32), comm.astype(jnp.float32), jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
+
+
 @partial(jax.jit, static_argnames=("use_f32",), donate_argnames=("fock_ring_a", "err_ring_a"))
 def _diis_setup_occ_closed_gpu(
     f_ao_a: jax.Array,
@@ -1654,11 +1684,19 @@ def run_scf(
         rho_ls_mode = cfg.rho_ls
         nmax_cur = cfg.nmax
 
-        ring_dtype = jnp.float32 if m > 4000 else jnp.float64
-        fock_ring_a = jnp.zeros((ndiis, m, m), dtype=ring_dtype)
-        err_ring_a = jnp.zeros((ndiis, m, m), dtype=ring_dtype)
-        fock_ring_b = jnp.zeros((ndiis, m, m), dtype=ring_dtype) if cfg.open_shell else None
-        err_ring_b = jnp.zeros((ndiis, m, m), dtype=ring_dtype) if cfg.open_shell else None
+        use_host_diis_ring = m > 4000
+        if use_host_diis_ring:
+            fock_ring_a_np = np.zeros((ndiis, m, m), dtype=np.float32)
+            err_ring_a_np = np.zeros((ndiis, m, m), dtype=np.float32)
+            fock_ring_b_np = np.zeros((ndiis, m, m), dtype=np.float32) if cfg.open_shell else None
+            err_ring_b_np = np.zeros((ndiis, m, m), dtype=np.float32) if cfg.open_shell else None
+            fock_ring_a = err_ring_a = fock_ring_b = err_ring_b = None
+        else:
+            fock_ring_a_np = err_ring_a_np = fock_ring_b_np = err_ring_b_np = None
+            fock_ring_a = jnp.zeros((ndiis, m, m), dtype=jnp.float64)
+            err_ring_a = jnp.zeros((ndiis, m, m), dtype=jnp.float64)
+            fock_ring_b = jnp.zeros((ndiis, m, m), dtype=jnp.float64) if cfg.open_shell else None
+            err_ring_b = jnp.zeros((ndiis, m, m), dtype=jnp.float64) if cfg.open_shell else None
         diis_head = -1
         emat_win = np.zeros((0, 0), dtype=np.float64)
         slot_order: list[int] = []
@@ -1776,7 +1814,62 @@ def run_scf(
             if conver_method != 1:
                 diis_head = (diis_head + 1) % ndiis
                 diis_head_j = jnp.asarray(diis_head, dtype=jnp.int32)
-                if not cfg.open_shell:
+                if use_host_diis_ring:
+                    assert fock_ring_a_np is not None and err_ring_a_np is not None
+                    if not cfg.open_shell:
+                        if cur_c_on_occ_a is not None:
+                            fon_a32, comm_a32, hp_j = _diis_commut_occ_host_gpu(
+                                f_ao_a, cur_c_on_occ_a, occ_f_j, x_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
+                            )
+                        else:
+                            fon_a32, comm_a32, hp_j = _diis_commut_ao_host_gpu(
+                                f_ao_a, rho_a_j, x_mat_j, y_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
+                            )
+                        hp = np.asarray(hp_j, dtype=np.float64)
+                        e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a = (
+                            float(hp[0]), float(hp[1]), float(hp[2]), float(hp[3]), float(hp[4]),
+                        )
+                        fock_ring_a_np[diis_head] = np.asarray(fon_a32, dtype=np.float32)
+                        comm_a_np = np.asarray(comm_a32, dtype=np.float32)
+                        err_ring_a_np[diis_head] = comm_a_np
+                        all_dots = -np.tensordot(err_ring_a_np, comm_a_np, axes=([1, 2], [0, 1])).astype(np.float64)
+                        diis_error = diis_max_a
+                    else:
+                        assert rho_b_j is not None and f_ao_b is not None and fock_ring_b_np is not None and err_ring_b_np is not None
+                        one_j = jnp.asarray(1.0, dtype=jnp.float64)
+                        if cur_c_on_occ_a is not None and cur_c_on_occ_b is not None:
+                            fon_a32, comm_a32, hp_a = _diis_commut_occ_host_gpu(
+                                f_ao_a, cur_c_on_occ_a, one_j, x_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
+                            )
+                            fon_b32, comm_b32, hp_b = _diis_commut_occ_host_gpu(
+                                f_ao_b, cur_c_on_occ_b, one_j, x_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
+                            )
+                        else:
+                            fon_a32, comm_a32, hp_a = _diis_commut_ao_host_gpu(
+                                f_ao_a, rho_a_j, x_mat_j, y_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
+                            )
+                            fon_b32, comm_b32, hp_b = _diis_commut_ao_host_gpu(
+                                f_ao_b, rho_b_j, x_mat_j, y_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
+                            )
+                        hpa = np.asarray(hp_a, dtype=np.float64)
+                        hpb = np.asarray(hp_b, dtype=np.float64)
+                        e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a = (
+                            float(hpa[0]), float(hpa[1]), float(hpa[2]), float(hpa[3]), float(hpa[4]),
+                        )
+                        diis_max_b, diis_avg_b = float(hpb[3]), float(hpb[4])
+                        fock_ring_a_np[diis_head] = np.asarray(fon_a32, dtype=np.float32)
+                        comm_a_np = np.asarray(comm_a32, dtype=np.float32)
+                        err_ring_a_np[diis_head] = comm_a_np
+                        fock_ring_b_np[diis_head] = np.asarray(fon_b32, dtype=np.float32)
+                        comm_b_np = np.asarray(comm_b32, dtype=np.float32)
+                        err_ring_b_np[diis_head] = comm_b_np
+                        all_dots = -(
+                            np.tensordot(err_ring_a_np, comm_a_np, axes=([1, 2], [0, 1])).astype(np.float64)
+                            + np.tensordot(err_ring_b_np, comm_b_np, axes=([1, 2], [0, 1])).astype(np.float64)
+                        )
+                        diis_error = max(diis_max_a, diis_max_b)
+                elif not cfg.open_shell:
+                    assert fock_ring_a is not None and err_ring_a is not None
                     if cur_c_on_occ_a is not None:
                         fock_ring_a, err_ring_a, host_pack = _diis_setup_occ_closed_gpu(
                             f_ao_a, cur_c_on_occ_a, occ_f_j, x_mat_j, diis_head_j,
@@ -1892,11 +1985,28 @@ def run_scf(
                 w_ring_np = np.zeros(ndiis, dtype=np.float64)
                 for idx_w, sl in enumerate(slot_order):
                     w_ring_np[sl] = weights_c[idx_w]
-                w_ring_j = jnp.asarray(w_ring_np, dtype=jnp.float64)
-                if cfg.open_shell:
-                    assert fock_ring_b is not None
+                if use_host_diis_ring:
+                    assert fock_ring_a_np is not None
+                    w_f32 = w_ring_np.astype(np.float32)
+                    f_on_a = jnp.asarray(
+                        np.tensordot(w_f32, fock_ring_a_np, axes=([0], [0])),
+                        dtype=jnp.float64,
+                    )
+                    if cfg.open_shell:
+                        assert fock_ring_b_np is not None
+                        f_on_b = jnp.asarray(
+                            np.tensordot(w_f32, fock_ring_b_np, axes=([0], [0])),
+                            dtype=jnp.float64,
+                        )
+                    else:
+                        f_on_b = None
+                elif cfg.open_shell:
+                    assert fock_ring_a is not None and fock_ring_b is not None
+                    w_ring_j = jnp.asarray(w_ring_np, dtype=jnp.float64)
                     f_on_a, f_on_b = _diis_extrapolate_fock_open_gpu(w_ring_j, fock_ring_a, fock_ring_b)
                 else:
+                    assert fock_ring_a is not None
+                    w_ring_j = jnp.asarray(w_ring_np, dtype=jnp.float64)
                     f_on_a = _diis_extrapolate_fock_gpu(w_ring_j, fock_ring_a)
                     f_on_b = None
             else:
