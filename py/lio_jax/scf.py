@@ -250,9 +250,10 @@ def _diis_commut_and_err_gpu(
 def _diis_dots_gpu(err_ring: jax.Array, comm: jax.Array) -> jax.Array:
     """Zero-copy DIIS commutator inner products (avoids 1-3 GiB reshape copies on donated rings)."""
     n = err_ring.shape[0]
-    out0 = jnp.zeros((n,), dtype=err_ring.dtype)
+    comm_r = comm.astype(err_ring.dtype)
+    out0 = jnp.zeros((n,), dtype=jnp.float64)
     return jax.lax.fori_loop(
-        0, n, lambda k, out: out.at[k].set(jnp.sum(err_ring[k] * comm)), out0
+        0, n, lambda k, out: out.at[k].set(jnp.sum(err_ring[k] * comm_r).astype(jnp.float64)), out0
     )
 
 
@@ -273,26 +274,38 @@ def _diis_emat_row_open_gpu(
 
 @jax.jit
 def _diis_extrapolate_fock_gpu(w_ring: jax.Array, fock_ring: jax.Array) -> jax.Array:
+    w_r = w_ring.astype(fock_ring.dtype)
     acc0 = jnp.zeros((fock_ring.shape[1], fock_ring.shape[2]), dtype=fock_ring.dtype)
-    return jax.lax.fori_loop(
-        0, fock_ring.shape[0], lambda k, acc: acc + w_ring[k] * fock_ring[k], acc0
+    out = jax.lax.fori_loop(
+        0, fock_ring.shape[0], lambda k, acc: acc + w_r[k] * fock_ring[k], acc0
     )
+    return out.astype(jnp.float64)
 
 
-@jax.jit
+@partial(jax.jit, static_argnames=("use_f32",))
 def _damp_fock_to_on_gpu(
     f_ao: jax.Array,
     f_damped_prev: jax.Array,
     damp_factor: float,
     is_first: bool,
     x_mat: jax.Array,
+    use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     f_damped = jnp.where(
         is_first,
         f_ao,
         (f_ao + damp_factor * f_damped_prev) / (1.0 + damp_factor),
     )
-    f_on = jnp.matmul(x_mat.T, jnp.matmul(f_damped, x_mat))
+    if use_f32:
+        x32 = x_mat.astype(jnp.float32)
+        f32 = f_damped.astype(jnp.float32)
+        f_on = jnp.matmul(
+            x32.T,
+            jnp.matmul(f32, x32, precision=jax.lax.Precision.HIGHEST),
+            precision=jax.lax.Precision.HIGHEST,
+        ).astype(jnp.float64)
+    else:
+        f_on = jnp.matmul(x_mat.T, jnp.matmul(f_damped, x_mat))
     return f_damped, f_on
 
 
@@ -448,8 +461,28 @@ def _diis_commut_occ_impl(
     c_on_occ: jax.Array,
     occ_f: jax.Array,
     x_mat: jax.Array,
+    use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     m = f_ao.shape[0]
+    if use_f32:
+        x32 = x_mat.astype(jnp.float32)
+        f32 = f_ao.astype(jnp.float32)
+        c32 = c_on_occ.astype(jnp.float32)
+        f_on32 = jnp.matmul(
+            x32.T,
+            jnp.matmul(f32, x32, precision=jax.lax.Precision.HIGHEST),
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        fc32 = jnp.matmul(f_on32, c32, precision=jax.lax.Precision.HIGHEST)
+        fp32 = occ_f.astype(jnp.float32) * jnp.matmul(fc32, c32.T, precision=jax.lax.Precision.HIGHEST)
+        comm32 = fp32 - fp32.T
+        comm32 = comm32.at[jnp.diag_indices(m)].set(0.0)
+        return (
+            f_on32.astype(jnp.float64),
+            comm32.astype(jnp.float64),
+            jnp.max(jnp.abs(comm32)).astype(jnp.float64),
+            jnp.sqrt(jnp.sum(comm32 * comm32) / float(m)).astype(jnp.float64),
+        )
     f_on = jnp.matmul(x_mat.T, jnp.matmul(f_ao, x_mat))
     fc = jnp.matmul(f_on, c_on_occ)
     fp = occ_f * jnp.matmul(fc, c_on_occ.T)
@@ -463,8 +496,31 @@ def _diis_commut_ao_impl(
     rho_ao: jax.Array,
     x_mat: jax.Array,
     y_mat: jax.Array,
+    use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     m = f_ao.shape[0]
+    if use_f32:
+        x32 = x_mat.astype(jnp.float32)
+        y32 = y_mat.astype(jnp.float32)
+        p_on32 = jnp.matmul(
+            y32.T,
+            jnp.matmul(rho_ao.astype(jnp.float32), y32, precision=jax.lax.Precision.HIGHEST),
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        f_on32 = jnp.matmul(
+            x32.T,
+            jnp.matmul(f_ao.astype(jnp.float32), x32, precision=jax.lax.Precision.HIGHEST),
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        fp32 = jnp.matmul(f_on32, p_on32, precision=jax.lax.Precision.HIGHEST)
+        comm32 = fp32 - fp32.T
+        comm32 = comm32.at[jnp.diag_indices(m)].set(0.0)
+        return (
+            f_on32.astype(jnp.float64),
+            comm32.astype(jnp.float64),
+            jnp.max(jnp.abs(comm32)).astype(jnp.float64),
+            jnp.sqrt(jnp.sum(comm32 * comm32) / float(m)).astype(jnp.float64),
+        )
     p_on = jnp.matmul(y_mat.T, jnp.matmul(rho_ao, y_mat))
     f_on = jnp.matmul(x_mat.T, jnp.matmul(f_ao, x_mat))
     fp = jnp.matmul(f_on, p_on)
@@ -478,15 +534,27 @@ def _post_diag_spin_impl(
     c_on: jax.Array,
     nco: int,
     occ_f: float,
+    use_f32: bool = False,
 ) -> tuple[jax.Array | None, jax.Array | None, jax.Array]:
     m = x_mat.shape[0]
     if nco <= 0:
         return None, None, jnp.zeros((m, m), dtype=jnp.float64)
     c_on_occ = c_on[:, :nco]
-    mo_occ = jnp.matmul(x_mat, c_on_occ)
-    signs = jnp.where(mo_occ[0, :] < 0.0, -1.0, 1.0)
-    mo_occ = mo_occ * signs[None, :]
-    rho_new = occ_f * jnp.matmul(mo_occ, mo_occ.T)
+    if use_f32:
+        mo_occ32 = jnp.matmul(
+            x_mat.astype(jnp.float32),
+            c_on_occ.astype(jnp.float32),
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        signs32 = jnp.where(mo_occ32[0, :] < 0.0, jnp.float32(-1.0), jnp.float32(1.0))
+        mo_occ32 = mo_occ32 * signs32[None, :]
+        rho_new = (jnp.float32(occ_f) * jnp.matmul(mo_occ32, mo_occ32.T, precision=jax.lax.Precision.HIGHEST)).astype(jnp.float64)
+        mo_occ = mo_occ32.astype(jnp.float64)
+    else:
+        mo_occ = jnp.matmul(x_mat, c_on_occ)
+        signs = jnp.where(mo_occ[0, :] < 0.0, -1.0, 1.0)
+        mo_occ = mo_occ * signs[None, :]
+        rho_new = occ_f * jnp.matmul(mo_occ, mo_occ.T)
     next_mo_occ = math.sqrt(occ_f) * mo_occ if occ_f != 1.0 else mo_occ
     return c_on_occ, next_mo_occ, rho_new
 
@@ -533,7 +601,7 @@ def _fock_build_open_gpu(
     return e1, f_ao_a, f_ao_b
 
 
-@partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a"))
+@partial(jax.jit, static_argnames=("use_f32",), donate_argnames=("fock_ring_a", "err_ring_a"))
 def _diis_setup_occ_closed_gpu(
     f_ao_a: jax.Array,
     c_on_occ_a: jax.Array,
@@ -545,16 +613,17 @@ def _diis_setup_occ_closed_gpu(
     e1_j: jax.Array,
     e2_j: jax.Array,
     exc_j: jax.Array,
+    use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    f_on_a, comm_a, max_a, avg_a = _diis_commut_occ_impl(f_ao_a, c_on_occ_a, occ_f, x_mat)
-    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
-    err_ring_a = err_ring_a.at[diis_head].set(comm_a)
+    f_on_a, comm_a, max_a, avg_a = _diis_commut_occ_impl(f_ao_a, c_on_occ_a, occ_f, x_mat, use_f32=use_f32)
+    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a.astype(fock_ring_a.dtype))
+    err_ring_a = err_ring_a.at[diis_head].set(comm_a.astype(err_ring_a.dtype))
     all_dots = -_diis_dots_gpu(err_ring_a, comm_a)
     host_pack = jnp.concatenate([jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a]), all_dots])
     return fock_ring_a, err_ring_a, host_pack
 
 
-@partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a"))
+@partial(jax.jit, static_argnames=("use_f32",), donate_argnames=("fock_ring_a", "err_ring_a"))
 def _diis_setup_ao_closed_gpu(
     f_ao_a: jax.Array,
     rho_a: jax.Array,
@@ -566,16 +635,17 @@ def _diis_setup_ao_closed_gpu(
     e1_j: jax.Array,
     e2_j: jax.Array,
     exc_j: jax.Array,
+    use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    f_on_a, comm_a, max_a, avg_a = _diis_commut_ao_impl(f_ao_a, rho_a, x_mat, y_mat)
-    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
-    err_ring_a = err_ring_a.at[diis_head].set(comm_a)
+    f_on_a, comm_a, max_a, avg_a = _diis_commut_ao_impl(f_ao_a, rho_a, x_mat, y_mat, use_f32=use_f32)
+    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a.astype(fock_ring_a.dtype))
+    err_ring_a = err_ring_a.at[diis_head].set(comm_a.astype(err_ring_a.dtype))
     all_dots = -_diis_dots_gpu(err_ring_a, comm_a)
     host_pack = jnp.concatenate([jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a]), all_dots])
     return fock_ring_a, err_ring_a, host_pack
 
 
-@partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a", "fock_ring_b", "err_ring_b"))
+@partial(jax.jit, static_argnames=("use_f32",), donate_argnames=("fock_ring_a", "err_ring_a", "fock_ring_b", "err_ring_b"))
 def _diis_setup_occ_open_gpu(
     f_ao_a: jax.Array,
     f_ao_b: jax.Array,
@@ -590,14 +660,15 @@ def _diis_setup_occ_open_gpu(
     e1_j: jax.Array,
     e2_j: jax.Array,
     exc_j: jax.Array,
+    use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     one = jnp.asarray(1.0, dtype=jnp.float64)
-    f_on_a, comm_a, max_a, avg_a = _diis_commut_occ_impl(f_ao_a, c_on_occ_a, one, x_mat)
-    f_on_b, comm_b, max_b, avg_b = _diis_commut_occ_impl(f_ao_b, c_on_occ_b, one, x_mat)
-    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
-    err_ring_a = err_ring_a.at[diis_head].set(comm_a)
-    fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b)
-    err_ring_b = err_ring_b.at[diis_head].set(comm_b)
+    f_on_a, comm_a, max_a, avg_a = _diis_commut_occ_impl(f_ao_a, c_on_occ_a, one, x_mat, use_f32=use_f32)
+    f_on_b, comm_b, max_b, avg_b = _diis_commut_occ_impl(f_ao_b, c_on_occ_b, one, x_mat, use_f32=use_f32)
+    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a.astype(fock_ring_a.dtype))
+    err_ring_a = err_ring_a.at[diis_head].set(comm_a.astype(err_ring_a.dtype))
+    fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b.astype(fock_ring_b.dtype))
+    err_ring_b = err_ring_b.at[diis_head].set(comm_b.astype(err_ring_b.dtype))
     all_dots = -(_diis_dots_gpu(err_ring_a, comm_a) + _diis_dots_gpu(err_ring_b, comm_b))
     host_pack = jnp.concatenate([
         jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b]),
@@ -606,7 +677,7 @@ def _diis_setup_occ_open_gpu(
     return fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack
 
 
-@partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a", "fock_ring_b", "err_ring_b"))
+@partial(jax.jit, static_argnames=("use_f32",), donate_argnames=("fock_ring_a", "err_ring_a", "fock_ring_b", "err_ring_b"))
 def _diis_setup_ao_open_gpu(
     f_ao_a: jax.Array,
     f_ao_b: jax.Array,
@@ -622,13 +693,14 @@ def _diis_setup_ao_open_gpu(
     e1_j: jax.Array,
     e2_j: jax.Array,
     exc_j: jax.Array,
+    use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    f_on_a, comm_a, max_a, avg_a = _diis_commut_ao_impl(f_ao_a, rho_a, x_mat, y_mat)
-    f_on_b, comm_b, max_b, avg_b = _diis_commut_ao_impl(f_ao_b, rho_b, x_mat, y_mat)
-    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
-    err_ring_a = err_ring_a.at[diis_head].set(comm_a)
-    fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b)
-    err_ring_b = err_ring_b.at[diis_head].set(comm_b)
+    f_on_a, comm_a, max_a, avg_a = _diis_commut_ao_impl(f_ao_a, rho_a, x_mat, y_mat, use_f32=use_f32)
+    f_on_b, comm_b, max_b, avg_b = _diis_commut_ao_impl(f_ao_b, rho_b, x_mat, y_mat, use_f32=use_f32)
+    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a.astype(fock_ring_a.dtype))
+    err_ring_a = err_ring_a.at[diis_head].set(comm_a.astype(err_ring_a.dtype))
+    fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b.astype(fock_ring_b.dtype))
+    err_ring_b = err_ring_b.at[diis_head].set(comm_b.astype(err_ring_b.dtype))
     all_dots = -(_diis_dots_gpu(err_ring_a, comm_a) + _diis_dots_gpu(err_ring_b, comm_b))
     host_pack = jnp.concatenate([
         jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b]),
@@ -643,17 +715,18 @@ def _diis_extrapolate_fock_open_gpu(
     fock_ring_a: jax.Array,
     fock_ring_b: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
+    w_r = w_ring.astype(fock_ring_a.dtype)
     acc0 = jnp.zeros((fock_ring_a.shape[1], fock_ring_a.shape[2]), dtype=fock_ring_a.dtype)
     fa = jax.lax.fori_loop(
-        0, fock_ring_a.shape[0], lambda k, acc: acc + w_ring[k] * fock_ring_a[k], acc0
+        0, fock_ring_a.shape[0], lambda k, acc: acc + w_r[k] * fock_ring_a[k], acc0
     )
     fb = jax.lax.fori_loop(
-        0, fock_ring_b.shape[0], lambda k, acc: acc + w_ring[k] * fock_ring_b[k], acc0
+        0, fock_ring_b.shape[0], lambda k, acc: acc + w_r[k] * fock_ring_b[k], acc0
     )
-    return fa, fb
+    return fa.astype(jnp.float64), fb.astype(jnp.float64)
 
 
-@jax.jit
+@partial(jax.jit, static_argnames=("use_f32",))
 def _damp_fock_to_on_open_gpu(
     f_ao_a: jax.Array,
     f_damped_prev_a: jax.Array,
@@ -662,6 +735,7 @@ def _damp_fock_to_on_open_gpu(
     damp_factor: float,
     is_first: bool,
     x_mat: jax.Array,
+    use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     f_damped_a = jnp.where(
         is_first, f_ao_a, (f_ao_a + damp_factor * f_damped_prev_a) / (1.0 + damp_factor)
@@ -669,12 +743,25 @@ def _damp_fock_to_on_open_gpu(
     f_damped_b = jnp.where(
         is_first, f_ao_b, (f_ao_b + damp_factor * f_damped_prev_b) / (1.0 + damp_factor)
     )
-    f_on_a = jnp.matmul(x_mat.T, jnp.matmul(f_damped_a, x_mat))
-    f_on_b = jnp.matmul(x_mat.T, jnp.matmul(f_damped_b, x_mat))
+    if use_f32:
+        x32 = x_mat.astype(jnp.float32)
+        f_on_a = jnp.matmul(
+            x32.T,
+            jnp.matmul(f_damped_a.astype(jnp.float32), x32, precision=jax.lax.Precision.HIGHEST),
+            precision=jax.lax.Precision.HIGHEST,
+        ).astype(jnp.float64)
+        f_on_b = jnp.matmul(
+            x32.T,
+            jnp.matmul(f_damped_b.astype(jnp.float32), x32, precision=jax.lax.Precision.HIGHEST),
+            precision=jax.lax.Precision.HIGHEST,
+        ).astype(jnp.float64)
+    else:
+        f_on_a = jnp.matmul(x_mat.T, jnp.matmul(f_damped_a, x_mat))
+        f_on_b = jnp.matmul(x_mat.T, jnp.matmul(f_damped_b, x_mat))
     return f_damped_a, f_on_a, f_damped_b, f_on_b
 
 
-@partial(jax.jit, static_argnames=("nco", "occ_f"))
+@partial(jax.jit, static_argnames=("nco", "occ_f", "use_f32"))
 def _post_diag_closed_gpu(
     x_mat: jax.Array,
     c_on_a: jax.Array,
@@ -684,9 +771,10 @@ def _post_diag_closed_gpu(
     ju: jax.Array,
     nco: int,
     occ_f: float,
+    use_f32: bool = False,
 ) -> tuple[jax.Array | None, jax.Array | None, jax.Array, jax.Array, jax.Array]:
     m = x_mat.shape[0]
-    c_on_occ_a, next_mo_occ_a, rho_a_new = _post_diag_spin_impl(x_mat, c_on_a, nco, occ_f)
+    c_on_occ_a, next_mo_occ_a, rho_a_new = _post_diag_spin_impl(x_mat, c_on_a, nco, occ_f, use_f32=use_f32)
     p_tot_new, rho_diff = _pack_density_and_diff_impl(rho_a_new, p_tot_old, iu, ju)
     hl_gap = (
         jnp.abs(eorbs_a[nco] - eorbs_a[nco - 1])
@@ -696,7 +784,7 @@ def _post_diag_closed_gpu(
     return c_on_occ_a, next_mo_occ_a, rho_a_new, p_tot_new, jnp.stack([rho_diff, hl_gap])
 
 
-@partial(jax.jit, static_argnames=("nco", "nco_b"))
+@partial(jax.jit, static_argnames=("nco", "nco_b", "use_f32"))
 def _post_diag_open_gpu(
     x_mat: jax.Array,
     c_on_a: jax.Array,
@@ -708,6 +796,7 @@ def _post_diag_open_gpu(
     ju: jax.Array,
     nco: int,
     nco_b: int,
+    use_f32: bool = False,
 ) -> tuple[
     jax.Array | None,
     jax.Array | None,
@@ -719,8 +808,8 @@ def _post_diag_open_gpu(
     jax.Array,
 ]:
     m = x_mat.shape[0]
-    c_on_occ_a, next_mo_occ_a, rho_a_new = _post_diag_spin_impl(x_mat, c_on_a, nco, 1.0)
-    c_on_occ_b, next_mo_occ_b, rho_b_new = _post_diag_spin_impl(x_mat, c_on_b, nco_b, 1.0)
+    c_on_occ_a, next_mo_occ_a, rho_a_new = _post_diag_spin_impl(x_mat, c_on_a, nco, 1.0, use_f32=use_f32)
+    c_on_occ_b, next_mo_occ_b, rho_b_new = _post_diag_spin_impl(x_mat, c_on_b, nco_b, 1.0, use_f32=use_f32)
     p_tot_new, rho_diff = _pack_density_and_diff_impl(rho_a_new + rho_b_new, p_tot_old, iu, ju)
     if 0 < nco < m and 0 < nco_b < m:
         hl_gap = jnp.abs(
@@ -1565,10 +1654,11 @@ def run_scf(
         rho_ls_mode = cfg.rho_ls
         nmax_cur = cfg.nmax
 
-        fock_ring_a = jnp.zeros((ndiis, m, m), dtype=jnp.float64)
-        err_ring_a = jnp.zeros((ndiis, m, m), dtype=jnp.float64)
-        fock_ring_b = jnp.zeros((ndiis, m, m), dtype=jnp.float64) if cfg.open_shell else None
-        err_ring_b = jnp.zeros((ndiis, m, m), dtype=jnp.float64) if cfg.open_shell else None
+        ring_dtype = jnp.float32 if m > 4000 else jnp.float64
+        fock_ring_a = jnp.zeros((ndiis, m, m), dtype=ring_dtype)
+        err_ring_a = jnp.zeros((ndiis, m, m), dtype=ring_dtype)
+        fock_ring_b = jnp.zeros((ndiis, m, m), dtype=ring_dtype) if cfg.open_shell else None
+        err_ring_b = jnp.zeros((ndiis, m, m), dtype=ring_dtype) if cfg.open_shell else None
         diis_head = -1
         emat_win = np.zeros((0, 0), dtype=np.float64)
         slot_order: list[int] = []
@@ -1630,9 +1720,10 @@ def run_scf(
             t_xc0 = time.perf_counter()
             tmr.start("Exchange-correlation Fock")
             need_exc_iter = cfg.energy_all_iterations
+            early_f32_la = (not use_cpu_eigh) and (not f64_eigh_latched)
             if not cfg.open_shell:
                 exc_iter_j, v_xc_a = evaluate_xc_closed(
-                    xc_cache_scf, rho_a_j, need_fock=True, need_energy=need_exc_iter, mo_occ=cur_mo_occ_a
+                    xc_cache_scf, rho_a_j, need_fock=True, need_energy=need_exc_iter, mo_occ=cur_mo_occ_a,
                 )
                 v_xc_b = None
             else:
@@ -1687,11 +1778,13 @@ def run_scf(
                         fock_ring_a, err_ring_a, host_pack = _diis_setup_occ_closed_gpu(
                             f_ao_a, cur_c_on_occ_a, occ_f_j, x_mat_j, diis_head_j,
                             fock_ring_a, err_ring_a, e1_j, e2_j, exc_iter_j,
+                            use_f32=early_f32_la,
                         )
                     else:
                         fock_ring_a, err_ring_a, host_pack = _diis_setup_ao_closed_gpu(
                             f_ao_a, rho_a_j, x_mat_j, y_mat_j, diis_head_j,
                             fock_ring_a, err_ring_a, e1_j, e2_j, exc_iter_j,
+                            use_f32=early_f32_la,
                         )
                     hp = np.asarray(host_pack, dtype=np.float64)
                     e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a = (
@@ -1710,11 +1803,13 @@ def run_scf(
                         fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack = _diis_setup_occ_open_gpu(
                             f_ao_a, f_ao_b, cur_c_on_occ_a, cur_c_on_occ_b, x_mat_j, diis_head_j,
                             fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, e1_j, e2_j, exc_iter_j,
+                            use_f32=early_f32_la,
                         )
                     else:
                         fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack = _diis_setup_ao_open_gpu(
                             f_ao_a, f_ao_b, rho_a_j, rho_b_j, x_mat_j, y_mat_j, diis_head_j,
                             fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, e1_j, e2_j, exc_iter_j,
+                            use_f32=early_f32_la,
                         )
                     hp = np.asarray(host_pack, dtype=np.float64)
                     e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a, diis_max_b, diis_avg_b = (
@@ -1806,11 +1901,13 @@ def run_scf(
                 if cfg.open_shell:
                     assert f_ao_b is not None and fock_damped_b is not None
                     fock_damped_a, f_on_a, fock_damped_b, f_on_b = _damp_fock_to_on_open_gpu(
-                        f_ao_a, fock_damped_a, f_ao_b, fock_damped_b, cfg.damping_factor, is_first_damp, x_mat_j
+                        f_ao_a, fock_damped_a, f_ao_b, fock_damped_b, cfg.damping_factor, is_first_damp, x_mat_j,
+                        use_f32=early_f32_la,
                     )
                 else:
                     fock_damped_a, f_on_a = _damp_fock_to_on_gpu(
-                        f_ao_a, fock_damped_a, cfg.damping_factor, is_first_damp, x_mat_j
+                        f_ao_a, fock_damped_a, cfg.damping_factor, is_first_damp, x_mat_j,
+                        use_f32=early_f32_la,
                     )
                     f_on_b = None
                 has_damped = True
@@ -1847,7 +1944,7 @@ def run_scf(
                         (conver_method != 1 and diis_error < 5.0e-3)
                         or (conver_method == 1 and rho_diff < 5.0e-4)
                         or (niter >= 60)
-                        or (niter >= nmax_cur - 5)
+                        or (nmax_cur > 10 and niter >= nmax_cur - 5)
                     ):
                         f64_eigh_latched = True
                 if cfg.open_shell:
@@ -1870,7 +1967,8 @@ def run_scf(
             tmr.start("Density build")
             if not cfg.open_shell:
                 next_c_on_occ_a, next_mo_occ_a, rho_a_new_j, p_tot_new_j, stats_j = _post_diag_closed_gpu(
-                    x_mat_j, c_on_a, eorbs_a_j, p_tot_j, iu_j, ju_j, nco, 2.0
+                    x_mat_j, c_on_a, eorbs_a_j, p_tot_j, iu_j, ju_j, nco, 2.0,
+                    use_f32=(not use_cpu_eigh) and (not f64_eigh_latched),
                 )
                 next_c_on_occ_b = None
                 rho_b_new_j = None
@@ -1887,7 +1985,8 @@ def run_scf(
                     p_tot_new_j,
                     stats_j,
                 ) = _post_diag_open_gpu(
-                    x_mat_j, c_on_a, c_on_b, eorbs_a_j, eorbs_b_j, p_tot_j, iu_j, ju_j, nco, nco_b
+                    x_mat_j, c_on_a, c_on_b, eorbs_a_j, eorbs_b_j, p_tot_j, iu_j, ju_j, nco, nco_b,
+                    use_f32=(not use_cpu_eigh) and (not f64_eigh_latched),
                 )
 
             stats_np = np.asarray(stats_j, dtype=np.float64)
