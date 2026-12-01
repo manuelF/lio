@@ -384,15 +384,17 @@ def _grad_3c_unified_hermite_gpu(
     for c_idx, (tp, up, vp) in enumerate(tuv_c_list):
         wc_k = cc_over_g * q_ec10[:, c_idx]
         for m5, (t, u, v) in enumerate(TUV_LIST_L5):
-            s56_list[m5] = s56_list[m5] + jnp.dot(r_scaled[(t + tp, u + up, v + vp)], wc_k)
+            s56_list[m5] = s56_list[m5] + jnp.dot(
+                r_scaled[(t + tp, u + up, v + vp)], wc_k, precision=jax.lax.Precision.HIGHEST
+            )
         gx_c = jnp.zeros_like(gamma)
         gy_c = jnp.zeros_like(gamma)
         gz_c = jnp.zeros_like(gamma)
         for m4, (t, u, v) in enumerate(TUV_LIST_L4):
             qm = q_e0_pref[:, m4]
-            gx_c = gx_c + jnp.dot(qm, r_scaled[(t + tp + 1, u + up, v + vp)])
-            gy_c = gy_c + jnp.dot(qm, r_scaled[(t + tp, u + up + 1, v + vp)])
-            gz_c = gz_c + jnp.dot(qm, r_scaled[(t + tp, u + up, v + vp + 1)])
+            gx_c = gx_c + jnp.dot(qm, r_scaled[(t + tp + 1, u + up, v + vp)], precision=jax.lax.Precision.HIGHEST)
+            gy_c = gy_c + jnp.dot(qm, r_scaled[(t + tp, u + up + 1, v + vp)], precision=jax.lax.Precision.HIGHEST)
+            gz_c = gz_c + jnp.dot(qm, r_scaled[(t + tp, u + up, v + vp + 1)], precision=jax.lax.Precision.HIGHEST)
         grc_x = grc_x - wc_k * gx_c
         grc_y = grc_y - wc_k * gy_c
         grc_z = grc_z - wc_k * gz_c
@@ -416,7 +418,7 @@ def _grad_3c_unified_hermite_gpu(
     )
     grb = -(gra + grc_per_b)
     grc = jnp.stack([grc_x, grc_y, grc_z], axis=-1)
-    return gra, grb, grc
+    return gra.astype(jnp.float64), grb.astype(jnp.float64), grc.astype(jnp.float64)
 
 
 def compute_all_forces(
@@ -432,6 +434,7 @@ def compute_all_forces(
     rmm: np.ndarray | None = None,
     pc_mm: np.ndarray | None = None,
     rmax: float = 16.0,
+    rmaxs: float = 5.0,
     normalize: bool = True,
     ecp_data: Any = None,
     cutecp: bool = True,
@@ -935,7 +938,7 @@ def compute_all_forces(
 
         p_pos_parts, p_exp_parts, prefb_parts = [], [], []
         qe0_parts, qdx_parts, qdy_parts, qdz_parts = [], [], [], []
-        ata_parts, atb_parts = [], []
+        ata_parts, atb_parts, rexp_parts = [], [], []
 
         for l_a in (0, 1, 2):
             for l_b in range(l_a + 1):
@@ -1027,6 +1030,7 @@ def compute_all_forces(
                 qdz_parts.append(qdz)
                 ata_parts.append(ga["shell_atom"][sh_a][sp_id[sel]])
                 atb_parts.append(gb["shell_atom"][sh_b][sp_id[sel]])
+                rexp_parts.append(rexp[sel])
 
         if p_exp_parts:
             all_pos = np.concatenate(p_pos_parts, axis=0)
@@ -1038,44 +1042,84 @@ def compute_all_forces(
             all_qdz = np.concatenate(qdz_parts, axis=0)
             all_ata = np.concatenate(ata_parts, axis=0)
             all_atb = np.concatenate(atb_parts, axis=0)
+            all_rexp = np.concatenate(rexp_parts, axis=0)
 
-            b_blk = 1024
-            n_tot_b = len(all_exp)
-            dev_ga_chunks: list[jax.Array] = []
-            dev_gb_chunks: list[jax.Array] = []
+            aux_chunks_f32 = [
+                (
+                    c0, c1, ck,
+                    rc_j.astype(jnp.float32),
+                    gm_j.astype(jnp.float32),
+                    cc_j.astype(jnp.float32),
+                    qec_j.astype(jnp.float32),
+                )
+                for (c0, c1, ck, rc_j, gm_j, cc_j, qec_j) in aux_chunks
+            ]
+
             dev_grc_accs = [jnp.zeros((k_blk, 3), dtype=jnp.float64) for _ in aux_chunks]
-            for s0 in range(0, n_tot_b, b_blk):
-                s1 = min(s0 + b_blk, n_tot_b)
-                cur_b = s1 - s0
-                pos_p = np.zeros((b_blk, 3), dtype=np.float64); pos_p[:cur_b] = all_pos[s0:s1]
-                exp_p = np.ones(b_blk, dtype=np.float64); exp_p[:cur_b] = all_exp[s0:s1]
-                prb_p = np.zeros(b_blk, dtype=np.float64); prb_p[:cur_b] = all_prb[s0:s1]
-                qe0_p = np.zeros((b_blk, 35), dtype=np.float64); qe0_p[:cur_b] = all_qe0[s0:s1]
-                qdx_p = np.zeros((b_blk, 56), dtype=np.float64); qdx_p[:cur_b] = all_qdx[s0:s1]
-                qdy_p = np.zeros((b_blk, 56), dtype=np.float64); qdy_p[:cur_b] = all_qdy[s0:s1]
-                qdz_p = np.zeros((b_blk, 56), dtype=np.float64); qdz_p[:cur_b] = all_qdz[s0:s1]
 
-                pos_j, exp_j, prb_j = jnp.asarray(pos_p), jnp.asarray(exp_p), jnp.asarray(prb_p)
-                qe0_j, qdx_j, qdy_j, qdz_j = jnp.asarray(qe0_p), jnp.asarray(qdx_p), jnp.asarray(qdy_p), jnp.asarray(qdz_p)
+            def _eval_3c_grad_subset(mask_sub: np.ndarray, use_f32: bool) -> None:
+                idx_sub = np.where(mask_sub)[0]
+                if len(idx_sub) == 0:
+                    return
+                np_dt = np.float32 if use_f32 else np.float64
+                j_dt = jnp.float32 if use_f32 else jnp.float64
+                chunks_aux = aux_chunks_f32 if use_f32 else aux_chunks
+                sub_pos = all_pos[idx_sub]
+                sub_exp = all_exp[idx_sub]
+                sub_prb = all_prb[idx_sub]
+                sub_qe0 = all_qe0[idx_sub]
+                sub_qdx = all_qdx[idx_sub]
+                sub_qdy = all_qdy[idx_sub]
+                sub_qdz = all_qdz[idx_sub]
+                sub_ata = all_ata[idx_sub]
+                sub_atb = all_atb[idx_sub]
 
-                ga_acc = jnp.zeros((b_blk, 3), dtype=jnp.float64)
-                gb_acc = jnp.zeros((b_blk, 3), dtype=jnp.float64)
-                for ci, (_, _, _, rc_j, gm_j, cc_j, qec_j) in enumerate(aux_chunks):
-                    ga_j, gb_j, gc_j = _grad_3c_unified_hermite_gpu(
-                        pos_j, exp_j, prb_j, qe0_j, qdx_j, qdy_j, qdz_j, rc_j, gm_j, cc_j, qec_j
-                    )
-                    ga_acc = ga_acc + ga_j
-                    gb_acc = gb_acc + gb_j
-                    dev_grc_accs[ci] = dev_grc_accs[ci] + gc_j
-                dev_ga_chunks.append(ga_acc[:cur_b])
-                dev_gb_chunks.append(gb_acc[:cur_b])
+                b_blk = 1024
+                n_tot_b = len(idx_sub)
+                dev_ga_chunks: list[jax.Array] = []
+                dev_gb_chunks: list[jax.Array] = []
+                for s0 in range(0, n_tot_b, b_blk):
+                    s1 = min(s0 + b_blk, n_tot_b)
+                    cur_b = s1 - s0
+                    pos_p = np.zeros((b_blk, 3), dtype=np_dt); pos_p[:cur_b] = sub_pos[s0:s1]
+                    exp_p = np.ones(b_blk, dtype=np_dt); exp_p[:cur_b] = sub_exp[s0:s1]
+                    prb_p = np.zeros(b_blk, dtype=np_dt); prb_p[:cur_b] = sub_prb[s0:s1]
+                    qe0_p = np.zeros((b_blk, 35), dtype=np_dt); qe0_p[:cur_b] = sub_qe0[s0:s1]
+                    qdx_p = np.zeros((b_blk, 56), dtype=np_dt); qdx_p[:cur_b] = sub_qdx[s0:s1]
+                    qdy_p = np.zeros((b_blk, 56), dtype=np_dt); qdy_p[:cur_b] = sub_qdy[s0:s1]
+                    qdz_p = np.zeros((b_blk, 56), dtype=np_dt); qdz_p[:cur_b] = sub_qdz[s0:s1]
 
-            all_ga_j = dev_ga_chunks[0] if len(dev_ga_chunks) == 1 else jnp.concatenate(dev_ga_chunks, axis=0)
-            all_gb_j = dev_gb_chunks[0] if len(dev_gb_chunks) == 1 else jnp.concatenate(dev_gb_chunks, axis=0)
+                    pos_j = jnp.asarray(pos_p, dtype=j_dt)
+                    exp_j = jnp.asarray(exp_p, dtype=j_dt)
+                    prb_j = jnp.asarray(prb_p, dtype=j_dt)
+                    qe0_j = jnp.asarray(qe0_p, dtype=j_dt)
+                    qdx_j = jnp.asarray(qdx_p, dtype=j_dt)
+                    qdy_j = jnp.asarray(qdy_p, dtype=j_dt)
+                    qdz_j = jnp.asarray(qdz_p, dtype=j_dt)
+
+                    ga_acc = jnp.zeros((b_blk, 3), dtype=jnp.float64)
+                    gb_acc = jnp.zeros((b_blk, 3), dtype=jnp.float64)
+                    for ci, (_, _, _, rc_j, gm_j, cc_j, qec_j) in enumerate(chunks_aux):
+                        ga_j, gb_j, gc_j = _grad_3c_unified_hermite_gpu(
+                            pos_j, exp_j, prb_j, qe0_j, qdx_j, qdy_j, qdz_j, rc_j, gm_j, cc_j, qec_j
+                        )
+                        ga_acc = ga_acc + ga_j
+                        gb_acc = gb_acc + gb_j
+                        dev_grc_accs[ci] = dev_grc_accs[ci] + gc_j
+                    dev_ga_chunks.append(ga_acc[:cur_b])
+                    dev_gb_chunks.append(gb_acc[:cur_b])
+
+                all_ga_j = dev_ga_chunks[0] if len(dev_ga_chunks) == 1 else jnp.concatenate(dev_ga_chunks, axis=0)
+                all_gb_j = dev_gb_chunks[0] if len(dev_gb_chunks) == 1 else jnp.concatenate(dev_gb_chunks, axis=0)
+                np.add.at(dxyzqm, sub_ata, np.asarray(all_ga_j, dtype=np.float64))
+                np.add.at(dxyzqm, sub_atb, np.asarray(all_gb_j, dtype=np.float64))
+
+            # Mixed-precision 3c Coulomb gradients matching g2g AINT_MP=1: tight (rexp < rmaxs) in FP64, loose in FP32
+            _eval_3c_grad_subset(all_rexp < rmaxs, use_f32=False)
+            _eval_3c_grad_subset(all_rexp >= rmaxs, use_f32=True)
+
             grc_slices = [dev_grc_accs[ci][: aux_chunks[ci][2]] for ci in range(len(aux_chunks))]
             all_grc_j = grc_slices[0] if len(grc_slices) == 1 else jnp.concatenate(grc_slices, axis=0)
-            np.add.at(dxyzqm, all_ata, np.asarray(all_ga_j, dtype=np.float64))
-            np.add.at(dxyzqm, all_atb, np.asarray(all_gb_j, dtype=np.float64))
             np.add.at(dxyzqm, atc_all_aux, np.asarray(all_grc_j, dtype=np.float64))
 
     if timer is not None:
