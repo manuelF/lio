@@ -47,7 +47,7 @@ M_SPARSE_CAP: int = 256
 S_SPARSE_CAP: int = 128
 
 MAX_EAGER_BASIS_BYTES: int = 768 * 1024 * 1024        # 768 MiB eager basis cache cap
-MAX_RADIAL_CACHE_BYTES: int = 4 * 1024 * 1024 * 1024  # 4 GiB radial cache cap
+MAX_RADIAL_CACHE_BYTES: int = int(1.5 * 1024 * 1024 * 1024)  # 1.5 GiB radial cache cap
 
 
 @dataclass
@@ -677,37 +677,47 @@ def build_xc_cache(
     sp_data: dict[str, jax.Array] | None = None
     n_sp_tiles = 0
     if sparse_groups:
-        sp_data = _pack_sparse_groups(sparse_groups, ao_basis, rqm, normalize, dtype, np_dtype)
-        n_sp_tiles = int(sp_data["sp_points"].shape[0])
+        est_sp_pts = sum(len(g.points) for g in sparse_groups)
+        est_sp_tiles = max(1, (est_sp_pts + SPARSE_TILE_PTS - 1) // SPARSE_TILE_PTS)
+        est_sp_rad_bytes = est_sp_tiles * 3 * SPARSE_TILE_PTS * S_SPARSE_CAP * elem_bytes
+        if (est_sp_rad_bytes <= 4_200_000_000) and (m <= 4000):
+            sp_data = _pack_sparse_groups(sparse_groups, ao_basis, rqm, normalize, dtype, np_dtype)
+            n_sp_tiles = int(sp_data["sp_points"].shape[0])
+        else:
+            core_groups.extend(sparse_groups)
+            sparse_groups = []
 
     if core_groups:
         core_pts = np.concatenate([g.points for g in core_groups], axis=0).astype(np_dtype)
         core_w = np.concatenate([g.weights for g in core_groups], axis=0).astype(np_dtype)
-        rem = len(core_pts) % SCAN_BLOCK_PTS
+        core_blk_pts = SCAN_BLOCK_PTS
+        while core_blk_pts > 256 and (core_blk_pts * m * 10 * elem_bytes > 128 * 1024 * 1024):
+            core_blk_pts //= 2
+        rem = len(core_pts) % core_blk_pts
         if rem != 0:
-            pad = SCAN_BLOCK_PTS - rem
+            pad = core_blk_pts - rem
             core_pts = np.pad(core_pts, ((0, pad), (0, 0)), constant_values=0.0)
             core_w = np.pad(core_w, (0, pad), constant_values=0.0)
-        n_core_blocks = len(core_pts) // SCAN_BLOCK_PTS
-        pts_blocks = jnp.asarray(core_pts.reshape(n_core_blocks, SCAN_BLOCK_PTS, 3), dtype=dtype)
-        w_blocks = jnp.asarray(core_w.reshape(n_core_blocks, SCAN_BLOCK_PTS), dtype=dtype)
+        n_core_blocks = len(core_pts) // core_blk_pts
+        pts_blocks = jnp.asarray(core_pts.reshape(n_core_blocks, core_blk_pts, 3), dtype=dtype)
+        w_blocks = jnp.asarray(core_w.reshape(n_core_blocks, core_blk_pts), dtype=dtype)
 
-        est_bytes = n_core_blocks * 3 * SCAN_BLOCK_PTS * ao_basis.num_shells * elem_bytes
+        est_bytes = n_core_blocks * 3 * core_blk_pts * ao_basis.num_shells * elem_bytes
         if est_bytes <= MAX_RADIAL_CACHE_BYTES:
             rad_s = (
                 _precompute_all_radial_blocks(dtype, pts_blocks, s_ctr, s_exp, s_cof)
                 if s_ctr.shape[0] > 0
-                else jnp.zeros((n_core_blocks, 3, SCAN_BLOCK_PTS, 0), dtype=dtype)
+                else jnp.zeros((n_core_blocks, 3, core_blk_pts, 0), dtype=dtype)
             )
             rad_p = (
                 _precompute_all_radial_blocks(dtype, pts_blocks, p_ctr, p_exp, p_cof)
                 if p_ctr.shape[0] > 0
-                else jnp.zeros((n_core_blocks, 3, SCAN_BLOCK_PTS, 0), dtype=dtype)
+                else jnp.zeros((n_core_blocks, 3, core_blk_pts, 0), dtype=dtype)
             )
             rad_d = (
                 _precompute_all_radial_blocks(dtype, pts_blocks, d_ctr, d_exp, d_cof)
                 if d_ctr.shape[0] > 0
-                else jnp.zeros((n_core_blocks, 3, SCAN_BLOCK_PTS, 0), dtype=dtype)
+                else jnp.zeros((n_core_blocks, 3, core_blk_pts, 0), dtype=dtype)
             )
         else:
             rad_s = rad_p = rad_d = None
