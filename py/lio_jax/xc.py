@@ -51,6 +51,23 @@ MAX_RADIAL_CACHE_BYTES: int = int(1.5 * 1024 * 1024 * 1024)  # 1.5 GiB radial ca
 
 
 @dataclass
+class SparseXCTier:
+    """One `PointGroup`-pruned sparse tile tier (`m_cap` functions, `s_cap` shells)."""
+
+    m_cap: int
+    points: jax.Array            # (n_sp, P_sp, 3)
+    weights: jax.Array           # (n_sp, P_sp)
+    sh_centers: jax.Array        # (n_sp, s_cap, 3)
+    rad: jax.Array | None        # (n_sp, 3, P_sp, s_cap) or None (streaming)
+    sh_exps: jax.Array | None    # (n_sp, s_cap, K) when rad is None
+    sh_coefs: jax.Array | None   # (n_sp, s_cap, K) when rad is None
+    func_loc_sh: jax.Array       # (n_sp, m_cap) int32 in [0, s_cap)
+    func_powers: jax.Array       # (n_sp, m_cap, 3) int32 in {0, 1, 2}
+    func_scales: jax.Array       # (n_sp, m_cap) dtype (0.0 on padded cols)
+    func_gidx: jax.Array         # (n_sp, m_cap) int32 unique in [0, M + m_cap)
+
+
+@dataclass
 class XCCache:
     """Device-resident multi-tier XC quadrature & basis cache."""
 
@@ -82,16 +99,8 @@ class XCCache:
     eager_hess2: jax.Array | None = None  # (3, P, M) or (n_blk, 3, P, M)
     eager_weights: jax.Array | None = None  # (P,) or (n_blk, P)
 
-    # Tier-2 `PointGroup`-pruned sparse tiles (`P_SPARSE=2048, M_SPARSE=256, S_SPARSE=128`)
-    n_sparse_tiles: int = 0
-    sp_points: jax.Array | None = None         # (n_sp, 2048, 3)
-    sp_weights: jax.Array | None = None        # (n_sp, 2048)
-    sp_sh_centers: jax.Array | None = None     # (n_sp, 128, 3)
-    sp_rad: jax.Array | None = None            # (n_sp, 3, 2048, 128)
-    sp_func_loc_sh: jax.Array | None = None    # (n_sp, 256) int32 in [0, 128)
-    sp_func_powers: jax.Array | None = None    # (n_sp, 256, 3) int32 in {0, 1, 2}
-    sp_func_scales: jax.Array | None = None    # (n_sp, 256) dtype (0.0 on padded cols)
-    sp_func_gidx: jax.Array | None = None      # (n_sp, 256) int32 unique in [0, M + 256)
+    # Tier-2 `PointGroup`-pruned sparse tiers (`M_cap=256`, `M_cap=768`)
+    sparse_tiers: tuple[SparseXCTier, ...] = ()
 
     # Tier-2 Unified Pallas Triton Block-Sparse Cache
     pallas_data: PallasSparseXCData | None = None
@@ -103,8 +112,7 @@ class XCCache:
             self.rad_p,
             self.rad_d,
             self.eager_phi4,
-            self.sp_rad,
-        )
+        ) + tuple(t.rad if t.rad is not None else t.points for t in self.sparse_tiers)
         if self.pallas_data is not None:
             return base + self.pallas_data.sync_tensors()
         return base
@@ -446,15 +454,20 @@ def _pack_sparse_groups(
     normalize: bool,
     dtype: jnp.dtype,
     np_dtype: type,
-) -> dict[str, jax.Array]:
-    """Greedily pack spatially adjacent `sparse_groups` into `(P=2048, M=256, S=128)` tiles."""
+    *,
+    tile_pts: int = SPARSE_TILE_PTS,
+    m_cap: int = M_SPARSE_CAP,
+    s_cap: int = S_SPARSE_CAP,
+    cache_rad: bool = True,
+) -> SparseXCTier:
+    """Greedily pack spatially adjacent `sparse_groups` into `(P=tile_pts, M=m_cap, S=s_cap)` tiles."""
     pieces: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     for g in sparse_groups:
         n_g = len(g.points)
         if n_g == 0 or len(g.func_indices) == 0:
             continue
-        for s0 in range(0, n_g, SPARSE_TILE_PTS):
-            s1 = min(s0 + SPARSE_TILE_PTS, n_g)
+        for s0 in range(0, n_g, tile_pts):
+            s1 = min(s0 + tile_pts, n_g)
             pieces.append((
                 g.points[s0:s1].astype(np_dtype),
                 g.weights[s0:s1].astype(np_dtype),
@@ -479,11 +492,11 @@ def _pack_sparse_groups(
             cur_fn = fn_p
             continue
 
-        if cur_npts + np_p <= SPARSE_TILE_PTS:
+        if cur_npts + np_p <= tile_pts:
             u_sh = np.union1d(cur_sh, sh_p)
-            if len(u_sh) <= S_SPARSE_CAP:
+            if len(u_sh) <= s_cap:
                 u_fn = np.union1d(cur_fn, fn_p)
-                if len(u_fn) <= M_SPARSE_CAP:
+                if len(u_fn) <= m_cap:
                     cur_pts.append(pts_p)
                     cur_w.append(w_p)
                     cur_npts += np_p
@@ -508,15 +521,15 @@ def _pack_sparse_groups(
     all_sh_exps = ao_basis.shell_exps.astype(np_dtype)
     all_sh_coefs = ao_basis.shell_coefs.astype(np_dtype)
 
-    sp_pts_np = np.zeros((n_tiles, SPARSE_TILE_PTS, 3), dtype=np_dtype)
-    sp_w_np = np.zeros((n_tiles, SPARSE_TILE_PTS), dtype=np_dtype)
-    sp_ctr_np = np.zeros((n_tiles, S_SPARSE_CAP, 3), dtype=np_dtype)
-    sp_exp_np = np.ones((n_tiles, S_SPARSE_CAP, max_prim), dtype=np_dtype)
-    sp_cof_np = np.zeros((n_tiles, S_SPARSE_CAP, max_prim), dtype=np_dtype)
-    sp_loc_sh_np = np.zeros((n_tiles, M_SPARSE_CAP), dtype=np.int32)
-    sp_powers_np = np.zeros((n_tiles, M_SPARSE_CAP, 3), dtype=np.int32)
-    sp_scales_np = np.zeros((n_tiles, M_SPARSE_CAP), dtype=np_dtype)
-    sp_gidx_np = np.broadcast_to(m + np.arange(M_SPARSE_CAP, dtype=np.int32)[None, :], (n_tiles, M_SPARSE_CAP)).copy()
+    sp_pts_np = np.zeros((n_tiles, tile_pts, 3), dtype=np_dtype)
+    sp_w_np = np.zeros((n_tiles, tile_pts), dtype=np_dtype)
+    sp_ctr_np = np.zeros((n_tiles, s_cap, 3), dtype=np_dtype)
+    sp_exp_np = np.ones((n_tiles, s_cap, max_prim), dtype=np_dtype)
+    sp_cof_np = np.zeros((n_tiles, s_cap, max_prim), dtype=np_dtype)
+    sp_loc_sh_np = np.zeros((n_tiles, m_cap), dtype=np.int32)
+    sp_powers_np = np.zeros((n_tiles, m_cap, 3), dtype=np.int32)
+    sp_scales_np = np.zeros((n_tiles, m_cap), dtype=np_dtype)
+    sp_gidx_np = np.broadcast_to(m + np.arange(m_cap, dtype=np.int32)[None, :], (n_tiles, m_cap)).copy()
 
     for t_idx, (pts_t, w_t, sh_t, fn_t) in enumerate(tiles):
         n_p = len(pts_t)
@@ -539,23 +552,32 @@ def _pack_sparse_groups(
     sp_pts_j = jnp.asarray(sp_pts_np, dtype=dtype)
     sp_w_j = jnp.asarray(sp_w_np, dtype=dtype)
     sp_ctr_j = jnp.asarray(sp_ctr_np, dtype=dtype)
-    sp_rad_j = _precompute_sparse_radial_tiles(
-        dtype,
-        sp_pts_j,
-        sp_ctr_j,
-        jnp.asarray(sp_exp_np, dtype=dtype),
-        jnp.asarray(sp_cof_np, dtype=dtype),
+    sp_exp_j = jnp.asarray(sp_exp_np, dtype=dtype)
+    sp_cof_j = jnp.asarray(sp_cof_np, dtype=dtype)
+    if cache_rad:
+        sp_rad_j: jax.Array | None = _precompute_sparse_radial_tiles(
+            dtype, sp_pts_j, sp_ctr_j, sp_exp_j, sp_cof_j
+        )
+        sp_exp_out: jax.Array | None = None
+        sp_cof_out: jax.Array | None = None
+    else:
+        sp_rad_j = None
+        sp_exp_out = sp_exp_j
+        sp_cof_out = sp_cof_j
+
+    return SparseXCTier(
+        m_cap=m_cap,
+        points=sp_pts_j,
+        weights=sp_w_j,
+        sh_centers=sp_ctr_j,
+        rad=sp_rad_j,
+        sh_exps=sp_exp_out,
+        sh_coefs=sp_cof_out,
+        func_loc_sh=jnp.asarray(sp_loc_sh_np, dtype=jnp.int32),
+        func_powers=jnp.asarray(sp_powers_np, dtype=jnp.int32),
+        func_scales=jnp.asarray(sp_scales_np, dtype=dtype),
+        func_gidx=jnp.asarray(sp_gidx_np, dtype=jnp.int32),
     )
-    return {
-        "sp_points": sp_pts_j,
-        "sp_weights": sp_w_j,
-        "sp_sh_centers": sp_ctr_j,
-        "sp_rad": sp_rad_j,
-        "sp_func_loc_sh": jnp.asarray(sp_loc_sh_np, dtype=jnp.int32),
-        "sp_func_powers": jnp.asarray(sp_powers_np, dtype=jnp.int32),
-        "sp_func_scales": jnp.asarray(sp_scales_np, dtype=dtype),
-        "sp_func_gidx": jnp.asarray(sp_gidx_np, dtype=jnp.int32),
-    }
 
 
 def build_xc_cache(
@@ -660,32 +682,43 @@ def build_xc_cache(
             pallas_data=p_data,
         )
 
-    # Tier-2 Hybrid `PointGroup`-Pruned Sparse (`M_SPARSE=256`) + Core Dense (`M`) Cache!
-    sparse_groups: list[GridGroup] = []
+    # Tier-2 Hybrid `PointGroup`-Pruned Multi-Tier Sparse (`M_cap=256`, `M_cap=768`) + Core Dense (`M`) Cache!
+    sparse_groups_1: list[GridGroup] = []
+    sparse_groups_2: list[GridGroup] = []
     core_groups: list[GridGroup] = []
+    m_cap2, s_cap2, tile_pts2 = 768, 384, 1024
     if m > M_SPARSE_CAP:
         for g in groups:
             if len(g.func_indices) == 0:
                 continue
             if len(g.func_indices) <= M_SPARSE_CAP and len(g.shell_indices) <= S_SPARSE_CAP:
-                sparse_groups.append(g)
+                sparse_groups_1.append(g)
+            elif m >= 1024 and len(g.func_indices) <= m_cap2 and len(g.shell_indices) <= s_cap2:
+                sparse_groups_2.append(g)
             else:
                 core_groups.append(g)
     else:
         core_groups = [g for g in groups if len(g.func_indices) > 0]
 
-    sp_data: dict[str, jax.Array] | None = None
-    n_sp_tiles = 0
-    if sparse_groups:
-        est_sp_pts = sum(len(g.points) for g in sparse_groups)
-        est_sp_tiles = max(1, (est_sp_pts + SPARSE_TILE_PTS - 1) // SPARSE_TILE_PTS)
-        est_sp_rad_bytes = est_sp_tiles * 3 * SPARSE_TILE_PTS * S_SPARSE_CAP * elem_bytes
-        if (est_sp_rad_bytes <= 4_200_000_000) and (m <= 4000):
-            sp_data = _pack_sparse_groups(sparse_groups, ao_basis, rqm, normalize, dtype, np_dtype)
-            n_sp_tiles = int(sp_data["sp_points"].shape[0])
-        else:
-            core_groups.extend(sparse_groups)
-            sparse_groups = []
+    sparse_tiers_list: list[SparseXCTier] = []
+    rem_rad_bytes = 4_200_000_000 if m <= 4000 else 0
+    for grp_list, t_pts, m_c, s_c in (
+        (sparse_groups_1, SPARSE_TILE_PTS, M_SPARSE_CAP, S_SPARSE_CAP),
+        (sparse_groups_2, tile_pts2, m_cap2, s_cap2),
+    ):
+        if not grp_list:
+            continue
+        est_pts = sum(len(g.points) for g in grp_list)
+        est_tiles = max(1, (est_pts + t_pts - 1) // t_pts)
+        est_rad_bytes = est_tiles * 3 * t_pts * s_c * elem_bytes
+        can_cache_rad = est_rad_bytes <= rem_rad_bytes
+        tier = _pack_sparse_groups(
+            grp_list, ao_basis, rqm, normalize, dtype, np_dtype,
+            tile_pts=t_pts, m_cap=m_c, s_cap=s_c, cache_rad=can_cache_rad,
+        )
+        if can_cache_rad and tier.rad is not None:
+            rem_rad_bytes -= int(tier.rad.size) * elem_bytes
+        sparse_tiers_list.append(tier)
 
     if core_groups:
         core_pts = np.concatenate([g.points for g in core_groups], axis=0).astype(np_dtype)
@@ -738,15 +771,7 @@ def build_xc_cache(
         p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
         d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
         rad_s=rad_s, rad_p=rad_p, rad_d=rad_d,
-        n_sparse_tiles=n_sp_tiles,
-        sp_points=sp_data["sp_points"] if sp_data is not None else None,
-        sp_weights=sp_data["sp_weights"] if sp_data is not None else None,
-        sp_sh_centers=sp_data["sp_sh_centers"] if sp_data is not None else None,
-        sp_rad=sp_data["sp_rad"] if sp_data is not None else None,
-        sp_func_loc_sh=sp_data["sp_func_loc_sh"] if sp_data is not None else None,
-        sp_func_powers=sp_data["sp_func_powers"] if sp_data is not None else None,
-        sp_func_scales=sp_data["sp_func_scales"] if sp_data is not None else None,
-        sp_func_gidx=sp_data["sp_func_gidx"] if sp_data is not None else None,
+        sparse_tiers=tuple(sparse_tiers_list),
     )
 
 
@@ -1542,7 +1567,9 @@ def _scan_xc_closed_sparse(
     sp_points: jax.Array,
     sp_weights: jax.Array,
     sp_sh_centers: jax.Array,
-    sp_rad: jax.Array,
+    sp_rad: jax.Array | None,
+    sp_sh_exps: jax.Array | None,
+    sp_sh_coefs: jax.Array | None,
     sp_loc_sh: jax.Array,
     sp_powers: jax.Array,
     sp_scales: jax.Array,
@@ -1550,18 +1577,18 @@ def _scan_xc_closed_sparse(
     dot_prec: str = "highest",
 ) -> tuple[jax.Array, jax.Array]:
     m = factor_or_p.shape[0]
-    m_ext = m + M_SPARSE_CAP
+    m_cap = sp_gidx.shape[1]
+    m_ext = m + m_cap
     if use_mo:
-        in_pad = jnp.pad(factor_or_p, ((0, M_SPARSE_CAP), (0, 0)))
+        in_pad = jnp.pad(factor_or_p, ((0, m_cap), (0, 0)))
     else:
-        in_pad = jnp.pad(factor_or_p, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
+        in_pad = jnp.pad(factor_or_p, ((0, m_cap), (0, m_cap)))
 
     e0 = jnp.asarray(0.0, dtype=jnp.float64)
     v0_ext = jnp.zeros((m_ext, m_ext), dtype=jnp.float64)
 
-    def step_fn(carry, xs):
+    def _eval_tile(carry, pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c):
         e_acc, v_acc = carry
-        pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c = xs
         phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
         loc_in = in_pad[gidx_c] if use_mo else in_pad[gidx_c[:, None], gidx_c[None, :]]
         de, dv_loc = _eval_block_closed(need_fock, need_energy, use_mo, loc_in, phi4, hess1, hess2, w_c, dot_prec)
@@ -1571,11 +1598,23 @@ def _scan_xc_closed_sparse(
             v_acc = v_acc.at[gidx_c[:, None], gidx_c[None, :]].add(dv_loc)
         return (e_acc, v_acc), None
 
-    (e_out, v_ext), _ = jax.lax.scan(
-        step_fn,
-        (e0, v0_ext),
-        (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
-    )
+    if sp_rad is not None:
+        (e_out, v_ext), _ = jax.lax.scan(
+            lambda c, xs: _eval_tile(c, *xs),
+            (e0, v0_ext),
+            (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
+        )
+    else:
+        assert sp_sh_exps is not None and sp_sh_coefs is not None
+        def step_stream(carry, xs):
+            pts_c, w_c, ctr_c, exp_c, cof_c, lsh_c, pwr_c, scl_c, gidx_c = xs
+            rad_c = _compute_radial_block(dtype, pts_c, ctr_c, exp_c, cof_c)
+            return _eval_tile(carry, pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c)
+        (e_out, v_ext), _ = jax.lax.scan(
+            step_stream,
+            (e0, v0_ext),
+            (sp_points, sp_weights, sp_sh_centers, sp_sh_exps, sp_sh_coefs, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
+        )
     return e_out, v_ext[:m, :m]
 
 
@@ -1590,7 +1629,9 @@ def _scan_xc_open_sparse(
     sp_points: jax.Array,
     sp_weights: jax.Array,
     sp_sh_centers: jax.Array,
-    sp_rad: jax.Array,
+    sp_rad: jax.Array | None,
+    sp_sh_exps: jax.Array | None,
+    sp_sh_coefs: jax.Array | None,
     sp_loc_sh: jax.Array,
     sp_powers: jax.Array,
     sp_scales: jax.Array,
@@ -1598,21 +1639,21 @@ def _scan_xc_open_sparse(
     dot_prec: str = "highest",
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     m = fa_in.shape[0]
-    m_ext = m + M_SPARSE_CAP
+    m_cap = sp_gidx.shape[1]
+    m_ext = m + m_cap
     if use_mo:
-        fa_pad = jnp.pad(fa_in, ((0, M_SPARSE_CAP), (0, 0)))
-        fb_pad = jnp.pad(fb_in, ((0, M_SPARSE_CAP), (0, 0)))
+        fa_pad = jnp.pad(fa_in, ((0, m_cap), (0, 0)))
+        fb_pad = jnp.pad(fb_in, ((0, m_cap), (0, 0)))
     else:
-        fa_pad = jnp.pad(fa_in, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
-        fb_pad = jnp.pad(fb_in, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
+        fa_pad = jnp.pad(fa_in, ((0, m_cap), (0, m_cap)))
+        fb_pad = jnp.pad(fb_in, ((0, m_cap), (0, m_cap)))
 
     e0 = jnp.asarray(0.0, dtype=jnp.float64)
     va0 = jnp.zeros((m_ext, m_ext), dtype=jnp.float64)
     vb0 = jnp.zeros((m_ext, m_ext), dtype=jnp.float64)
 
-    def step_fn(carry, xs):
+    def _eval_tile(carry, pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c):
         e_acc, va_acc, vb_acc = carry
-        pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c = xs
         phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
         if use_mo:
             fa_loc = fa_pad[gidx_c]
@@ -1626,15 +1667,27 @@ def _scan_xc_open_sparse(
         if need_fock:
             r_idx = gidx_c[:, None]
             c_idx = gidx_c[None, :]
-            va_acc = va_acc.at[r_idx, c_idx].add(dvab_loc[:, :M_SPARSE_CAP])
-            vb_acc = vb_acc.at[r_idx, c_idx].add(dvab_loc[:, M_SPARSE_CAP:])
+            va_acc = va_acc.at[r_idx, c_idx].add(dvab_loc[:, :m_cap])
+            vb_acc = vb_acc.at[r_idx, c_idx].add(dvab_loc[:, m_cap:])
         return (e_acc, va_acc, vb_acc), None
 
-    (e_out, va_ext, vb_ext), _ = jax.lax.scan(
-        step_fn,
-        (e0, va0, vb0),
-        (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
-    )
+    if sp_rad is not None:
+        (e_out, va_ext, vb_ext), _ = jax.lax.scan(
+            lambda c, xs: _eval_tile(c, *xs),
+            (e0, va0, vb0),
+            (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
+        )
+    else:
+        assert sp_sh_exps is not None and sp_sh_coefs is not None
+        def step_stream(carry, xs):
+            pts_c, w_c, ctr_c, exp_c, cof_c, lsh_c, pwr_c, scl_c, gidx_c = xs
+            rad_c = _compute_radial_block(dtype, pts_c, ctr_c, exp_c, cof_c)
+            return _eval_tile(carry, pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c)
+        (e_out, va_ext, vb_ext), _ = jax.lax.scan(
+            step_stream,
+            (e0, va0, vb0),
+            (sp_points, sp_weights, sp_sh_centers, sp_sh_exps, sp_sh_coefs, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
+        )
     return e_out, va_ext[:m, :m], vb_ext[:m, :m]
 
 
@@ -1824,17 +1877,11 @@ def evaluate_xc_closed(
     else:
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)
         v_xc = jnp.zeros((cache.m, cache.m), dtype=jnp.float64)
-        if cache.n_sparse_tiles > 0:
-            assert (
-                cache.sp_points is not None and cache.sp_weights is not None
-                and cache.sp_sh_centers is not None and cache.sp_rad is not None
-                and cache.sp_func_loc_sh is not None and cache.sp_func_powers is not None
-                and cache.sp_func_scales is not None and cache.sp_func_gidx is not None
-            )
+        for tier in cache.sparse_tiers:
             e_sp, v_sp = _scan_xc_closed_sparse(
                 cache.dtype, need_fock, need_energy, use_mo, in_arg,
-                cache.sp_points, cache.sp_weights, cache.sp_sh_centers, cache.sp_rad,
-                cache.sp_func_loc_sh, cache.sp_func_powers, cache.sp_func_scales, cache.sp_func_gidx,
+                tier.points, tier.weights, tier.sh_centers, tier.rad, tier.sh_exps, tier.sh_coefs,
+                tier.func_loc_sh, tier.func_powers, tier.func_scales, tier.func_gidx,
                 dot_prec=dot_prec,
             )
             e_tot = e_tot + e_sp
@@ -1923,17 +1970,11 @@ def evaluate_xc_open(
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)
         va = jnp.zeros((cache.m, cache.m), dtype=jnp.float64)
         vb = jnp.zeros((cache.m, cache.m), dtype=jnp.float64)
-        if cache.n_sparse_tiles > 0:
-            assert (
-                cache.sp_points is not None and cache.sp_weights is not None
-                and cache.sp_sh_centers is not None and cache.sp_rad is not None
-                and cache.sp_func_loc_sh is not None and cache.sp_func_powers is not None
-                and cache.sp_func_scales is not None and cache.sp_func_gidx is not None
-            )
+        for tier in cache.sparse_tiers:
             e_sp, va_sp, vb_sp = _scan_xc_open_sparse(
                 cache.dtype, need_fock, need_energy, use_mo, fa_in, fb_in,
-                cache.sp_points, cache.sp_weights, cache.sp_sh_centers, cache.sp_rad,
-                cache.sp_func_loc_sh, cache.sp_func_powers, cache.sp_func_scales, cache.sp_func_gidx,
+                tier.points, tier.weights, tier.sh_centers, tier.rad, tier.sh_exps, tier.sh_coefs,
+                tier.func_loc_sh, tier.func_powers, tier.func_scales, tier.func_gidx,
                 dot_prec=dot_prec,
             )
             e_tot = e_tot + e_sp
@@ -2266,26 +2307,40 @@ def _scan_forces_closed_sparse(
     sp_points: jax.Array,
     sp_weights: jax.Array,
     sp_sh_centers: jax.Array,
-    sp_rad: jax.Array,
+    sp_rad: jax.Array | None,
+    sp_sh_exps: jax.Array | None,
+    sp_sh_coefs: jax.Array | None,
     sp_loc_sh: jax.Array,
     sp_powers: jax.Array,
     sp_scales: jax.Array,
     sp_gidx: jax.Array,
 ) -> jax.Array:
     m = p_ao.shape[0]
-    p_pad = jnp.pad(p_ao, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
-    f0 = jnp.zeros((m + M_SPARSE_CAP, 3), dtype=jnp.float64)
+    m_cap = sp_gidx.shape[1]
+    p_pad = jnp.pad(p_ao, ((0, m_cap), (0, m_cap)))
+    f0 = jnp.zeros((m + m_cap, 3), dtype=jnp.float64)
 
-    def step_fn(f_acc, xs):
-        pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c = xs
+    def _eval_tile(f_acc, pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c):
         phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
         p_loc = p_pad[gidx_c[:, None], gidx_c[None, :]]
         df_loc = _forces_block_closed(p_loc, phi4, hess1, hess2, w_c)
         return f_acc.at[gidx_c].add(df_loc), None
 
-    f_ext, _ = jax.lax.scan(
-        step_fn, f0, (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx)
-    )
+    if sp_rad is not None:
+        f_ext, _ = jax.lax.scan(
+            lambda acc, xs: _eval_tile(acc, *xs),
+            f0, (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
+        )
+    else:
+        assert sp_sh_exps is not None and sp_sh_coefs is not None
+        def step_stream(f_acc, xs):
+            pts_c, w_c, ctr_c, exp_c, cof_c, lsh_c, pwr_c, scl_c, gidx_c = xs
+            rad_c = _compute_radial_block(dtype, pts_c, ctr_c, exp_c, cof_c)
+            return _eval_tile(f_acc, pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c)
+        f_ext, _ = jax.lax.scan(
+            step_stream,
+            f0, (sp_points, sp_weights, sp_sh_centers, sp_sh_exps, sp_sh_coefs, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
+        )
     return f_ext[:m]
 
 
@@ -2297,28 +2352,42 @@ def _scan_forces_open_sparse(
     sp_points: jax.Array,
     sp_weights: jax.Array,
     sp_sh_centers: jax.Array,
-    sp_rad: jax.Array,
+    sp_rad: jax.Array | None,
+    sp_sh_exps: jax.Array | None,
+    sp_sh_coefs: jax.Array | None,
     sp_loc_sh: jax.Array,
     sp_powers: jax.Array,
     sp_scales: jax.Array,
     sp_gidx: jax.Array,
 ) -> jax.Array:
     m = pa_ao.shape[0]
-    pa_pad = jnp.pad(pa_ao, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
-    pb_pad = jnp.pad(pb_ao, ((0, M_SPARSE_CAP), (0, M_SPARSE_CAP)))
-    f0 = jnp.zeros((m + M_SPARSE_CAP, 3), dtype=jnp.float64)
+    m_cap = sp_gidx.shape[1]
+    pa_pad = jnp.pad(pa_ao, ((0, m_cap), (0, m_cap)))
+    pb_pad = jnp.pad(pb_ao, ((0, m_cap), (0, m_cap)))
+    f0 = jnp.zeros((m + m_cap, 3), dtype=jnp.float64)
 
-    def step_fn(f_acc, xs):
-        pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c = xs
+    def _eval_tile(f_acc, pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c):
         phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
         pa_loc = pa_pad[gidx_c[:, None], gidx_c[None, :]]
         pb_loc = pb_pad[gidx_c[:, None], gidx_c[None, :]]
         df_loc = _forces_block_open(pa_loc, pb_loc, phi4, hess1, hess2, w_c)
         return f_acc.at[gidx_c].add(df_loc), None
 
-    f_ext, _ = jax.lax.scan(
-        step_fn, f0, (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx)
-    )
+    if sp_rad is not None:
+        f_ext, _ = jax.lax.scan(
+            lambda acc, xs: _eval_tile(acc, *xs),
+            f0, (sp_points, sp_weights, sp_sh_centers, sp_rad, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
+        )
+    else:
+        assert sp_sh_exps is not None and sp_sh_coefs is not None
+        def step_stream(f_acc, xs):
+            pts_c, w_c, ctr_c, exp_c, cof_c, lsh_c, pwr_c, scl_c, gidx_c = xs
+            rad_c = _compute_radial_block(dtype, pts_c, ctr_c, exp_c, cof_c)
+            return _eval_tile(f_acc, pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c)
+        f_ext, _ = jax.lax.scan(
+            step_stream,
+            f0, (sp_points, sp_weights, sp_sh_centers, sp_sh_exps, sp_sh_coefs, sp_loc_sh, sp_powers, sp_scales, sp_gidx),
+        )
     return f_ext[:m]
 
 
@@ -2433,24 +2502,18 @@ def evaluate_xc_forces(
         )
     else:
         f_mu_j = jnp.zeros((cache.m, 3), dtype=jnp.float64)
-        if cache.n_sparse_tiles > 0:
-            assert (
-                cache.sp_points is not None and cache.sp_weights is not None
-                and cache.sp_sh_centers is not None and cache.sp_rad is not None
-                and cache.sp_func_loc_sh is not None and cache.sp_func_powers is not None
-                and cache.sp_func_scales is not None and cache.sp_func_gidx is not None
-            )
+        for tier in cache.sparse_tiers:
             if rb_j is None:
                 f_mu_j = f_mu_j + _scan_forces_closed_sparse(
                     cache.dtype, ra_j,
-                    cache.sp_points, cache.sp_weights, cache.sp_sh_centers, cache.sp_rad,
-                    cache.sp_func_loc_sh, cache.sp_func_powers, cache.sp_func_scales, cache.sp_func_gidx,
+                    tier.points, tier.weights, tier.sh_centers, tier.rad, tier.sh_exps, tier.sh_coefs,
+                    tier.func_loc_sh, tier.func_powers, tier.func_scales, tier.func_gidx,
                 )
             else:
                 f_mu_j = f_mu_j + _scan_forces_open_sparse(
                     cache.dtype, ra_j, rb_j,
-                    cache.sp_points, cache.sp_weights, cache.sp_sh_centers, cache.sp_rad,
-                    cache.sp_func_loc_sh, cache.sp_func_powers, cache.sp_func_scales, cache.sp_func_gidx,
+                    tier.points, tier.weights, tier.sh_centers, tier.rad, tier.sh_exps, tier.sh_coefs,
+                    tier.func_loc_sh, tier.func_powers, tier.func_scales, tier.func_gidx,
                 )
         if cache.points.shape[0] > 0:
             if rb_j is None:
