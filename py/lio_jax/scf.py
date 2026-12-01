@@ -42,6 +42,7 @@ from .integrals import (
     compute_nuclear_repulsion,
     compute_one_electron_integrals,
     solve_coulomb_ri_j,
+    solve_g_metric,
 )
 from .restart import (
     pack_lower_density,
@@ -313,14 +314,19 @@ def _coulomb_e1_e2_endpoints_precomp_gpu(
     if coulomb.kkind_s.shape[0] > 0:
         p0d_s = jnp.stack([p0[coulomb.kkind_s], dp[coulomb.kkind_s]], axis=1).astype(jnp.float32)
         rc_0d = rc_0d + jnp.matmul(coulomb.cool_s, p0d_s, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
-    af_0d = jnp.matmul(coulomb.g_inv, rc_0d)
-    gaf_0d = jnp.matmul(coulomb.g_mat, af_0d)
+    af_0d = solve_g_metric(coulomb, rc_0d)
     rc0, drc = rc_0d[:, 0], rc_0d[:, 1]
     af0, daf = af_0d[:, 0], af_0d[:, 1]
-    g0, dg = gaf_0d[:, 0], gaf_0d[:, 1]
-    e2_0 = jnp.dot(af0, rc0) - 0.5 * jnp.dot(af0, g0)
-    de2_lin = jnp.dot(daf, rc0) + jnp.dot(af0, drc) - 0.5 * (jnp.dot(daf, g0) + jnp.dot(af0, dg))
-    de2_quad = jnp.dot(daf, drc) - 0.5 * jnp.dot(daf, dg)
+    if coulomb.use_cholesky_g:
+        e2_0 = 0.5 * jnp.dot(af0, rc0)
+        de2_lin = jnp.dot(af0, drc)
+        de2_quad = 0.5 * jnp.dot(daf, drc)
+    else:
+        gaf_0d = jnp.matmul(coulomb.g_mat, af_0d)
+        g0, dg = gaf_0d[:, 0], gaf_0d[:, 1]
+        e2_0 = jnp.dot(af0, rc0) - 0.5 * jnp.dot(af0, g0)
+        de2_lin = jnp.dot(daf, rc0) + jnp.dot(af0, drc) - 0.5 * (jnp.dot(daf, g0) + jnp.dot(af0, dg))
+        de2_quad = jnp.dot(daf, drc) - 0.5 * jnp.dot(daf, dg)
     return jnp.stack([e1_0, de1, e2_0, de2_lin, de2_quad])
 
 
@@ -338,13 +344,18 @@ def _coulomb_e1_e2_endpoints_gpu(
     rc0 = compute_coulomb_rc(coulomb, p0)
     drc = compute_coulomb_rc(coulomb, dp)
     rc_0d = jnp.stack([rc0, drc], axis=1)
-    af_0d = jnp.matmul(coulomb.g_inv, rc_0d)
-    gaf_0d = jnp.matmul(coulomb.g_mat, af_0d)
+    af_0d = solve_g_metric(coulomb, rc_0d)
     af0, daf = af_0d[:, 0], af_0d[:, 1]
-    g0, dg = gaf_0d[:, 0], gaf_0d[:, 1]
-    e2_0 = jnp.dot(af0, rc0) - 0.5 * jnp.dot(af0, g0)
-    de2_lin = jnp.dot(daf, rc0) + jnp.dot(af0, drc) - 0.5 * (jnp.dot(daf, g0) + jnp.dot(af0, dg))
-    de2_quad = jnp.dot(daf, drc) - 0.5 * jnp.dot(daf, dg)
+    if coulomb.use_cholesky_g:
+        e2_0 = 0.5 * jnp.dot(af0, rc0)
+        de2_lin = jnp.dot(af0, drc)
+        de2_quad = 0.5 * jnp.dot(daf, drc)
+    else:
+        gaf_0d = jnp.matmul(coulomb.g_mat, af_0d)
+        g0, dg = gaf_0d[:, 0], gaf_0d[:, 1]
+        e2_0 = jnp.dot(af0, rc0) - 0.5 * jnp.dot(af0, g0)
+        de2_lin = jnp.dot(daf, rc0) + jnp.dot(af0, drc) - 0.5 * (jnp.dot(daf, g0) + jnp.dot(af0, dg))
+        de2_quad = jnp.dot(daf, drc) - 0.5 * jnp.dot(daf, dg)
     return jnp.stack([e1_0, de1, e2_0, de2_lin, de2_quad])
 
 
