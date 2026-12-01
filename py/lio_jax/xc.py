@@ -2194,8 +2194,8 @@ def _forces_block_closed(p_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hes
         jnp.sum(gy * big_gz + hess2[2] * v0, axis=-1),
     ], axis=-1)
     _, v_xc = _pbe_closed_pointwise(rho, grad, dd1, dd2)
-    wv = -2.0 * ((w_c * v_xc)[:, None] * v0).astype(jnp.float64)
-    return jnp.einsum("pm,cpm->mc", wv, phi4[1:4].astype(jnp.float64))
+    wv = jnp.asarray(-2.0, dtype=phi4.dtype) * ((w_c * v_xc)[:, None] * v0)
+    return jnp.einsum("pm,cpm->mc", wv, phi4[1:4], precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
 
 
 def _forces_block_open(pa_ao: jax.Array, pb_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hess2: jax.Array, w_c: jax.Array) -> jax.Array:
@@ -2225,8 +2225,8 @@ def _forces_block_open(pa_ao: jax.Array, pb_ao: jax.Array, phi4: jax.Array, hess
     v0_a, ra, ga, d1a, d2a = _mom(u4_a)
     v0_b, rb, gb, d1b, d2b = _mom(u4_b)
     _, vx_a, vx_b = _pbe_open_pointwise(ra, ga, d1a, d2a, rb, gb, d1b, d2b)
-    wv = -2.0 * ((w_c * vx_a)[:, None] * v0_a + (w_c * vx_b)[:, None] * v0_b).astype(jnp.float64)
-    return jnp.einsum("pm,cpm->mc", wv, phi4[1:4].astype(jnp.float64))
+    wv = jnp.asarray(-2.0, dtype=phi4.dtype) * ((w_c * vx_a)[:, None] * v0_a + (w_c * vx_b)[:, None] * v0_b)
+    return jnp.einsum("pm,cpm->mc", wv, phi4[1:4], precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
 
 
 @jax.jit
