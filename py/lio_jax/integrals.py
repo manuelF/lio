@@ -338,19 +338,21 @@ def hermite_r_3d(
     }
 
 
-@jax.jit
+@partial(jax.jit, static_argnames=("l_ab_max",))
 def _sum_point_charges_hermite_gpu(
+    l_ab_max: int,
     p_pos: jax.Array,    # (B, 3) float64
     p_exp: jax.Array,    # (B,) float64
     rc: jax.Array,       # (N_c, 3) float64
     charges: jax.Array,  # (N_c,) float64
 ) -> jax.Array:
-    """ONE unified GPU kernel for all `(s, p, d)` shell pairs: `-sum_C q_C R_{t,u,v}(p, P - C)` -> `(B, 35)`."""
+    """Bucketed GPU kernel (`l_ab_max in (2, 4)`): `-sum_C q_C R_{t,u,v}(p, P - C)` -> `(B, 10|35)`."""
+    tuv_list = TUV_LIST_L4[:10] if l_ab_max == 2 else TUV_LIST_L4
     rx = p_pos[:, None, 0] - rc[None, :, 0]
     ry = p_pos[:, None, 1] - rc[None, :, 1]
     rz = p_pos[:, None, 2] - rc[None, :, 2]
-    r_tab = hermite_r_3d(4, p_exp[:, None], rx, ry, rz)
-    cols = [-jnp.einsum("bc,c->b", r_tab[tuv], charges) for tuv in TUV_LIST_L4]
+    r_tab = hermite_r_3d(l_ab_max, p_exp[:, None], rx, ry, rz)
+    cols = [-jnp.dot(r_tab[tuv], charges, precision=jax.lax.Precision.HIGHEST) for tuv in tuv_list]
     return jnp.stack(cols, axis=-1)
 
 
@@ -359,8 +361,9 @@ def _sum_point_charges_hermite_batched(
     p_exp_np: np.ndarray,
     rc_np: np.ndarray,
     charges_np: np.ndarray,
+    l_ab_np: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Evaluate `(N_pairs, 35)` Hermite electrostatic moments using CPU C/NumPy when small or 1 GPU kernel when large."""
+    """Evaluate `(N_pairs, 35)` Hermite electrostatic moments bucketed by `l_ab <= 2` vs `> 2`."""
     n_pairs = len(p_exp_np)
     n_c = len(charges_np)
     if n_pairs == 0 or n_c == 0:
@@ -392,24 +395,39 @@ def _sum_point_charges_hermite_batched(
         q_pad[:cur_c] = charges_np[c0:c1]
         c_chunks.append((jnp.asarray(rc_pad), jnp.asarray(q_pad)))
 
-    dev_chunks: list[jax.Array] = []
-    for s0 in range(0, n_pairs, b_blk):
-        s1 = min(s0 + b_blk, n_pairs)
-        cur_b = s1 - s0
-        pos_pad = np.zeros((b_blk, 3), dtype=np.float64)
-        pos_pad[:cur_b] = p_pos_np[s0:s1]
-        exp_pad = np.ones(b_blk, dtype=np.float64)
-        exp_pad[:cur_b] = p_exp_np[s0:s1]
-        pos_j = jnp.asarray(pos_pad)
-        exp_j = jnp.asarray(exp_pad)
+    out_np = np.zeros((n_pairs, 35), dtype=np.float64)
+    buckets = (
+        [(2, np.where(l_ab_np <= 2)[0]), (4, np.where(l_ab_np > 2)[0])]
+        if l_ab_np is not None
+        else [(4, np.arange(n_pairs))]
+    )
+    for l_ab_max, idx_sub in buckets:
+        n_sub = len(idx_sub)
+        if n_sub == 0:
+            continue
+        r_dim = 10 if l_ab_max == 2 else 35
+        sub_pos = p_pos_np[idx_sub]
+        sub_exp = p_exp_np[idx_sub]
+        dev_chunks: list[jax.Array] = []
+        for s0 in range(0, n_sub, b_blk):
+            s1 = min(s0 + b_blk, n_sub)
+            cur_b = s1 - s0
+            pos_pad = np.zeros((b_blk, 3), dtype=np.float64)
+            pos_pad[:cur_b] = sub_pos[s0:s1]
+            exp_pad = np.ones(b_blk, dtype=np.float64)
+            exp_pad[:cur_b] = sub_exp[s0:s1]
+            pos_j = jnp.asarray(pos_pad)
+            exp_j = jnp.asarray(exp_pad)
 
-        acc_j = jnp.zeros((b_blk, 35), dtype=jnp.float64)
-        for rc_j, q_j in c_chunks:
-            acc_j = acc_j + _sum_point_charges_hermite_gpu(pos_j, exp_j, rc_j, q_j)
-        dev_chunks.append(acc_j[:cur_b])
+            acc_j = jnp.zeros((b_blk, r_dim), dtype=jnp.float64)
+            for rc_j, q_j in c_chunks:
+                acc_j = acc_j + _sum_point_charges_hermite_gpu(l_ab_max, pos_j, exp_j, rc_j, q_j)
+            dev_chunks.append(acc_j[:cur_b])
 
-    all_j = dev_chunks[0] if len(dev_chunks) == 1 else jnp.concatenate(dev_chunks, axis=0)
-    return np.asarray(all_j, dtype=np.float64)
+        all_j = dev_chunks[0] if len(dev_chunks) == 1 else jnp.concatenate(dev_chunks, axis=0)
+        out_np[idx_sub, :r_dim] = np.asarray(all_j, dtype=np.float64)
+
+    return out_np
 
 
 # ---------------------------------------------------------------------------
@@ -684,8 +702,10 @@ def compute_one_electron_integrals(
     if nuc_exp_parts:
         if timer is not None:
             timer.start("Nuclear attraction")
+        nuc_lab = np.concatenate([np.full(b["n"], b["l_a"] + b["l_b"], dtype=np.int32) for b in nuc_batches])
         r_nuc_all = _sum_point_charges_hermite_batched(
-            np.concatenate(nuc_pos_parts, axis=0), np.concatenate(nuc_exp_parts, axis=0), rqm, z_f64
+            np.concatenate(nuc_pos_parts, axis=0), np.concatenate(nuc_exp_parts, axis=0), rqm, z_f64,
+            l_ab_np=nuc_lab,
         )
         off = 0
         for b in nuc_batches:
@@ -728,8 +748,10 @@ def compute_one_electron_integrals(
         assert rmm is not None and pc_mm is not None
         if timer is not None:
             timer.start("QM/MM")
+        mm_lab = np.concatenate([np.full(b["n"], b["l_a"] + b["l_b"], dtype=np.int32) for b in mm_batches])
         r_mm_all = _sum_point_charges_hermite_batched(
-            np.concatenate(mm_pos_parts, axis=0), np.concatenate(mm_exp_parts, axis=0), rmm, pc_mm
+            np.concatenate(mm_pos_parts, axis=0), np.concatenate(mm_exp_parts, axis=0), rmm, pc_mm,
+            l_ab_np=mm_lab,
         )
         off = 0
         for b in mm_batches:
