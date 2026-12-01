@@ -278,6 +278,76 @@ def _compute_becke_weights_unified_gpu(
     return bw_all
 
 
+@jax.jit
+def _compute_becke_weights_local_gpu(
+    points: jax.Array,      # (B, P_blk, 3) float32
+    home_atoms: jax.Array,  # (B, P_blk) int32
+    loc_gidx: jax.Array,    # (B, K_loc) int32 (-1 for padding)
+    all_pos: jax.Array,     # (N_all, 3) float32
+    all_rm: jax.Array,      # (N_all,) float32
+) -> jax.Array:
+    """Memory-bounded batched GPU Becke weights using per-group local nuclei `(P, K_loc, K_loc)`."""
+    k_loc = loc_gidx.shape[1]
+    eye_l = jnp.eye(k_loc, dtype=bool)
+
+    def poly3(x: jax.Array) -> jax.Array:
+        x = 1.5 * x - 0.5 * x * x * x
+        x = 1.5 * x - 0.5 * x * x * x
+        x = 1.5 * x - 0.5 * x * x * x
+        return 0.5 * (1.0 - x)
+
+    def _chunk_fn(carry, xs):
+        pts_c, home_c, lg_c = xs  # (P, 3), (P,), (K_loc,)
+        valid_l = lg_c >= 0
+        safe_lg = jnp.maximum(lg_c, 0)
+        loc_pos = all_pos[safe_lg]  # (K_loc, 3)
+        loc_rm = all_rm[safe_lg]    # (K_loc,)
+
+        diff_pl = pts_c[:, None, :] - loc_pos[None, :, :]
+        dist_pl = jnp.linalg.norm(diff_pl, axis=-1)  # (P, K_loc)
+
+        diff_ll = loc_pos[:, None, :] - loc_pos[None, :, :]
+        dist_ll = jnp.linalg.norm(diff_ll, axis=-1)  # (K_loc, K_loc)
+        safe_ll = jnp.where(eye_l | (dist_ll == 0.0), jnp.ones_like(dist_ll), dist_ll)
+
+        chi = loc_rm[:, None] / loc_rm[None, :]
+        u_ij = (chi - 1.0) / (chi + 1.0)
+        a_ij = u_ij / (u_ij * u_ij - 1.0)
+
+        mu = (dist_pl[:, :, None] - dist_pl[:, None, :]) / safe_ll[None, :, :]
+        nu = mu + a_ij[None, :, :] * (1.0 - mu * mu)
+        s_ij = poly3(nu)
+        skip_j = eye_l[None, :, :] | (~valid_l[None, None, :])
+        s_ij = jnp.where(skip_j, 1.0, s_ij)
+        p_cells = jnp.where(valid_l[None, :], jnp.prod(s_ij, axis=-1), 0.0)  # (P, K_loc)
+        p_total = jnp.sum(p_cells, axis=-1)  # (P,)
+
+        match = (home_c[:, None] == lg_c[None, :]) & valid_l[None, :]
+        has_own = jnp.any(match, axis=-1)
+        p_in = jnp.sum(jnp.where(match, p_cells, 0.0), axis=-1)
+
+        # Fallback for points whose home atom is outside local nuclei (`p_own_out`)
+        h_pos = all_pos[home_c]  # (P, 3)
+        h_rm = all_rm[home_c]    # (P,)
+        d_ph = jnp.linalg.norm(pts_c - h_pos, axis=-1)  # (P,)
+        d_hl = jnp.linalg.norm(h_pos[:, None, :] - loc_pos[None, :, :], axis=-1)  # (P, K_loc)
+        s_hl = jnp.where(d_hl > 0.0, d_hl, 1.0)
+        chi_h = h_rm[:, None] / loc_rm[None, :]
+        u_h = (chi_h - 1.0) / (chi_h + 1.0)
+        a_h = u_h / (u_h * u_h - 1.0)
+        mu_h = (d_ph[:, None] - dist_pl) / s_hl
+        nu_h = mu_h + a_h * (1.0 - mu_h * mu_h)
+        s_h = jnp.where(valid_l[None, :], poly3(nu_h), 1.0)
+        p_out = jnp.prod(s_h, axis=-1)
+
+        p_own = jnp.where(has_own, p_in, p_out)
+        bw = jnp.where(p_total == 0.0, 0.0, p_own / p_total)
+        return carry, bw
+
+    _, bw_all = jax.lax.scan(_chunk_fn, None, (points, home_atoms, loc_gidx))
+    return bw_all
+
+
 def _compute_becke_group_cpu(
     pts_g: np.ndarray,
     home_g: np.ndarray,
@@ -568,10 +638,10 @@ def build_dft_grid(
     #    - Small total grids (`<= 32,768` pts) & small CPU groups (`<= 200` pts): fast C/NumPy (0 XLA load!)
     #    - Large GPU groups: ONE single batched `_compute_becke_weights_unified_gpu` launch (`P_BLK = 2048`)!
     total_raw_pts = sum(len(g[0]) for g in raw_groups)
-    use_batched_gpu = gpu_float32_becke and (total_raw_pts > 32768) and (natom <= 160)
+    use_batched_gpu = gpu_float32_becke and (total_raw_pts > 32768)
 
     gpu_bw_by_group: dict[int, np.ndarray] = {}
-    if use_batched_gpu:
+    if use_batched_gpu and (natom <= 160):
         p_blk = 2048
         pts_chunks: list[np.ndarray] = []
         home_chunks: list[np.ndarray] = []
@@ -611,6 +681,57 @@ def build_dft_grid(
             for g_idx, c_start, n_pts in grp_slices:
                 n_ch = (n_pts + p_blk - 1) // p_blk
                 gpu_bw_by_group[g_idx] = bw_batched[c_start : c_start + n_ch].reshape(-1)[:n_pts]
+    elif use_batched_gpu:
+        # Large systems (`natom > 160`): bucket by local-nuclei count so `(P_blk, K_loc, K_loc)` stays <= 64 MiB!
+        rqm_j = jnp.asarray(rqm, dtype=jnp.float32)
+        rm_j = jnp.asarray(rm_atom, dtype=jnp.float32)
+        by_k: dict[int, list[tuple[int, np.ndarray, np.ndarray, np.ndarray]]] = {}
+        for g_idx, (pts_g, _, home_g, _, _, nuc_g) in enumerate(raw_groups):
+            if len(pts_g) <= split_points:
+                continue
+            n_loc = len(nuc_g)
+            k_cap = 64 if n_loc <= 64 else (128 if n_loc <= 128 else ((n_loc + 63) // 64) * 64)
+            by_k.setdefault(k_cap, []).append((g_idx, pts_g, home_g, nuc_g))
+
+        for k_cap, g_list in by_k.items():
+            p_blk = 2048
+            while p_blk > 128 and (p_blk * k_cap * k_cap * 4 > 64 * 1024 * 1024):
+                p_blk //= 2
+            pts_chunks = []
+            home_chunks = []
+            lg_chunks = []
+            grp_slices = []
+            for g_idx, pts_g, home_g, nuc_g in g_list:
+                n_pts = len(pts_g)
+                lg_pad = np.full(k_cap, -1, dtype=np.int32)
+                lg_pad[: len(nuc_g)] = nuc_g
+                c_start = len(pts_chunks)
+                for s0 in range(0, n_pts, p_blk):
+                    s1 = min(s0 + p_blk, n_pts)
+                    cur = s1 - s0
+                    p_pad = np.zeros((p_blk, 3), dtype=np.float32)
+                    p_pad[:cur] = pts_g[s0:s1].astype(np.float32)
+                    h_pad = np.zeros(p_blk, dtype=np.int32)
+                    h_pad[:cur] = home_g[s0:s1]
+                    pts_chunks.append(p_pad)
+                    home_chunks.append(h_pad)
+                    lg_chunks.append(lg_pad)
+                grp_slices.append((g_idx, c_start, n_pts))
+
+            if pts_chunks:
+                bw_batched = np.asarray(
+                    _compute_becke_weights_local_gpu(
+                        jnp.asarray(np.stack(pts_chunks, axis=0), dtype=jnp.float32),
+                        jnp.asarray(np.stack(home_chunks, axis=0), dtype=jnp.int32),
+                        jnp.asarray(np.stack(lg_chunks, axis=0), dtype=jnp.int32),
+                        rqm_j,
+                        rm_j,
+                    ),
+                    dtype=np.float64,
+                )
+                for g_idx, c_start, n_pts in grp_slices:
+                    n_ch = (n_pts + p_blk - 1) // p_blk
+                    gpu_bw_by_group[g_idx] = bw_batched[c_start : c_start + n_ch].reshape(-1)[:n_pts]
 
     groups: list[GridGroup] = []
     for g_idx, (pts_g, w0_g, home_g, sh_g, fn_g, nuc_g) in enumerate(raw_groups):
