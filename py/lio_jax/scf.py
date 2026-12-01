@@ -246,9 +246,18 @@ def _diis_commut_and_err_gpu(
     return comm, max_err, avg_err
 
 
+def _diis_dots_gpu(err_ring: jax.Array, comm: jax.Array) -> jax.Array:
+    """Zero-copy DIIS commutator inner products (avoids 1-3 GiB reshape copies on donated rings)."""
+    n = err_ring.shape[0]
+    out0 = jnp.zeros((n,), dtype=err_ring.dtype)
+    return jax.lax.fori_loop(
+        0, n, lambda k, out: out.at[k].set(jnp.sum(err_ring[k] * comm)), out0
+    )
+
+
 @jax.jit
 def _diis_emat_row_closed_gpu(err_ring: jax.Array, comm: jax.Array) -> jax.Array:
-    return -jnp.matmul(err_ring.reshape(err_ring.shape[0], -1), comm.reshape(-1))
+    return -_diis_dots_gpu(err_ring, comm)
 
 
 @jax.jit
@@ -258,10 +267,7 @@ def _diis_emat_row_open_gpu(
     err_ring_b: jax.Array,
     comm_b: jax.Array,
 ) -> jax.Array:
-    return -(
-        jnp.matmul(err_ring_a.reshape(err_ring_a.shape[0], -1), comm_a.reshape(-1))
-        + jnp.matmul(err_ring_b.reshape(err_ring_b.shape[0], -1), comm_b.reshape(-1))
-    )
+    return -(_diis_dots_gpu(err_ring_a, comm_a) + _diis_dots_gpu(err_ring_b, comm_b))
 
 
 @jax.jit
@@ -532,7 +538,7 @@ def _diis_setup_occ_closed_gpu(
     f_on_a, comm_a, max_a, avg_a = _diis_commut_occ_impl(f_ao_a, c_on_occ_a, occ_f, x_mat)
     fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
     err_ring_a = err_ring_a.at[diis_head].set(comm_a)
-    all_dots = -jnp.matmul(err_ring_a.reshape(err_ring_a.shape[0], -1), comm_a.reshape(-1))
+    all_dots = -_diis_dots_gpu(err_ring_a, comm_a)
     host_pack = jnp.concatenate([jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a]), all_dots])
     return fock_ring_a, err_ring_a, host_pack
 
@@ -553,7 +559,7 @@ def _diis_setup_ao_closed_gpu(
     f_on_a, comm_a, max_a, avg_a = _diis_commut_ao_impl(f_ao_a, rho_a, x_mat, y_mat)
     fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a)
     err_ring_a = err_ring_a.at[diis_head].set(comm_a)
-    all_dots = -jnp.matmul(err_ring_a.reshape(err_ring_a.shape[0], -1), comm_a.reshape(-1))
+    all_dots = -_diis_dots_gpu(err_ring_a, comm_a)
     host_pack = jnp.concatenate([jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a]), all_dots])
     return fock_ring_a, err_ring_a, host_pack
 
@@ -581,10 +587,7 @@ def _diis_setup_occ_open_gpu(
     err_ring_a = err_ring_a.at[diis_head].set(comm_a)
     fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b)
     err_ring_b = err_ring_b.at[diis_head].set(comm_b)
-    all_dots = -(
-        jnp.matmul(err_ring_a.reshape(err_ring_a.shape[0], -1), comm_a.reshape(-1))
-        + jnp.matmul(err_ring_b.reshape(err_ring_b.shape[0], -1), comm_b.reshape(-1))
-    )
+    all_dots = -(_diis_dots_gpu(err_ring_a, comm_a) + _diis_dots_gpu(err_ring_b, comm_b))
     host_pack = jnp.concatenate([
         jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b]),
         all_dots,
@@ -615,10 +618,7 @@ def _diis_setup_ao_open_gpu(
     err_ring_a = err_ring_a.at[diis_head].set(comm_a)
     fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b)
     err_ring_b = err_ring_b.at[diis_head].set(comm_b)
-    all_dots = -(
-        jnp.matmul(err_ring_a.reshape(err_ring_a.shape[0], -1), comm_a.reshape(-1))
-        + jnp.matmul(err_ring_b.reshape(err_ring_b.shape[0], -1), comm_b.reshape(-1))
-    )
+    all_dots = -(_diis_dots_gpu(err_ring_a, comm_a) + _diis_dots_gpu(err_ring_b, comm_b))
     host_pack = jnp.concatenate([
         jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b]),
         all_dots,
