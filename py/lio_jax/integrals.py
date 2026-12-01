@@ -76,7 +76,7 @@ class DirectCoulomb3cData:
 @partial(
     jax.tree_util.register_dataclass,
     data_fields=["g_mat", "g_inv", "kkind_d", "cool_d", "kkind_s", "cool_s"],
-    meta_fields=["m", "md", "direct", "use_cholesky_g"],
+    meta_fields=["m", "md", "direct", "use_cholesky_g", "g_cho_cpu"],
 )
 @dataclass
 class CoulombFitData:
@@ -92,6 +92,7 @@ class CoulombFitData:
     cool_s: jax.Array      # (Md, N_loose) float32 far-field 3-center integrals
     direct: DirectCoulomb3cData | None = None
     use_cholesky_g: bool = False
+    g_cho_cpu: tuple[np.ndarray, bool] | None = None
 
 
 def compute_nuclear_repulsion(
@@ -1257,12 +1258,19 @@ def build_coulomb_fit_data(
     if timer is not None:
         timer.start("G invert")
     use_cholesky_g = md >= 2000
+    g_cho_cpu: tuple[np.ndarray, bool] | None = None
     if use_cholesky_g:
         # Large Md: CPU cho_factor avoids cuSOLVER VRAM workspace & skips O(Md^3) explicit inverse!
         c_fac = cho_factor(g_mat_np, lower=True, check_finite=False)
-        g_mat_j = jnp.asarray(c_fac[0], dtype=jnp.float64)
+        if md >= 8000:
+            # Huge Md (e.g. 21_Crambin Md=12444): keep 1.2 GiB L on CPU to avoid 2.4 GiB GPU cho_solve workspace!
+            g_cho_cpu = c_fac
+            g_mat_j = jnp.zeros((0, 0), dtype=jnp.float64)
+            sync_g = None
+        else:
+            g_mat_j = jnp.asarray(c_fac[0], dtype=jnp.float64)
+            sync_g = g_mat_j
         g_inv_j = jnp.zeros((0, 0), dtype=jnp.float64)
-        sync_g = g_mat_j
     else:
         c_fac = cho_factor(g_mat_np, lower=True, check_finite=False)
         g_inv_np = cho_solve(c_fac, np.eye(md, dtype=np.float64), check_finite=False)
@@ -1696,6 +1704,7 @@ def build_coulomb_fit_data(
         cool_s=cool_s_j,
         direct=direct_3c if not use_cpu_3c else None,
         use_cholesky_g=use_cholesky_g,
+        g_cho_cpu=g_cho_cpu,
     )
 
 
@@ -2000,6 +2009,11 @@ def compute_coulomb_rc(coulomb: CoulombFitData, p_packed: jax.Array) -> jax.Arra
 
 def solve_g_metric(coulomb: CoulombFitData, rhs: jax.Array) -> jax.Array:
     """Solve `G @ af = rhs` via Cholesky triangular solve (large `Md`) or precomputed `G^-1 @ rhs`."""
+    if coulomb.g_cho_cpu is not None:
+        return jnp.asarray(
+            cho_solve(coulomb.g_cho_cpu, np.asarray(rhs, dtype=np.float64), check_finite=False),
+            dtype=jnp.float64,
+        )
     if coulomb.use_cholesky_g:
         return jax.scipy.linalg.cho_solve((coulomb.g_mat, True), rhs)
     return jnp.matmul(coulomb.g_inv, rhs)
