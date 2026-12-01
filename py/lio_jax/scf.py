@@ -1762,6 +1762,7 @@ def run_scf(
                     if (
                         (conver_method != 1 and diis_error < 5.0e-3)
                         or (conver_method == 1 and rho_diff < 5.0e-4)
+                        or (niter >= 60)
                         or (niter >= nmax_cur - 5)
                     ):
                         f64_eigh_latched = True
