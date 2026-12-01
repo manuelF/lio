@@ -1760,9 +1760,10 @@ def _direct_3c_rc_scan_gpu(
                 p_pos[:, None, 1] - rc_sw[None, :, 1], p_pos[:, None, 2] - rc_sw[None, :, 2],
             )
             inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
-            acc_s = jnp.zeros((g_sw.shape[0],), dtype=work_dtype)
+            acc_bk = jnp.zeros_like(inv_sq)
             for idx_tuv, tuv in enumerate(tuv_list):
-                acc_s = acc_s + jnp.dot(w_sc[:, idx_tuv], r_tab[tuv] * inv_sq, precision=jax.lax.Precision.HIGHEST)
+                acc_bk = acc_bk + w_sc[:, idx_tuv : idx_tuv + 1] * r_tab[tuv]
+            acc_s = jnp.sum(acc_bk * inv_sq, axis=0)
             raw_s = (acc_s * (cc_sw / g_sw))[:, None]
             parts.append(_finish_vec(raw_s, sp_s, n_sh_s, psh_s, 1))
 
@@ -1774,15 +1775,17 @@ def _direct_3c_rc_scan_gpu(
                 p_pos[:, None, 1] - rc_pw[None, :, 1], p_pos[:, None, 2] - rc_pw[None, :, 2],
             )
             inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
-            r_sc = {k: v * inv_sq for k, v in r_tab.items()}
-            acc_px = jnp.zeros((g_pw.shape[0],), dtype=work_dtype)
-            acc_py = jnp.zeros((g_pw.shape[0],), dtype=work_dtype)
-            acc_pz = jnp.zeros((g_pw.shape[0],), dtype=work_dtype)
+            acc_px_bk = jnp.zeros_like(inv_sq)
+            acc_py_bk = jnp.zeros_like(inv_sq)
+            acc_pz_bk = jnp.zeros_like(inv_sq)
             for idx_tuv, (t, u, v) in enumerate(tuv_list):
-                wi = w_sc[:, idx_tuv]
-                acc_px = acc_px + jnp.dot(wi, r_sc[(t + 1, u, v)], precision=jax.lax.Precision.HIGHEST)
-                acc_py = acc_py + jnp.dot(wi, r_sc[(t, u + 1, v)], precision=jax.lax.Precision.HIGHEST)
-                acc_pz = acc_pz + jnp.dot(wi, r_sc[(t, u, v + 1)], precision=jax.lax.Precision.HIGHEST)
+                wi = w_sc[:, idx_tuv : idx_tuv + 1]
+                acc_px_bk = acc_px_bk + wi * r_tab[(t + 1, u, v)]
+                acc_py_bk = acc_py_bk + wi * r_tab[(t, u + 1, v)]
+                acc_pz_bk = acc_pz_bk + wi * r_tab[(t, u, v + 1)]
+            acc_px = jnp.sum(acc_px_bk * inv_sq, axis=0)
+            acc_py = jnp.sum(acc_py_bk * inv_sq, axis=0)
+            acc_pz = jnp.sum(acc_pz_bk * inv_sq, axis=0)
             c_p = -(jnp.asarray(0.5, dtype=work_dtype) * cc_pw / (g_pw * g_pw))
             raw_p = jnp.stack([acc_px * c_p, acc_py * c_p, acc_pz * c_p], axis=-1)
             parts.append(_finish_vec(raw_p, sp_p, n_sh_p, psh_p, 3))
@@ -1795,18 +1798,19 @@ def _direct_3c_rc_scan_gpu(
                 p_pos[:, None, 1] - rc_dw[None, :, 1], p_pos[:, None, 2] - rc_dw[None, :, 2],
             )
             inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
-            r_sc = {k: v * inv_sq for k, v in r_tab.items()}
-            acc_0 = jnp.zeros((g_dw.shape[0],), dtype=work_dtype)
-            acc_2 = [jnp.zeros((g_dw.shape[0],), dtype=work_dtype) for _ in range(6)]
+            acc_0_bk = jnp.zeros_like(inv_sq)
+            acc_2_bk = [jnp.zeros_like(inv_sq) for _ in range(6)]
             for idx_tuv, (t, u, v) in enumerate(tuv_list):
-                wi = w_sc[:, idx_tuv]
-                acc_0 = acc_0 + jnp.dot(wi, r_sc[(t, u, v)], precision=jax.lax.Precision.HIGHEST)
-                acc_2[0] = acc_2[0] + jnp.dot(wi, r_sc[(t + 2, u, v)], precision=jax.lax.Precision.HIGHEST)
-                acc_2[1] = acc_2[1] + jnp.dot(wi, r_sc[(t, u + 2, v)], precision=jax.lax.Precision.HIGHEST)
-                acc_2[2] = acc_2[2] + jnp.dot(wi, r_sc[(t, u, v + 2)], precision=jax.lax.Precision.HIGHEST)
-                acc_2[3] = acc_2[3] + jnp.dot(wi, r_sc[(t + 1, u + 1, v)], precision=jax.lax.Precision.HIGHEST)
-                acc_2[4] = acc_2[4] + jnp.dot(wi, r_sc[(t + 1, u, v + 1)], precision=jax.lax.Precision.HIGHEST)
-                acc_2[5] = acc_2[5] + jnp.dot(wi, r_sc[(t, u + 1, v + 1)], precision=jax.lax.Precision.HIGHEST)
+                wi = w_sc[:, idx_tuv : idx_tuv + 1]
+                acc_0_bk = acc_0_bk + wi * r_tab[(t, u, v)]
+                acc_2_bk[0] = acc_2_bk[0] + wi * r_tab[(t + 2, u, v)]
+                acc_2_bk[1] = acc_2_bk[1] + wi * r_tab[(t, u + 2, v)]
+                acc_2_bk[2] = acc_2_bk[2] + wi * r_tab[(t, u, v + 2)]
+                acc_2_bk[3] = acc_2_bk[3] + wi * r_tab[(t + 1, u + 1, v)]
+                acc_2_bk[4] = acc_2_bk[4] + wi * r_tab[(t + 1, u, v + 1)]
+                acc_2_bk[5] = acc_2_bk[5] + wi * r_tab[(t, u + 1, v + 1)]
+            acc_0 = jnp.sum(acc_0_bk * inv_sq, axis=0)
+            acc_2 = [jnp.sum(abk * inv_sq, axis=0) for abk in acc_2_bk]
             c_d0 = jnp.asarray(0.5, dtype=work_dtype) * cc_dw / (g_dw * g_dw)
             c_d2 = jnp.asarray(0.25, dtype=work_dtype) * cc_dw / (g_dw * g_dw * g_dw)
             cols = []
@@ -1909,9 +1913,9 @@ def _direct_3c_fock_scan_gpu(
                 l_ab_max, eta, p_pos[:, None, 0] - rc_sw[None, :, 0],
                 p_pos[:, None, 1] - rc_sw[None, :, 1], p_pos[:, None, 2] - rc_sw[None, :, 2],
             )
-            inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
+            w_s = (jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)) * af_s_pr[None, :]
             for idx_tuv, tuv in enumerate(tuv_list):
-                v_list[idx_tuv] = v_list[idx_tuv] + jnp.dot(r_tab[tuv] * inv_sq, af_s_pr, precision=jax.lax.Precision.HIGHEST)
+                v_list[idx_tuv] = v_list[idx_tuv] + jnp.sum(r_tab[tuv] * w_s, axis=1)
 
         if has_p:
             p_plus_g = p_exp[:, None] + g_pw[None, :]
@@ -1921,13 +1925,13 @@ def _direct_3c_fock_scan_gpu(
                 p_pos[:, None, 1] - rc_pw[None, :, 1], p_pos[:, None, 2] - rc_pw[None, :, 2],
             )
             inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
-            r_sc = {k: v * inv_sq for k, v in r_tab.items()}
+            wx, wy, wz = inv_sq * af_p_pr[None, :, 0], inv_sq * af_p_pr[None, :, 1], inv_sq * af_p_pr[None, :, 2]
             for idx_tuv, (t, u, v) in enumerate(tuv_list):
-                v_list[idx_tuv] = (
-                    v_list[idx_tuv]
-                    + jnp.dot(r_sc[(t + 1, u, v)], af_p_pr[:, 0], precision=jax.lax.Precision.HIGHEST)
-                    + jnp.dot(r_sc[(t, u + 1, v)], af_p_pr[:, 1], precision=jax.lax.Precision.HIGHEST)
-                    + jnp.dot(r_sc[(t, u, v + 1)], af_p_pr[:, 2], precision=jax.lax.Precision.HIGHEST)
+                v_list[idx_tuv] = v_list[idx_tuv] + jnp.sum(
+                    r_tab[(t + 1, u, v)] * wx
+                    + r_tab[(t, u + 1, v)] * wy
+                    + r_tab[(t, u, v + 1)] * wz,
+                    axis=1,
                 )
 
         if has_d:
@@ -1938,17 +1942,18 @@ def _direct_3c_fock_scan_gpu(
                 p_pos[:, None, 1] - rc_dw[None, :, 1], p_pos[:, None, 2] - rc_dw[None, :, 2],
             )
             inv_sq = jnp.asarray(1.0, dtype=work_dtype) / jnp.sqrt(p_plus_g)
-            r_sc = {k: v * inv_sq for k, v in r_tab.items()}
+            w0 = inv_sq * af_d0[None, :]
+            w2 = [inv_sq * af_d2[k][None, :] for k in range(6)]
             for idx_tuv, (t, u, v) in enumerate(tuv_list):
-                v_list[idx_tuv] = (
-                    v_list[idx_tuv]
-                    + jnp.dot(r_sc[(t, u, v)], af_d0, precision=jax.lax.Precision.HIGHEST)
-                    + jnp.dot(r_sc[(t + 2, u, v)], af_d2[0], precision=jax.lax.Precision.HIGHEST)
-                    + jnp.dot(r_sc[(t, u + 2, v)], af_d2[1], precision=jax.lax.Precision.HIGHEST)
-                    + jnp.dot(r_sc[(t, u, v + 2)], af_d2[2], precision=jax.lax.Precision.HIGHEST)
-                    + jnp.dot(r_sc[(t + 1, u + 1, v)], af_d2[3], precision=jax.lax.Precision.HIGHEST)
-                    + jnp.dot(r_sc[(t + 1, u, v + 1)], af_d2[4], precision=jax.lax.Precision.HIGHEST)
-                    + jnp.dot(r_sc[(t, u + 1, v + 1)], af_d2[5], precision=jax.lax.Precision.HIGHEST)
+                v_list[idx_tuv] = v_list[idx_tuv] + jnp.sum(
+                    r_tab[(t, u, v)] * w0
+                    + r_tab[(t + 2, u, v)] * w2[0]
+                    + r_tab[(t, u + 2, v)] * w2[1]
+                    + r_tab[(t, u, v + 2)] * w2[2]
+                    + r_tab[(t + 1, u + 1, v)] * w2[3]
+                    + r_tab[(t + 1, u, v + 1)] * w2[4]
+                    + r_tab[(t, u + 1, v + 1)] * w2[5],
+                    axis=1,
                 )
 
         v_tuv = jnp.stack(v_list, axis=1) * (pi5_w / p_exp)[:, None]
