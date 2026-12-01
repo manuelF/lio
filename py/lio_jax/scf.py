@@ -1271,7 +1271,7 @@ def build_scf_shared_init(
     tmr = timer if timer is not None else HierarchicalTimer(level=cfg.timers)
     m = ao_basis.num_functions
     use_cpu_linalg = (m <= CPU_LINALG_M_CUTOFF) and (cfg.rho_ls <= 1)
-    use_cpu_eigh = (m < GPU_EIGH_M_CROSSOVER) and (cfg.rho_ls <= 1)
+    use_cpu_eigh = m < GPU_EIGH_M_CROSSOVER
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         grid_future = pool.submit(
@@ -1380,7 +1380,7 @@ def run_scf(
 
     m = ao_basis.num_functions
     use_cpu_linalg = (m <= CPU_LINALG_M_CUTOFF) and (cfg.rho_ls <= 1)
-    use_cpu_eigh = (m < GPU_EIGH_M_CROSSOVER) and (cfg.rho_ls <= 1)
+    use_cpu_eigh = m < GPU_EIGH_M_CROSSOVER
     nco, nco_b = get_electron_counts(geom.iz, cfg.charge, cfg.nunp, cfg.open_shell)
 
     tmr.start("SCF")
