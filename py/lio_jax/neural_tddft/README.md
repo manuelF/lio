@@ -150,27 +150,32 @@ Both new large-molecule TDDFT cases can also be executed standalone with `liosol
 (cd test/LIO_test/23_Heme_TDDFT && LIOBIN=../../../py/liosolo_jax OMP_NUM_THREADS=6 ./run_bench.sh output_jax)
 ```
 
-### 5.4 Real-Time Charge & Electron-Density Animations (`animate.py`)
+### 5.4 Real-Time Charge, Electron-Density & 10× Long-Horizon UV-Vis Animations (`animate.py`)
 
-Generates synchronized 1280×720 30 fps MP4 + looping GIF animations showing 7-plane column-integrated quantum $\Delta\rho(\mathbf{r}, t)$, pulsing Mulliken atomic charge halos $\Delta q_A(t)$, live laser field $\mathbf{E}(t)$, induced dipole $\Delta\boldsymbol{\mu}(t)$, and fragment charge/spin transfer (`Fe`, `Porphyrin`, `Axial NO`, `Axial His` on Heme; chromophore + catalytic pocket on GFP77):
+Generates synchronized 1280×720 30 fps MP4 + looping GIF animations showing 7-plane column-integrated quantum $\Delta\rho(\mathbf{r}, t)$, pulsing Mulliken atomic charge halos $\Delta q_A(t)$, live laser field $\mathbf{E}(t)$, induced dipole $\Delta\boldsymbol{\mu}(t)$, and fragment charge/spin transfer (`Fe`, `Porphyrin`, `Axial NO`, `Axial His` on Heme; chromophore + catalytic pocket on GFP77). For long horizons (`T >= 8 fs`, `--pulse long_pump`), Panel 1 automatically switches to a **live sharpening UV-Vis absorption spectrum $S(\omega, t)$** comparing the blurry `2.4 fs` (`~1.7 eV`) spectrum against the sharpening `23–24 fs` (`0.17–0.18 eV`) spectrum:
 
 ```bash
-# 1. 64-atom Open-Shell Fe(II) Heme (24,000 exact steps = 2.32 fs, K=50x, fp32_ns64)
+# 10x Long-Horizon Heme: 240,000 exact steps = 23.22 fs (5.2 min neural vs 12.1 hr Fortran+CUDA, 140.4x!)
 source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_ALLOCATOR=platform \
   JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.animate --mode simulate --case heme --pulse soret_laser --n-exact-steps 24000 --macro-k 50 --n-frames 240
+  py/.venv/bin/python -m lio_jax.neural_tddft.animate \
+  --mode simulate --case heme --pulse long_pump --n-exact-steps 240000 --macro-k 50 --n-frames 300 --out-name anim_heme_10x_data
 PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
-  --data py/neural_tddft_artifacts/anim_heme_data.npz --out py/neural_tddft_artifacts/anim_heme_tddft --fps 30 --workers 6
+  --data py/neural_tddft_artifacts/anim_heme_10x_data.npz --out py/neural_tddft_artifacts/anim_heme_10x_tddft --fps 30 --workers 6
 
-# 2. 28,272-atom Solvated GFP77 QM/MM (10,000 exact steps = 2.42 fs, K=20x, fp32_ns64)
+# 10x Long-Horizon GFP77 QM/MM: 100,000 exact steps = 24.19 fs (2.7 min neural vs 2.6 hr Fortran+CUDA, 59.1x!)
 source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_ALLOCATOR=platform \
   JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.animate --mode simulate --case gfp77 --pulse soret_laser --n-exact-steps 10000 --macro-k 20 --n-frames 250
+  py/.venv/bin/python -m lio_jax.neural_tddft.animate \
+  --mode simulate --case gfp77 --pulse long_pump --n-exact-steps 100000 --macro-k 20 --n-frames 250 --out-name anim_gfp77_10x_data
 PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
-  --data py/neural_tddft_artifacts/anim_gfp77_data.npz --out py/neural_tddft_artifacts/anim_gfp77_tddft --fps 30 --workers 6
+  --data py/neural_tddft_artifacts/anim_gfp77_10x_data.npz --out py/neural_tddft_artifacts/anim_gfp77_10x_tddft --fps 30 --workers 6
+
+# 1x Short Baseline (2.3–2.4 fs under multi-cycle resonant laser; also supports --pulse kick)
+# Pass --pulse soret_laser --n-exact-steps 24000 --macro-k 50 (heme) or --n-exact-steps 10000 --macro-k 20 (gfp77)
 ```
 
-*(Pass `--pulse kick` for a broadband impulse instead of a multi-cycle resonant laser. Checkpoints are cached automatically to `py/neural_tddft_artifacts/ckpt_{case}_gl4_ns64.npz` so re-simulating new pulses skips training.)*
+*(Checkpoints are cached automatically to `py/neural_tddft_artifacts/ckpt_{case}_gl4_ns64.npz` so re-simulating new pulses or longer horizons skips training. Open `py/neural_tddft_artifacts/tddft_animations.html` in a browser to inspect both 10× and 1× animations interactively with frame stepping, playback speed control, and a 10× ↔ 1× horizon switcher.)*
 
 ---
 

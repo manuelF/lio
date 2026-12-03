@@ -458,16 +458,35 @@ def run_simulation(args: argparse.Namespace) -> Path:
         jax.clear_caches()
         gc.collect()
 
-    # 3. Design an in-plane resonant chirped laser pulse aligned with the molecular ring!
+    # 3. Design an in-plane laser pulse aligned with the molecular ring!
     origin_bohr, u_vec, v_vec, w_vec = compute_view_frame(rqm_bohr, iz, case, tilt_deg=(14.0 if case == "heme" else 8.0))
     t_total_au = n_macro * dt_macro
-    # Polarize diagonally in the (u, v) molecular plane for vivid ring-wide sloshing!
     pol = 0.78 * u_vec + 0.62 * v_vec
     pol = pol / np.linalg.norm(pol)
     if args.pulse == "kick":
         amp_vec = tuple((0.025 * pol).tolist())
         pulse = PulseParams.gaussian_kick(amp_vec, t0=0.06 * t_total_au, sigma=0.025, windowed=False)
         pulse_desc = "Broadband In-Plane Gaussian Kick"
+    elif args.pulse == "long_pump":
+        # Few-cycle ~2 fs broadband visible-UV pump cleanly windowed to 0 after 2.2 fs -> 21+ fs free evolution!
+        omega_ha = 0.145 if case == "heme" else 0.135
+        amp_mag = 0.018 if case == "heme" else 0.020
+        amp_vec = tuple((amp_mag * pol).tolist())
+        sig_p = min(10.0, 0.03 * t_total_au)
+        t0_p = min(45.0, 0.08 * t_total_au)
+        t_end_p = t0_p + 4.5 * sig_p
+        pulse = PulseParams(
+            amp_xyz=jnp.asarray([amp_vec], dtype=jnp.float64),
+            t0=jnp.asarray([t0_p], dtype=jnp.float64),
+            sigma=jnp.asarray([sig_p], dtype=jnp.float64),
+            omega=jnp.asarray([omega_ha], dtype=jnp.float64),
+            chirp=jnp.asarray([0.001], dtype=jnp.float64),
+            phase=jnp.asarray([0.0], dtype=jnp.float64),
+            t_start=jnp.asarray([0.0], dtype=jnp.float64),
+            t_end=jnp.asarray([t_end_p], dtype=jnp.float64),
+            windowed=jnp.asarray([True], dtype=bool),
+        )
+        pulse_desc = f"2 fs Broadband Vis-UV Pump ({omega_ha * 27.211:.1f} eV) + {t_total_au * FS_PER_AU:.1f} fs Free Evolution"
     else:
         # Multi-cycle resonant oscillating optical pulse (~3.5 cycles inside envelope -> back-and-forth sloshing!)
         omega_ha = 0.24 if case == "heme" else 0.22
@@ -552,38 +571,47 @@ def run_simulation(args: argparse.Namespace) -> Path:
             ef_i, ec1_i, ec12_i = inp
             vp = _vpack(ef_i, ec1_i, ec12_i)
             (rho_n, mem_n), (dip, _) = unitary_step(p_dict, cfg, sp_w, b_sym, (rho, mem), vp)
-            return (rho_n, mem_n), dip
+            dr_i = jnp.real(rho_n - rho0).astype(jnp.float32)
+            dn_i = _mull_from_dr(dr_i)
+            return (rho_n, mem_n), (dip, dn_i)
 
         def _outer(carry, blk):
             rho, mem, max_tr, max_idem = carry
-            (rho_n, mem_n), dips_blk = jax.lax.scan(_inner, (rho, mem), blk)
+            (rho_n, mem_n), (dips_blk, dn_blk) = jax.lax.scan(_inner, (rho, mem), blk)
             dr_f32 = jnp.real(rho_n - rho0).astype(jnp.float32)
-            dn_spin = _mull_from_dr(dr_f32)  # (S, natom)
             tr_e = jnp.abs(jnp.real(jnp.trace(rho_n, axis1=-2, axis2=-1).sum()) - n_elec_act)
             r2 = jnp.matmul(rho_n, rho_n)
             idem_e = jnp.max(jnp.linalg.norm(r2 - occ_scale * rho_n, axis=(-2, -1)))
-            return (rho_n, mem_n, jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)), (dips_blk[-1], dn_spin, dr_f32)
+            return (rho_n, mem_n, jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)), (dips_blk, dn_blk, dr_f32)
 
-        (_, _, max_tr, max_idem), (dips_f, dn_f, dr_f) = jax.lax.scan(
+        (_, _, max_tr, max_idem), (dips_all, dn_all, dr_f) = jax.lax.scan(
             _outer,
             (rho0, mem0, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
             (ef_b, ec1_b, ec12_b),
         )
-        return dips_f, dn_f, dr_f, max_tr, max_idem
+        return dips_all, dn_all, dr_f, max_tr, max_idem
 
     roll_jit = jax.jit(_rollout_with_mulliken)
-    # Warmup compile + clean run
     t_r0 = time.perf_counter()
-    dips_f, dn_f, dr_f, max_tr, max_idem = roll_jit(params, q_rij_dev, ef, ec1, ec12)
-    dips_f.block_until_ready()
+    dips_all, dn_all, dr_f, max_tr, max_idem = roll_jit(params, q_rij_dev, ef, ec1, ec12)
+    dips_all.block_until_ready()
     t_roll_s = time.perf_counter() - t_r0
 
-    n_saved = int(dips_f.shape[0])
+    n_saved = int(dips_all.shape[0])
+    n_macro_exec = n_saved * frame_stride
     dip0_np = np.asarray(space.dipole_from_active(space.rho0), dtype=np.float64)
-    dips_np = np.vstack([dip0_np[None, :], np.asarray(dips_f, dtype=np.float64)])
-    dn_spin_np = np.concatenate(
-        [np.zeros((1, space.n_spin, natom), dtype=np.float32), np.asarray(dn_f, dtype=np.float32)], axis=0
+    # Full-resolution (n_macro_exec + 1) dipole & Mulliken time series for unaliased 24 fs FFT spectra!
+    dips_full_np = np.vstack([dip0_np[None, :], np.asarray(dips_all, dtype=np.float64).reshape((n_macro_exec, 3))])
+    dn_full_np = np.concatenate(
+        [
+            np.zeros((1, space.n_spin, natom), dtype=np.float32),
+            np.asarray(dn_all, dtype=np.float32).reshape((n_macro_exec, space.n_spin, natom)),
+        ],
+        axis=0,
     )
+    # Frame-strided series matching the 2D real-space density frames
+    dips_np = dips_full_np[::frame_stride]
+    dn_spin_np = dn_full_np[::frame_stride]
     dr_frames_np = np.concatenate(
         [np.zeros((1, space.n_spin, space.r_dim, space.r_dim), dtype=np.float32), np.asarray(dr_f, dtype=np.float32)],
         axis=0,
@@ -592,16 +620,19 @@ def run_simulation(args: argparse.Namespace) -> Path:
     idem_max_v = float(max_idem)
 
     # Free q_rij before real-space electron density plane evaluation
-    del q_rij_dev, space, space_noq, dips_f, dn_f, dr_f, roll_jit
+    del q_rij_dev, space, space_noq, dips_all, dn_all, dr_f, roll_jit
     jax.clear_caches()
     gc.collect()
 
-    # Exact Mulliken atomic charge shifts Delta q_A(t) = -sum_s dn_A^(s)
-    dq_mull = -np.sum(dn_spin_np, axis=1)  # (F, natom), positive = electron loss (+charge)
+    # Exact Mulliken atomic charge shifts Delta q_A(t) = -sum_s dn_A^(s) (both frame-strided & full-rate!)
+    dq_mull = -np.sum(dn_spin_np, axis=1)
     ds_mull = (dn_spin_np[:, 0, :] - dn_spin_np[:, 1, :]) if dn_spin_np.shape[1] == 2 else np.zeros_like(dq_mull)
-    max_neutrality_err = float(np.max(np.abs(np.sum(dq_mull, axis=1))))
-    print(f"    Rollout + Mulliken done in {t_roll_s:.2f}s (incl. JIT) | frames={n_saved + 1} | "
-          f"charge neutrality err={max_neutrality_err:.2e} | max|dq|={np.max(np.abs(dq_mull)):.4f} e | "
+    dq_full = -np.sum(dn_full_np, axis=1)
+    ds_full = (dn_full_np[:, 0, :] - dn_full_np[:, 1, :]) if dn_full_np.shape[1] == 2 else np.zeros_like(dq_full)
+    max_neutrality_err = float(np.max(np.abs(np.sum(dq_full, axis=1))))
+    print(f"    Rollout + Mulliken done in {t_roll_s:.2f}s (incl. JIT) | exact_steps={n_macro_exec * k_roll:,d} | "
+          f"frames={n_saved + 1} (full macro pts={n_macro_exec + 1}) | "
+          f"charge neutrality err={max_neutrality_err:.2e} | max|dq|={np.max(np.abs(dq_full)):.4f} e | "
           f"tr={tr_max_v:.1e}, idem={idem_max_v:.1e}", flush=True)
 
     # 5. Evaluate column-integrated real-space quantum electron density difference Delta Sigma(u, v, t)!
@@ -656,15 +687,18 @@ def run_simulation(args: argparse.Namespace) -> Path:
     print(f"    Evaluated {n_f_tot} frames x {ngrid}x{ngrid}x{len(w_slices)} voxels in {time.perf_counter() - t_d0:.2f}s "
           f"(max |Delta Sigma|={np.max(np.abs(rho_diff_2d)):.4e} e/Bohr^2)", flush=True)
 
-    # Time & electric field series at frame timestamps
+    # Time & electric field series at frame timestamps AND full macro-step timestamps
     t_au_frames = np.arange(n_f_tot, dtype=np.float64) * (frame_stride * dt_macro)
     t_fs_frames = t_au_frames * FS_PER_AU
+    t_au_full = np.arange(n_macro_exec + 1, dtype=np.float64) * dt_macro
+    t_fs_full = t_au_full * FS_PER_AU
     e_frames = np.asarray(eval_pulse_waveform(pulse, jnp.asarray(t_au_frames)), dtype=np.float64)
     # Fine waveform for smooth plotting on telemetry panels
-    t_au_fine = np.linspace(0.0, t_au_frames[-1], 1000, dtype=np.float64)
+    t_au_fine = np.linspace(0.0, t_au_frames[-1], 2000, dtype=np.float64)
     e_fine = np.asarray(eval_pulse_waveform(pulse, jnp.asarray(t_au_fine)), dtype=np.float64)
 
-    bundle_path = out_dir / f"anim_{case}_data.npz"
+    base_name = args.out_name if args.out_name else f"anim_{case}_data"
+    bundle_path = out_dir / f"{base_name}.npz"
     np.savez_compressed(
         bundle_path,
         case=case,
@@ -681,16 +715,22 @@ def run_simulation(args: argparse.Namespace) -> Path:
         rho_diff_2d=rho_diff_2d,
         dq_mull=dq_mull,
         ds_mull=ds_mull,
+        dq_full=dq_full,
+        ds_full=ds_full,
         q0_mull=q0_mull,
         dipoles=dips_np,
+        dipoles_full=dips_full_np,
+        frame_stride=int(frame_stride),
         e_frames=e_frames,
         t_au_frames=t_au_frames,
         t_fs_frames=t_fs_frames,
+        t_au_full=t_au_full,
+        t_fs_full=t_fs_full,
         t_au_fine=t_au_fine,
         t_fs_fine=t_au_fine * FS_PER_AU,
         e_fine=e_fine,
         open_shell=int(dn_spin_np.shape[1] == 2),
-        n_exact_steps=int(n_saved * frame_stride * k_roll),
+        n_exact_steps=int(n_macro_exec * k_roll),
         k_roll=int(k_roll),
         dt_fine=float(dt_fine),
         dt_macro=float(dt_macro),
@@ -735,6 +775,38 @@ def _make_diverging_cmap():
     )
 
 
+def _compute_uvvis_np(
+    d_dip_sub: np.ndarray,
+    dt_au: float,
+    *,
+    n_fft: int = 16384,
+    e_max_ev: float = 12.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute damped optical absorption strength `S(omega) ~ omega * |FFT(Delta mu)|` in [0, e_max_ev]."""
+    n = d_dip_sub.shape[0]
+    if n < 8:
+        freqs = np.fft.rfftfreq(n_fft, d=dt_au) * (2.0 * np.pi * 27.211386245988)
+        m = freqs <= e_max_ev
+        return freqs[m], np.zeros(int(np.sum(m)), dtype=np.float64)
+    # Cosine-tapered window (Hann right-half) + gentle damping for crisp spectral peaks
+    t_idx = np.arange(n, dtype=np.float64)
+    win = np.cos(0.5 * np.pi * t_idx / max(1.0, float(n - 1))) ** 2
+    sig = d_dip_sub * win[:, None]
+    spec_c = np.fft.rfft(sig, n=n_fft, axis=0)
+    freqs_ev = np.fft.rfftfreq(n_fft, d=dt_au) * (2.0 * np.pi * 27.211386245988)
+    s_raw = freqs_ev * np.sqrt(np.sum(np.abs(spec_c) ** 2, axis=1))
+    mask = (freqs_ev >= 0.3) & (freqs_ev <= e_max_ev)
+    return freqs_ev[mask], s_raw[mask]
+
+
+def _fmt_duration(seconds: float) -> str:
+    if seconds >= 3600.0:
+        return f"{seconds / 3600.0:.1f} hr"
+    if seconds >= 120.0:
+        return f"{seconds / 60.0:.1f} min"
+    return f"{seconds:.1f} s"
+
+
 def _render_single_frame(frame_idx: int) -> bytes:
     """Render one 1280x720 RGB frame as raw bytes for direct piping to ffmpeg."""
     import matplotlib.pyplot as plt
@@ -751,14 +823,18 @@ def _render_single_frame(frame_idx: int) -> bytes:
     dq = st["dq_mull"][frame_idx]
     t_fs = st["t_fs_frames"]
     t_now = float(t_fs[frame_idx])
+    t_fs_plot = st["t_fs_plot"]
     d_dip = st["d_dip"]
+    d_dip_plot = st["d_dip_plot"]
+    k_plot_now = min(len(t_fs_plot) - 1, frame_idx * st["plot_stride"])
     e_fine = st["e_fine"]
     t_fs_fine = st["t_fs_fine"]
     e_now = st["e_frames"][frame_idx]
-    frag_dq = st["frag_dq"]  # list of (name, color, series_me)
+    frag_dq = st["frag_dq"]  # list of (name, color, series_me) at t_fs_plot resolution
     fe_spin_me = st["fe_spin_me"]
     cov_bonds = st["cov_bonds"]
     coord_bonds = st["coord_bonds"]
+    is_long_mode = st["is_long_mode"]
     cmap = _make_diverging_cmap()
 
     # Smooth power-law compression so both strong core peaks & delicate ring ripples shine
@@ -770,8 +846,8 @@ def _render_single_frame(frame_idx: int) -> bytes:
     gs = GridSpec(
         3, 2, figure=fig,
         width_ratios=[1.52, 1.0],
-        left=0.035, right=0.975, top=0.885, bottom=0.075,
-        wspace=0.18, hspace=0.34,
+        left=0.035, right=0.975, top=(0.868 if is_long_mode else 0.880), bottom=0.075,
+        wspace=0.18, hspace=(0.48 if is_long_mode else 0.36),
     )
 
     # ---------------- Top HUD Banner ----------------
@@ -785,17 +861,17 @@ def _render_single_frame(frame_idx: int) -> bytes:
         0.035, 0.914,
         f"{st['pulse_desc']}  ·  GL4-HybridRIJ-XC fp32_ns64 (K={st['k_roll']}x)  ·  "
         f"ΔTr={st['trace_err_max']:.1e} · Idem={st['idempotency_max']:.1e}",
-        color="#94A3B8", fontsize=8.3, family="DejaVu Sans",
+        color="#94A3B8", fontsize=8.1, family="DejaVu Sans",
     )
     fig.text(
         0.975, 0.949,
-        f"t = {t_now:6.3f} fs  ({t_now * 1000:6.1f} as)",
+        f"t = {t_now:6.3f} fs  ({t_now * 1000:7.1f} as)",
         color="#38BDF8", fontsize=13.2, fontweight="bold", ha="right", family="DejaVu Sans Mono",
     )
     fig.text(
         0.975, 0.914,
-        f"Step {step_now:6,d} / {n_ex_tot:,d}  ·  Fort {st['est_fort_min']:.1f} min → Neural {st['est_neural_s']:.1f} s",
-        color="#A7F3D0", fontsize=8.4, ha="right", family="DejaVu Sans Mono",
+        f"Step {step_now:7,d} / {n_ex_tot:,d}  ·  Fort {st['fort_str']} → Neural {st['neural_str']}",
+        color="#A7F3D0", fontsize=8.3, ha="right", family="DejaVu Sans Mono",
     )
 
     # ---------------- Left Main Panel: Molecular Electron Density + Mulliken Charges ----------------
@@ -921,6 +997,8 @@ def _render_single_frame(frame_idx: int) -> bytes:
                 color="#A3E635", linewidth=2.0, zorder=7,
             )
         )
+    elif is_long_mode and t_now > st["pump_end_fs"]:
+        ax_m.text(cx_e, cy_e, "FREE", color="#64748B", fontsize=7.5, ha="center", va="center", fontweight="bold", zorder=7)
     ax_m.text(cx_e, cy_e - r_comp - 0.55, "Laser E(t)", color="#A3E635", fontsize=8.0, ha="center", fontweight="bold", zorder=7)
 
     # Live induced dipole vector Delta mu(t) anchored near origin
@@ -975,53 +1053,85 @@ def _render_single_frame(frame_idx: int) -> bytes:
     cb.ax.tick_params(colors="#94A3B8", labelsize=7.8, length=2)
     cb.outline.set_edgecolor("#334155")
 
-    # ---------------- Right Telemetry Panel 1: Laser Field E(t) ----------------
+    # ---------------- Right Telemetry Panel 1: Live Sharpening UV-Vis Spectrum (long mode) OR Laser E(t) ----------------
     ax1 = fig.add_subplot(gs[0, 1])
     ax1.set_facecolor("#111827")
-    e_mag_f = np.linalg.norm(e_fine, axis=1)
-    eu_f = e_fine @ st["u_vec"]
-    ev_f = e_fine @ st["v_vec"]
-    ax1.fill_between(t_fs_fine, -e_mag_f, e_mag_f, color="#84CC16", alpha=0.14)
-    ax1.plot(t_fs_fine, eu_f, color="#A3E635", lw=1.25, label="E_u (in-plane)")
-    ax1.plot(t_fs_fine, ev_f, color="#4ADE80", lw=1.0, alpha=0.75, label="E_v (in-plane)")
-    ax1.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
-    ax1.scatter([t_now], [eu], color="#A3E635", s=26, zorder=5)
-    ax1.set_title("Applied Laser Electric Field E(t) [a.u.]", color="#E2E8F0", fontsize=9.2, fontweight="bold", pad=4)
-    ax1.set_xlim(0.0, float(t_fs[-1]))
-    ax1.set_ylim(-1.18 * e_max, 1.18 * e_max)
-    ax1.legend(loc="upper right", fontsize=7.2, frameon=False, labelcolor="#CBD5E1", ncol=2)
+    if is_long_mode:
+        ev_grid, spec_cur = _compute_uvvis_np(d_dip_plot[: max(12, k_plot_now + 1)], st["dt_macro"], e_max_ev=10.0)
+        s_peak_cur = float(np.max(spec_cur))
+        spec_norm = (spec_cur / s_peak_cur) if s_peak_cur > 1e-12 else spec_cur
+        # Overlay blurry 2.4 fs short-run spectrum for direct visual comparison of 10x sharpening!
+        ax1.plot(
+            st["ev_short"], st["spec_short"], color="#64748B", lw=1.1, ls="--",
+            label="2.4 fs res (blurry)",
+        )
+        ax1.fill_between(ev_grid, 0.0, spec_norm, color="#38BDF8", alpha=0.22)
+        ax1.plot(ev_grid, spec_norm, color="#38BDF8", lw=1.45, label=f"Live {t_now:.1f} fs UV-Vis")
+        res_ev = (2.0 * np.pi * 27.211386) / max(10.0, float(k_plot_now) * st["dt_macro"])
+        ax1.set_title(
+            f"Live Sharpening UV-Vis Spectrum S(ω) [ΔE ≈ {min(res_ev, 9.9):.2f} eV]",
+            color="#E2E8F0", fontsize=9.0, fontweight="bold", pad=4,
+        )
+        ax1.set_xlabel("Excitation Energy [eV]", color="#94A3B8", fontsize=7.5, labelpad=1)
+        ax1.set_xlim(0.3, 10.0)
+        ax1.set_ylim(0.0, 1.24)
+        ax1.set_yticks([0.0, 0.5, 1.0])
+        ax1.legend(
+            loc="upper right", fontsize=7.0, frameon=True, facecolor="#111827",
+            edgecolor="none", framealpha=0.78, labelcolor="#CBD5E1", ncol=2,
+        )
+    else:
+        e_mag_f = np.linalg.norm(e_fine, axis=1)
+        eu_f = e_fine @ st["u_vec"]
+        ev_f = e_fine @ st["v_vec"]
+        ax1.fill_between(t_fs_fine, -e_mag_f, e_mag_f, color="#84CC16", alpha=0.14)
+        ax1.plot(t_fs_fine, eu_f, color="#A3E635", lw=1.25, label="E_u (in-plane)")
+        ax1.plot(t_fs_fine, ev_f, color="#4ADE80", lw=1.0, alpha=0.75, label="E_v (in-plane)")
+        ax1.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
+        ax1.scatter([t_now], [eu], color="#A3E635", s=26, zorder=5)
+        ax1.set_title("Applied Laser Electric Field E(t) [a.u.]", color="#E2E8F0", fontsize=9.2, fontweight="bold", pad=4)
+        ax1.set_xlim(0.0, float(t_fs[-1]))
+        ax1.set_ylim(-1.18 * e_max, 1.18 * e_max)
+        ax1.legend(loc="upper right", fontsize=7.2, frameon=False, labelcolor="#CBD5E1", ncol=2)
 
     # ---------------- Right Telemetry Panel 2: Induced Dipole Delta mu(t) ----------------
     ax2 = fig.add_subplot(gs[1, 1])
     ax2.set_facecolor("#111827")
-    d_mag = np.linalg.norm(d_dip, axis=1)
-    ax2.plot(t_fs, d_dip[:, 0], color="#38BDF8", lw=1.1, alpha=0.85, label="Δμ_x")
-    ax2.plot(t_fs, d_dip[:, 1], color="#F472B6", lw=1.1, alpha=0.85, label="Δμ_y")
-    ax2.plot(t_fs, d_dip[:, 2], color="#FBBF24", lw=1.1, alpha=0.85, label="Δμ_z")
-    ax2.plot(t_fs[: frame_idx + 1], d_mag[: frame_idx + 1], color="#F8FAFC", lw=1.5, alpha=0.95, label="|Δμ|")
+    if is_long_mode and st["pump_end_fs"] > 0.0:
+        ax2.axvspan(0.0, st["pump_end_fs"], color="#84CC16", alpha=0.10, label="Pump")
+    d_mag_p = np.linalg.norm(d_dip_plot, axis=1)
+    ax2.plot(t_fs_plot, d_dip_plot[:, 0], color="#38BDF8", lw=0.85, alpha=0.75, label="Δμ_x")
+    ax2.plot(t_fs_plot, d_dip_plot[:, 1], color="#F472B6", lw=0.85, alpha=0.75, label="Δμ_y")
+    ax2.plot(t_fs_plot, d_dip_plot[:, 2], color="#FBBF24", lw=0.85, alpha=0.75, label="Δμ_z")
+    ax2.plot(t_fs_plot[: k_plot_now + 1], d_mag_p[: k_plot_now + 1], color="#F8FAFC", lw=1.25, alpha=0.92, label="|Δμ|")
     ax2.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
-    ax2.scatter([t_now], [d_mag[frame_idx]], color="#F472B6", s=30, zorder=5)
+    ax2.scatter([t_now], [d_mag_p[k_plot_now]], color="#F472B6", s=28, zorder=5)
     ax2.set_title("Induced Molecular Dipole Δμ(t) [Debye]", color="#E2E8F0", fontsize=9.2, fontweight="bold", pad=4)
     ax2.set_xlim(0.0, float(t_fs[-1]))
     ax2.set_ylim(-1.15 * d_max, 1.15 * d_max)
-    ax2.legend(loc="upper right", fontsize=7.0, frameon=False, labelcolor="#CBD5E1", ncol=4)
+    ax2.legend(loc="upper right", fontsize=6.7, frameon=False, labelcolor="#CBD5E1", ncol=5 if is_long_mode else 4)
 
     # ---------------- Right Telemetry Panel 3: Fragment Charge & Spin Transfer ----------------
     ax3 = fig.add_subplot(gs[2, 1])
     ax3.set_facecolor("#111827")
     ax3.axhline(0.0, color="#334155", lw=0.8)
+    if is_long_mode and st["pump_end_fs"] > 0.0:
+        ax3.axvspan(0.0, st["pump_end_fs"], color="#84CC16", alpha=0.08)
     for f_name, f_col, f_ser in frag_dq:
-        ax3.plot(t_fs, f_ser, color=f_col, lw=1.25, alpha=0.35)
-        ax3.plot(t_fs[: frame_idx + 1], f_ser[: frame_idx + 1], color=f_col, lw=1.7, label=f_name)
-        ax3.scatter([t_now], [f_ser[frame_idx]], color=f_col, s=26, zorder=5)
+        ax3.plot(t_fs_plot, f_ser, color=f_col, lw=0.9, alpha=0.28)
+        ax3.plot(t_fs_plot[: k_plot_now + 1], f_ser[: k_plot_now + 1], color=f_col, lw=1.35, label=f_name)
+        ax3.scatter([t_now], [f_ser[k_plot_now]], color=f_col, s=24, zorder=5)
     if fe_spin_me is not None:
-        ax3.plot(t_fs[: frame_idx + 1], fe_spin_me[: frame_idx + 1], color="#FDE047", lw=1.2, ls=":", label="Fe ΔSpin")
+        ax3.plot(t_fs_plot[: k_plot_now + 1], fe_spin_me[: k_plot_now + 1], color="#FDE047", lw=1.1, ls=":", label="Fe ΔSpin")
     ax3.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
     ax3.set_title("Fragment Mulliken Charge Transfer ΔQ(t) [me⁻]", color="#E2E8F0", fontsize=9.2, fontweight="bold", pad=4)
     ax3.set_xlabel("Time [fs]", color="#94A3B8", fontsize=8.5)
     ax3.set_xlim(0.0, float(t_fs[-1]))
-    ax3.set_ylim(-1.2 * st["frag_max_me"], 1.2 * st["frag_max_me"])
-    ax3.legend(loc="upper right", fontsize=6.8, frameon=False, labelcolor="#CBD5E1", ncol=2)
+    ax3.set_ylim(-1.20 * st["frag_max_me"], 1.48 * st["frag_max_me"])
+    ax3.legend(
+        loc="upper right", fontsize=6.8, frameon=True, facecolor="#111827",
+        edgecolor="none", framealpha=0.80, labelcolor="#CBD5E1", ncol=2,
+    )
 
     for ax in (ax1, ax2, ax3):
         ax.tick_params(colors="#94A3B8", labelsize=7.6)
@@ -1057,10 +1167,39 @@ def run_render(args: argparse.Namespace) -> None:
     ds_mull = np.asarray(d["ds_mull"], dtype=np.float32)
     dipoles = np.asarray(d["dipoles"], dtype=np.float64)
     d_dip = dipoles - dipoles[0:1]
+    has_full = "dipoles_full" in d.files
+    if has_full:
+        dips_full = np.asarray(d["dipoles_full"], dtype=np.float64)
+        d_dip_plot = dips_full - dips_full[0:1]
+        dq_plot = np.asarray(d["dq_full"], dtype=np.float32)
+        ds_plot = np.asarray(d["ds_full"], dtype=np.float32)
+        t_fs_plot = np.asarray(d["t_fs_full"], dtype=np.float64)
+        plot_stride = int(d["frame_stride"])
+    else:
+        d_dip_plot = d_dip
+        dq_plot = dq_mull
+        ds_plot = ds_mull
+        t_fs_plot = np.asarray(d["t_fs_frames"], dtype=np.float64)
+        plot_stride = 1
+
     e_frames = np.asarray(d["e_frames"], dtype=np.float64)
     e_fine = np.asarray(d["e_fine"], dtype=np.float64)
     t_fs_frames = np.asarray(d["t_fs_frames"], dtype=np.float64)
     t_fs_fine = np.asarray(d["t_fs_fine"], dtype=np.float64)
+    dt_macro = float(d["dt_macro"])
+    is_long_mode = float(t_fs_frames[-1]) >= 8.0
+
+    # Precompute blurry 2.4 fs baseline spectrum for direct 10x resolution comparison!
+    ev_short = spec_short = np.zeros((0,), dtype=np.float64)
+    pump_end_fs = 0.0
+    if is_long_mode:
+        n_short = min(len(d_dip_plot), max(32, int(round(2.4 / (dt_macro * FS_PER_AU)))))
+        ev_short, s_sh = _compute_uvvis_np(d_dip_plot[:n_short], dt_macro, e_max_ev=10.0)
+        if np.max(s_sh) > 1e-12:
+            spec_short = s_sh / float(np.max(s_sh))
+        e_norm_f = np.linalg.norm(e_fine, axis=1)
+        nz = np.where(e_norm_f > 0.02 * float(np.max(e_norm_f)))[0]
+        pump_end_fs = float(t_fs_fine[nz[-1]]) if len(nz) > 0 else 0.0
 
     coords_ang = rqm_bohr * BOHR_TO_ANG
     rel_ang = (rqm_bohr - origin_bohr[None, :]) * BOHR_TO_ANG
@@ -1069,22 +1208,21 @@ def run_render(args: argparse.Namespace) -> None:
     w_at = rel_ang @ w_vec
     meta = detect_bonds_and_fragments(coords_ang, iz, case)
 
-    # Fragment charge trajectories in millielectrons (me-)
+    # Fragment charge trajectories in millielectrons (me-) at full plot resolution
     frag_dq = []
     frag_max_me = 1.0
     for nm, idx_list, col_f in meta["fragments"]:
-        ser = np.sum(dq_mull[:, idx_list], axis=1) * 1000.0
+        ser = np.sum(dq_plot[:, idx_list], axis=1) * 1000.0
         frag_dq.append((nm, col_f, ser))
         frag_max_me = max(frag_max_me, float(np.max(np.abs(ser))))
 
     fe_spin_me = None
     if int(d["open_shell"]) == 1 and meta["fe_idx"] >= 0:
-        fe_spin_me = ds_mull[:, meta["fe_idx"]] * 1000.0
+        fe_spin_me = ds_plot[:, meta["fe_idx"]] * 1000.0
         frag_max_me = max(frag_max_me, float(np.max(np.abs(fe_spin_me))))
 
     n_exact_steps = int(d["n_exact_steps"])
-    est_fort_min = (n_exact_steps + 180) * float(d["fort_ms_per_step"]) / 60000.0
-    # Steady neural runtime estimate (from our measured 1.18-1.49 ms/ex benchmark, or rollout wall)
+    est_fort_s = (n_exact_steps + 180) * float(d["fort_ms_per_step"]) / 1000.0
     est_neural_s = float(d["roll_wall_s"])
 
     state = {
@@ -1102,6 +1240,14 @@ def run_render(args: argparse.Namespace) -> None:
         "rho_diff_2d": rho_diff_2d,
         "dq_mull": dq_mull,
         "d_dip": d_dip,
+        "d_dip_plot": d_dip_plot,
+        "t_fs_plot": t_fs_plot,
+        "plot_stride": plot_stride,
+        "dt_macro": dt_macro,
+        "is_long_mode": is_long_mode,
+        "ev_short": ev_short,
+        "spec_short": spec_short,
+        "pump_end_fs": pump_end_fs,
         "e_frames": e_frames,
         "e_fine": e_fine,
         "t_fs_frames": t_fs_frames,
@@ -1116,13 +1262,13 @@ def run_render(args: argparse.Namespace) -> None:
         "vmax_rho": float(np.percentile(np.abs(rho_diff_2d), 99.85)) + 1e-8,
         "vmax_q": float(np.percentile(np.abs(dq_mull), 99.6)) + 1e-6,
         "e_max": float(np.max(np.linalg.norm(e_fine, axis=1))) + 1e-6,
-        "d_max": float(np.max(np.linalg.norm(d_dip, axis=1))) + 1e-6,
+        "d_max": float(np.max(np.linalg.norm(d_dip_plot, axis=1))) + 1e-6,
         "n_exact_steps": n_exact_steps,
         "k_roll": int(d["k_roll"]),
         "trace_err_max": float(d["trace_err_max"]),
         "idempotency_max": float(d["idempotency_max"]),
-        "est_fort_min": est_fort_min,
-        "est_neural_s": est_neural_s,
+        "fort_str": _fmt_duration(est_fort_s),
+        "neural_str": _fmt_duration(est_neural_s),
     }
 
     out_prefix = Path(args.out)
@@ -1147,12 +1293,13 @@ def run_render(args: argparse.Namespace) -> None:
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     assert proc.stdin is not None
 
-    # Save 3 keyframe PNGs (peak excitation, peak dipole, free coherent ringing)
-    key_indices = {
-        int(np.argmax(np.linalg.norm(e_frames, axis=1))): "peak_laser",
-        int(np.argmax(np.linalg.norm(d_dip, axis=1))): "peak_dipole",
-        int(0.82 * (n_frames - 1)): "coherent_ringing",
-    }
+    # Save 3 keyframe PNGs (peak excitation, peak dipole, free coherent ringing / resolved spectrum)
+    idx_laser = int(np.argmax(np.linalg.norm(e_frames, axis=1)))
+    idx_dip = int(np.argmax(np.linalg.norm(d_dip, axis=1)))
+    idx_ring = (n_frames - 1) if is_long_mode else int(0.82 * (n_frames - 1))
+    key_map: dict[int, list[str]] = {}
+    for k_idx, k_name in [(idx_laser, "peak_laser"), (idx_dip, "peak_dipole"), (idx_ring, "coherent_ringing")]:
+        key_map.setdefault(k_idx, []).append(k_name)
     gif_stride = max(1, n_frames // 90)
     gif_imgs: list[Image.Image] = []
 
@@ -1160,10 +1307,11 @@ def run_render(args: argparse.Namespace) -> None:
     with ctx.Pool(processes=n_workers, initializer=_init_render_worker, initargs=(state,)) as pool:
         for idx, raw_rgb in enumerate(pool.imap(_render_single_frame, range(n_frames), chunksize=4)):
             proc.stdin.write(raw_rgb)
-            if idx in key_indices:
+            if idx in key_map:
                 img = Image.frombytes("RGB", (1280, 720), raw_rgb)
-                png_p = out_prefix.parent / f"{out_prefix.name}_{key_indices[idx]}.png"
-                img.save(png_p)
+                for k_name in key_map[idx]:
+                    png_p = out_prefix.parent / f"{out_prefix.name}_{k_name}.png"
+                    img.save(png_p)
             if (idx % gif_stride) == 0:
                 img_s = Image.frombytes("RGB", (1280, 720), raw_rgb).resize((768, 432), Image.LANCZOS)
                 gif_imgs.append(img_s)
@@ -1198,12 +1346,13 @@ def main() -> None:
     ap.add_argument("--mode", choices=["simulate", "render"], required=True)
     # Simulate options
     ap.add_argument("--case", choices=["heme", "gfp77"], default="heme")
-    ap.add_argument("--pulse", choices=["soret_laser", "kick"], default="soret_laser")
+    ap.add_argument("--pulse", choices=["soret_laser", "long_pump", "kick"], default="soret_laser")
     ap.add_argument("--n-exact-steps", type=int, default=0)
     ap.add_argument("--macro-k", type=int, default=0)
     ap.add_argument("--n-frames", type=int, default=240)
     ap.add_argument("--grid-res", type=int, default=144)
     ap.add_argument("--out-dir", default="py/neural_tddft_artifacts")
+    ap.add_argument("--out-name", default="")
     # Render options
     ap.add_argument("--data", default="py/neural_tddft_artifacts/anim_heme_data.npz")
     ap.add_argument("--out", default="py/neural_tddft_artifacts/anim_heme_tddft")
