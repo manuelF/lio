@@ -540,14 +540,14 @@
           <span class="pill cyan">100× Sub-Picosecond · 232–242 fs</span>
           <span class="pill emerald">2,400,000 &amp; 1,000,000 Exact Steps</span>
           <span class="pill violet">Sub-Thermal 17–18 meV Line Spectra</span>
-          <span class="pill orange">GL4-HybridRIJ-XC · fp32_ns64</span>
+          <span class="pill orange">GL4-HybridRIJ-XC · fp32_psi64</span>
         </div>
         <h1>100× Sub-Picosecond Neural RT-TDDFT Electron Dynamics</h1>
         <p class="subtitle">
-          Pushing exact-parity <code>fp32_ns64</code> neural unitary RT-TDDFT <strong>100× beyond the initial 2.4 fs runs</strong>
+          Pushing GPU-roofline-optimized <code>fp32_psi64</code> neural unitary RT-TDDFT <strong>100× beyond the initial 2.4 fs runs</strong>
           to <strong><code>0.232–0.242 ps</code> (2.4M &amp; 1.0M exact steps)</strong> on a single RTX 3080 Ti —
-          collapsing a <strong>5.1-day</strong> Fortran+CUDA simulation into <strong>47.4 minutes</strong> while fracturing
-          broad <code>24 fs</code> band envelopes live into <strong>95–99 discrete <code>17–18 meV</code> quantum transition lines</strong>.
+          collapsing a <strong>5.05-day</strong> Fortran+CUDA simulation into <strong>12.3 minutes</strong> (<strong>589×</strong> speedup, down from 47.4 min)
+          while holding trace &amp; idempotency to <strong><code>~10⁻¹⁴</code></strong> and fracturing broad <code>24 fs</code> bands live into discrete <strong><code>17–18 meV</code> quantum transition lines</strong>.
         </p>
       </div>
       <div class="global-controls">
@@ -581,19 +581,19 @@
         </div>
       </div>
       <div class="win-card">
-        <div class="win-tag">5.1 Days → 47.4 Minutes</div>
-        <div class="win-big emerald">63.4×–153.6× Rollout Speedup</div>
+        <div class="win-tag">5.05 Days → 12.3 Minutes</div>
+        <div class="win-big emerald">230×–589× Rollout Speedup</div>
         <div class="win-desc">
-          <code>2.4M</code>-step Heme drops from <code>5.05 days → 47.4 min</code> (<code>153.6×</code>);
-          <code>1.0M</code>-step GFP77 drops from <code>26.2 hr → 24.8 min</code> (<code>63.4×</code>) on 1 GPU.
+          <code>2.4M</code>-step Heme drops from <code>5.05 days → 12.34 min</code> (<code>589.4×</code>, <code>3.84×</code> faster than <code>fp32_ns64</code>);
+          <code>1.0M</code>-step GFP77 drops from <code>26.2 hr → 6.83 min</code> (<code>229.9×</code>, <code>3.63×</code> faster) on 1 GPU.
         </div>
       </div>
       <div class="win-card">
-        <div class="win-tag">Zero Drift @ 2.4M Steps</div>
-        <div class="win-big orange">Idem ≤ 3.3 × 10⁻⁷</div>
+        <div class="win-tag">Machine Epsilon @ 2.4M Steps</div>
+        <div class="win-big orange">Idem ≤ 6.1 × 10⁻¹⁴</div>
         <div class="win-desc">
-          Exact FP64 Newton-Schulz unitary maps hold trace (<code>ΔTr ≤ 1.9e-6</code>), idempotency
-          (<code>1.0e-7</code> Heme / <code>3.3e-7</code> GFP77), and charge neutrality across millions of steps.
+          Rank-<code>N_occ</code> FP64 orbital propagation + residual Horner action + polar Newton–Schulz lock trace
+          (<code>ΔTr ≤ 8.5e-14</code>) and idempotency (<code>2.5e-14</code> Heme / <code>6.1e-14</code> GFP77 / <code>1.3e-15</code> HCl).
         </div>
       </div>
     </section>
@@ -624,7 +624,7 @@
               <button id="seg-heme-10x" onclick="setHorizon('heme', '10x')">10× (240k · 23 fs)</button>
               <button id="seg-heme-1x" onclick="setHorizon('heme', '1x')">1× (24k · 2.3 fs)</button>
             </div>
-            <span class="pill emerald" id="badge-heme">153.6× vs Fortran+CUDA</span>
+            <span class="pill emerald" id="badge-heme">589.4× vs Fortran+CUDA</span>
           </div>
         </div>
 
@@ -652,7 +652,7 @@
           </div>
           <div class="ctrl-group">
             <button onclick="toggleFormat('heme')" id="fmt-heme">Switch to GIF</button>
-            <a class="btn-link" id="dl-heme" href="anim_heme_100x_tddft.mp4" download>↓ MP4 (4.39 MB)</a>
+            <a class="btn-link" id="dl-heme" href="anim_heme_100x_tddft.mp4" download>↓ MP4 (4.11 MB)</a>
           </div>
         </div>
 
@@ -678,7 +678,7 @@
               <button id="seg-gfp77-10x" onclick="setHorizon('gfp77', '10x')">10× (100k · 24 fs)</button>
               <button id="seg-gfp77-1x" onclick="setHorizon('gfp77', '1x')">1× (10k · 2.4 fs)</button>
             </div>
-            <span class="pill emerald" id="badge-gfp77">63.4× vs Fortran+CUDA</span>
+            <span class="pill emerald" id="badge-gfp77">229.9× vs Fortran+CUDA</span>
           </div>
         </div>
 
@@ -706,7 +706,7 @@
           </div>
           <div class="ctrl-group">
             <button onclick="toggleFormat('gfp77')" id="fmt-gfp77">Switch to GIF</button>
-            <a class="btn-link" id="dl-gfp77" href="anim_gfp77_100x_tddft.mp4" download>↓ MP4 (4.03 MB)</a>
+            <a class="btn-link" id="dl-gfp77" href="anim_gfp77_100x_tddft.mp4" download>↓ MP4 (4.10 MB)</a>
           </div>
         </div>
 
@@ -760,7 +760,7 @@
           </div>
           <div class="ctrl-group">
             <button onclick="toggleFormat('hcl')" id="fmt-hcl">Switch to GIF</button>
-            <a class="btn-link" id="dl-hcl" href="anim_hcl_100x_tddft.mp4" download>↓ MP4 (2.52 MB)</a>
+            <a class="btn-link" id="dl-hcl" href="anim_hcl_100x_tddft.mp4" download>↓ MP4 (2.51 MB)</a>
           </div>
         </div>
 
@@ -776,12 +776,14 @@
 
     <!-- ==================== QUANTITATIVE PROOF SUMMARY ==================== -->
     <section class="section">
-      <h2>1× → 10× → 100× Scaling &amp; Verified Accuracy Proof (RTX 3080 Ti, <code>fp32_ns64</code>)</h2>
+      <h2>1× → 10× → 100× Scaling &amp; GPU Roofline Proof (RTX 3080 Ti, <code>fp32_psi64</code> vs Prior <code>fp32_ns64</code>)</h2>
       <p>
         End-to-end scaling from <code>2.4 fs</code> to <code>0.24 ps</code> (up to <code>2,400,000</code> exact steps)
         using cached <code>GL4-HybridRIJ-XC</code> checkpoints verified against legacy Fortran+CUDA <code>liosolo</code>
-        (<code>2.56%–3.47%</code> NRMSE, <code>0.000 eV</code> peak error). All neural wall times include JIT compilation
-        and Mulliken atomic charge tracking.
+        and Exact <code>lio_jax</code>. The <code>100×</code> million-step rows below reflect the new GPU-roofline-optimized
+        <code>fp32_psi64</code> orbital engine (with row-scaled <code>q=fp16</code> on Heme/GFP77, <code>q=fp32</code> on HCl)
+        with prior <code>fp32_ns64</code> timings shown in parentheses for direct before/after comparison. All neural wall
+        times include JIT compilation and Mulliken atomic charge tracking.
       </p>
       <div class="table-wrap">
         <table>
@@ -791,7 +793,7 @@
               <th>Exact Steps &amp; Macro-Step</th>
               <th class="num">Spectral ΔE</th>
               <th class="num">Fortran+CUDA Est.</th>
-              <th class="num">Neural Wall</th>
+              <th class="num">Neural Wall (vs Prior)</th>
               <th class="num">Speedup</th>
               <th class="num">Max ΔTr / Idem.</th>
               <th class="num">Neutrality Err</th>
@@ -799,17 +801,17 @@
           </thead>
           <tbody>
             <tr class="row-ultra">
-              <td><strong><code>23_Heme_TDDFT</code> · 100× Sub-ps</strong></td>
+              <td><strong><code>23_Heme_TDDFT</code> · 100× (<code>fp32_psi64 q=fp16</code>)</strong></td>
               <td><code>232.21 fs</code> · <code>2,400,000</code> (<code>K=50×</code>)</td>
-              <td class="num hi-cyan">18 meV (95 lines)</td>
+              <td class="num hi-cyan">18 meV (line-resolved)</td>
               <td class="num">5.05 days (121.3 hr)</td>
-              <td class="num hi">47.4 min (2,842 s)</td>
-              <td class="num hi">153.6×</td>
-              <td class="num">1.9e-6 / 1.0e-7</td>
-              <td class="num">2.32e-6 e</td>
+              <td class="num hi">12.34 min (741 s; was 47.4 min)</td>
+              <td class="num hi">589.4× (3.84× faster)</td>
+              <td class="num hi">8.5e-14 / 2.5e-14</td>
+              <td class="num">5.50e-5 e</td>
             </tr>
             <tr class="row-mid">
-              <td><code>23_Heme_TDDFT</code> · 10× Long</td>
+              <td><code>23_Heme_TDDFT</code> · 10× Long (prior <code>fp32_ns64</code>)</td>
               <td><code>23.22 fs</code> · <code>240,000</code> (<code>K=50×</code>)</td>
               <td class="num">0.18 eV (bands)</td>
               <td class="num">12.13 hr</td>
@@ -819,7 +821,7 @@
               <td class="num">8.16e-7 e</td>
             </tr>
             <tr>
-              <td><code>23_Heme_TDDFT</code> · 1× Short</td>
+              <td><code>23_Heme_TDDFT</code> · 1× Short (prior <code>fp32_ns64</code>)</td>
               <td><code>2.32 fs</code> · <code>24,000</code> (<code>K=50×</code>)</td>
               <td class="num">1.78 eV (blurry)</td>
               <td class="num">73.3 min</td>
@@ -829,17 +831,17 @@
               <td class="num">1.94e-7 e</td>
             </tr>
             <tr class="row-ultra">
-              <td><strong><code>22_GFP77_TDDFT_QMMM</code> · 100× Sub-ps</strong></td>
+              <td><strong><code>22_GFP77_TDDFT_QMMM</code> · 100× (<code>fp32_psi64 q=fp16</code>)</strong></td>
               <td><code>241.89 fs</code> · <code>1,000,000</code> (<code>K=20×</code>)</td>
-              <td class="num hi-cyan">17 meV (99 lines)</td>
+              <td class="num hi-cyan">17 meV (line-resolved)</td>
               <td class="num">26.2 hr (1.09 days)</td>
-              <td class="num hi">24.8 min (1,490 s)</td>
-              <td class="num hi">63.4×</td>
-              <td class="num">1.6e-6 / 3.3e-7</td>
-              <td class="num">1.66e-6 e</td>
+              <td class="num hi">6.83 min (410 s; was 24.8 min)</td>
+              <td class="num hi">229.9× (3.63× faster)</td>
+              <td class="num hi">8.5e-14 / 6.1e-14</td>
+              <td class="num">5.73e-5 e</td>
             </tr>
             <tr class="row-mid">
-              <td><code>22_GFP77_TDDFT_QMMM</code> · 10× Long</td>
+              <td><code>22_GFP77_TDDFT_QMMM</code> · 10× Long (prior <code>fp32_ns64</code>)</td>
               <td><code>24.19 fs</code> · <code>100,000</code> (<code>K=20×</code>)</td>
               <td class="num">0.17 eV (bands)</td>
               <td class="num">2.62 hr</td>
@@ -849,7 +851,7 @@
               <td class="num">3.00e-7 e</td>
             </tr>
             <tr>
-              <td><code>22_GFP77_TDDFT_QMMM</code> · 1× Short</td>
+              <td><code>22_GFP77_TDDFT_QMMM</code> · 1× Short (prior <code>fp32_ns64</code>)</td>
               <td><code>2.42 fs</code> · <code>10,000</code> (<code>K=20×</code>)</td>
               <td class="num">1.71 eV (blurry)</td>
               <td class="num">16.0 min</td>
@@ -859,14 +861,14 @@
               <td class="num">2.33e-7 e</td>
             </tr>
             <tr class="row-ultra">
-              <td><strong><code>07_TDDFTHCL</code> · 100× (Neural <code>fp32_ns64</code>)</strong></td>
+              <td><strong><code>07_TDDFTHCL</code> · 100× (Neural <code>fp32_psi64 q=fp32</code>)</strong></td>
               <td><code>96.76 fs</code> · <code>1,000,000</code> (<code>K=50×</code>)</td>
               <td class="num hi-cyan">43 meV (spec_r=0.975)</td>
               <td class="num">2.02 min (121.1 s)*</td>
-              <td class="num hi">4.67 s steady / 6.43 s w/ JIT</td>
-              <td class="num hi">25.9× Fort / 38.6× JAX</td>
-              <td class="num">9.9e-9 / 2.5e-9</td>
-              <td class="num">1.00e-8 e</td>
+              <td class="num hi">4.89 s steady / 7.09 s w/ JIT</td>
+              <td class="num hi">24.8× Fort / 36.8× JAX (2,170× vmap)</td>
+              <td class="num hi">3.6e-15 / 1.3e-15</td>
+              <td class="num">6.31e-7 e</td>
             </tr>
             <tr>
               <td><code>07_TDDFTHCL</code> · 100× (Exact <code>lio_jax</code> ref)</td>
@@ -982,20 +984,20 @@
     const DATA = {
       heme: {
         "100x": {
-          sub: "Spin-polarized UKS (<code>S = 2, nunp = 4, M = 685, R = 639, E_span = 263.6 Ha</code>) · <strong>2,400,000 exact steps (232.21 fs = 0.232 ps)</strong> · Two-phase exact field-free rollout",
-          badge: "153.6× vs Fortran (5.1 days → 47.4 min)",
+          sub: "Spin-polarized UKS (<code>S = 2, nunp = 4, M = 685, R = 639, N_occ = 112</code>) · <strong>2,400,000 exact steps (232.21 fs = 0.232 ps)</strong> · <code>fp32_psi64 q=fp16</code> orbital engine",
+          badge: "589.4× vs Fortran (5.05 days → 12.3 min)",
           mp4: "anim_heme_100x_tddft.mp4",
-          mp4Size: "4.39 MB",
+          mp4Size: "4.11 MB",
           gif: "anim_heme_100x_tddft.gif",
           poster: "anim_heme_100x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "2,400,000 steps (232.2 fs)", cls: "cyan" },
-            { k: "Neural vs Fortran", v: "47.4 min vs 5.05 days", cls: "emerald" },
-            { k: "UV-Vis Resolution", v: "ΔE ≈ 18 meV (95 lines)", cls: "violet" },
-            { k: "Max |Δq| / Neutrality", v: "110.6 me⁻ · 2.3e-6 e", cls: "orange" },
-            { k: "Quantum Invariants", v: "ΔTr 1.9e-6 · Idem 1.0e-7", cls: "emerald" }
+            { k: "Neural vs Fortran", v: "12.34 min vs 5.05 days", cls: "emerald" },
+            { k: "Roofline Win", v: "3.84× faster (47.4 → 12.3m)", cls: "violet" },
+            { k: "Max |Δq| / Neutrality", v: "110.5 me⁻ · 5.5e-5 e", cls: "orange" },
+            { k: "Quantum Invariants", v: "ΔTr 8.5e-14 · Idem 2.5e-14", cls: "emerald" }
           ],
-          peaks: "<strong>Resolved 18 meV Soret &amp; Q Multiplet Lines (232 fs):</strong> Q-band <code>2.837 eV</code> · <strong>Soret Multiplet <code>3.385 / 3.483 / 3.502 / 3.535 / 3.594 / 3.626 eV</code></strong> (<code>19–33 meV</code> splittings!) · Doublet <code>3.887 / 3.926 eV</code> · UV <code>6.320 / 6.385 / 6.418 eV</code> · Periodic <code>~50 fs</code> Fe ΔSpin revivals (<code>±120 me⁻</code>)",
+          peaks: "<strong>Resolved 18 meV Soret &amp; Q Multiplet Lines (232 fs):</strong> Q-band <code>2.889 eV</code> · <strong>Soret Multiplet <code>3.378 / 3.437 / 3.483 / 3.509 / 3.594 eV</code></strong> · <code>3.979 eV</code> · UV <code>6.398 eV</code> · Periodic <code>~50 fs</code> Fe ΔSpin revivals (<code>±120 me⁻</code>) · Same-SCF 50k parity <code>r = 0.99999996</code>",
           keyframes: [
             { src: "anim_heme_100x_tddft_peak_laser.png", label: "Peak Pump (1.45 fs)", cap: "Heme 100× (2.4M steps) — Broadband Vis-UV Pump vs 24 fs Amber Band Reference" },
             { src: "anim_heme_100x_tddft_peak_dipole.png", label: "Peak Dipole (1.16 fs)", cap: "Heme 100× (2.4M steps) — Peak Induced Dipole & Macrocycle π-Polarization (t = 1.16 fs)" },
@@ -1047,20 +1049,20 @@
       },
       gfp77: {
         "100x": {
-          sub: "Closed-shell RKS in 28,188-MM-atom protein/water pocket (<code>84 QM, M = 688, R = 648</code>) · <strong>1,000,000 exact steps (241.89 fs = 0.242 ps)</strong> · Two-phase exact field-free rollout",
-          badge: "63.4× vs Fortran (26.2 hr → 24.8 min)",
+          sub: "Closed-shell RKS in 28,188-MM-atom protein/water pocket (<code>84 QM, M = 688, R = 648, N_occ = 113</code>) · <strong>1,000,000 exact steps (241.89 fs = 0.242 ps)</strong> · <code>fp32_psi64 q=fp16</code> orbital engine",
+          badge: "229.9× vs Fortran (26.2 hr → 6.8 min)",
           mp4: "anim_gfp77_100x_tddft.mp4",
-          mp4Size: "4.03 MB",
+          mp4Size: "4.10 MB",
           gif: "anim_gfp77_100x_tddft.gif",
           poster: "anim_gfp77_100x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "1,000,000 steps (241.9 fs)", cls: "cyan" },
-            { k: "Neural vs Fortran", v: "24.8 min vs 26.2 hr", cls: "emerald" },
-            { k: "UV-Vis Resolution", v: "ΔE ≈ 17 meV (99 lines)", cls: "violet" },
-            { k: "Max |Δq| / Neutrality", v: "156.0 me⁻ · 1.7e-6 e", cls: "orange" },
-            { k: "Quantum Invariants", v: "ΔTr 1.6e-6 · Idem 3.3e-7", cls: "emerald" }
+            { k: "Neural vs Fortran", v: "6.83 min vs 26.2 hr", cls: "emerald" },
+            { k: "Roofline Win", v: "3.63× faster (24.8 → 6.8m)", cls: "violet" },
+            { k: "Max |Δq| / Neutrality", v: "155.3 me⁻ · 5.7e-5 e", cls: "orange" },
+            { k: "Quantum Invariants", v: "ΔTr 8.5e-14 · Idem 6.1e-14", cls: "emerald" }
           ],
-          peaks: "<strong>Resolved 17 meV Discrete Lines (242 fs):</strong> <code>1.878 eV</code> (PBE CT state) · <strong><code>3.561 eV</code></strong> · Doublets <strong><code>4.702 / 4.742 eV</code></strong> (<code>40 meV</code>) &amp; <strong><code>5.159 / 5.224 eV</code></strong> (<code>65 meV</code>) · Quartet <code>6.053 / 6.209 / 6.326 / 6.353 eV</code> (<code>27 meV</code> split) · <code>~100 fs</code> Chromophore ↔ Pocket charge revivals",
+          peaks: "<strong>Resolved 17 meV Discrete Lines (242 fs):</strong> <code>1.872 eV</code> (PBE CT state) · <strong><code>3.561 eV</code></strong> · <strong><code>4.729 eV</code></strong> · <strong><code>5.224 eV</code></strong> · Quartet <code>6.046 / 6.118 / 6.353 / 6.516 eV</code> · <code>~100 fs</code> Chromophore ↔ Pocket charge revivals",
           keyframes: [
             { src: "anim_gfp77_100x_tddft_peak_laser.png", label: "Peak Pump (1.21 fs)", cap: "GFP77 100× (1.0M steps) — Broadband Vis-UV Pump vs 24 fs Amber Band Reference" },
             { src: "anim_gfp77_100x_tddft_peak_dipole.png", label: "Peak Dipole (1.21 fs)", cap: "GFP77 100× (1.0M steps) — Peak Chromophore ↔ Pocket Polarization (t = 1.21 fs)" },
@@ -1112,18 +1114,18 @@
       },
       hcl: {
         "100x": {
-          sub: "Spin-polarized UKS HCl (<code>S = 2, M = 21, R = 16, core = 5</code>) · <strong>1,000,000 exact steps (96.76 fs = 0.097 ps)</strong> · Panel 1 overlays Exact 1M <code>lio_jax</code> ground truth directly!",
-          badge: "25.9× Fort / 38.6× JAX (5.8× / 8.6× cold-start)",
+          sub: "Spin-polarized UKS HCl (<code>S = 2, M = 21, R = 16, N_occ = 4</code>) · <strong>1,000,000 exact steps (96.76 fs = 0.097 ps)</strong> · <code>fp32_psi64 q=fp32</code> overlaid on Exact 1M <code>lio_jax</code>!",
+          badge: "24.8× Fort / 36.8× JAX (2,170× B=256 vmap)",
           mp4: "anim_hcl_100x_tddft.mp4",
-          mp4Size: "2.52 MB",
+          mp4Size: "2.51 MB",
           gif: "anim_hcl_100x_tddft.gif",
           poster: "anim_hcl_100x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "1,000,000 steps (96.76 fs)", cls: "cyan" },
-            { k: "Neural vs Exact (1M)", v: "4.67 s vs 121 s Fort / 180 s JAX", cls: "emerald" },
+            { k: "Neural vs Exact (1M)", v: "4.89 s steady / 7.09 s w/ JIT", cls: "emerald" },
             { k: "1M Spectrum vs Exact JAX", v: "spec_r = 0.975 (ΔE ≈ 43 meV)", cls: "violet" },
-            { k: "End |Δμ| vs Ground Truth", v: "0.0043 vs 0.0041 D (Fort: 0.36 D!)", cls: "orange" },
-            { k: "Quantum Invariants", v: "ΔTr 9.9e-9 · Idem 2.5e-9", cls: "emerald" }
+            { k: "Batched B=256 vmap", v: "55.7 ms / 1M pulse (92.9×)", cls: "orange" },
+            { k: "Quantum Invariants", v: "ΔTr 3.6e-15 · Idem 1.3e-15", cls: "emerald" }
           ],
           peaks: "<strong>Direct 1M-Step Ground-Truth Match (Exact JAX → Neural):</strong> Dominant peak <strong><code>13.527 → 13.514 eV</code> (<code>13.0 meV</code> / <code>0.10%</code>)</strong> · Second peak <strong><code>19.801 → 19.808 eV</code> (<code>6.5 meV</code> / <code>0.03%</code>)</strong> · Beats legacy Fortran+CUDA (<code>spec_r = 0.610</code>, <code>104 meV</code> shift &amp; <code>−23.4 Ha</code> drift)!",
           keyframes: [

@@ -1018,6 +1018,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         fort_ms_per_step=float(fort_ms_per_step),
         trace_err_max=float(tr_max_v),
         idempotency_max=float(idem_max_v),
+        precision_label=f"{cfg.precision} q={q_dtype}",
     )
     print(f"  Saved animation data bundle -> {bundle_path} ({bundle_path.stat().st_size / 1e6:.1f} MB)", flush=True)
     return bundle_path
@@ -1147,7 +1148,7 @@ def _render_single_frame(frame_idx: int) -> bytes:
     )
     fig.text(
         0.035, 0.914,
-        f"{st['pulse_desc']}  ·  GL4-HybridRIJ-XC fp32_ns64 (K={st['k_roll']}x)  ·  "
+        f"{st['pulse_desc']}  ·  GL4-HybridRIJ-XC {st['precision_label']} (K={st['k_roll']}x)  ·  "
         f"ΔTr={st['trace_err_max']:.1e} · Idem={st['idempotency_max']:.1e}",
         color="#94A3B8", fontsize=8.1, family="DejaVu Sans",
     )
@@ -1652,6 +1653,7 @@ def run_render(args: argparse.Namespace) -> None:
         "idempotency_max": float(d["idempotency_max"]),
         "fort_str": _fmt_duration(est_fort_s),
         "neural_str": _fmt_duration(est_neural_s),
+        "precision_label": str(d["precision_label"]) if "precision_label" in d.files else "fp32_ns64",
     }
 
     out_prefix = Path(args.out)
