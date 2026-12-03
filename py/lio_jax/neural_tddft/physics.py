@@ -247,8 +247,10 @@ def prepare_tddft_system(
     sign: float = -1.0,
     xc_float32: bool = True,
     name: str | None = None,
+    init_rho_override: tuple[np.ndarray, np.ndarray | None] | None = None,
+    skip_scf_with_rho: tuple[np.ndarray, np.ndarray | None] | None = None,
 ) -> TDDFTSystem:
-    """Run converged SCF in `lio_jax` and build exact MO-basis `TDDFTSystem`."""
+    """Run converged SCF in `lio_jax` (or load a converged density) and build exact MO-basis `TDDFTSystem`."""
     d = Path(case_dir)
     cfg = LioConfig()
     if basis_file is not None:
@@ -267,7 +269,24 @@ def prepare_tddft_system(
         workdir=d,
     )
 
-    scf: SCFResult = run_scf(cfg, geom, ao_basis, aux_basis, workdir=d)
+    if skip_scf_with_rho is not None:
+        scf = None
+        ra_scf_np = np.asarray(skip_scf_with_rho[0], dtype=np.float64)
+        rb_scf_np = (
+            np.asarray(skip_scf_with_rho[1], dtype=np.float64)
+            if (cfg.open_shell and skip_scf_with_rho[1] is not None)
+            else np.zeros((ao_basis.num_functions, ao_basis.num_functions), dtype=np.float64)
+        )
+    else:
+        scf: SCFResult | None = run_scf(
+            cfg, geom, ao_basis, aux_basis, workdir=d, init_rho_override=init_rho_override
+        )
+        ra_scf_np = np.asarray(scf.rho_a, dtype=np.float64)
+        rb_scf_np = (
+            np.asarray(scf.rho_b, dtype=np.float64)
+            if cfg.open_shell
+            else np.zeros((ao_basis.num_functions, ao_basis.num_functions), dtype=np.float64)
+        )
     m = ao_basis.num_functions
     md = aux_basis.num_functions
     nco, nco_b = get_electron_counts(geom.iz, cfg.charge, cfg.nunp, cfg.open_shell)
@@ -291,15 +310,13 @@ def prepare_tddft_system(
     )
     coulomb = (
         scf.coulomb
-        if scf.coulomb is not None
+        if (scf is not None and scf.coulomb is not None)
         else build_coulomb_fit_data(
             ao_basis, aux_basis, geom.rqm, rmax=cfg.rmax, rmaxs=cfg.rmaxs, normalize=cfg.norm
         )
     )
 
     # Free SCF's internal XC cache before building TD grid cache to avoid peak VRAM duplication
-    ra_scf_np = np.asarray(scf.rho_a, dtype=np.float64)
-    rb_scf_np = np.asarray(scf.rho_b, dtype=np.float64) if cfg.open_shell else np.zeros((m, m), dtype=np.float64)
     del scf
 
     td_groups = build_dft_grid(
@@ -408,8 +425,12 @@ def prepare_tddft_system(
     dip_dense_np, dip_packed_np = compute_dipole_integrals(ao_basis, geom.rqm, normalize=cfg.norm)
     dip_dense_j = jnp.asarray(dip_dense_np, dtype=jnp.float64)
     dip_packed_j = jnp.asarray(dip_packed_np, dtype=jnp.float64)
-    dip_mo_a = jnp.einsum("ia,dij,jb->dab", c_mo_a_j, dip_dense_j, c_mo_a_j)
-    dip_mo_b = jnp.einsum("ia,dij,jb->dab", c_mo_b_j, dip_dense_j, c_mo_b_j) if cfg.open_shell else dip_mo_a
+    dip_mo_a = jnp.stack([c_mo_a_j.T @ dip_dense_j[d_i] @ c_mo_a_j for d_i in range(3)], axis=0)
+    dip_mo_b = (
+        jnp.stack([c_mo_b_j.T @ dip_dense_j[d_i] @ c_mo_b_j for d_i in range(3)], axis=0)
+        if cfg.open_shell
+        else dip_mo_a
+    )
 
     u_nuc_j = jnp.asarray(np.sum(geom.iz[:, None].astype(np.float64) * geom.rqm, axis=0), dtype=jnp.float64)
     qc = float(np.sum(geom.iz)) + (float(np.sum(geom.pc_mm)) if cfg.nsol > 0 else 0.0)

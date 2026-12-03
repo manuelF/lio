@@ -613,7 +613,7 @@ def _diis_commut_occ_host_gpu(
     use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     f_on, comm, max_e, avg_e = _diis_commut_occ_impl(f_ao, c_on_occ, occ_f, x_mat, use_f32=use_f32)
-    return f_on.astype(jnp.float32), comm.astype(jnp.float32), jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
+    return f_on.astype(jnp.float64), comm.astype(jnp.float64), jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
 
 
 @partial(jax.jit, static_argnames=("use_f32",))
@@ -628,7 +628,7 @@ def _diis_commut_ao_host_gpu(
     use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     f_on, comm, max_e, avg_e = _diis_commut_ao_impl(f_ao, rho_ao, x_mat, y_mat, use_f32=use_f32)
-    return f_on.astype(jnp.float32), comm.astype(jnp.float32), jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
+    return f_on.astype(jnp.float64), comm.astype(jnp.float64), jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
 
 
 @partial(jax.jit, static_argnames=("use_f32",), donate_argnames=("fock_ring_a", "err_ring_a"))
@@ -1291,7 +1291,8 @@ def _run_scf_cpu_linalg_loop(
                 diis_on = diis_started
                 bdiis_on = bdiis_started
 
-        if scf_prev_was_diis and (rho_diff < 0.1) and (scf_prev_energy_rise > 10.0):
+        cur_energy_rise = (e_iter - evieja) if niter > 1 else 0.0
+        if scf_prev_was_diis and (rho_diff < 0.1) and (cur_energy_rise > 10.0):
             diis_on = False
             bdiis_on = False
         scf_prev_was_diis = diis_on
@@ -1299,6 +1300,7 @@ def _run_scf_cpu_linalg_loop(
         t_ext0 = time.perf_counter()
         tmr.start("SCF acceleration")
         if diis_on:
+            has_damped = False
             ndiist = len(slot_order)
             if bdiis_on and len(energy_hist) >= ndiist:
                 emin_idx = int(np.argmin(energy_hist[-ndiist:]))
@@ -1324,10 +1326,14 @@ def _run_scf_cpu_linalg_loop(
                 f_on_b = None
             has_damped = True
 
-            if cfg.level_shift and (hl_gap < cfg.lvl_shift_cut):
-                f_on_a[np.arange(nco, m), np.arange(nco, m)] += cfg.lvl_shift_en
-                if cfg.open_shell and f_on_b is not None:
-                    f_on_b[np.arange(nco_b, m), np.arange(nco_b, m)] += cfg.lvl_shift_en
+        ls_applied = cfg.level_shift and (niter == 1 or hl_gap < cfg.lvl_shift_cut)
+        if ls_applied:
+            occ_f_ls = 1.0 if cfg.open_shell else 2.0
+            p_occ_on_a = (y_mat_np.T @ (rho_a_np @ y_mat_np)) / occ_f_ls
+            f_on_a = f_on_a + cfg.lvl_shift_en * (np.eye(m, dtype=np.float64) - p_occ_on_a)
+            if cfg.open_shell and f_on_b is not None and rho_b_np is not None:
+                p_occ_on_b = y_mat_np.T @ (rho_b_np @ y_mat_np)
+                f_on_b = f_on_b + cfg.lvl_shift_en * (np.eye(m, dtype=np.float64) - p_occ_on_b)
 
         tmr.pause("SCF acceleration")
         rec.accel_extrap_s = time.perf_counter() - t_ext0
@@ -1335,9 +1341,15 @@ def _run_scf_cpu_linalg_loop(
         t_diag0 = time.perf_counter()
         tmr.start("SCF - Fock Diagonalization (sum)")
         eorbs_a, c_on_a = _diag_fock_on_cpu(f_on_a)
+        if ls_applied:
+            eorbs_a = eorbs_a.copy()
+            eorbs_a[nco:] -= cfg.lvl_shift_en
         if cfg.open_shell:
             assert f_on_b is not None
             eorbs_b, c_on_b = _diag_fock_on_cpu(f_on_b)
+            if ls_applied:
+                eorbs_b = eorbs_b.copy()
+                eorbs_b[nco_b:] -= cfg.lvl_shift_en
         else:
             c_on_b = None
         tmr.pause("SCF - Fock Diagonalization (sum)")
@@ -1724,10 +1736,10 @@ def run_scf(
 
         use_host_diis_ring = m > 4000
         if use_host_diis_ring:
-            fock_ring_a_np = np.zeros((ndiis, m, m), dtype=np.float32)
-            err_ring_a_np = np.zeros((ndiis, m, m), dtype=np.float32)
-            fock_ring_b_np = np.zeros((ndiis, m, m), dtype=np.float32) if cfg.open_shell else None
-            err_ring_b_np = np.zeros((ndiis, m, m), dtype=np.float32) if cfg.open_shell else None
+            fock_ring_a_np = np.zeros((ndiis, m, m), dtype=np.float64)
+            err_ring_a_np = np.zeros((ndiis, m, m), dtype=np.float64)
+            fock_ring_b_np = np.zeros((ndiis, m, m), dtype=np.float64) if cfg.open_shell else None
+            err_ring_b_np = np.zeros((ndiis, m, m), dtype=np.float64) if cfg.open_shell else None
             fock_ring_a = err_ring_a = fock_ring_b = err_ring_b = None
         else:
             fock_ring_a_np = err_ring_a_np = fock_ring_b_np = err_ring_b_np = None
@@ -1768,7 +1780,7 @@ def run_scf(
         mo_a_j = jnp.zeros((m, m), dtype=jnp.float64)
         mo_b_j = jnp.zeros((m, m), dtype=jnp.float64) if cfg.open_shell else None
 
-        f64_eigh_latched = rho_ls_mode > 1
+        f64_eigh_latched = (rho_ls_mode > 1) or (use_host_diis_ring and init_rho_override is not None)
         cur_c_on_occ_a: jax.Array | None = None
         cur_c_on_occ_b: jax.Array | None = None
         last_c_on_a: jax.Array | None = None
@@ -1867,10 +1879,10 @@ def run_scf(
                         e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a = (
                             float(hp[0]), float(hp[1]), float(hp[2]), float(hp[3]), float(hp[4]),
                         )
-                        fock_ring_a_np[diis_head] = np.asarray(fon_a32, dtype=np.float32)
-                        comm_a_np = np.asarray(comm_a32, dtype=np.float32)
+                        fock_ring_a_np[diis_head] = np.asarray(fon_a32, dtype=np.float64)
+                        comm_a_np = np.asarray(comm_a32, dtype=np.float64)
                         err_ring_a_np[diis_head] = comm_a_np
-                        all_dots = -np.tensordot(err_ring_a_np, comm_a_np, axes=([1, 2], [0, 1])).astype(np.float64)
+                        all_dots = -np.tensordot(err_ring_a_np, comm_a_np, axes=([1, 2], [0, 1]))
                         diis_error = diis_max_a
                     else:
                         assert rho_b_j is not None and f_ao_b is not None and fock_ring_b_np is not None and err_ring_b_np is not None
@@ -1895,15 +1907,15 @@ def run_scf(
                             float(hpa[0]), float(hpa[1]), float(hpa[2]), float(hpa[3]), float(hpa[4]),
                         )
                         diis_max_b, diis_avg_b = float(hpb[3]), float(hpb[4])
-                        fock_ring_a_np[diis_head] = np.asarray(fon_a32, dtype=np.float32)
-                        comm_a_np = np.asarray(comm_a32, dtype=np.float32)
+                        fock_ring_a_np[diis_head] = np.asarray(fon_a32, dtype=np.float64)
+                        comm_a_np = np.asarray(comm_a32, dtype=np.float64)
                         err_ring_a_np[diis_head] = comm_a_np
-                        fock_ring_b_np[diis_head] = np.asarray(fon_b32, dtype=np.float32)
-                        comm_b_np = np.asarray(comm_b32, dtype=np.float32)
+                        fock_ring_b_np[diis_head] = np.asarray(fon_b32, dtype=np.float64)
+                        comm_b_np = np.asarray(comm_b32, dtype=np.float64)
                         err_ring_b_np[diis_head] = comm_b_np
                         all_dots = -(
-                            np.tensordot(err_ring_a_np, comm_a_np, axes=([1, 2], [0, 1])).astype(np.float64)
-                            + np.tensordot(err_ring_b_np, comm_b_np, axes=([1, 2], [0, 1])).astype(np.float64)
+                            np.tensordot(err_ring_a_np, comm_a_np, axes=([1, 2], [0, 1]))
+                            + np.tensordot(err_ring_b_np, comm_b_np, axes=([1, 2], [0, 1]))
                         )
                         diis_error = max(diis_max_a, diis_max_b)
                 elif not cfg.open_shell:
@@ -2004,7 +2016,8 @@ def run_scf(
                     diis_on = diis_started
                     bdiis_on = bdiis_started
 
-            if scf_prev_was_diis and (rho_diff < 0.1) and (scf_prev_energy_rise > 10.0):
+            cur_energy_rise = (e_iter - evieja) if niter > 1 else 0.0
+            if scf_prev_was_diis and (rho_diff < 0.1) and (cur_energy_rise > 10.0):
                 diis_on = False
                 bdiis_on = False
             scf_prev_was_diis = diis_on
@@ -2012,6 +2025,7 @@ def run_scf(
             t_ext0 = time.perf_counter()
             tmr.start("SCF acceleration")
             if diis_on:
+                has_damped = False
                 ndiist = len(slot_order)
                 if bdiis_on and len(energy_hist) >= ndiist:
                     emin_idx = int(np.argmin(energy_hist[-ndiist:]))
@@ -2025,15 +2039,14 @@ def run_scf(
                     w_ring_np[sl] = weights_c[idx_w]
                 if use_host_diis_ring:
                     assert fock_ring_a_np is not None
-                    w_f32 = w_ring_np.astype(np.float32)
                     f_on_a = jnp.asarray(
-                        np.tensordot(w_f32, fock_ring_a_np, axes=([0], [0])),
+                        np.tensordot(w_ring_np, fock_ring_a_np, axes=([0], [0])),
                         dtype=jnp.float64,
                     )
                     if cfg.open_shell:
                         assert fock_ring_b_np is not None
                         f_on_b = jnp.asarray(
-                            np.tensordot(w_f32, fock_ring_b_np, axes=([0], [0])),
+                            np.tensordot(w_ring_np, fock_ring_b_np, axes=([0], [0])),
                             dtype=jnp.float64,
                         )
                     else:
@@ -2063,12 +2076,21 @@ def run_scf(
                     f_on_b = None
                 has_damped = True
 
-                if cfg.level_shift and (hl_gap < cfg.lvl_shift_cut):
-                    virt_a = (jnp.arange(m) >= nco).astype(jnp.float64) * cfg.lvl_shift_en
-                    f_on_a = f_on_a + jnp.diag(virt_a)
-                    if cfg.open_shell and f_on_b is not None:
-                        virt_b = (jnp.arange(m) >= nco_b).astype(jnp.float64) * cfg.lvl_shift_en
-                        f_on_b = f_on_b + jnp.diag(virt_b)
+            ls_applied = cfg.level_shift and (niter == 1 or hl_gap < cfg.lvl_shift_cut)
+            if ls_applied:
+                eye_m = jnp.eye(m, dtype=jnp.float64)
+                if cur_c_on_occ_a is not None:
+                    p_occ_a = jnp.matmul(cur_c_on_occ_a, cur_c_on_occ_a.T)
+                else:
+                    occ_f_ls = 1.0 if cfg.open_shell else 2.0
+                    p_occ_a = (y_mat_j.T @ (rho_a_j @ y_mat_j)) / occ_f_ls
+                f_on_a = f_on_a + cfg.lvl_shift_en * (eye_m - p_occ_a)
+                if cfg.open_shell and f_on_b is not None:
+                    if cur_c_on_occ_b is not None:
+                        p_occ_b = jnp.matmul(cur_c_on_occ_b, cur_c_on_occ_b.T)
+                    else:
+                        p_occ_b = y_mat_j.T @ (rho_b_j @ y_mat_j)
+                    f_on_b = f_on_b + cfg.lvl_shift_en * (eye_m - p_occ_b)
 
             if sync_sections:
                 sync_jax((f_on_a, f_on_b))
@@ -2094,10 +2116,16 @@ def run_scf(
                     if (
                         (conver_method != 1 and diis_error < 5.0e-3)
                         or (conver_method == 1 and rho_diff < 5.0e-4)
+                        or (use_host_diis_ring and (rho_diff < 5.0e-3 or diis_on))
                         or (niter >= 60)
                         or (nmax_cur > 10 and niter >= nmax_cur - 5)
                     ):
                         f64_eigh_latched = True
+                        if use_host_diis_ring:
+                            slot_order.clear()
+                            energy_hist.clear()
+                            emat_win = np.zeros((0, 0), dtype=np.float64)
+                            has_damped = False
                 if cfg.open_shell:
                     assert f_on_b is not None
                     diag_open_fn = _diag_fock_open_gpu if f64_eigh_latched else _diag_fock_open_gpu_f32
@@ -2106,6 +2134,10 @@ def run_scf(
                     diag_fn = _diag_fock_on_gpu if f64_eigh_latched else _diag_fock_on_gpu_f32
                     eorbs_a_j, c_on_a = diag_fn(f_on_a)
                     c_on_b = None
+            if ls_applied:
+                eorbs_a_j = eorbs_a_j.at[nco:].add(-cfg.lvl_shift_en)
+                if cfg.open_shell and eorbs_b_j is not None:
+                    eorbs_b_j = eorbs_b_j.at[nco_b:].add(-cfg.lvl_shift_en)
             last_c_on_a = c_on_a
             last_c_on_b = c_on_b
             if sync_sections:

@@ -1,0 +1,33 @@
+&lio
+ nsol        = 0
+ natom       = 642
+ charge      = 0
+ int_basis   = t
+ basis_set   = "DZVP"
+ writeforces = f
+ mulliken    = f
+ dipole      = t
+ initial_guess = 2
+ conver_method = 6
+ gold        = 25.0
+ ndiis       = 10
+ diis_start  = 0.45
+ bdiis_start = 1.0d-12
+ level_shift = t
+ lvl_shift_en = 0.5
+ lvl_shift_cut = 2.0
+ nmax        = 100
+ energy_all_iterations = t
+
+ timedep        = 1
+ propagator     = 2
+ ntdstep        = 10000
+ tdstep         = 0.004
+ nbch           = 10
+ nfields_iso    = 1
+ field_iso_file = 'inputfield.fld'
+
+ free_global_memory = 0.0
+ gpu_level = 5
+ timers = 2
+&end

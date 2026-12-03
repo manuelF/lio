@@ -26,6 +26,7 @@ Also includes:
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import partial
 import json
 import math
 from pathlib import Path
@@ -34,6 +35,10 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from scipy.linalg import solve_triangular as sp_solve_triangular
+
+from ..constants import CARTESIAN_POWERS, PI5
+from ..integrals import _TUV_LIST_BY_L, _comp_axial_scales, hermite_r_3d
 
 from .physics import (
     PulseParams,
@@ -76,6 +81,156 @@ class ModelConfig:
     precision: str = "fp64"         # "fp64" | "fp32" | "fp32_ns64" | "fp32_psi64" (rank-N_occ FP64 orbitals)
 
 
+@partial(
+    jax.jit,
+    static_argnames=(
+        "l_ab_max", "normalize",
+        "has_s", "has_p", "has_d",
+        "sp_s", "sp_p", "sp_d",
+        "n_sh_s", "n_sh_p", "n_sh_d",
+    ),
+)
+def _direct_3c_rc_batch_gpu(
+    l_ab_max: int,
+    normalize: bool,
+    has_s: bool, has_p: bool, has_d: bool,
+    sp_s: bool, sp_p: bool, sp_d: bool,
+    n_sh_s: int, n_sh_p: int, n_sh_d: int,
+    c_act_f32: jax.Array,   # (M, R) float32
+    iu_m: jax.Array,        # (MM,) int32
+    ju_m: jax.Array,        # (MM,) int32
+    pair_a: jax.Array,      # (K,) int32
+    pair_b: jax.Array,      # (K,) int32
+    p_pos_ch: jax.Array,
+    p_exp_ch: jax.Array,
+    e_ab_ch: jax.Array,
+    kk_ch: jax.Array,
+    rc_s: jax.Array, g_s: jax.Array, cc_s: jax.Array, psh_s: jax.Array,
+    rc_p: jax.Array, g_p: jax.Array, cc_p: jax.Array, psh_p: jax.Array,
+    rc_d: jax.Array, g_d: jax.Array, cc_d: jax.Array, psh_d: jax.Array,
+) -> jax.Array:
+    """Matrix-free GPU batched direct-3c contraction `B[l, k] = sum_{mu,nu} (mu nu | l) C_{mu,a_k} C_{nu,b_k}`."""
+    tuv_list = _TUV_LIST_BY_L[l_ab_max]
+    scales_d = _comp_axial_scales(2, normalize)
+    md_s = n_sh_s if has_s else 0
+    md_p = 3 * n_sh_p if has_p else 0
+    md_d = 6 * n_sh_d if has_d else 0
+    k_batch = pair_a.shape[0]
+    b_init = jnp.zeros((md_s + md_p + md_d, k_batch), dtype=jnp.float32)
+
+    pi5_w = jnp.asarray(PI5, dtype=jnp.float32)
+    rc_sw, g_sw, cc_sw = rc_s.astype(jnp.float32), g_s.astype(jnp.float32), cc_s.astype(jnp.float32)
+    rc_pw, g_pw, cc_pw = rc_p.astype(jnp.float32), g_p.astype(jnp.float32), cc_p.astype(jnp.float32)
+    rc_dw, g_dw, cc_dw = rc_d.astype(jnp.float32), g_d.astype(jnp.float32), cc_d.astype(jnp.float32)
+    n_prim_s = rc_sw.shape[0]
+    n_prim_p = rc_pw.shape[0]
+    n_prim_d = rc_dw.shape[0]
+
+    def _finish_mat(raw_m: jax.Array, sp_c: bool, n_sh_c: int, psh_c: jax.Array, deg_c: int) -> jax.Array:
+        # raw_m: (n_prim, deg_c, k_batch) -> (n_sh_c * deg_c, k_batch)
+        if sp_c:
+            return raw_m.reshape(n_sh_c * deg_c, k_batch)
+        sh_buf = jnp.zeros((n_sh_c, deg_c, k_batch), dtype=jnp.float32)
+        sh_buf = sh_buf.at[psh_c, :, :].add(raw_m)
+        return sh_buf.reshape(n_sh_c * deg_c, k_batch)
+
+    def body_fn(b_acc: jax.Array, xs: tuple[jax.Array, jax.Array, jax.Array, jax.Array]):
+        p_pos, p_exp, e_ab, kk_ab = xs
+        p_pos = p_pos.astype(jnp.float32)
+        p_exp = p_exp.astype(jnp.float32)
+        e_ab = e_ab.astype(jnp.float32)
+        valid = kk_ab >= 0
+        kk_safe = jnp.maximum(kk_ab, 0)
+        mu = iu_m[kk_safe]
+        nu = ju_m[kk_safe]
+        d_sc = jnp.where(valid, jnp.where(mu == nu, jnp.float32(0.5), jnp.float32(1.0)), jnp.float32(0.0))
+
+        ca_mu = c_act_f32[mu]  # (B_ao, Q, R)
+        ca_nu = c_act_f32[nu]  # (B_ao, Q, R)
+        p_vals = d_sc[:, :, None] * (
+            ca_mu[:, :, pair_a] * ca_nu[:, :, pair_b] + ca_nu[:, :, pair_a] * ca_mu[:, :, pair_b]
+        )  # (B_ao, Q, K)
+        w_tuv = jnp.einsum("bqk,bqm->bmk", p_vals, e_ab, precision=jax.lax.Precision.HIGHEST)
+        w_sc = (pi5_w / p_exp)[:, None, None] * w_tuv  # (B_ao, n_tuv, K)
+
+        parts: list[jax.Array] = []
+
+        if has_s:
+            p_plus_g = p_exp[:, None] + g_sw[None, :]
+            eta = (p_exp[:, None] * g_sw[None, :]) / p_plus_g
+            r_tab = hermite_r_3d(
+                l_ab_max, eta, p_pos[:, None, 0] - rc_sw[None, :, 0],
+                p_pos[:, None, 1] - rc_sw[None, :, 1], p_pos[:, None, 2] - rc_sw[None, :, 2],
+            )
+            inv_sq = jnp.float32(1.0) / jnp.sqrt(p_plus_g)
+            acc_s = jnp.zeros((n_prim_s, k_batch), dtype=jnp.float32)
+            for idx_tuv, tuv in enumerate(tuv_list):
+                acc_s = acc_s + jnp.matmul(
+                    (r_tab[tuv] * inv_sq).T, w_sc[:, idx_tuv, :], precision=jax.lax.Precision.HIGHEST
+                )
+            raw_s = (acc_s * (cc_sw / g_sw)[:, None])[:, None, :]
+            parts.append(_finish_mat(raw_s, sp_s, n_sh_s, psh_s, 1))
+
+        if has_p:
+            p_plus_g = p_exp[:, None] + g_pw[None, :]
+            eta = (p_exp[:, None] * g_pw[None, :]) / p_plus_g
+            r_tab = hermite_r_3d(
+                l_ab_max + 1, eta, p_pos[:, None, 0] - rc_pw[None, :, 0],
+                p_pos[:, None, 1] - rc_pw[None, :, 1], p_pos[:, None, 2] - rc_pw[None, :, 2],
+            )
+            inv_sq = jnp.float32(1.0) / jnp.sqrt(p_plus_g)
+            acc_px = jnp.zeros((n_prim_p, k_batch), dtype=jnp.float32)
+            acc_py = jnp.zeros((n_prim_p, k_batch), dtype=jnp.float32)
+            acc_pz = jnp.zeros((n_prim_p, k_batch), dtype=jnp.float32)
+            for idx_tuv, (t, u, v) in enumerate(tuv_list):
+                wi = w_sc[:, idx_tuv, :]
+                acc_px = acc_px + jnp.matmul((r_tab[(t + 1, u, v)] * inv_sq).T, wi, precision=jax.lax.Precision.HIGHEST)
+                acc_py = acc_py + jnp.matmul((r_tab[(t, u + 1, v)] * inv_sq).T, wi, precision=jax.lax.Precision.HIGHEST)
+                acc_pz = acc_pz + jnp.matmul((r_tab[(t, u, v + 1)] * inv_sq).T, wi, precision=jax.lax.Precision.HIGHEST)
+            c_p = -(jnp.float32(0.5) * cc_pw / (g_pw * g_pw))[:, None]
+            raw_p = jnp.stack([acc_px * c_p, acc_py * c_p, acc_pz * c_p], axis=1)
+            parts.append(_finish_mat(raw_p, sp_p, n_sh_p, psh_p, 3))
+
+        if has_d:
+            p_plus_g = p_exp[:, None] + g_dw[None, :]
+            eta = (p_exp[:, None] * g_dw[None, :]) / p_plus_g
+            r_tab = hermite_r_3d(
+                l_ab_max + 2, eta, p_pos[:, None, 0] - rc_dw[None, :, 0],
+                p_pos[:, None, 1] - rc_dw[None, :, 1], p_pos[:, None, 2] - rc_dw[None, :, 2],
+            )
+            inv_sq = jnp.float32(1.0) / jnp.sqrt(p_plus_g)
+            acc_0 = jnp.zeros((n_prim_d, k_batch), dtype=jnp.float32)
+            acc_2 = [jnp.zeros((n_prim_d, k_batch), dtype=jnp.float32) for _ in range(6)]
+            for idx_tuv, (t, u, v) in enumerate(tuv_list):
+                wi = w_sc[:, idx_tuv, :]
+                acc_0 = acc_0 + jnp.matmul((r_tab[(t, u, v)] * inv_sq).T, wi, precision=jax.lax.Precision.HIGHEST)
+                acc_2[0] = acc_2[0] + jnp.matmul((r_tab[(t + 2, u, v)] * inv_sq).T, wi, precision=jax.lax.Precision.HIGHEST)
+                acc_2[1] = acc_2[1] + jnp.matmul((r_tab[(t, u + 2, v)] * inv_sq).T, wi, precision=jax.lax.Precision.HIGHEST)
+                acc_2[2] = acc_2[2] + jnp.matmul((r_tab[(t, u, v + 2)] * inv_sq).T, wi, precision=jax.lax.Precision.HIGHEST)
+                acc_2[3] = acc_2[3] + jnp.matmul((r_tab[(t + 1, u + 1, v)] * inv_sq).T, wi, precision=jax.lax.Precision.HIGHEST)
+                acc_2[4] = acc_2[4] + jnp.matmul((r_tab[(t + 1, u, v + 1)] * inv_sq).T, wi, precision=jax.lax.Precision.HIGHEST)
+                acc_2[5] = acc_2[5] + jnp.matmul((r_tab[(t, u + 1, v + 1)] * inv_sq).T, wi, precision=jax.lax.Precision.HIGHEST)
+            c_d0 = (jnp.float32(0.5) * cc_dw / (g_dw * g_dw))[:, None]
+            c_d2 = (jnp.float32(0.25) * cc_dw / (g_dw * g_dw * g_dw))[:, None]
+            cols = []
+            for idx_c, (kx, ky, kz) in enumerate(CARTESIAN_POWERS[2]):
+                sc = jnp.asarray(scales_d[idx_c], dtype=jnp.float32)
+                if kx == 2 or ky == 2 or kz == 2:
+                    c_idx = 0 if kx == 2 else (1 if ky == 2 else 2)
+                    cols.append(sc * (c_d0 * acc_0 + c_d2 * acc_2[c_idx]))
+                else:
+                    c_idx = 3 if (kx == 1 and ky == 1) else (4 if (kx == 1 and kz == 1) else 5)
+                    cols.append(sc * (c_d2 * acc_2[c_idx]))
+            raw_d = jnp.stack(cols, axis=1)
+            parts.append(_finish_mat(raw_d, sp_d, n_sh_d, psh_d, 6))
+
+        b_step = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+        return b_acc + b_step, None
+
+    b_out, _ = jax.lax.scan(body_fn, b_init, (p_pos_ch, p_exp_ch, e_ab_ch, kk_ch))
+    return b_out
+
+
 def _build_active_q_rij(
     sys: TDDFTSystem,
     lo: int,
@@ -83,6 +238,7 @@ def _build_active_q_rij(
     *,
     chunk_md: int = 64,
     q_dtype: Any = np.float64,
+    direct_pair_batch: int = 1024,
 ) -> jax.Array:
     """Build exact orthonormalized active-space RI-J packed upper-triangle tensor `(S, Md, R*(R+1)//2)`."""
     m = sys.m
@@ -95,14 +251,106 @@ def _build_active_q_rij(
     ju = np.asarray(sys.ju, dtype=np.int32)
     mm = iu.shape[0]
 
-    g_inv_np = np.asarray(coul.g_inv, dtype=np.float64)
-    g_inv_np = 0.5 * (g_inv_np + g_inv_np.T)
-    evals, evecs = np.linalg.eigh(g_inv_np)
-    l_mat = evecs * np.sqrt(np.maximum(evals, 0.0))[None, :]
+    use_cho = (coul.g_cho_cpu is not None) or coul.use_cholesky_g or (coul.g_inv.size == 0)
+    l_mat_t: np.ndarray | None = None
+    g_cho_mat: np.ndarray | None = None
+    g_cho_lower = True
+    if use_cho:
+        if coul.g_cho_cpu is not None:
+            g_cho_mat, g_cho_lower = coul.g_cho_cpu
+        else:
+            g_cho_mat = np.asarray(coul.g_mat, dtype=np.float64)
+            g_cho_lower = True
+    else:
+        g_inv_np = np.asarray(coul.g_inv, dtype=np.float64)
+        g_inv_np = 0.5 * (g_inv_np + g_inv_np.T)
+        evals, evecs = np.linalg.eigh(g_inv_np)
+        l_mat = evecs * np.sqrt(np.maximum(evals, 0.0))[None, :]
+        l_mat_t = np.ascontiguousarray(l_mat.astype(q_dtype).T)
 
     c_list = [np.asarray(sys.c_mo_a[:, lo:hi], dtype=np.float64)]
     if sys.open_shell:
         c_list.append(np.asarray(sys.c_mo_b[:, lo:hi], dtype=np.float64))
+
+    # Fast memory-bounded GPU path for huge direct-3c systems (e.g. 642-atom Crambin, M=5559, Md=12444)
+    if coul.direct is not None:
+        d = coul.direct
+        iu_j = jnp.asarray(iu, dtype=jnp.int32)
+        ju_j = jnp.asarray(ju, dtype=jnp.int32)
+        # Pre-upload metric factor for fast GPU triangular solve (or matmul) per batch
+        if use_cho:
+            assert g_cho_mat is not None
+            l_cho_w = g_cho_mat.astype(np.float32 if q_dtype == np.float32 else np.float64, copy=False)
+            cho_trans = "N" if g_cho_lower else "T"
+        else:
+            assert l_mat_t is not None
+
+        q_spins_d: list[np.ndarray] = []
+        k_bs = min(direct_pair_batch, max(1, p_triu))
+        for c_act in c_list:
+            c_act_f32 = jnp.asarray(c_act, dtype=jnp.float32)
+            q_triu_np = np.zeros((md, p_triu), dtype=q_dtype)
+            # Precomputed near-field sparse blocks (if hybrid direct + precomputed)
+            kk_d_np = np.asarray(coul.kkind_d, dtype=np.int32) if coul.kkind_d.shape[0] > 0 else None
+            kk_s_np = np.asarray(coul.kkind_s, dtype=np.int32) if coul.kkind_s.shape[0] > 0 else None
+
+            for p0 in range(0, p_triu, k_bs):
+                p1 = min(p_triu, p0 + k_bs)
+                n_cur = p1 - p0
+                pa_np = iu_r[p0:p1]
+                pb_np = ju_r[p0:p1]
+                if n_cur < k_bs:
+                    pa_np = np.pad(pa_np, (0, k_bs - n_cur), mode="edge")
+                    pb_np = np.pad(pb_np, (0, k_bs - n_cur), mode="edge")
+                pa_j = jnp.asarray(pa_np, dtype=jnp.int32)
+                pb_j = jnp.asarray(pb_np, dtype=jnp.int32)
+
+                b_batch = jnp.zeros((md, k_bs), dtype=jnp.float32)
+                for l_ab_max, _, on_gpu, super_chunks in d.buckets:
+                    for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
+                        if not on_gpu:
+                            p_pos_sc = jnp.asarray(p_pos_sc, dtype=jnp.float32)
+                            p_exp_sc = jnp.asarray(p_exp_sc, dtype=jnp.float32)
+                            e_ab_sc = jnp.asarray(e_ab_sc, dtype=jnp.float32)
+                            kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
+                        b_batch = b_batch + _direct_3c_rc_batch_gpu(
+                            l_ab_max, d.normalize,
+                            d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
+                            c_act_f32, iu_j, ju_j, pa_j, pb_j,
+                            p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
+                            d.rc_s, d.g_s, d.cc_s, d.psh_s,
+                            d.rc_p, d.g_p, d.cc_p, d.psh_p,
+                            d.rc_d, d.g_d, d.cc_d, d.psh_d,
+                        )
+                b_cur = np.asarray(b_batch[:, :n_cur], dtype=q_dtype)
+                if kk_d_np is not None:
+                    mu_d, nu_d = iu[kk_d_np], ju[kk_d_np]
+                    sc_d = np.where(mu_d == nu_d, 0.5, 1.0).astype(q_dtype)
+                    c_w = c_act.astype(q_dtype)
+                    p_d = sc_d[:, None] * (
+                        c_w[mu_d][:, iu_r[p0:p1]] * c_w[nu_d][:, ju_r[p0:p1]]
+                        + c_w[nu_d][:, iu_r[p0:p1]] * c_w[mu_d][:, ju_r[p0:p1]]
+                    )
+                    b_cur = b_cur + np.asarray(coul.cool_d, dtype=q_dtype) @ p_d
+                if kk_s_np is not None:
+                    mu_s, nu_s = iu[kk_s_np], ju[kk_s_np]
+                    sc_s = np.where(mu_s == nu_s, 0.5, 1.0).astype(q_dtype)
+                    c_w = c_act.astype(q_dtype)
+                    p_s = sc_s[:, None] * (
+                        c_w[mu_s][:, iu_r[p0:p1]] * c_w[nu_s][:, ju_r[p0:p1]]
+                        + c_w[nu_s][:, iu_r[p0:p1]] * c_w[mu_s][:, ju_r[p0:p1]]
+                    )
+                    b_cur = b_cur + np.asarray(coul.cool_s, dtype=q_dtype) @ p_s
+
+                if use_cho:
+                    q_triu_np[:, p0:p1] = sp_solve_triangular(
+                        l_cho_w, b_cur, lower=g_cho_lower, trans=cho_trans, check_finite=False
+                    )
+                else:
+                    assert l_mat_t is not None
+                    q_triu_np[:, p0:p1] = l_mat_t @ b_cur
+            q_spins_d.append(q_triu_np)
+        return jnp.asarray(np.stack(q_spins_d, axis=0), dtype=jnp.float32 if q_dtype == np.float32 else jnp.float64)
 
     if sys.c_full is not None:
         c3_full = np.asarray(sys.c_full, dtype=np.float64).T
@@ -114,7 +362,6 @@ def _build_active_q_rij(
             c3_full[:, np.asarray(coul.kkind_s)] += np.asarray(coul.cool_s, dtype=np.float64)
 
     q_spins: list[np.ndarray] = []
-    l_mat_t = np.ascontiguousarray(l_mat.astype(q_dtype).T)
     for c_act in c_list:
         b_triu = np.zeros((md, p_triu), dtype=q_dtype)
         c_act_w = c_act.astype(q_dtype)
@@ -131,8 +378,15 @@ def _build_active_q_rij(
             b_blk = np.matmul(c_act_t, tmp)
             b_blk = 0.5 * (b_blk + np.swapaxes(b_blk, -1, -2))
             b_triu[k0:k1] = b_blk[:, iu_r, ju_r]
-        # Contract auxiliary index via single packed BLAS GEMM: L^T @ B_triu (2x faster & 2x smaller!)
-        q_triu = np.matmul(l_mat_t, b_triu)
+        if use_cho:
+            assert g_cho_mat is not None
+            l_cho_w = g_cho_mat.astype(q_dtype, copy=False)
+            q_triu = sp_solve_triangular(
+                l_cho_w, b_triu, lower=g_cho_lower, trans=("N" if g_cho_lower else "T"), check_finite=False
+            )
+        else:
+            assert l_mat_t is not None
+            q_triu = np.matmul(l_mat_t, b_triu)
         q_spins.append(q_triu)
 
     return jnp.asarray(np.stack(q_spins, axis=0), dtype=jnp.float32 if q_dtype == np.float32 else jnp.float64)
