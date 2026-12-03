@@ -46,7 +46,7 @@ CPK_COLOR: dict[int, str] = {
     26: "#F59E0B",
 }
 ATOM_SIZE_BASE: dict[int, float] = {
-    1: 28.0, 6: 72.0, 7: 82.0, 8: 84.0, 15: 110.0, 16: 105.0, 26: 210.0,
+    1: 28.0, 6: 72.0, 7: 82.0, 8: 84.0, 15: 110.0, 16: 105.0, 17: 165.0, 26: 210.0,
 }
 
 
@@ -95,7 +95,14 @@ def detect_bonds_and_fragments(coords_ang: np.ndarray, iz: np.ndarray, case_name
         comps.append(sorted(comp))
 
     fragments: list[tuple[str, list[int], str]] = []
-    if case_name == "heme" and fe_idx >= 0:
+    if case_name == "hcl":
+        cl_idx = [int(i) for i in range(n) if int(iz[i]) == 17]
+        h_idx = [int(i) for i in range(n) if int(iz[i]) == 1]
+        if cl_idx:
+            fragments.append(("Chlorine (Cl)", cl_idx, "#34D399"))
+        if h_idx:
+            fragments.append(("Hydrogen (H)", h_idx, "#38BDF8"))
+    elif case_name == "heme" and fe_idx >= 0:
         fragments.append(("Fe(II) Center", [fe_idx], "#F59E0B"))
         for cp in comps:
             if len(cp) == 2 and set(iz[cp].tolist()) == {7, 8}:
@@ -143,7 +150,13 @@ def compute_view_frame(
     """
     coords_ang = coords_bohr * BOHR_TO_ANG
     meta = detect_bonds_and_fragments(coords_ang, iz, case_name)
-    if case_name == "heme" and meta["fe_idx"] >= 0:
+    if case_name == "hcl":
+        origin = np.mean(coords_bohr, axis=0)
+        u = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        v = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        return origin, u, v, w
+    elif case_name == "heme" and meta["fe_idx"] >= 0:
         porph_atoms = [a for name, idx, _ in meta["fragments"] if "Porphyrin" in name for a in idx]
         ring_heavy = [a for a in porph_atoms if iz[a] > 1]
         pts = coords_bohr[ring_heavy]
@@ -312,6 +325,16 @@ def run_simulation(args: argparse.Namespace) -> Path:
         ckpt_path = out_dir / "ckpt_gfp77_gl4_ns64.npz"
         fort_ms_per_step = 94.26
         title = "28,272-Atom Solvated GFP Chromophore QM/MM (84 QM + 28,188 MM)"
+    elif case == "hcl":
+        case_dir = Path("test/LIO_test/07_TDDFTHCL").resolve()
+        inp_name, xyz_name, basis_file, int_basis = "chloride.in", "chloride.xyz", None, True
+        dt_fine, macro_k_train = 0.004, 25
+        k_roll = args.macro_k if args.macro_k > 0 else 50
+        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 1000000  # 4000 a.u. = 96.76 fs
+        exact_cache_path = out_dir / "hcl_exact_data_cache.npz"
+        ckpt_path = out_dir / "ckpt_hcl_gl4_ns64.npz"
+        fort_ms_per_step = 0.12106
+        title = "2-Atom Open-Shell HCl (07_TDDFTHCL · UKS M=21, R=16)"
     else:
         raise ValueError(f"Unsupported case: {case}")
 
@@ -329,7 +352,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
     sys = prepare_tddft_system(
         case_dir, inp_name, xyz_name,
         basis_file=basis_file, int_basis=int_basis,
-        sign=-1.0, xc_float32=True, name=case,
+        sign=-1.0, xc_float32=(case != "hcl"), name=case,
     )
     print(f"  [1/5] SCF + canonical MOs ready in {time.perf_counter() - t0:.2f}s (M={sys.m}, Md={sys.md}, open={sys.open_shell})", flush=True)
 
@@ -358,6 +381,32 @@ def run_simulation(args: argparse.Namespace) -> Path:
     # 2. Load cached checkpoint OR train Stage-0 GL4-HybridRIJ-XC!
     need_train = not ckpt_path.exists()
     r_all_np = t_all_np = sc_all_np = None
+    if need_train and case == "hcl":
+        # Small molecule (M=21, R=16): run exact FP64 Stage-0 operator supervision directly (~14s, zero growth @ 1M!)
+        from .data import build_training_pulses
+        from .train import train_unitary_neural_tddft
+
+        space_tr64 = ActiveSpaceSpec.from_system(sys, dt_macro_train, active_window=(n_core, sys.m), build_rij=True, q_float32=False)
+        pulses_tr = build_training_pulses(sys, t_total=40 * dt_macro_train, n_pulses=6)
+        train_data = [
+            generate_trajectory(sys, space_tr64, nm, pl, n_macro=40, macro_k=macro_k_train, dt_fine=dt_fine, compute_xc_targets=True, compute_vpack=False)
+            for nm, pl in pulses_tr
+        ]
+        cfg_tr64 = ModelConfig(
+            n_spin=space_tr64.n_spin, r_dim=space_tr64.r_dim, dt_macro=dt_macro_train, sign=sys.sign,
+            md_aux=space_tr64.md_aux, k_modes=24, d_hidden=96, n_bilinear=0, n_lie=0, d_mem=0,
+            use_exact_hartree=True, use_gl4=True, use_aux_xc=True, use_nonlinear=True,
+            aux_xc_rank=32, factored_rank=8, n_sq=3, precision="fp64",
+        )
+        res_tr = train_unitary_neural_tddft(cfg_tr64, space_tr64, train_data, stages=[], op_pretrain_steps=1000, verbose=False)
+        cfg_save = dataclasses.replace(cfg_tr64, dt_macro=dt_macro, precision="fp32_ns64")
+        save_checkpoint(ckpt_path, cfg_save, res_tr.params, {"case": case})
+        print(f"  [2-3/5] Trained FP64 Stage-0 checkpoint {ckpt_path.name} ({count_params(res_tr.params)} params, op_loss={res_tr.op_pretrain_loss:.3e})", flush=True)
+        need_train = False
+        del space_tr64, train_data, res_tr
+        jax.clear_caches()
+        gc.collect()
+
     if need_train:
         if exact_cache_path.exists():
             ec = np.load(exact_cache_path)
@@ -368,7 +417,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         else:
             print("  [2/5] Generating 6 short exact training pulses for Stage-0 supervision...", flush=True)
             space_norij = ActiveSpaceSpec.from_system(sys, dt_macro_train, active_window=(n_core, sys.m), build_rij=False)
-            n_macro_tr, k_tr = (35, 8) if case == "heme" else (50, 6)
+            n_macro_tr, k_tr = (35, 8) if case == "heme" else ((40, 25) if case == "hcl" else (50, 6))
             t_pulse = n_macro_tr * k_tr * dt_fine
             tr_pulses = [
                 ("tr_x", PulseParams.gaussian_kick((0.025, 0.0, 0.0), t0=0.15, sigma=0.02, windowed=False)),
@@ -417,9 +466,10 @@ def run_simulation(args: argparse.Namespace) -> Path:
     else:
         cfg_tr = ModelConfig(
             n_spin=space.n_spin, r_dim=space.r_dim, dt_macro=dt_macro_train, sign=sign_val,
-            md_aux=space.md_aux, k_modes=24, d_hidden=96, n_bilinear=0, n_lie=0, d_mem=0,
+            md_aux=space.md_aux, k_modes=min(24, space.r_dim), d_hidden=96, n_bilinear=0, n_lie=0, d_mem=0,
             use_exact_hartree=True, use_gl4=True, use_aux_xc=True, use_nonlinear=True,
-            aux_xc_rank=64, factored_rank=8, n_sq=3, precision="fp32",
+            aux_xc_rank=min(64, max(16, space.md_aux // 2 if case == "hcl" else 64)),
+            factored_rank=8, n_sq=3, precision="fp32",
         )
         params = init_unitary_params(cfg_tr, jax.random.PRNGKey(0))
         m_opt, v_opt = _adamw_init(params)
@@ -440,8 +490,8 @@ def run_simulation(args: argparse.Namespace) -> Path:
         rng = np.random.default_rng(0)
         assert r_all_np is not None and t_all_np is not None and sc_all_np is not None
         n_tot = r_all_np.shape[0]
-        bs = 8 if space.n_spin == 2 else 12
-        n_op_steps = 800
+        bs = 32 if case == "hcl" else (8 if space.n_spin == 2 else 12)
+        n_op_steps = 1000 if case == "hcl" else 800
         for it in range(1, n_op_steps + 1):
             idx = rng.integers(0, n_tot, size=(bs,))
             frac = (it - 1) / max(1, n_op_steps - 1)
@@ -464,9 +514,14 @@ def run_simulation(args: argparse.Namespace) -> Path:
     pol = 0.78 * u_vec + 0.62 * v_vec
     pol = pol / np.linalg.norm(pol)
     if args.pulse == "kick":
-        amp_vec = tuple((0.025 * pol).tolist())
-        pulse = PulseParams.gaussian_kick(amp_vec, t0=0.06 * t_total_au, sigma=0.025, windowed=False)
-        pulse_desc = "Broadband In-Plane Gaussian Kick"
+        if case == "hcl":
+            # Exact same broadband diagonal kick used in the 1M-step Fortran & Exact JAX ground-truth run!
+            pulse = PulseParams.gaussian_kick((0.02, 0.015, 0.01), t0=0.20, sigma=0.012, t_start=0.0, t_end=0.40, windowed=True)
+            pulse_desc = f"Diagonal Kick (Σ+Π) + {t_total_au * FS_PER_AU:.2f} fs Free Evolution"
+        else:
+            amp_vec = tuple((0.025 * pol).tolist())
+            pulse = PulseParams.gaussian_kick(amp_vec, t0=0.06 * t_total_au, sigma=0.025, windowed=False)
+            pulse_desc = "Broadband In-Plane Gaussian Kick"
     elif args.pulse == "long_pump":
         # Few-cycle ~2 fs broadband visible-UV pump cleanly windowed to 0 after 2.2 fs -> 21+ fs free evolution!
         omega_ha = 0.145 if case == "heme" else 0.135
@@ -533,7 +588,10 @@ def run_simulation(args: argparse.Namespace) -> Path:
         diag_ao = jnp.sum(c_act_j * tmp, axis=-1)  # (S, M)
         return jax.vmap(lambda d_s: jax.ops.segment_sum(d_s, func_atom_j, num_segments=natom))(diag_ao)
 
-    use_two_phase = (args.pulse == "long_pump") and (n_macro_exec > 8000)
+    use_two_phase = (
+        (args.pulse == "long_pump" and n_macro_exec > 8000)
+        or (case == "hcl" and args.pulse == "kick" and n_macro_exec > 1500)
+    )
     dip0_np = np.asarray(space.dipole_from_active(space.rho0), dtype=np.float64)
 
     if use_two_phase:
@@ -836,7 +894,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
     u_coords = rel_bohr @ u_vec
     v_coords = rel_bohr @ v_vec
     w_coords = rel_bohr @ w_vec
-    pad_bohr = 3.2
+    pad_bohr = 4.2 if case == "hcl" else 3.2
     half_span = max(
         float(np.max(np.abs(u_coords))) + pad_bohr,
         float(np.max(np.abs(v_coords))) + pad_bohr,
@@ -892,6 +950,24 @@ def run_simulation(args: argparse.Namespace) -> Path:
     t_au_fine = np.linspace(0.0, t_au_frames[-1], 4000, dtype=np.float64)
     e_fine = np.asarray(eval_pulse_waveform(pulse, jnp.asarray(t_au_fine)), dtype=np.float64)
 
+    # Optional exact ground-truth reference spectrum (e.g., 1M-step exact lio_jax on HCl!)
+    ev_ref_exact = np.zeros((0,), dtype=np.float64)
+    spec_ref_exact = np.zeros((0,), dtype=np.float64)
+    if getattr(args, "ref_dipole", ""):
+        ref_p = Path(args.ref_dipole)
+        if ref_p.is_file():
+            arr_r = np.loadtxt(ref_p, comments="#", dtype=np.float64)
+            d_ref = arr_r[:, 1:4] - arr_r[0:1, 1:4]
+            # Subsample to 0.10 a.u. for crisp 131k-pt FFT
+            stride_r = max(1, int(round(0.10 / dt_fine)))
+            e_hi = 24.0 if case == "hcl" else 10.0
+            e_lo = 1.5 if case == "hcl" else 0.3
+            ev_r, sp_r = _compute_uvvis_np(d_ref[::stride_r], stride_r * dt_fine, n_fft=131072, e_min_ev=e_lo, e_max_ev=e_hi)
+            if np.max(sp_r) > 1e-12:
+                ev_ref_exact = ev_r
+                spec_ref_exact = sp_r / float(np.max(sp_r))
+                print(f"    Embedded exact ground-truth reference spectrum from {ref_p.name}", flush=True)
+
     base_name = args.out_name if args.out_name else f"anim_{case}_data"
     bundle_path = out_dir / f"{base_name}.npz"
     np.savez_compressed(
@@ -926,6 +1002,8 @@ def run_simulation(args: argparse.Namespace) -> Path:
         t_au_fine=t_au_fine,
         t_fs_fine=t_au_fine * FS_PER_AU,
         e_fine=e_fine,
+        ev_ref_exact=ev_ref_exact,
+        spec_ref_exact=spec_ref_exact,
         open_shell=int(dn_spin_np.shape[1] == 2),
         n_exact_steps=int(n_macro_exec * k_roll),
         k_roll=int(k_roll),
@@ -977,15 +1055,16 @@ def _compute_uvvis_np(
     dt_au: float,
     *,
     n_fft: int = 0,
+    e_min_ev: float = 0.3,
     e_max_ev: float = 12.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute damped optical absorption strength `S(omega) ~ omega * |FFT(Delta mu)|` in [0.3, e_max_ev]."""
+    """Compute damped optical absorption strength `S(omega) ~ omega * |FFT(Delta mu)|` in [e_min_ev, e_max_ev]."""
     n = d_dip_sub.shape[0]
     if n_fft <= 0:
         n_fft = 131072 if n > 8000 else 16384
     if n < 8:
         freqs = np.fft.rfftfreq(n_fft, d=dt_au) * (2.0 * np.pi * 27.211386245988)
-        m = (freqs >= 0.3) & (freqs <= e_max_ev)
+        m = (freqs >= e_min_ev) & (freqs <= e_max_ev)
         return freqs[m], np.zeros(int(np.sum(m)), dtype=np.float64)
     # Cosine-tapered window (Hann right-half) for clean sidelobe suppression
     t_idx = np.arange(n, dtype=np.float64)
@@ -994,7 +1073,7 @@ def _compute_uvvis_np(
     spec_c = np.fft.rfft(sig, n=n_fft, axis=0)
     freqs_ev = np.fft.rfftfreq(n_fft, d=dt_au) * (2.0 * np.pi * 27.211386245988)
     s_raw = freqs_ev * np.sqrt(np.sum(np.abs(spec_c) ** 2, axis=1))
-    mask = (freqs_ev >= 0.3) & (freqs_ev <= e_max_ev)
+    mask = (freqs_ev >= e_min_ev) & (freqs_ev <= e_max_ev)
     return freqs_ev[mask], s_raw[mask]
 
 
@@ -1164,14 +1243,25 @@ def _render_single_frame(frame_idx: int) -> bytes:
                     edgecolors=halo_col, linewidths=1.1, alpha=0.65 * q_mag, zorder=4.2,
                 )
         d_scale = 0.78 + 0.34 * float(depth_norm[idx_a])
-        sz = ATOM_SIZE_BASE.get(z, 65.0) * d_scale
+        sz = ATOM_SIZE_BASE.get(z, 65.0) * d_scale * (2.2 if case == "hcl" else 1.0)
         ax_m.scatter(
             [ua], [va], s=sz, color=CPK_COLOR.get(z, "#CBD5E1"),
             edgecolors="#090D16", linewidths=0.9, alpha=0.92, zorder=5 + 0.001 * float(w_at[idx_a]),
         )
 
-    # Subtle key atom/fragment callouts for Heme (with dark halo for readability)
-    if case == "heme" and st["fe_idx"] >= 0:
+    # Subtle key atom/fragment callouts for Heme and HCl (with dark halo for readability)
+    if case == "hcl":
+        import matplotlib.patheffects as pe
+        halo_pe = [pe.withStroke(linewidth=2.8, foreground="#090D16", alpha=0.92)]
+        for idx_a in range(len(iz)):
+            z = int(iz[idx_a])
+            lbl = "Cl" if z == 17 else "H"
+            col_l = "#86EFAC" if z == 17 else "#F8FAFC"
+            ax_m.text(
+                u_at[idx_a], v_at[idx_a] + (0.34 if z == 17 else 0.28), lbl,
+                color=col_l, fontsize=11.0, fontweight="bold", ha="center", path_effects=halo_pe, zorder=7,
+            )
+    elif case == "heme" and st["fe_idx"] >= 0:
         import matplotlib.patheffects as pe
         halo_pe = [pe.withStroke(linewidth=2.6, foreground="#090D16", alpha=0.9)]
         fi = st["fe_idx"]
@@ -1208,7 +1298,7 @@ def _render_single_frame(frame_idx: int) -> bytes:
         )
     elif is_long_mode and t_now > st["pump_end_fs"]:
         ax_m.text(cx_e, cy_e, "FREE", color="#64748B", fontsize=7.5, ha="center", va="center", fontweight="bold", zorder=7)
-    ax_m.text(cx_e, cy_e - r_comp - 0.55, "Laser E(t)", color="#A3E635", fontsize=8.0, ha="center", fontweight="bold", zorder=7)
+    ax_m.text(cx_e, cy_e - r_comp - 0.068 * v_lim, "Laser E(t)", color="#A3E635", fontsize=8.0, ha="center", fontweight="bold", zorder=7)
 
     # Live induced dipole vector Delta mu(t) anchored near origin
     du = float(np.dot(d_dip[frame_idx], st["u_vec"]))
@@ -1225,11 +1315,12 @@ def _render_single_frame(frame_idx: int) -> bytes:
             )
         )
 
-    # Scale bar (2 Å) in bottom-right
-    sx0 = 0.58 * u_lim
+    # Scale bar (1 Å for HCl, 2 Å for biomolecules) in bottom-right
+    bar_ang = 1.0 if case == "hcl" else 2.0
+    sx0 = 0.56 * u_lim
     sy0 = -0.84 * v_lim
-    ax_m.plot([sx0, sx0 + 2.0], [sy0, sy0], color="#E2E8F0", linewidth=2.2, zorder=7)
-    ax_m.text(sx0 + 1.0, sy0 + 0.30, "2.0 Å", color="#E2E8F0", fontsize=8.2, ha="center", zorder=7)
+    ax_m.plot([sx0, sx0 + bar_ang], [sy0, sy0], color="#E2E8F0", linewidth=2.2, zorder=7)
+    ax_m.text(sx0 + 0.5 * bar_ang, sy0 + 0.042 * v_lim, f"{bar_ang:.1f} Å", color="#E2E8F0", fontsize=8.2, ha="center", zorder=7)
 
     # Color-coded legend pill at top of molecular canvas
     from matplotlib.lines import Line2D
@@ -1266,10 +1357,21 @@ def _render_single_frame(frame_idx: int) -> bytes:
     ax1 = fig.add_subplot(gs[0, 1])
     ax1.set_facecolor("#111827")
     if is_long_mode:
-        ev_grid, spec_cur = _compute_uvvis_np(d_dip_plot[: max(12, k_plot_now + 1)], st["dt_macro"], e_max_ev=10.0)
+        e_lo, e_hi = st["e_min_ev"], st["e_max_ev"]
+        ev_grid, spec_cur = _compute_uvvis_np(
+            d_dip_plot[: max(12, k_plot_now + 1)], st["dt_macro"], e_min_ev=e_lo, e_max_ev=e_hi
+        )
         s_peak_cur = float(np.max(spec_cur))
         spec_norm = (spec_cur / s_peak_cur) if s_peak_cur > 1e-12 else spec_cur
-        if is_ultra_long:
+        has_exact_ref = len(st["ev_ref_exact"]) > 0
+        if has_exact_ref:
+            ax1.plot(
+                st["ev_ref_exact"], st["spec_ref_exact"], color="#F59E0B", lw=1.15, ls="--", alpha=0.88,
+                label="Exact 1M JAX",
+            )
+            ax1.fill_between(ev_grid, 0.0, spec_norm, color="#38BDF8", alpha=0.22)
+            ax1.plot(ev_grid, spec_norm, color="#38BDF8", lw=1.35, label=f"Neural {t_now:.1f} fs")
+        elif is_ultra_long:
             # 3-tier resolution comparison: 2.4 fs (1x blurry) vs 24 fs (10x bands) vs live ->240 fs (100x lines)!
             ax1.plot(
                 st["ev_short"], st["spec_short"], color="#475569", lw=0.95, ls=":",
@@ -1295,12 +1397,12 @@ def _render_single_frame(frame_idx: int) -> bytes:
             color="#E2E8F0", fontsize=9.0, fontweight="bold", pad=4,
         )
         ax1.set_xlabel("Excitation Energy [eV]", color="#94A3B8", fontsize=7.5, labelpad=1)
-        ax1.set_xlim(0.3, 10.0)
+        ax1.set_xlim(e_lo, e_hi)
         ax1.set_ylim(0.0, 1.24)
         ax1.set_yticks([0.0, 0.5, 1.0])
         ax1.legend(
-            loc="upper right", fontsize=6.8 if is_ultra_long else 7.0, frameon=True, facecolor="#111827",
-            edgecolor="none", framealpha=0.80, labelcolor="#CBD5E1", ncol=3 if is_ultra_long else 2,
+            loc="upper right", fontsize=6.8 if (is_ultra_long and not has_exact_ref) else 7.0, frameon=True, facecolor="#111827",
+            edgecolor="none", framealpha=0.80, labelcolor="#CBD5E1", ncol=3 if (is_ultra_long and not has_exact_ref) else 2,
         )
     else:
         e_mag_f = np.linalg.norm(e_fine, axis=1)
@@ -1427,8 +1529,12 @@ def run_render(args: argparse.Namespace) -> None:
     t_fs_frames = np.asarray(d["t_fs_frames"], dtype=np.float64)
     t_fs_fine = np.asarray(d["t_fs_fine"], dtype=np.float64)
     dt_macro = float(d["dt_macro"])
-    is_long_mode = float(t_fs_frames[-1]) >= 8.0
+    ev_ref_exact = np.asarray(d["ev_ref_exact"], dtype=np.float64) if "ev_ref_exact" in d.files else np.zeros((0,), dtype=np.float64)
+    spec_ref_exact = np.asarray(d["spec_ref_exact"], dtype=np.float64) if "spec_ref_exact" in d.files else np.zeros((0,), dtype=np.float64)
+    is_long_mode = (float(t_fs_frames[-1]) >= 8.0) or (case == "hcl")
     is_ultra_long = float(t_fs_frames[-1]) >= 80.0
+    e_min_ev = 1.5 if case == "hcl" else 0.3
+    e_max_ev = 24.0 if case == "hcl" else 10.0
 
     # Precompute 2.4 fs (1x) and 24 fs (10x) reference spectra for live sharpening comparison!
     ev_short = spec_short = np.zeros((0,), dtype=np.float64)
@@ -1436,12 +1542,12 @@ def run_render(args: argparse.Namespace) -> None:
     pump_end_fs = 0.0
     if is_long_mode:
         n_short = min(len(d_dip_plot), max(32, int(round(2.4 / (dt_macro * FS_PER_AU)))))
-        ev_short, s_sh = _compute_uvvis_np(d_dip_plot[:n_short], dt_macro, e_max_ev=10.0)
+        ev_short, s_sh = _compute_uvvis_np(d_dip_plot[:n_short], dt_macro, e_min_ev=e_min_ev, e_max_ev=e_max_ev)
         if np.max(s_sh) > 1e-12:
             spec_short = s_sh / float(np.max(s_sh))
         if is_ultra_long:
             n_mid = min(len(d_dip_plot), max(64, int(round(24.0 / (dt_macro * FS_PER_AU)))))
-            ev_mid, s_md = _compute_uvvis_np(d_dip_plot[:n_mid], dt_macro, e_max_ev=10.0)
+            ev_mid, s_md = _compute_uvvis_np(d_dip_plot[:n_mid], dt_macro, e_min_ev=e_min_ev, e_max_ev=e_max_ev)
             if np.max(s_md) > 1e-12:
                 spec_mid = s_md / float(np.max(s_md))
         e_norm_f = np.linalg.norm(e_fine, axis=1)
@@ -1470,7 +1576,7 @@ def run_render(args: argparse.Namespace) -> None:
 
     # Fragment charge trajectories in millielectrons (me-) at full plot resolution
     frag_dq = []
-    frag_max_me = 1.0
+    frag_max_me = 1e-3
     for nm, idx_list, col_f in meta["fragments"]:
         ser = np.sum(dq_plot[:, idx_list], axis=1) * 1000.0
         frag_dq.append((nm, col_f, ser))
@@ -1511,6 +1617,10 @@ def run_render(args: argparse.Namespace) -> None:
         "dt_macro": dt_macro,
         "is_long_mode": is_long_mode,
         "is_ultra_long": is_ultra_long,
+        "e_min_ev": e_min_ev,
+        "e_max_ev": e_max_ev,
+        "ev_ref_exact": ev_ref_exact,
+        "spec_ref_exact": spec_ref_exact,
         "ev_short": ev_short,
         "spec_short": spec_short,
         "ev_mid": ev_mid,
@@ -1563,6 +1673,8 @@ def run_render(args: argparse.Namespace) -> None:
 
     # Save 3 keyframe PNGs (peak excitation, peak dipole, free coherent ringing / resolved spectrum)
     idx_laser = int(np.argmax(np.linalg.norm(e_frames, axis=1)))
+    if case == "hcl" and idx_laser == 0:
+        idx_laser = min(2, n_frames - 1)
     idx_dip = int(np.argmax(np.linalg.norm(d_dip, axis=1)))
     idx_ring = (n_frames - 1) if is_long_mode else int(0.82 * (n_frames - 1))
     key_map: dict[int, list[str]] = {}
@@ -1613,7 +1725,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Simulate & render real-time neural TD-DFT charge animations.")
     ap.add_argument("--mode", choices=["simulate", "render"], required=True)
     # Simulate options
-    ap.add_argument("--case", choices=["heme", "gfp77"], default="heme")
+    ap.add_argument("--case", choices=["heme", "gfp77", "hcl"], default="heme")
     ap.add_argument("--pulse", choices=["soret_laser", "long_pump", "kick"], default="soret_laser")
     ap.add_argument("--n-exact-steps", type=int, default=0)
     ap.add_argument("--macro-k", type=int, default=0)
@@ -1621,6 +1733,7 @@ def main() -> None:
     ap.add_argument("--grid-res", type=int, default=144)
     ap.add_argument("--out-dir", default="py/neural_tddft_artifacts")
     ap.add_argument("--out-name", default="")
+    ap.add_argument("--ref-dipole", default="")
     # Render options
     ap.add_argument("--data", default="py/neural_tddft_artifacts/anim_heme_data.npz")
     ap.add_argument("--out", default="py/neural_tddft_artifacts/anim_heme_tddft")

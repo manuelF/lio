@@ -466,7 +466,7 @@
 
     .caveat-grid {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
+      grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 14px;
       margin-top: 6px;
     }
@@ -556,7 +556,7 @@
           <button id="g-mode-10x" onclick="setAllHorizon('10x')">10× (24 fs)</button>
           <button id="g-mode-1x" onclick="setAllHorizon('1x')">1× (2.4 fs)</button>
         </div>
-        <button id="btn-sync-play" onclick="toggleAll()">⏸ Pause Both</button>
+        <button id="btn-sync-play" onclick="toggleAll()">⏸ Pause All</button>
         <button id="btn-sync-restart" onclick="restartAll()">↺ Sync Restart</button>
         <button id="btn-layout" onclick="toggleLayout()">◫ Side-by-Side</button>
       </div>
@@ -718,6 +718,60 @@
           <div class="kf-row" id="kf-gfp77"></div>
         </div>
       </article>
+
+      <!-- ==================== CARD 3: HCL (DIRECT 1M-STEP GROUND TRUTH) ==================== -->
+      <article class="card" id="card-hcl">
+        <div class="card-head">
+          <div>
+            <div class="card-title">3. 2-Atom Open-Shell HCl — Direct 1M-Step Ground-Truth Validation (<code>07_TDDFTHCL</code>)</div>
+            <div class="card-sub" id="sub-hcl"></div>
+          </div>
+          <div class="card-head-right">
+            <div class="seg-group" role="group" aria-label="HCl horizon toggle">
+              <button id="seg-hcl-100x" class="seg-on" onclick="setHorizon('hcl', '100x')">100× (1.0M · 96.8 fs)</button>
+              <button id="seg-hcl-10x" onclick="setHorizon('hcl', '10x')">10× (100k · 9.7 fs)</button>
+              <button id="seg-hcl-1x" onclick="setHorizon('hcl', '1x')">1× (10k · 0.97 fs)</button>
+            </div>
+            <span class="pill emerald" id="badge-hcl">25.9× Fort / 38.6× JAX (steady)</span>
+          </div>
+        </div>
+
+        <div class="media-wrap">
+          <video id="vid-hcl" autoplay loop muted playsinline controls poster="anim_hcl_100x_tddft_coherent_ringing.png">
+            <source id="src-hcl" src="anim_hcl_100x_tddft.mp4" type="video/mp4" />
+          </video>
+          <img id="gif-hcl" class="gif-view hidden" src="anim_hcl_100x_tddft.gif" alt="HCl TDDFT GIF animation" />
+        </div>
+
+        <div class="controls">
+          <div class="ctrl-group">
+            <button onclick="togglePlay('hcl')" id="play-hcl">⏸ Pause</button>
+            <button onclick="stepFrame('hcl', -1)" title="Step back 1 frame">◀ −1f</button>
+            <button onclick="stepFrame('hcl', 1)" title="Step forward 1 frame">+1f ▶</button>
+            <button onclick="restartOne('hcl')">↺</button>
+          </div>
+          <div class="ctrl-group">
+            <span class="ctrl-label">SPEED:</span>
+            <button class="speed-btn" onclick="setSpeed('hcl', 0.25, this)">0.25×</button>
+            <button class="speed-btn" onclick="setSpeed('hcl', 0.5, this)">0.5×</button>
+            <button class="speed-btn active" onclick="setSpeed('hcl', 1.0, this)">1×</button>
+            <button class="speed-btn" onclick="setSpeed('hcl', 1.5, this)">1.5×</button>
+            <button class="speed-btn" onclick="setSpeed('hcl', 2.0, this)">2×</button>
+          </div>
+          <div class="ctrl-group">
+            <button onclick="toggleFormat('hcl')" id="fmt-hcl">Switch to GIF</button>
+            <a class="btn-link" id="dl-hcl" href="anim_hcl_100x_tddft.mp4" download>↓ MP4 (2.52 MB)</a>
+          </div>
+        </div>
+
+        <div class="stats" id="stats-hcl"></div>
+        <div class="peaks-bar" id="peaks-hcl"></div>
+
+        <div class="keyframes">
+          <div class="kf-title">Keyframe Snapshots (Click to Zoom)</div>
+          <div class="kf-row" id="kf-hcl"></div>
+        </div>
+      </article>
     </div>
 
     <!-- ==================== QUANTITATIVE PROOF SUMMARY ==================== -->
@@ -804,20 +858,85 @@
               <td class="num">2.6e-8 / 5.0e-9</td>
               <td class="num">2.33e-7 e</td>
             </tr>
+            <tr class="row-ultra">
+              <td><strong><code>07_TDDFTHCL</code> · 100× (Neural <code>fp32_ns64</code>)</strong></td>
+              <td><code>96.76 fs</code> · <code>1,000,000</code> (<code>K=50×</code>)</td>
+              <td class="num hi-cyan">43 meV (spec_r=0.975)</td>
+              <td class="num">2.02 min (121.1 s)*</td>
+              <td class="num hi">4.67 s steady / 6.43 s w/ JIT</td>
+              <td class="num hi">25.9× Fort / 38.6× JAX</td>
+              <td class="num">9.9e-9 / 2.5e-9</td>
+              <td class="num">1.00e-8 e</td>
+            </tr>
+            <tr>
+              <td><code>07_TDDFTHCL</code> · 100× (Exact <code>lio_jax</code> ref)</td>
+              <td><code>96.76 fs</code> · <code>1,000,000</code> (<code>K=1×</code>)</td>
+              <td class="num">43 meV (13.527 / 19.801 eV)</td>
+              <td class="num">2.02 min (121.1 s)*</td>
+              <td class="num">3.00 min (180.2 s)</td>
+              <td class="num">1.0× Exact JAX ref</td>
+              <td class="num">Energy flat (7e-4 Ha)</td>
+              <td class="num">Ground truth</td>
+            </tr>
+            <tr>
+              <td><code>07_TDDFTHCL</code> · 100× (Legacy Fortran <code>liosolo</code>)</td>
+              <td><code>96.76 fs</code> · <code>1,000,000</code> (<code>K=1×</code>)</td>
+              <td class="num" style="color: var(--orange);">spec_r=0.610 (104 meV shift!)</td>
+              <td class="num">2.02 min (121.1 s)</td>
+              <td class="num">—</td>
+              <td class="num">1.0× Fort ref</td>
+              <td class="num" style="color: var(--orange);">−23.4 Ha drift!</td>
+              <td class="num" style="color: var(--orange);">+0.364 D runaway</td>
+            </tr>
+            <tr class="row-mid">
+              <td><code>07_TDDFTHCL</code> · 10× Medium</td>
+              <td><code>9.68 fs</code> · <code>100,000</code> (<code>K=50×</code>)</td>
+              <td class="num">0.43 eV (2 bands)</td>
+              <td class="num">12.1 s</td>
+              <td class="num">2.55 s (incl. JIT)</td>
+              <td class="num">4.7×–25.9×</td>
+              <td class="num">9.8e-10 / 2.5e-10</td>
+              <td class="num">1.16e-9 e</td>
+            </tr>
+            <tr>
+              <td><code>07_TDDFTHCL</code> · 1× Short</td>
+              <td><code>0.97 fs</code> · <code>10,000</code> (<code>K=50×</code>)</td>
+              <td class="num">4.27 eV (blurry)</td>
+              <td class="num">1.2 s</td>
+              <td class="num">1.10 s (incl. JIT)</td>
+              <td class="num">1.1×–25.9×</td>
+              <td class="num">7.6e-11 / 2.0e-11</td>
+              <td class="num">3.49e-10 e</td>
+            </tr>
           </tbody>
         </table>
       </div>
+      <p style="margin-top: 10px; margin-bottom: 0; font-size: 0.79rem;">
+        *On <code>07_TDDFTHCL</code>, all three engines ran the full <code>1,000,000</code> exact steps directly: even including
+        100% of cold-start setup (SCF <code>0.98 s</code> + <code>Q_rij</code> <code>0.07 s</code> + 6×1k training trajectories
+        <code>9.52 s</code> + Stage-0 training <code>4.39 s</code> + JIT + 1M rollout = <code>20.96 s</code>), neural is
+        <code>5.8×</code> faster than Fortran+CUDA (<code>121.1 s</code>) and <code>8.6×</code> faster than Exact <code>lio_jax</code>
+        (<code>180.2 s</code>).
+      </p>
     </section>
 
     <!-- ==================== SCIENTIFIC INTERPRETATION & LITERATURE CONTEXT ==================== -->
     <section class="section">
-      <h2>Physical Interpretation &amp; Literature Sanity Check</h2>
+      <h2>Physical Interpretation, Direct 1M-Step Ground-Truth Audit &amp; Literature Check</h2>
       <p>
-        Every spectral peak above reproduces exact LIO PBE/DZVP RT-TDDFT (verified head-to-head against Fortran+CUDA
-        <code>liosolo</code>). Comparing against experimental spectroscopy clarifies what is physical vs. inherited from
-        the underlying DFT functional and frozen-nuclei approximation:
+        Every spectral peak above reproduces exact LIO PBE/DZVP RT-TDDFT. On <code>07_TDDFTHCL</code> we directly ran all
+        three engines for the full <code>1,000,000</code> steps; on Heme and GFP77 we cross-checked against published experimental
+        and TD-DFT literature:
       </p>
       <div class="caveat-grid">
+        <div class="caveat-box">
+          <h3 class="ok">✓ Direct 1M-Step Ground-Truth Proof (HCl)</h3>
+          Over <code>1,000,000</code> exact steps on <code>07_TDDFTHCL</code>, our unitary neural surrogate (trained on just
+          <code>0.6%</code> = <code>6,000</code> steps) matches Exact <code>lio_jax</code> to <code>spec_r = 0.975–0.980</code>
+          (<code>6.5–13.0 meV</code> peak error at <code>13.53 / 19.80 eV</code>, flat <code>0.0043 D</code> amplitude) —
+          actually <em>outperforming</em> legacy Fortran+CUDA <code>liosolo</code>, whose FP32 <code>g2g</code>/BCH Magnus drifts
+          by <code>−23.4 Ha</code> and <code>+0.364 D</code> (<code>spec_r = 0.610</code>, <code>104 meV</code> shift + 5 fake sidebands).
+        </div>
         <div class="caveat-box">
           <h3 class="ok">✓ Heme Q &amp; Soret Bands (Physically Real)</h3>
           Published nitrosyl/histidine Fe(II) heme spectra show visible Q-bands (<code>~1.9–2.5 eV</code>) and an
@@ -844,7 +963,7 @@
     </section>
 
     <footer>
-      LIO-JAX · branch <code>neural-tddft</code> · Generated by <code>py/lio_jax/neural_tddft/animate.py</code> · Cached checkpoints: <code>ckpt_heme_gl4_ns64.npz</code> &amp; <code>ckpt_gfp77_gl4_ns64.npz</code>
+      LIO-JAX · branch <code>neural-tddft</code> · Generated by <code>py/lio_jax/neural_tddft/animate.py</code> · Cached checkpoints: <code>ckpt_heme_gl4_ns64.npz</code>, <code>ckpt_gfp77_gl4_ns64.npz</code> &amp; <code>ckpt_hcl_gl4_ns64.npz</code>
     </footer>
   </div>
 
@@ -857,7 +976,7 @@
   </div>
 
   <script>
-    const IDS = ["heme", "gfp77"];
+    const IDS = ["heme", "gfp77", "hcl"];
     const FPS = 30.0;
 
     const DATA = {
@@ -990,11 +1109,76 @@
             { src: "anim_gfp77_tddft_coherent_ringing.png", label: "Coherent Ringing (1.98 fs)", cap: "GFP77 1× (10k steps) — Post-Laser Coherent Chromophore Breathing (t = 1.983 fs)" }
           ]
         }
+      },
+      hcl: {
+        "100x": {
+          sub: "Spin-polarized UKS HCl (<code>S = 2, M = 21, R = 16, core = 5</code>) · <strong>1,000,000 exact steps (96.76 fs = 0.097 ps)</strong> · Panel 1 overlays Exact 1M <code>lio_jax</code> ground truth directly!",
+          badge: "25.9× Fort / 38.6× JAX (5.8× / 8.6× cold-start)",
+          mp4: "anim_hcl_100x_tddft.mp4",
+          mp4Size: "2.52 MB",
+          gif: "anim_hcl_100x_tddft.gif",
+          poster: "anim_hcl_100x_tddft_coherent_ringing.png",
+          stats: [
+            { k: "Exact Horizon", v: "1,000,000 steps (96.76 fs)", cls: "cyan" },
+            { k: "Neural vs Exact (1M)", v: "4.67 s vs 121 s Fort / 180 s JAX", cls: "emerald" },
+            { k: "1M Spectrum vs Exact JAX", v: "spec_r = 0.975 (ΔE ≈ 43 meV)", cls: "violet" },
+            { k: "End |Δμ| vs Ground Truth", v: "0.0043 vs 0.0041 D (Fort: 0.36 D!)", cls: "orange" },
+            { k: "Quantum Invariants", v: "ΔTr 9.9e-9 · Idem 2.5e-9", cls: "emerald" }
+          ],
+          peaks: "<strong>Direct 1M-Step Ground-Truth Match (Exact JAX → Neural):</strong> Dominant peak <strong><code>13.527 → 13.514 eV</code> (<code>13.0 meV</code> / <code>0.10%</code>)</strong> · Second peak <strong><code>19.801 → 19.808 eV</code> (<code>6.5 meV</code> / <code>0.03%</code>)</strong> · Beats legacy Fortran+CUDA (<code>spec_r = 0.610</code>, <code>104 meV</code> shift &amp; <code>−23.4 Ha</code> drift)!",
+          keyframes: [
+            { src: "anim_hcl_100x_tddft_peak_laser.png", label: "Early Sloshing (0.48 fs)", cap: "HCl 100× (1.0M steps) — Initial σ+π Charge Sloshing vs Exact 1M JAX Stick Spectrum" },
+            { src: "anim_hcl_100x_tddft_peak_dipole.png", label: "Peak Dipole", cap: "HCl 100× (1.0M steps) — Peak Cl 3p π / H–Cl σ Polarization" },
+            { src: "anim_hcl_100x_tddft_coherent_ringing.png", label: "1M Exact Overlay (96.8 fs)", cap: "HCl 100× (1.0M steps) — Neural 96.8 fs Spectrum Overlapping Exact 1M JAX Ground Truth (spec_r = 0.975, Flat ±1.2 me⁻)" }
+          ]
+        },
+        "10x": {
+          sub: "Spin-polarized UKS HCl (<code>S = 2, M = 21, R = 16</code>) · <strong>100,000 exact steps (9.68 fs)</strong> · Same diagonal kick overlaid against Exact 1M <code>lio_jax</code> stick peaks",
+          badge: "4.7×–25.9× vs Fortran+CUDA",
+          mp4: "anim_hcl_10x_tddft.mp4",
+          mp4Size: "1.78 MB",
+          gif: "anim_hcl_10x_tddft.gif",
+          poster: "anim_hcl_10x_tddft_coherent_ringing.png",
+          stats: [
+            { k: "Exact Horizon", v: "100,000 steps (9.68 fs)", cls: "cyan" },
+            { k: "Neural vs Fortran", v: "2.55 s (w/ JIT) vs 12.1 s", cls: "emerald" },
+            { k: "UV-Vis Resolution", v: "ΔE ≈ 0.43 eV (2 bands)", cls: "violet" },
+            { k: "Max |Δq| / Neutrality", v: "1.30 me⁻ · 1.2e-9 e", cls: "orange" },
+            { k: "Quantum Invariants", v: "ΔTr 9.8e-10 · Idem 2.5e-10", cls: "emerald" }
+          ],
+          peaks: "<strong>10× Medium Horizon (9.68 fs):</strong> Clearly separates both HCl electronic bands directly under the Exact 1M <code>lio_jax</code> dashed needles (<code>13.53 eV</code> &amp; <code>19.80 eV</code>) with clean mirror-symmetric Cl ↔ H charge oscillations (<code>±1.3 me⁻</code>).",
+          keyframes: [
+            { src: "anim_hcl_10x_tddft_peak_laser.png", label: "Early Kick Response", cap: "HCl 10× (100k steps) — Early Kick Response & Broadband Envelope" },
+            { src: "anim_hcl_10x_tddft_peak_dipole.png", label: "Peak Dipole", cap: "HCl 10× (100k steps) — Peak Cl ↔ H Dipole Polarization" },
+            { src: "anim_hcl_10x_tddft_coherent_ringing.png", label: "0.43 eV Bands (9.68 fs)", cap: "HCl 10× (100k steps) — Both HCl Bands Resolving Under Exact 1M JAX Needles (t = 9.676 fs)" }
+          ]
+        },
+        "1x": {
+          sub: "Spin-polarized UKS HCl (<code>S = 2, M = 21, R = 16</code>) · 10,000 exact steps (<code>0.97 fs</code>) — attosecond-resolved individual Cl 3p / H 1s oscillation cycles!",
+          badge: "1.1×–25.9× vs Fortran",
+          mp4: "anim_hcl_tddft.mp4",
+          mp4Size: "0.84 MB",
+          gif: "anim_hcl_tddft.gif",
+          poster: "anim_hcl_tddft_coherent_ringing.png",
+          stats: [
+            { k: "Exact Horizon", v: "10,000 steps (0.97 fs)", cls: "cyan" },
+            { k: "Neural vs Fortran", v: "1.10 s (w/ JIT) vs 1.2 s", cls: "emerald" },
+            { k: "UV-Vis Resolution", v: "ΔE ≈ 4.27 eV (blurry)", cls: "" },
+            { k: "Max |Δq| / Neutrality", v: "1.20 me⁻ · 3.5e-10 e", cls: "orange" },
+            { k: "Quantum Invariants", v: "ΔTr 7.6e-11 · Idem 2.0e-11", cls: "emerald" }
+          ],
+          peaks: "<strong>1× Attosecond Window (0.97 fs):</strong> Shows individual ~300-attosecond Cl ↔ H charge cycles in slow motion while Panel 1 starts as a broad 4.3 eV dome; switch to <strong>100× (96.8 fs)</strong> to watch it collapse onto the exact <code>13.53 / 19.80 eV</code> needles!",
+          keyframes: [
+            { src: "anim_hcl_tddft_peak_laser.png", label: "Initial Kick", cap: "HCl 1× (10k steps) — Attosecond Kick Onset" },
+            { src: "anim_hcl_tddft_peak_dipole.png", label: "Peak Dipole", cap: "HCl 1× (10k steps) — Peak Axial+Transverse Polarization" },
+            { src: "anim_hcl_tddft_coherent_ringing.png", label: "Attosecond Cycles (0.97 fs)", cap: "HCl 1× (10k steps) — Textbook Cl 3p / H 1s Electron Sloshing & Blurry 4.3 eV Dome (t = 0.968 fs)" }
+          ]
+        }
       }
     };
 
-    const currentHorizon = { heme: "100x", gfp77: "100x" };
-    const currentSpeed = { heme: 1.0, gfp77: 1.0 };
+    const currentHorizon = { heme: "100x", gfp77: "100x", hcl: "100x" };
+    const currentSpeed = { heme: 1.0, gfp77: 1.0, hcl: 1.0 };
 
     function getVid(id) { return document.getElementById("vid-" + id); }
 
@@ -1122,13 +1306,13 @@
         if (allPlaying) { v.play(); btn.textContent = "⏸ Pause"; }
         else { v.pause(); btn.textContent = "▶ Play"; }
       });
-      document.getElementById("btn-sync-play").textContent = allPlaying ? "⏸ Pause Both" : "▶ Play Both";
+      document.getElementById("btn-sync-play").textContent = allPlaying ? "⏸ Pause All" : "▶ Play All";
     }
 
     function restartAll() {
       IDS.forEach(restartOne);
       allPlaying = true;
-      document.getElementById("btn-sync-play").textContent = "⏸ Pause Both";
+      document.getElementById("btn-sync-play").textContent = "⏸ Pause All";
     }
 
     function toggleLayout() {
@@ -1152,9 +1336,10 @@
       if (e.key === "Escape") closeLightbox();
     });
 
-    // Initialize both cards in 100x sub-picosecond mode
+    // Initialize all 3 cards in 100x mode
     renderCard("heme", "100x", true);
     renderCard("gfp77", "100x", true);
+    renderCard("hcl", "100x", true);
   </script>
 </body>
 </html>

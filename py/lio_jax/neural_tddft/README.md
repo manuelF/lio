@@ -171,8 +171,16 @@ source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHO
 PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
   --data py/neural_tddft_artifacts/anim_gfp77_100x_data.npz --out py/neural_tddft_artifacts/anim_gfp77_100x_tddft --fps 30 --workers 6
 
-# 10x Long-Horizon (23-24 fs): use --n-exact-steps 240000 (heme, 5.2 min) / 100000 (gfp77, 2.7 min)
-# 1x Short Baseline (2.3-2.4 fs): use --pulse soret_laser --n-exact-steps 24000 (heme) / 10000 (gfp77)
+# 100x Direct 1M-Step Ground-Truth Validation on HCl (07_TDDFTHCL): 1,000,000 exact steps = 96.76 fs (4.7 s steady vs 121 s Fortran / 180 s Exact JAX!)
+source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_ALLOCATOR=platform \
+  JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
+  py/.venv/bin/python -m lio_jax.neural_tddft.animate \
+  --mode simulate --case hcl --pulse kick --n-exact-steps 1000000 --macro-k 50 --n-frames 400 --out-name anim_hcl_100x_data
+PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
+  --data py/neural_tddft_artifacts/anim_hcl_100x_data.npz --out py/neural_tddft_artifacts/anim_hcl_100x_tddft --fps 30 --workers 6
+
+# 10x Long-Horizon (23-24 fs): use --n-exact-steps 240000 (heme, 5.2 min) / 100000 (gfp77, 2.7 min) / 100000 (hcl, 2.5 s)
+# 1x Short Baseline: use --pulse soret_laser --n-exact-steps 24000 (heme) / 10000 (gfp77), or --pulse kick --n-exact-steps 10000 (hcl)
 ```
 
 *(For horizons `> 8,000` macro-steps, `animate.py` automatically engages its bit-exact two-phase chunked propagator: exact Filon quadrature during the 2 fs pump followed by zero-field `v_pack=None` chunks with live progress logging and 10× lower peak VRAM. Open `py/neural_tddft_artifacts/tddft_animations.html` in a browser to compare `100× (240 fs)` ↔ `10× (24 fs)` ↔ `1× (2.4 fs)` interactively.)*
