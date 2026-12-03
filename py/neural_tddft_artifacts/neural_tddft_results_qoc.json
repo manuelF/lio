@@ -1,0 +1,45 @@
+{
+  "grad_check_rks_h2o": {
+    "loss_val": 0.00030473092189861264,
+    "grad_ad_norm": 0.023040552514497305,
+    "grad_fd_norm": 0.023040553570165268,
+    "max_abs_err": 1.8589558295478703e-09,
+    "rel_err": 9.967766572777959e-08
+  },
+  "grad_check_uks_hcl": {
+    "loss_val": 2.019589774002535e-05,
+    "grad_ad_norm": 0.0015152174760670115,
+    "grad_fd_norm": 0.0015152172418358538,
+    "max_abs_err": 4.170611868012375e-10,
+    "rel_err": 2.986406549519959e-07
+  },
+  "qoc_exact_h2o": {
+    "homo_lumo_excitation": {
+      "initial_loss": -0.00033441030116813843,
+      "final_loss": -0.4035962892005521,
+      "initial_metric": 0.00034481158188595,
+      "final_metric": 0.40461129868207424,
+      "improvement_ratio": 1173.4272279053075,
+      "final_fluence": 0.03383364938406946,
+      "wall_time_s": 22.776734384999145
+    },
+    "dipole_drive": {
+      "initial_loss": 2.0620120655448066,
+      "final_loss": 0.17008819108172615,
+      "initial_metric": 0.06496989394533066,
+      "final_metric": 1.5673208976874522,
+      "improvement_ratio": 24.12380261858338,
+      "final_fluence": 0.030563447519757956,
+      "wall_time_s": 23.644760427006986
+    },
+    "charge_transfer": {
+      "initial_loss": -1.146737345108243e-05,
+      "final_loss": -0.03815669741354858,
+      "initial_metric": 0.004676393286379366,
+      "final_metric": 0.19786801827070377,
+      "improvement_ratio": 42.31209955052784,
+      "final_fluence": 0.03316850802756584,
+      "wall_time_s": 23.753957341017667
+    }
+  }
+}

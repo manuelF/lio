@@ -984,13 +984,15 @@ def _invariants_from_scalar_grad_hess(
     min_prec: jax.Array,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     grad2 = gx * gx + gy * gy + gz * gz
-    dgrad = jnp.sqrt(grad2)
-    safe_dgrad = jnp.sqrt(jnp.maximum(grad2, min_prec))
+    pos_grad = grad2 > min_prec
+    safe_grad2 = jnp.where(pos_grad, grad2, jnp.ones_like(grad2))
+    safe_dgrad = jnp.sqrt(safe_grad2)
+    dgrad = jnp.where(pos_grad, safe_dgrad, jnp.zeros_like(grad2))
     num = (
         gx * gx * hxx + gy * gy * hyy + gz * gz * hzz
         + 2.0 * (gx * gy * hxy + gx * gz * hxz + gy * gz * hyz)
     )
-    delgrad = jnp.where(grad2 > min_prec, num / safe_dgrad, jnp.zeros_like(dgrad))
+    delgrad = jnp.where(pos_grad, num / safe_dgrad, jnp.zeros_like(dgrad))
     rlap = hxx + hyy + hzz
     return dgrad, delgrad, rlap
 
