@@ -3,7 +3,7 @@
 - **Date:** 2026-12-02 / 2026-12-03
 - **Branch:** `neural-tddft`
 - **Plan Reference:** [`neural_unitary_tddft_plan_2026_12_02.md`](neural_unitary_tddft_plan_2026_12_02.md)
-- **Implementation:** [`py/lio_jax/neural_tddft/`](../../py/lio_jax/neural_tddft/) (`physics.py`, `diff_tddft.py`, `optimal_control.py`, `model.py`, `data.py`, `train.py`, `benchmark.py`)
+- **Implementation & Usage README:** [`py/lio_jax/neural_tddft/README.md`](../../py/lio_jax/neural_tddft/README.md) (`physics.py`, `diff_tddft.py`, `optimal_control.py`, `model.py`, `data.py`, `train.py`, `benchmark.py`)
 - **Automated Tests:** [`py/tests/test_neural_tddft.py`](../../py/tests/test_neural_tddft.py) (`9/9 PASS`) + existing `lio_jax` regression suite (zero regressions)
 - **Hardware:** NVIDIA RTX 3080 Ti (12 GB VRAM, SM 8.6 Ampere), JAX `0.12.1`, FP64/FP32 IEEE exact (`jax_default_matmul_precision = "highest"`)
 - **Saved Raw JSON Artifacts:** `py/neural_tddft_artifacts/neural_tddft_results_{qoc,hcl,agua_ablation,open_shell,large_bio,large_bio_fullvirt,gfp77_proof,heme_proof}.json`
@@ -43,7 +43,28 @@ We implemented, iterated on, trained, and relentlessly validated a **two-pillar 
 
 ---
 
-## 2. Iterative Engineering Discoveries (Why V3 Beat V1 by 10×–50×)
+## 2. Method Architecture, Data Pipeline, Drift Prevention & Key Engineering Discoveries
+
+### 2.1 Method Overview: What Is Learned, What Data Is Generated, and How Drift Is Eliminated
+
+1. **Hamiltonian Decomposition (Exact Physics + Compact Neural XC):**
+   Rather than learning a black-box map $(\boldsymbol{\rho}_t, \mathbf{E}_t) \mapsto \boldsymbol{\rho}_{t+\Delta T}$, `GL4-HybridRIJ-XC` decomposes the Liouville–von Neumann generator $\mathbf{F}(\boldsymbol{\rho}, t) = \mathbf{F}_0 + \mathbf{V}_{\text{ext}}(t) + \Delta\mathbf{F}_J(\boldsymbol{\rho}) + \Delta\mathbf{V}_{\text{xc}}(\boldsymbol{\rho})$ into four pieces:
+   - **Free evolution ($\mathbf{F}_0 = \operatorname{diag}\boldsymbol{\varepsilon}$):** exact $O(R^2)$ elementwise phase rotation in the ground-state MO basis (freezing only `< -5 Ha` deep cores while keeping 100% of valence + virtual orbitals).
+   - **External laser field ($\mathbf{V}_{\text{ext}}(t) = \mathbf{E}(t)\cdot\mathbf{D}$):** exact alias-free piecewise-linear Filon integration of $\mathbf{E}(t)$ (zero learned parameters → exact zero-shot generalization to unseen pulse shapes, chirps, polarizations, and macro-steps `K`).
+   - **Coulomb electrostatics ($\Delta\mathbf{F}_J$):** exact active-space Dunlap RI-J via packed symmetric upper-triangle tensor $\mathbf{Q}$ (`(S, Md, R(R+1)/2)`), fused in a single pass with auxiliary-space XC.
+   - **Exchange–correlation ($\Delta\mathbf{V}_{\text{xc}}^\theta(\operatorname{Re}\Delta\boldsymbol{\rho})$):** the *only* learned component — a bias-free, strictly real-symmetric neural operator combining LIO's 3D auxiliary-density space ($\mathbf{c} \mapsto \Delta\mathbf{c}_{\text{xc}}(\mathbf{c}) \mapsto \mathbf{Q}^\top \Delta\mathbf{c}_{\text{xc}}$) with low-rank factored MO modes (`factored_rank = 8`).
+2. **Training Data Generation & Predicted Quantities:**
+   - Per geometry, we run `6` short exact fine-step trajectories (`~280–300` exact steps each = `1,680–1,800` exact steps total: 3 axial kicks, 1 oblique kick, 2 resonant chirped pulses) and extract `210–300` exact snapshots of $(\mathbf{R}_i = \operatorname{Re}(\boldsymbol{\rho}_i^{\text{act}} - \boldsymbol{\rho}_0^{\text{act}}),\;\Delta\mathbf{V}_{\text{xc},i}^{\text{exact}})$ — providing `125–171M` exact scalar operator entries for Stage-0 supervision (`10–62 s` training time).
+   - At inference, the network outputs $\Delta\mathbf{V}_{\text{xc}}^\theta(\mathbf{R})$, which feeds into the 4th-order Gauss–Legendre interaction-picture unitary propagator (`GL4-IP`) to output $\boldsymbol{\rho}(t_n)$, time-dependent dipoles $\boldsymbol{\mu}(t_n)$, and optical absorption spectra $S(\omega)$.
+3. **Six Structural Anti-Drift Safeguards (Keeping 50,000-Step Rollouts Stable):**
+   - **Exact Lie-group unitarity** ($\boldsymbol{\rho}_{n+1} = \mathbf{U}_n\boldsymbol{\rho}_n\mathbf{U}_n^\dagger$ with strictly Hermitian $\mathbf{H}_{\text{eff}}$) mathematically preserves Hermiticity, trace, idempotency, and Pauli bounds $[0, s]$.
+   - **Exact zero-field fixed point:** bias-free layers on $\Delta\boldsymbol{\rho}$ enforce $\Delta\mathbf{V}_{\text{xc}}^\theta(\mathbf{0}) \equiv \mathbf{0}$ identically.
+   - **SCF-subspace canonicalization (`physics.py`):** diagonalizing $\mathbf{F}_0$ separately inside converged SCF occupied and virtual subspaces guarantees $\boldsymbol{\rho}_0^{\text{AO}} = \boldsymbol{\rho}_{\text{SCF}}$ even on `0.016 eV`-gap transition metals (`13_Heme`).
+   - **Timestep-agnostic Stage-0 supervision:** learns the instantaneous physical operator instead of overfitting a fixed rollout horizon.
+   - **FP64 Newton–Schulz polar polish (`fp32_ns64`):** squares FP32 `expm` unitarity error ($\epsilon \mapsto \frac{3}{4}\epsilon^2$), locking 50,000-step drift to `trace_err ~ 1.5e-8–3.7e-8` and `idempotency ~ 7.0e-10–6.9e-9`.
+   - **Streaming invariant monitoring:** `rollout_unitary_streaming_field` tracks exact worst-case FP64 trace & idempotency across 50k steps in constant $O(R^2)$ VRAM.
+
+### 2.2 Iterative Engineering Discoveries (Why V3 Beat V1 by 10×–50×)
 
 Our relentless diagnostic loop uncovered four decisive physics-engineering findings that turned an initial decent pilot into near-exact macro-step RT-TDDFT:
 

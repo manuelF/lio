@@ -150,3 +150,9 @@ py/
 | `lioamber/generalECP.f90`, `faint_cpu/subm_intECP*.f90` | `lio_jax/ecp.py` | `ECPData`, `compute_ecp_integrals/forces()` |
 | `lioamber/cdft/`, `g2g/cuda/kernels/becke.h` | `lio_jax/cdft.py` | `CDFTConfig`, `run_cdft()`, `write_becke_files()` |
 | `lioamber/tbdft_subs.f90` | `lio_jax/tbdft.py` | `TBDFTSetup`, `run_tbdft_scf()`, `run_tbdft_td()` |
+
+---
+
+## 5. Neural Unitary RT-TDDFT & Differentiable Quantum Control (`lio_jax.neural_tddft`)
+
+For the interaction-picture Lie-group unitary neural RT-TDDFT accelerator (`GL4-HybridRIJ-XC`, `30×–249×` steady / `32×–43×` cold-start 50k 3-axis UV-Vis net speedups on `28,272`-atom GFP77 and open-shell Fe(II) Heme) and exact differentiable laser-pulse optimal control, see [`lio_jax/neural_tddft/README.md`](lio_jax/neural_tddft/README.md).
