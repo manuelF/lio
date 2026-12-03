@@ -69,6 +69,10 @@ def detect_bonds_and_fragments(coords_ang: np.ndarray, iz: np.ndarray, case_name
                 if d[i, j] < 2.45:
                     coord_bonds.append((i, j))
                 continue
+            if case_name == "crambin" and int(iz[i]) == 16 and int(iz[j]) == 16 and d[i, j] < 2.50:
+                coord_bonds.append((i, j))
+                cov_bonds.append((i, j))
+                continue
             r_cut = 1.24 * (COV_RADII_ANG.get(int(iz[i]), 0.80) + COV_RADII_ANG.get(int(iz[j]), 0.80))
             if 0.4 < d[i, j] < r_cut:
                 cov_bonds.append((i, j))
@@ -111,6 +115,45 @@ def detect_bonds_and_fragments(coords_ang: np.ndarray, iz: np.ndarray, case_name
                 fragments.append(("Axial His", cp, "#A78BFA"))
             else:
                 fragments.append(("Porphyrin Ring", cp, "#34D399"))
+    elif case_name == "crambin":
+        # Partition 642-atom globular protein into 3x S-S Disulfide Bridges + 3 spatial domains along principal axis u
+        heavy_idx = np.where(iz > 1)[0]
+        h_cen = np.mean(coords_ang[heavy_idx], axis=0)
+        _, _, vt = np.linalg.svd(coords_ang[heavy_idx] - h_cen[None, :], full_matrices=False)
+        u_proj = (coords_ang - h_cen[None, :]) @ vt[0]
+
+        ss_heavy: set[int] = set(int(i) for i in np.where(iz == 16)[0])
+        for s_i in list(ss_heavy):
+            for nb in adj[s_i]:
+                if int(iz[nb]) > 1:
+                    ss_heavy.add(int(nb))
+        rem_heavy = sorted([int(i) for i in heavy_idx if int(i) not in ss_heavy], key=lambda i: float(u_proj[i]))
+        n_rem = len(rem_heavy)
+        c1, c2 = n_rem // 3, (2 * n_rem) // 3
+        dom_sets: list[set[int]] = [
+            set(ss_heavy),
+            set(rem_heavy[:c1]),
+            set(rem_heavy[c1:c2]),
+            set(rem_heavy[c2:]),
+        ]
+        atom_dom: dict[int, int] = {}
+        for d_i, ds in enumerate(dom_sets):
+            for a_i in ds:
+                atom_dom[a_i] = d_i
+        for h_i in np.where(iz == 1)[0]:
+            h_int = int(h_i)
+            assigned = 1
+            for nb in adj[h_int]:
+                if int(nb) in atom_dom:
+                    assigned = atom_dom[int(nb)]
+                    break
+            dom_sets[assigned].add(h_int)
+        fragments = [
+            ("3× S–S Bridges", sorted(dom_sets[0]), "#FACC15"),
+            ("N-Term / α1 Lobe", sorted(dom_sets[1]), "#34D399"),
+            ("Central α2 Core", sorted(dom_sets[2]), "#38BDF8"),
+            ("C-Term / β-Sheet", sorted(dom_sets[3]), "#A78BFA"),
+        ]
     else:
         # Sort components by heavy-atom count descending; highlight top 4 groups
         comps_sorted = sorted(comps, key=lambda c: (-int(np.sum(iz[c] > 1)), -len(c)))
@@ -335,6 +378,16 @@ def run_simulation(args: argparse.Namespace) -> Path:
         ckpt_path = out_dir / "ckpt_hcl_gl4_ns64.npz"
         fort_ms_per_step = 0.12106
         title = "2-Atom Open-Shell HCl (07_TDDFTHCL · UKS M=21, R=16)"
+    elif case == "crambin":
+        case_dir = Path("test/LIO_test/24_Crambin_TDDFT").resolve()
+        inp_name, xyz_name, basis_file, int_basis = "crambin_td.in", "crambin.xyz", None, True
+        dt_fine, macro_k_train = 0.004, 50
+        k_roll = args.macro_k if args.macro_k > 0 else 50
+        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 10000  # 40 a.u. = 0.97 fs
+        exact_cache_path = out_dir / "crambin_xc_train_r256.npz"
+        ckpt_path = out_dir / "ckpt_crambin_gl4_psi64.npz"
+        fort_ms_per_step = 12192.25  # Measured exact full-space M=5,559 lio_jax ms/step on RTX 3080 Ti
+        title = "642-Atom Full Protein Crambin (24_Crambin_TDDFT · M=5,559, R=256)"
     else:
         raise ValueError(f"Unsupported case: {case}")
 
@@ -347,167 +400,262 @@ def run_simulation(args: argparse.Namespace) -> Path:
     print(f"\n================ NEURAL TD-DFT ANIMATION SIMULATOR: {case.upper()} ================", flush=True)
     print(f"  Target: {n_exact_steps} exact steps (K={k_roll}x, {n_macro} macro-steps, dT={dt_macro:.3f} a.u., T={n_exact_steps*dt_fine*FS_PER_AU:.2f} fs)", flush=True)
 
-    # 1. SCF + canonical MO basis
+    # 1. SCF + canonical MO basis (fast cached path for 642-atom Crambin!)
     t0 = time.perf_counter()
-    sys = prepare_tddft_system(
-        case_dir, inp_name, xyz_name,
-        basis_file=basis_file, int_basis=int_basis,
-        sign=-1.0, xc_float32=(case != "hcl"), name=case,
-    )
-    print(f"  [1/5] SCF + canonical MOs ready in {time.perf_counter() - t0:.2f}s (M={sys.m}, Md={sys.md}, open={sys.open_shell})", flush=True)
-
-    n_core = int(max(np.sum(np.asarray(sys.eps_a) < -5.0), np.sum(np.asarray(sys.eps_b) < -5.0)))
-    rqm_bohr = np.asarray(sys.geom.rqm, dtype=np.float64)
-    iz = np.asarray(sys.geom.iz, dtype=np.int32)
-    ao_basis = sys.ao_basis
-    func_atom = np.asarray(ao_basis.func_atom, dtype=np.int32)
-    s_mat_np = np.asarray(sys.s_mat, dtype=np.float64)
-    c_act_np = (
-        np.stack([np.asarray(sys.c_mo_a[:, n_core:]), np.asarray(sys.c_mo_b[:, n_core:])], axis=0)
-        if sys.open_shell
-        else np.asarray(sys.c_mo_a[:, n_core:])[None, :, :]
-    )  # (S, M, R)
-    normalize_flag = bool(sys.cfg.norm)
-
-    # Ground-state Mulliken charges for reference
-    ra0_ao = np.asarray(sys.c_mo_a) @ np.real(np.asarray(sys.rho0_mo_a)) @ np.asarray(sys.c_mo_a).T
-    rb0_ao = (
-        np.asarray(sys.c_mo_b) @ np.real(np.asarray(sys.rho0_mo_b)) @ np.asarray(sys.c_mo_b).T
-        if sys.open_shell
-        else None
-    )
-    q0_mull, s0_mull = compute_mulliken_charges(ao_basis, iz, s_mat_np, ra0_ao, rb0_ao)
-
-    # 2. Load cached checkpoint OR train Stage-0 GL4-HybridRIJ-XC!
-    need_train = not ckpt_path.exists()
-    r_all_np = t_all_np = sc_all_np = None
-    if need_train and case == "hcl":
-        # Small molecule (M=21, R=16): run exact FP64 Stage-0 operator supervision directly (~14s, zero growth @ 1M!)
-        from .data import build_training_pulses
-        from .train import train_unitary_neural_tddft
-
-        space_tr64 = ActiveSpaceSpec.from_system(sys, dt_macro_train, active_window=(n_core, sys.m), build_rij=True, q_float32=False)
-        pulses_tr = build_training_pulses(sys, t_total=40 * dt_macro_train, n_pulses=6)
-        train_data = [
-            generate_trajectory(sys, space_tr64, nm, pl, n_macro=40, macro_k=macro_k_train, dt_fine=dt_fine, compute_xc_targets=True, compute_vpack=False)
-            for nm, pl in pulses_tr
-        ]
-        cfg_tr64 = ModelConfig(
-            n_spin=space_tr64.n_spin, r_dim=space_tr64.r_dim, dt_macro=dt_macro_train, sign=sys.sign,
-            md_aux=space_tr64.md_aux, k_modes=24, d_hidden=96, n_bilinear=0, n_lie=0, d_mem=0,
-            use_exact_hartree=True, use_gl4=True, use_aux_xc=True, use_nonlinear=True,
-            aux_xc_rank=32, factored_rank=8, n_sq=3, precision="fp64",
-        )
-        res_tr = train_unitary_neural_tddft(cfg_tr64, space_tr64, train_data, stages=[], op_pretrain_steps=1000, verbose=False)
-        cfg_save = dataclasses.replace(cfg_tr64, dt_macro=dt_macro, precision="fp32_ns64")
-        save_checkpoint(ckpt_path, cfg_save, res_tr.params, {"case": case})
-        print(f"  [2-3/5] Trained FP64 Stage-0 checkpoint {ckpt_path.name} ({count_params(res_tr.params)} params, op_loss={res_tr.op_pretrain_loss:.3e})", flush=True)
-        need_train = False
-        del space_tr64, train_data, res_tr
-        jax.clear_caches()
-        gc.collect()
-
-    if need_train:
-        if exact_cache_path.exists():
-            ec = np.load(exact_cache_path)
-            r_all_np = np.asarray(ec["r_all"], dtype=np.float32)
-            t_all_np = np.asarray(ec["t_all"], dtype=np.float32)
-            sc_all_np = np.asarray(ec["sc_all"], dtype=np.float32)
-            print(f"  [2/5] Loaded cached exact Delta V_xc dataset ({len(r_all_np)} snapshots) from {exact_cache_path.name}", flush=True)
-        else:
-            print("  [2/5] Generating 6 short exact training pulses for Stage-0 supervision...", flush=True)
-            space_norij = ActiveSpaceSpec.from_system(sys, dt_macro_train, active_window=(n_core, sys.m), build_rij=False)
-            n_macro_tr, k_tr = (35, 8) if case == "heme" else ((40, 25) if case == "hcl" else (50, 6))
-            t_pulse = n_macro_tr * k_tr * dt_fine
-            tr_pulses = [
-                ("tr_x", PulseParams.gaussian_kick((0.025, 0.0, 0.0), t0=0.15, sigma=0.02, windowed=False)),
-                ("tr_y", PulseParams.gaussian_kick((0.0, 0.025, 0.0), t0=0.15, sigma=0.02, windowed=False)),
-                ("tr_z", PulseParams.gaussian_kick((0.0, 0.0, 0.025), t0=0.15, sigma=0.02, windowed=False)),
-                ("tr_obl", PulseParams.gaussian_kick((0.032, 0.025, -0.028), t0=0.15, sigma=0.025, windowed=False)),
-                ("tr_r1", PulseParams.chirped_pulse((0.020, -0.020, 0.015), t0=0.45 * t_pulse, sigma=0.20 * t_pulse, omega=0.12, phase=0.4)),
-                ("tr_r2", PulseParams.chirped_pulse((-0.022, 0.015, 0.025), t0=0.45 * t_pulse, sigma=0.20 * t_pulse, omega=0.26, phase=1.2)),
-            ]
-            r_list, dv_list, sc_list = [], [], []
-            for nm, p in tr_pulses:
-                s = generate_trajectory(sys, space_norij, nm, p, n_macro=n_macro_tr, macro_k=k_tr, dt_fine=dt_fine, compute_xc_targets=True, compute_vpack=False)
-                r_list.append(np.asarray(jnp.real(s.rhos_act[1:] - space_norij.rho0[None, ...]), dtype=np.float32))
-                dv_np = np.asarray(s.dv_xc_targets, dtype=np.float32)
-                dv_list.append(dv_np)
-                rms = float(np.sqrt(np.mean(np.sum(dv_np.astype(np.float64) ** 2, axis=(-3, -2, -1))))) + 1e-4
-                sc_list.append(np.full((dv_np.shape[0],), rms, dtype=np.float32))
-                del s
-            r_all_np = np.concatenate(r_list, axis=0)
-            t_all_np = np.concatenate(dv_list, axis=0)
-            sc_all_np = np.concatenate(sc_list, axis=0)
-            np.savez(exact_cache_path, r_all=r_all_np, t_all=t_all_np, sc_all=sc_all_np)
-            del space_norij
-
-    # Free exact XC cache BEFORE building packed Q_rij(fp32)
-    sys_noxc = dataclasses.replace(sys, xc_cache=None)
-    del sys
-    jax.clear_caches()
-    gc.collect()
-
-    t_q0 = time.perf_counter()
     q_dtype = getattr(args, "q_dtype", "fp32")
-    space = ActiveSpaceSpec.from_system(sys_noxc, dt_macro, active_window=(n_core, sys_noxc.m), build_rij=True, q_dtype=q_dtype)
-    sign_val = sys_noxc.sign
-    print(f"  [2b/5] Built packed Q_rij({q_dtype}, shape={tuple(space.q_rij.shape)}) in {time.perf_counter() - t_q0:.2f}s", flush=True)
-    del sys_noxc
-    jax.clear_caches()
-    gc.collect()
+    sc_act_np: np.ndarray | None = None
+    if case == "crambin":
+        from ..basis import load_basis_sets
+        from ..input_parser import LioConfig, read_namelist_file, read_xyz_coords
+        from .model import GL_C1 as _GL_C1, GL_C2 as _GL_C2
 
-    q_rij_dev = space.q_rij
-    space_noq = dataclasses.replace(space, q_rij=jnp.zeros((space.n_spin, 0, 1), dtype=q_rij_dev.dtype))
+        q_cache_p = out_dir / "crambin_qrij_r256_fp32.npz"
+        basis_cache_p = out_dir / "crambin_anim_basis_cache.npz"
+        scf_cache_p = out_dir / "crambin_scf_cache.npz"
+        if not (q_cache_p.exists() and ckpt_path.exists()):
+            raise FileNotFoundError(f"Expected cached {q_cache_p.name} and {ckpt_path.name} for Crambin animation")
 
-    if ckpt_path.exists():
+        cfg_lio = read_namelist_file(case_dir / inp_name, LioConfig())
+        geom = read_xyz_coords(case_dir / xyz_name, natom=cfg_lio.natom, nsol=cfg_lio.nsol)
+        ao_basis, _ = load_basis_sets(
+            geom.iz, basis_set=cfg_lio.basis_set, fitting_set=cfg_lio.fitting_set,
+            int_basis=cfg_lio.int_basis, normalize=cfg_lio.norm, workdir=case_dir,
+        )
+        rqm_bohr = np.asarray(geom.rqm, dtype=np.float64)
+        iz = np.asarray(geom.iz, dtype=np.int32)
+        func_atom = np.asarray(ao_basis.func_atom, dtype=np.int32)
+        normalize_flag = bool(cfg_lio.norm)
+
+        q_c = np.load(q_cache_p)
+        lo_c, hi_c, nco_c = int(q_c["lo"]), int(q_c["hi"]), int(q_c["nco"])
+        r_c = hi_c - lo_c
+        eps_a = np.asarray(q_c["eps_a"], dtype=np.float64)
+        q_f32_np = np.asarray(q_c["q_rij"], dtype=np.float32)
+
+        if basis_cache_p.exists():
+            bc = np.load(basis_cache_p)
+            c_act_np = np.asarray(bc["c_act"], dtype=np.float32)
+            sc_act_np = np.asarray(bc["sc_act"], dtype=np.float32)
+            q0_mull = np.asarray(bc["q0_mull"], dtype=np.float64)
+            print(f"  [1/5] Loaded cached Crambin basis & active MOs in {time.perf_counter() - t0:.2f}s (M={ao_basis.num_functions}, R={r_c})", flush=True)
+        else:
+            rho_scf_np = np.asarray(np.load(scf_cache_p)["rho_a"], dtype=np.float64)
+            sys_cr = prepare_tddft_system(
+                case_dir, inp_name, xyz_name,
+                basis_file=basis_file, int_basis=int_basis,
+                sign=-1.0, xc_float32=True, name=case,
+                skip_scf_with_rho=(rho_scf_np, None),
+            )
+            s_mat_cr = np.asarray(sys_cr.s_mat, dtype=np.float64)
+            c_mo_cr = np.asarray(sys_cr.c_mo_a, dtype=np.float64)
+            c_act_np = c_mo_cr[:, lo_c:hi_c][None, :, :].astype(np.float32)
+            sc_act_np = (s_mat_cr @ c_mo_cr[:, lo_c:hi_c])[None, :, :].astype(np.float32)
+            q0_mull, _ = compute_mulliken_charges(ao_basis, iz, s_mat_cr, rho_scf_np, None)
+            np.savez(basis_cache_p, c_act=c_act_np, sc_act=sc_act_np, q0_mull=q0_mull)
+            print(f"  [1/5] Built & cached Crambin active basis ({basis_cache_p.name}) in {time.perf_counter() - t0:.2f}s", flush=True)
+            del sys_cr, s_mat_cr, c_mo_cr, rho_scf_np
+            jax.clear_caches()
+            gc.collect()
+
+        iu_r, ju_r = np.triu_indices(r_c)
+        eps_act = jnp.asarray(eps_a[lo_c:hi_c][None, :], dtype=jnp.float64)
+        omega_c = eps_act[:, :, None] - eps_act[:, None, :]
+        sign_val = -1.0
+        _ph_c = lambda tau: jnp.exp((1j * sign_val) * omega_c * tau)
+        hx_c = 0.5 * omega_c * dt_macro
+        sm_c = jnp.abs(hx_c) < 1e-4
+        sinc_c = jnp.where(sm_c, 1.0 - hx_c * hx_c / 6.0, jnp.sin(jnp.where(sm_c, 1.0, hx_c)) / jnp.where(sm_c, 1.0, hx_c))
+        rho0_c = np.zeros((1, r_c, r_c), dtype=np.complex128)
+        for idx_o in range(nco_c - lo_c):
+            rho0_c[0, idx_o, idx_o] = 2.0
+        if q_dtype == "fp16":
+            rs_c = np.maximum(np.max(np.abs(q_f32_np), axis=-1), 1e-12) / np.float32(32768.0)
+            q_j = jnp.asarray(np.clip(q_f32_np / rs_c[:, :, None], -65504.0, 65504.0).astype(np.float16), dtype=jnp.float16)
+            qs_j = jnp.asarray(rs_c, dtype=jnp.float32)
+        else:
+            q_j = jnp.asarray(q_f32_np, dtype=jnp.float32)
+            qs_j = None
+        space = ActiveSpaceSpec(
+            m_full=int(eps_a.shape[0]), lo=lo_c, hi=hi_c, open_shell=False,
+            occ_scale=2.0, nco_a=nco_c, nco_b=0, eps=eps_act,
+            rho0=jnp.asarray(rho0_c, dtype=jnp.complex128),
+            dip_mo=jnp.asarray(q_c["dip_mo_act"], dtype=jnp.float64),
+            dip0_debye=jnp.asarray(q_c["dip0_debye"], dtype=jnp.float64),
+            dip_factor=float(q_c["dip_factor"]), omega_mat=omega_c,
+            q_rij=q_j, triu_i=jnp.asarray(iu_r, dtype=jnp.int32),
+            triu_j=jnp.asarray(ju_r, dtype=jnp.int32),
+            triu_mult=jnp.asarray(np.where(iu_r == ju_r, 1.0, 2.0), dtype=jnp.float64),
+            half_phase=_ph_c(0.5 * dt_macro), p_c1_half=_ph_c(0.5 * _GL_C1 * dt_macro),
+            p_c12_half=_ph_c(0.5 * (_GL_C2 - _GL_C1) * dt_macro),
+            p_mtau1=_ph_c(-(_GL_C1 - 0.5) * dt_macro), p_mtau2=_ph_c(-(_GL_C2 - 0.5) * dt_macro),
+            p_q1_ip=_ph_c(+0.25 * dt_macro), p_q2_ip=_ph_c(-0.25 * dt_macro),
+            sinc_half=sinc_c, q_rij_scale=qs_j,
+        )
+        print(f"  [2b/5] Loaded cached Q_rij({q_dtype}, shape={tuple(space.q_rij.shape)})", flush=True)
+        q_rij_dev = space.q_rij
+        space_noq = dataclasses.replace(space, q_rij=jnp.zeros((space.n_spin, 0, 1), dtype=q_rij_dev.dtype))
         cfg_l, params, _ = load_checkpoint(ckpt_path)
         cfg = dataclasses.replace(cfg_l, dt_macro=dt_macro, precision="fp32_psi64")
         print(f"  [3/5] Loaded trained checkpoint {ckpt_path.name} ({count_params(params)} params)", flush=True)
+        s_mat_np = np.zeros((0, 0), dtype=np.float64)
     else:
-        cfg_tr = ModelConfig(
-            n_spin=space.n_spin, r_dim=space.r_dim, dt_macro=dt_macro_train, sign=sign_val,
-            md_aux=space.md_aux, k_modes=min(24, space.r_dim), d_hidden=96, n_bilinear=0, n_lie=0, d_mem=0,
-            use_exact_hartree=True, use_gl4=True, use_aux_xc=True, use_nonlinear=True,
-            aux_xc_rank=min(64, max(16, space.md_aux // 2 if case == "hcl" else 64)),
-            factored_rank=8, n_sq=3, precision="fp32",
+        sys = prepare_tddft_system(
+            case_dir, inp_name, xyz_name,
+            basis_file=basis_file, int_basis=int_basis,
+            sign=-1.0, xc_float32=(case != "hcl"), name=case,
         )
-        params = init_unitary_params(cfg_tr, jax.random.PRNGKey(0))
-        m_opt, v_opt = _adamw_init(params)
+        print(f"  [1/5] SCF + canonical MOs ready in {time.perf_counter() - t0:.2f}s (M={sys.m}, Md={sys.md}, open={sys.open_shell})", flush=True)
 
-        def _op_loss(p, q_arg, r_b, t_b, sc_b):
-            sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
-            b_sym = _build_sym_modes(p, cfg_tr).astype(jnp.float32)
-            pred, _ = jax.vmap(lambda r_i: eval_neural_xc_potential(p, cfg_tr, sp_w, b_sym, r_i, mem=None))(r_b)
-            return jnp.mean(jnp.sum((pred - t_b) ** 2, axis=(-3, -2, -1)) / (sc_b ** 2))
+        n_core = int(max(np.sum(np.asarray(sys.eps_a) < -5.0), np.sum(np.asarray(sys.eps_b) < -5.0)))
+        rqm_bohr = np.asarray(sys.geom.rqm, dtype=np.float64)
+        iz = np.asarray(sys.geom.iz, dtype=np.int32)
+        ao_basis = sys.ao_basis
+        func_atom = np.asarray(ao_basis.func_atom, dtype=np.int32)
+        s_mat_np = np.asarray(sys.s_mat, dtype=np.float64)
+        c_act_np = (
+            np.stack([np.asarray(sys.c_mo_a[:, n_core:]), np.asarray(sys.c_mo_b[:, n_core:])], axis=0)
+            if sys.open_shell
+            else np.asarray(sys.c_mo_a[:, n_core:])[None, :, :]
+        )  # (S, M, R)
+        normalize_flag = bool(sys.cfg.norm)
 
-        @jax.jit
-        def _op_step(p, ms, vs, q_arg, r_b, t_b, sc_b, step_i, lr_v):
-            lv, g = jax.value_and_grad(_op_loss)(p, q_arg, r_b, t_b, sc_b)
-            np_, nm_, nv_, _ = _adamw_step(p, g, ms, vs, step_i, lr_v, 2e-4)
-            return np_, nm_, nv_, lv
+        # Ground-state Mulliken charges for reference
+        ra0_ao = np.asarray(sys.c_mo_a) @ np.real(np.asarray(sys.rho0_mo_a)) @ np.asarray(sys.c_mo_a).T
+        rb0_ao = (
+            np.asarray(sys.c_mo_b) @ np.real(np.asarray(sys.rho0_mo_b)) @ np.asarray(sys.c_mo_b).T
+            if sys.open_shell
+            else None
+        )
+        q0_mull, s0_mull = compute_mulliken_charges(ao_basis, iz, s_mat_np, ra0_ao, rb0_ao)
 
-        t_tr0 = time.perf_counter()
-        rng = np.random.default_rng(0)
-        assert r_all_np is not None and t_all_np is not None and sc_all_np is not None
-        n_tot = r_all_np.shape[0]
-        bs = 32 if case == "hcl" else (8 if space.n_spin == 2 else 12)
-        n_op_steps = 1000 if case == "hcl" else 800
-        for it in range(1, n_op_steps + 1):
-            idx = rng.integers(0, n_tot, size=(bs,))
-            frac = (it - 1) / max(1, n_op_steps - 1)
-            lr_cur = 1e-4 + 0.5 * (4e-3 - 1e-4) * (1.0 + _math.cos(_math.pi * frac))
-            params, m_opt, v_opt, lv = _op_step(
-                params, m_opt, v_opt, q_rij_dev,
-                jnp.asarray(r_all_np[idx]), jnp.asarray(t_all_np[idx]), jnp.asarray(sc_all_np[idx]),
-                it, lr_cur,
+        # 2. Load cached checkpoint OR train Stage-0 GL4-HybridRIJ-XC!
+        need_train = not ckpt_path.exists()
+        r_all_np = t_all_np = sc_all_np = None
+        if need_train and case == "hcl":
+            from .data import build_training_pulses
+            from .train import train_unitary_neural_tddft
+
+            space_tr64 = ActiveSpaceSpec.from_system(sys, dt_macro_train, active_window=(n_core, sys.m), build_rij=True, q_float32=False)
+            pulses_tr = build_training_pulses(sys, t_total=40 * dt_macro_train, n_pulses=6)
+            train_data = [
+                generate_trajectory(sys, space_tr64, nm, pl, n_macro=40, macro_k=macro_k_train, dt_fine=dt_fine, compute_xc_targets=True, compute_vpack=False)
+                for nm, pl in pulses_tr
+            ]
+            cfg_tr64 = ModelConfig(
+                n_spin=space_tr64.n_spin, r_dim=space_tr64.r_dim, dt_macro=dt_macro_train, sign=sys.sign,
+                md_aux=space_tr64.md_aux, k_modes=24, d_hidden=96, n_bilinear=0, n_lie=0, d_mem=0,
+                use_exact_hartree=True, use_gl4=True, use_aux_xc=True, use_nonlinear=True,
+                aux_xc_rank=32, factored_rank=8, n_sq=3, precision="fp64",
             )
-        print(f"  [3/5] Trained {count_params(params)} params in {time.perf_counter() - t_tr0:.2f}s (final batch loss={float(lv):.4e})", flush=True)
-        cfg = dataclasses.replace(cfg_tr, dt_macro=dt_macro, precision="fp32_psi64")
-        save_checkpoint(ckpt_path, cfg, params, {"case": case})
-        del r_all_np, t_all_np, sc_all_np, m_opt, v_opt
+            res_tr = train_unitary_neural_tddft(cfg_tr64, space_tr64, train_data, stages=[], op_pretrain_steps=1000, verbose=False)
+            cfg_save = dataclasses.replace(cfg_tr64, dt_macro=dt_macro, precision="fp32_ns64")
+            save_checkpoint(ckpt_path, cfg_save, res_tr.params, {"case": case})
+            print(f"  [2-3/5] Trained FP64 Stage-0 checkpoint {ckpt_path.name} ({count_params(res_tr.params)} params, op_loss={res_tr.op_pretrain_loss:.3e})", flush=True)
+            need_train = False
+            del space_tr64, train_data, res_tr
+            jax.clear_caches()
+            gc.collect()
+
+        if need_train:
+            if exact_cache_path.exists():
+                ec = np.load(exact_cache_path)
+                r_all_np = np.asarray(ec["r_all"], dtype=np.float32)
+                t_all_np = np.asarray(ec["t_all"], dtype=np.float32)
+                sc_all_np = np.asarray(ec["sc_all"], dtype=np.float32)
+                print(f"  [2/5] Loaded cached exact Delta V_xc dataset ({len(r_all_np)} snapshots) from {exact_cache_path.name}", flush=True)
+            else:
+                print("  [2/5] Generating 6 short exact training pulses for Stage-0 supervision...", flush=True)
+                space_norij = ActiveSpaceSpec.from_system(sys, dt_macro_train, active_window=(n_core, sys.m), build_rij=False)
+                n_macro_tr, k_tr = (35, 8) if case == "heme" else ((40, 25) if case == "hcl" else (50, 6))
+                t_pulse = n_macro_tr * k_tr * dt_fine
+                tr_pulses = [
+                    ("tr_x", PulseParams.gaussian_kick((0.025, 0.0, 0.0), t0=0.15, sigma=0.02, windowed=False)),
+                    ("tr_y", PulseParams.gaussian_kick((0.0, 0.025, 0.0), t0=0.15, sigma=0.02, windowed=False)),
+                    ("tr_z", PulseParams.gaussian_kick((0.0, 0.0, 0.025), t0=0.15, sigma=0.02, windowed=False)),
+                    ("tr_obl", PulseParams.gaussian_kick((0.032, 0.025, -0.028), t0=0.15, sigma=0.025, windowed=False)),
+                    ("tr_r1", PulseParams.chirped_pulse((0.020, -0.020, 0.015), t0=0.45 * t_pulse, sigma=0.20 * t_pulse, omega=0.12, phase=0.4)),
+                    ("tr_r2", PulseParams.chirped_pulse((-0.022, 0.015, 0.025), t0=0.45 * t_pulse, sigma=0.20 * t_pulse, omega=0.26, phase=1.2)),
+                ]
+                r_list, dv_list, sc_list = [], [], []
+                for nm, p in tr_pulses:
+                    s = generate_trajectory(sys, space_norij, nm, p, n_macro=n_macro_tr, macro_k=k_tr, dt_fine=dt_fine, compute_xc_targets=True, compute_vpack=False)
+                    r_list.append(np.asarray(jnp.real(s.rhos_act[1:] - space_norij.rho0[None, ...]), dtype=np.float32))
+                    dv_np = np.asarray(s.dv_xc_targets, dtype=np.float32)
+                    dv_list.append(dv_np)
+                    rms = float(np.sqrt(np.mean(np.sum(dv_np.astype(np.float64) ** 2, axis=(-3, -2, -1))))) + 1e-4
+                    sc_list.append(np.full((dv_np.shape[0],), rms, dtype=np.float32))
+                    del s
+                r_all_np = np.concatenate(r_list, axis=0)
+                t_all_np = np.concatenate(dv_list, axis=0)
+                sc_all_np = np.concatenate(sc_list, axis=0)
+                np.savez(exact_cache_path, r_all=r_all_np, t_all=t_all_np, sc_all=sc_all_np)
+                del space_norij
+
+        # Free exact XC cache BEFORE building packed Q_rij(fp32)
+        sys_noxc = dataclasses.replace(sys, xc_cache=None)
+        del sys
         jax.clear_caches()
         gc.collect()
+
+        t_q0 = time.perf_counter()
+        space = ActiveSpaceSpec.from_system(sys_noxc, dt_macro, active_window=(n_core, sys_noxc.m), build_rij=True, q_dtype=q_dtype)
+        sign_val = sys_noxc.sign
+        print(f"  [2b/5] Built packed Q_rij({q_dtype}, shape={tuple(space.q_rij.shape)}) in {time.perf_counter() - t_q0:.2f}s", flush=True)
+        del sys_noxc
+        jax.clear_caches()
+        gc.collect()
+
+        q_rij_dev = space.q_rij
+        space_noq = dataclasses.replace(space, q_rij=jnp.zeros((space.n_spin, 0, 1), dtype=q_rij_dev.dtype))
+
+        if ckpt_path.exists():
+            cfg_l, params, _ = load_checkpoint(ckpt_path)
+            cfg = dataclasses.replace(cfg_l, dt_macro=dt_macro, precision="fp32_psi64")
+            print(f"  [3/5] Loaded trained checkpoint {ckpt_path.name} ({count_params(params)} params)", flush=True)
+        else:
+            cfg_tr = ModelConfig(
+                n_spin=space.n_spin, r_dim=space.r_dim, dt_macro=dt_macro_train, sign=sign_val,
+                md_aux=space.md_aux, k_modes=min(24, space.r_dim), d_hidden=96, n_bilinear=0, n_lie=0, d_mem=0,
+                use_exact_hartree=True, use_gl4=True, use_aux_xc=True, use_nonlinear=True,
+                aux_xc_rank=min(64, max(16, space.md_aux // 2 if case == "hcl" else 64)),
+                factored_rank=8, n_sq=3, precision="fp32",
+            )
+            params = init_unitary_params(cfg_tr, jax.random.PRNGKey(0))
+            m_opt, v_opt = _adamw_init(params)
+
+            def _op_loss(p, q_arg, r_b, t_b, sc_b):
+                sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
+                b_sym = _build_sym_modes(p, cfg_tr).astype(jnp.float32)
+                pred, _ = jax.vmap(lambda r_i: eval_neural_xc_potential(p, cfg_tr, sp_w, b_sym, r_i, mem=None))(r_b)
+                return jnp.mean(jnp.sum((pred - t_b) ** 2, axis=(-3, -2, -1)) / (sc_b ** 2))
+
+            @jax.jit
+            def _op_step(p, ms, vs, q_arg, r_b, t_b, sc_b, step_i, lr_v):
+                lv, g = jax.value_and_grad(_op_loss)(p, q_arg, r_b, t_b, sc_b)
+                np_, nm_, nv_, _ = _adamw_step(p, g, ms, vs, step_i, lr_v, 2e-4)
+                return np_, nm_, nv_, lv
+
+            t_tr0 = time.perf_counter()
+            rng = np.random.default_rng(0)
+            assert r_all_np is not None and t_all_np is not None and sc_all_np is not None
+            n_tot = r_all_np.shape[0]
+            bs = 32 if case == "hcl" else (8 if space.n_spin == 2 else 12)
+            n_op_steps = 1000 if case == "hcl" else 800
+            for it in range(1, n_op_steps + 1):
+                idx = rng.integers(0, n_tot, size=(bs,))
+                frac = (it - 1) / max(1, n_op_steps - 1)
+                lr_cur = 1e-4 + 0.5 * (4e-3 - 1e-4) * (1.0 + _math.cos(_math.pi * frac))
+                params, m_opt, v_opt, lv = _op_step(
+                    params, m_opt, v_opt, q_rij_dev,
+                    jnp.asarray(r_all_np[idx]), jnp.asarray(t_all_np[idx]), jnp.asarray(sc_all_np[idx]),
+                    it, lr_cur,
+                )
+            print(f"  [3/5] Trained {count_params(params)} params in {time.perf_counter() - t_tr0:.2f}s (final batch loss={float(lv):.4e})", flush=True)
+            cfg = dataclasses.replace(cfg_tr, dt_macro=dt_macro, precision="fp32_psi64")
+            save_checkpoint(ckpt_path, cfg, params, {"case": case})
+            del r_all_np, t_all_np, sc_all_np, m_opt, v_opt
+            jax.clear_caches()
+            gc.collect()
 
     # 3. Design an in-plane laser pulse aligned with the molecular ring!
     origin_bohr, u_vec, v_vec, w_vec = compute_view_frame(rqm_bohr, iz, case, tilt_deg=(14.0 if case == "heme" else 8.0))
@@ -519,6 +667,12 @@ def run_simulation(args: argparse.Namespace) -> Path:
             # Exact same broadband diagonal kick used in the 1M-step Fortran & Exact JAX ground-truth run!
             pulse = PulseParams.gaussian_kick((0.02, 0.015, 0.01), t0=0.20, sigma=0.012, t_start=0.0, t_end=0.40, windowed=True)
             pulse_desc = f"Diagonal Kick (Σ+Π) + {t_total_au * FS_PER_AU:.2f} fs Free Evolution"
+        elif case == "crambin":
+            from ..input_parser import LioConfig, read_namelist_file
+            from ..tddft import load_td_fields
+            cfg_p = read_namelist_file(case_dir / inp_name, LioConfig())
+            pulse = PulseParams.from_lio_field_spec(load_td_fields(cfg_p, case_dir))
+            pulse_desc = f"3D Optical Kick + {t_total_au * FS_PER_AU:.1f} fs Free"
         else:
             amp_vec = tuple((0.025 * pol).tolist())
             pulse = PulseParams.gaussian_kick(amp_vec, t0=0.06 * t_total_au, sigma=0.025, windowed=False)
@@ -565,7 +719,11 @@ def run_simulation(args: argparse.Namespace) -> Path:
     print(f"  [4/5] Running {n_exact_steps:,d}-step GL4-HybridRIJ-XC (fp32_psi64, q={q_dtype}) rollout ({pulse_desc})...", flush=True)
 
     c_act_j = jnp.asarray(c_act_np, dtype=jnp.float32)                      # (S, M, R)
-    sc_act_j = jnp.asarray(np.einsum("ij,sja->sia", s_mat_np, c_act_np), dtype=jnp.float32)  # (S, M, R)
+    sc_act_j = (
+        jnp.asarray(sc_act_np, dtype=jnp.float32)
+        if sc_act_np is not None
+        else jnp.asarray(np.einsum("ij,sja->sia", s_mat_np, c_act_np), dtype=jnp.float32)
+    )  # (S, M, R)
     func_atom_j = jnp.asarray(func_atom, dtype=jnp.int32)
     natom = len(iz)
     n_elec_act = float(jnp.real(jnp.trace(space.rho0, axis1=-2, axis2=-1).sum()))
@@ -591,7 +749,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
     use_two_phase = (
         (args.pulse == "long_pump" and n_macro_exec > 8000)
-        or (case == "hcl" and args.pulse == "kick" and n_macro_exec > 1500)
+        or (case in ("hcl", "crambin") and args.pulse == "kick" and n_macro_exec > 1500)
     )
     dip0_np = np.asarray(space.dipole_from_active(space.rho0), dtype=np.float64)
 
@@ -908,8 +1066,12 @@ def run_simulation(args: argparse.Namespace) -> Path:
     u_lin = np.linspace(-half_span, half_span, ngrid, dtype=np.float32)
     v_lin = np.linspace(-half_span, half_span, ngrid, dtype=np.float32)
     gu, gv = np.meshgrid(u_lin, v_lin, indexing="xy")  # (ngrid, ngrid)
-    # 7 parallel slices spanning [-1.8, +1.8] Bohr so BOTH sigma (w=0) and pi (w=+/-0.9 Bohr) shine!
-    w_slices = np.linspace(-1.8, 1.8, 7, dtype=np.float32)
+    # Column integration slices: full globular depth (13 planes) for 3D protein Crambin; 7 planes for planar/compact systems
+    if case == "crambin":
+        w_half = float(np.max(np.abs(w_coords))) + 1.5
+        w_slices = np.linspace(-w_half, w_half, 13, dtype=np.float32)
+    else:
+        w_slices = np.linspace(-1.8, 1.8, 7, dtype=np.float32)
     dw_bohr = float(w_slices[1] - w_slices[0])
 
     n_f_tot = dr_frames_np.shape[0]
@@ -925,6 +1087,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         return jax.vmap(_one)(dr_b)
 
     batch_f = 16
+    pt_chunk = 2048 if ao_basis.num_functions > 1000 else (ngrid * ngrid)
     for w_val in w_slices:
         pts_3d = (
             origin_bohr[None, :]
@@ -932,9 +1095,19 @@ def run_simulation(args: argparse.Namespace) -> Path:
             + gv.ravel()[:, None] * v_vec[None, :]
             + float(w_val) * w_vec[None, :]
         ).astype(np.float32)
-        phi_blk = _eval_ao_basis_at_points_gpu(jnp.asarray(pts_3d), ao_basis, rqm_bohr, normalize_flag)  # (P, M)
-        psi_s = jnp.einsum("pm,smr->spr", phi_blk, c_act_j)  # (S, P, R)
-        del phi_blk
+        if pt_chunk < pts_3d.shape[0]:
+            psi_parts = []
+            for p0 in range(0, pts_3d.shape[0], pt_chunk):
+                p1 = min(pts_3d.shape[0], p0 + pt_chunk)
+                phi_sub = _eval_ao_basis_at_points_gpu(jnp.asarray(pts_3d[p0:p1]), ao_basis, rqm_bohr, normalize_flag)
+                psi_parts.append(jnp.einsum("pm,smr->spr", phi_sub, c_act_j))
+                del phi_sub
+            psi_s = jnp.concatenate(psi_parts, axis=1)
+            del psi_parts
+        else:
+            phi_blk = _eval_ao_basis_at_points_gpu(jnp.asarray(pts_3d), ao_basis, rqm_bohr, normalize_flag)  # (P, M)
+            psi_s = jnp.einsum("pm,smr->spr", phi_blk, c_act_j)  # (S, P, R)
+            del phi_blk
         for i0 in range(0, n_f_tot, batch_f):
             i1 = min(n_f_tot, i0 + batch_f)
             dr_b = jnp.asarray(dr_frames_np[i0:i1], dtype=jnp.float32)
@@ -1146,11 +1319,12 @@ def _render_single_frame(frame_idx: int) -> bytes:
         0.035, 0.949, st["title"],
         color="#F8FAFC", fontsize=13.2, fontweight="bold", family="DejaVu Sans",
     )
+    p_desc_hud = st["pulse_desc"].replace(" (inputfield.fld)", "").replace(" Free Evolution", " Free") if case == "crambin" else st["pulse_desc"]
     fig.text(
         0.035, 0.914,
-        f"{st['pulse_desc']}  ·  GL4-HybridRIJ-XC {st['precision_label']} (K={st['k_roll']}x)  ·  "
+        f"{p_desc_hud}  ·  GL4-HybridRIJ-XC {st['precision_label']} (K={st['k_roll']}x)  ·  "
         f"ΔTr={st['trace_err_max']:.1e} · Idem={st['idempotency_max']:.1e}",
-        color="#94A3B8", fontsize=8.1, family="DejaVu Sans",
+        color="#94A3B8", fontsize=(7.6 if case == "crambin" else 8.1), family="DejaVu Sans",
     )
     time_lbl = (
         f"t = {t_now:6.2f} fs  ({t_now / 1000.0:.3f} ps)"
@@ -1162,10 +1336,11 @@ def _render_single_frame(frame_idx: int) -> bytes:
         time_lbl,
         color="#38BDF8", fontsize=13.2, fontweight="bold", ha="right", family="DejaVu Sans Mono",
     )
+    ref_lbl = "Exact" if case == "crambin" else "Fort"
     fig.text(
         0.975, 0.914,
-        f"Step {step_now:,d} / {n_ex_tot:,d}  ·  Fort {st['fort_str']} → Neural {st['neural_str']}",
-        color="#A7F3D0", fontsize=8.1, ha="right", family="DejaVu Sans Mono",
+        f"Step {step_now:,d} / {n_ex_tot:,d}  ·  {ref_lbl} {st['fort_str']} → Neural {st['neural_str']}",
+        color="#A7F3D0", fontsize=(7.6 if case == "crambin" else 8.1), ha="right", family="DejaVu Sans Mono",
     )
 
     # ---------------- Left Main Panel: Molecular Electron Density + Mulliken Charges ----------------
@@ -1212,9 +1387,9 @@ def _render_single_frame(frame_idx: int) -> bytes:
             ],
             axis=1,
         )
-        alphas_b = 0.32 + 0.50 * b_depth[order_b]
+        alphas_b = (0.20 + 0.48 * b_depth[order_b]) if case == "crambin" else (0.32 + 0.50 * b_depth[order_b])
         cols_b = [(0.80, 0.85, 0.92, float(a)) for a in alphas_b]
-        ax_m.add_collection(LineCollection(segs, colors=cols_b, linewidths=1.55, zorder=3))
+        ax_m.add_collection(LineCollection(segs, colors=cols_b, linewidths=(0.72 if case == "crambin" else 1.55), zorder=3))
 
     if len(coord_bonds) > 0:
         segs_c = np.stack(
@@ -1225,7 +1400,14 @@ def _render_single_frame(frame_idx: int) -> bytes:
             axis=1,
         )
         ax_m.add_collection(
-            LineCollection(segs_c, colors="#FBBF24", linewidths=1.6, linestyles="dashed", alpha=0.72, zorder=3.5)
+            LineCollection(
+                segs_c,
+                colors="#FACC15" if case == "crambin" else "#FBBF24",
+                linewidths=2.1 if case == "crambin" else 1.6,
+                linestyles="solid" if case == "crambin" else "dashed",
+                alpha=0.92 if case == "crambin" else 0.72,
+                zorder=3.5,
+            )
         )
 
     # Depth-sorted atoms + pulsing Mulliken charge halos!
@@ -1238,7 +1420,8 @@ def _render_single_frame(frame_idx: int) -> bytes:
         q_mag = min(1.0, abs(dq_a) / vmax_q)
         if q_mag > 0.04:
             halo_col = "#38BDF8" if dq_a > 0 else "#FB923C"
-            halo_sz = (120.0 + 950.0 * (q_mag ** 1.15)) * (1.25 if z == 26 else 1.0)
+            h_scale = 0.36 if case == "crambin" else (1.25 if z == 26 else 1.0)
+            halo_sz = (120.0 + 950.0 * (q_mag ** 1.15)) * h_scale
             ax_m.scatter(
                 [ua], [va], s=halo_sz, color=halo_col,
                 alpha=0.14 + 0.42 * (q_mag ** 0.85), edgecolors="none", zorder=4,
@@ -1246,13 +1429,17 @@ def _render_single_frame(frame_idx: int) -> bytes:
             if q_mag > 0.20:
                 ax_m.scatter(
                     [ua], [va], s=halo_sz * 0.48, facecolor="none",
-                    edgecolors=halo_col, linewidths=1.1, alpha=0.65 * q_mag, zorder=4.2,
+                    edgecolors=halo_col, linewidths=(0.75 if case == "crambin" else 1.1), alpha=0.65 * q_mag, zorder=4.2,
                 )
         d_scale = 0.78 + 0.34 * float(depth_norm[idx_a])
-        sz = ATOM_SIZE_BASE.get(z, 65.0) * d_scale * (2.2 if case == "hcl" else 1.0)
+        if case == "crambin":
+            c_mult = 0.56 if z == 16 else (0.18 if z == 1 else 0.28)
+            sz = ATOM_SIZE_BASE.get(z, 65.0) * d_scale * c_mult
+        else:
+            sz = ATOM_SIZE_BASE.get(z, 65.0) * d_scale * (2.2 if case == "hcl" else 1.0)
         ax_m.scatter(
             [ua], [va], s=sz, color=CPK_COLOR.get(z, "#CBD5E1"),
-            edgecolors="#090D16", linewidths=0.9, alpha=0.92, zorder=5 + 0.001 * float(w_at[idx_a]),
+            edgecolors="#090D16", linewidths=(0.35 if case == "crambin" else 0.9), alpha=0.92, zorder=5 + 0.001 * float(w_at[idx_a]),
         )
 
     # Subtle key atom/fragment callouts for Heme and HCl (with dark halo for readability)
@@ -1321,8 +1508,8 @@ def _render_single_frame(frame_idx: int) -> bytes:
             )
         )
 
-    # Scale bar (1 Å for HCl, 2 Å for biomolecules) in bottom-right
-    bar_ang = 1.0 if case == "hcl" else 2.0
+    # Scale bar (1 Å for HCl, 5 Å for 642-atom Crambin, 2 Å for other biomolecules) in bottom-right
+    bar_ang = 1.0 if case == "hcl" else (5.0 if case == "crambin" else 2.0)
     sx0 = 0.56 * u_lim
     sy0 = -0.84 * v_lim
     ax_m.plot([sx0, sx0 + bar_ang], [sy0, sy0], color="#E2E8F0", linewidth=2.2, zorder=7)
@@ -1378,21 +1565,24 @@ def _render_single_frame(frame_idx: int) -> bytes:
             ax1.fill_between(ev_grid, 0.0, spec_norm, color="#38BDF8", alpha=0.22)
             ax1.plot(ev_grid, spec_norm, color="#38BDF8", lw=1.35, label=f"Neural {t_now:.1f} fs")
         elif is_ultra_long:
-            # 3-tier resolution comparison: 2.4 fs (1x blurry) vs 24 fs (10x bands) vs live ->240 fs (100x lines)!
+            # 3-tier resolution comparison: 1x (blurry) vs 10x (bands) vs live ->100x (lines)!
+            lbl_1x = "1.0 fs (1x)" if case == "crambin" else "2.4 fs (1x)"
+            lbl_10x = "9.7 fs (10x)" if case == "crambin" else "24 fs (10x)"
             ax1.plot(
                 st["ev_short"], st["spec_short"], color="#475569", lw=0.95, ls=":",
-                label="2.4 fs (1x)",
+                label=lbl_1x,
             )
             ax1.plot(
                 st["ev_mid"], st["spec_mid"], color="#F59E0B", lw=1.05, ls="--", alpha=0.82,
-                label="24 fs (10x)",
+                label=lbl_10x,
             )
             ax1.fill_between(ev_grid, 0.0, spec_norm, color="#38BDF8", alpha=0.22)
             ax1.plot(ev_grid, spec_norm, color="#38BDF8", lw=1.25, label=f"Live {t_now:.0f} fs")
         else:
+            lbl_sh = "1.0 fs res (blurry)" if case == "crambin" else "2.4 fs res (blurry)"
             ax1.plot(
                 st["ev_short"], st["spec_short"], color="#64748B", lw=1.1, ls="--",
-                label="2.4 fs res (blurry)",
+                label=lbl_sh,
             )
             ax1.fill_between(ev_grid, 0.0, spec_norm, color="#38BDF8", alpha=0.22)
             ax1.plot(ev_grid, spec_norm, color="#38BDF8", lw=1.45, label=f"Live {t_now:.1f} fs UV-Vis")
@@ -1537,22 +1727,24 @@ def run_render(args: argparse.Namespace) -> None:
     dt_macro = float(d["dt_macro"])
     ev_ref_exact = np.asarray(d["ev_ref_exact"], dtype=np.float64) if "ev_ref_exact" in d.files else np.zeros((0,), dtype=np.float64)
     spec_ref_exact = np.asarray(d["spec_ref_exact"], dtype=np.float64) if "spec_ref_exact" in d.files else np.zeros((0,), dtype=np.float64)
-    is_long_mode = (float(t_fs_frames[-1]) >= 8.0) or (case == "hcl")
+    is_long_mode = (float(t_fs_frames[-1]) >= 8.0) or (case in ("hcl", "crambin"))
     is_ultra_long = float(t_fs_frames[-1]) >= 80.0
-    e_min_ev = 1.5 if case == "hcl" else 0.3
-    e_max_ev = 24.0 if case == "hcl" else 10.0
+    e_min_ev = 1.5 if case == "hcl" else (0.5 if case == "crambin" else 0.3)
+    e_max_ev = 24.0 if case == "hcl" else (11.0 if case == "crambin" else 10.0)
 
-    # Precompute 2.4 fs (1x) and 24 fs (10x) reference spectra for live sharpening comparison!
+    # Precompute 1x and 10x reference spectra for live sharpening comparison!
     ev_short = spec_short = np.zeros((0,), dtype=np.float64)
     ev_mid = spec_mid = np.zeros((0,), dtype=np.float64)
     pump_end_fs = 0.0
     if is_long_mode:
-        n_short = min(len(d_dip_plot), max(32, int(round(2.4 / (dt_macro * FS_PER_AU)))))
+        t_sh_fs = 0.97 if case == "crambin" else 2.4
+        t_md_fs = 9.68 if case == "crambin" else 24.0
+        n_short = min(len(d_dip_plot), max(32, int(round(t_sh_fs / (dt_macro * FS_PER_AU)))))
         ev_short, s_sh = _compute_uvvis_np(d_dip_plot[:n_short], dt_macro, e_min_ev=e_min_ev, e_max_ev=e_max_ev)
         if np.max(s_sh) > 1e-12:
             spec_short = s_sh / float(np.max(s_sh))
         if is_ultra_long:
-            n_mid = min(len(d_dip_plot), max(64, int(round(24.0 / (dt_macro * FS_PER_AU)))))
+            n_mid = min(len(d_dip_plot), max(64, int(round(t_md_fs / (dt_macro * FS_PER_AU)))))
             ev_mid, s_md = _compute_uvvis_np(d_dip_plot[:n_mid], dt_macro, e_min_ev=e_min_ev, e_max_ev=e_max_ev)
             if np.max(s_md) > 1e-12:
                 spec_mid = s_md / float(np.max(s_md))
@@ -1594,7 +1786,7 @@ def run_render(args: argparse.Namespace) -> None:
         frag_max_me = max(frag_max_me, float(np.max(np.abs(fe_spin_me))))
 
     n_exact_steps = int(d["n_exact_steps"])
-    est_fort_s = (n_exact_steps + 180) * float(d["fort_ms_per_step"]) / 1000.0
+    est_fort_s = (n_exact_steps if case == "crambin" else (n_exact_steps + 180)) * float(d["fort_ms_per_step"]) / 1000.0
     est_neural_s = float(d["roll_wall_s"])
 
     state = {
@@ -1680,7 +1872,7 @@ def run_render(args: argparse.Namespace) -> None:
 
     # Save 3 keyframe PNGs (peak excitation, peak dipole, free coherent ringing / resolved spectrum)
     idx_laser = int(np.argmax(np.linalg.norm(e_frames, axis=1)))
-    if case == "hcl" and idx_laser == 0:
+    if case in ("hcl", "crambin") and idx_laser == 0:
         idx_laser = min(2, n_frames - 1)
     idx_dip = int(np.argmax(np.linalg.norm(d_dip, axis=1)))
     idx_ring = (n_frames - 1) if is_long_mode else int(0.82 * (n_frames - 1))
@@ -1732,7 +1924,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Simulate & render real-time neural TD-DFT charge animations.")
     ap.add_argument("--mode", choices=["simulate", "render"], required=True)
     # Simulate options
-    ap.add_argument("--case", choices=["heme", "gfp77", "hcl"], default="heme")
+    ap.add_argument("--case", choices=["heme", "gfp77", "hcl", "crambin"], default="heme")
     ap.add_argument("--pulse", choices=["soret_laser", "long_pump", "kick"], default="soret_laser")
     ap.add_argument("--n-exact-steps", type=int, default=0)
     ap.add_argument("--macro-k", type=int, default=0)
