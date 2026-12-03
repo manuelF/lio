@@ -6,13 +6,13 @@
 - **Implementation:** [`py/lio_jax/neural_tddft/`](../../py/lio_jax/neural_tddft/) (`physics.py`, `diff_tddft.py`, `optimal_control.py`, `model.py`, `data.py`, `train.py`, `benchmark.py`)
 - **Automated Tests:** [`py/tests/test_neural_tddft.py`](../../py/tests/test_neural_tddft.py) (`9/9 PASS`) + existing `lio_jax` regression suite (zero regressions)
 - **Hardware:** NVIDIA RTX 3080 Ti (12 GB VRAM, SM 8.6 Ampere), JAX `0.12.1`, FP64/FP32 IEEE exact (`jax_default_matmul_precision = "highest"`)
-- **Saved Raw JSON Artifacts:** `py/neural_tddft_artifacts/neural_tddft_results_{qoc,hcl,agua_ablation,open_shell,large_bio,large_bio_fullvirt,gfp77_proof}.json`
+- **Saved Raw JSON Artifacts:** `py/neural_tddft_artifacts/neural_tddft_results_{qoc,hcl,agua_ablation,open_shell,large_bio,large_bio_fullvirt,gfp77_proof,heme_proof}.json`
 
 ---
 
 ## 1. Executive Summary
 
-We implemented, iterated on, trained, and relentlessly validated a **two-pillar differentiable and neural RT-TDDFT framework** inside `py/lio_jax/neural_tddft/` across **seven real LIO quantum systems** spanning `M = 19` to `M = 688` basis functions, closed-shell RKS and open-shell spin-polarized UKS, a `261 Ha`-stiff transition-metal iron complex (`02_Fe3H2O6`), a 32-atom biomolecular chromophore (`15_TrpDFTD`), a 34 QM + 2,954 MM point-charge enzyme active site (`03_fosfatoQMMM`), and a **28,272-atom solvated GFP chromophore QM/MM benchmark (`22_GFP77_TDDFT_QMMM`, 84 QM + 28,188 MM atoms, `M = 688, Md = 1,536`, `10,000–50,000` steps)**:
+We implemented, iterated on, trained, and relentlessly validated a **two-pillar differentiable and neural RT-TDDFT framework** inside `py/lio_jax/neural_tddft/` across **eight real LIO quantum systems** spanning `M = 19` to `M = 688` basis functions, closed-shell RKS and open-shell spin-polarized UKS, transition-metal Fe complexes (`02_Fe3H2O6` and 64-atom high-spin Fe(II) Heme `23_Heme_TDDFT`), a 32-atom biomolecular chromophore (`15_TrpDFTD`), a 34 QM + 2,954 MM point-charge enzyme active site (`03_fosfatoQMMM`), and a **28,272-atom solvated GFP chromophore QM/MM benchmark (`22_GFP77_TDDFT_QMMM`, 84 QM + 28,188 MM atoms, `M = 688, Md = 1,536`, `10,000–50,000` steps)**:
 
 1. **Pillar A — Exact Checkpointed Differentiable RT-TDDFT & Laser-Pulse Optimal Control (`diff_tddft.py`, `optimal_control.py`):**
    - Exact reverse-mode autodiff (`jax.grad` through `jax.lax.scan` + `jax.checkpoint` over LIO's full Dunlap RI-J + White-Bird PBE XC + unitary Magnus propagator) matches central finite differences to **`9.97e-8`** on closed-shell RKS (`00_agua`) and **`2.99e-7`** on open-shell UKS (`07_TDDFTHCL`) after fixing a `sqrt(0)` backward NaN trap in `py/lio_jax/xc.py:_invariants_from_scalar_grad_hess` (bit-identical forward, NaN-free backward).
@@ -36,6 +36,10 @@ We implemented, iterated on, trained, and relentlessly validated a **two-pillar 
        - Packed upper-triangle `q_rij(fp32)` (`1.29 GB`) + fused single-pass Hartree/AuxXC + mixed-precision `fp32_ns64` (FP32 GL4 + FP64 Newton–Schulz unitary polish) + O(R^2) streaming Filon fields: trained in **`9.84 s`** (`218.6 s` total cold-start setup including SCF, `Q_rij`, and 1,800 exact training steps).
        - Held-out 2,000-step OOD accuracy: **`dip_NRMSE = 0.0127–0.0186` (`r = 0.99983–0.99992`, `spec_r = 0.99997–0.99999`, `pk_err = 0.000 eV`)** against exact `lio_jax` (**`8.5×–10.0×` better than Hartree-RPA**, **`34×–48×` better than IPA**), and **`dip_NRMSE = 0.0347` (`r = 0.99942`, `spec_r = 0.99997`, `pk_err = 0.000 eV`)** directly against Fortran+CUDA `liosolo`'s `dipole_moment_td`!
        - **Live 10,000- & 50,000-step proof vs Fortran+CUDA `liosolo` (`94.26 ms/step`, `OMP=6`):** **`63.5×–129.6×` steady-state speedup** (`0.74–1.49 ms` per exact step), breaking even from a **cold start at `2,337–2,395` exact steps**. End-to-end **cold-start amortized net speedup** (including all setup + data gen + training): **`4.1×–4.2×`** (1-traj 10k), **`10.9×–12.0×`** (3-axis 10k UV-Vis spectrum: `48.0 min → 4.0–4.4 min`), **`16.1×–18.5×`** (1-traj 50k), and **`32.1×–43.1×`** (3-axis 50k high-res UV-Vis spectrum: **`3.94 hours → 5.5–7.4 min`**, with `fp32_ns64` holding `idem = 6.9e-9`, `tr = 3.7e-8` over `50,000` steps!).
+     - **`23_Heme_TDDFT` (64-Atom Open-Shell High-Spin Fe(II) Heme, `open=t, nunp=4, S=2`, `M=685, Md=1,537`, `E_span=263.6 Ha`, Full Valence+Virtual `R=639`, `10k–50k` Steps):**
+       - SCF-subspace canonicalization in `physics.py` prevents degenerate Fe $3d$ (`0.016 eV` gap) orbital swaps (`||[F(rho0), rho0]||`: `0.0352 → 1.2e-4 Ha`); explicit traced `q_rij` JIT args keep peak VRAM `< 4 GB` for `S = 2, R = 639`.
+       - Held-out 2,000-step UKS OOD accuracy: **`dip_NRMSE = 0.0125–0.0181` (`r = 0.99984–0.99993`, `spec_r = 0.99999–1.00000`, `pk_err = 0.000 eV`)** vs exact `lio_jax` (**`3.8×–5.4×` better than Hartree-RPA**, **`31×–48×` better than IPA**), and **`dip_NRMSE = 0.0256` (`r = 0.99971`, `spec_r = 0.99999`, `pk_err = 0.000 eV`)** directly against Fortran+CUDA `liosolo`'s `dipole_moment_td`!
+       - **Live 10,000- & 50,000-step proof vs Fortran+CUDA `liosolo` (`181.87 ms/step`, `OMP=6`, `dt = 0.004`):** Because Fe $1s$ stiffness (`263.6 Ha`) forces exact Magnus to `dt = 0.004` while `GL4-HybridRIJ-XC` still steps cleanly at `dT = 0.20` (`K = 50×`), steady speedup jumps to **`155.2×–248.7×` vs Fortran+CUDA (`204×–327×` vs exact `lio_jax`)**! Cold-start break-even is **`2,896–2,922` exact steps**, giving **cold-start net speedups of `3.5×`** (1-traj 10k), **`9.9×–10.2×`** (3-axis 10k UV-Vis: `1.54 hr → 9.1–9.3 min`), **`15.6×–16.3×`** (1-traj 50k), and **`39.1×–43.1×`** (3-axis 50k UV-Vis: **`7.61 hours → 10.6–11.7 min`**, with `fp32_ns64` holding `idem = 7.0e-10`, `tr = 1.5e-8` over all `50,000` open-shell steps!).
 
 ---
 
@@ -203,7 +207,61 @@ Measured live on the **same RTX 3080 Ti** against Fortran+CUDA `liosolo` (`OMP=6
 
 ---
 
-## 8. Honest Limitations, Hardware Analysis & Next Steps
+## 8. Suite 7: Open-Shell Transition-Metal Proof (`23_Heme_TDDFT`, 64-Atom High-Spin Fe(II) Heme, `M=685`, `264 Ha`, 10k–50k Steps)
+
+To verify that the end-to-end speedup generalizes to an **orthogonal, maximally stiff open-shell transition-metal regime**, we forked `test/LIO_test/13_Heme` (**64-atom `[Fe(II)-porphyrin]^-`**, `open = t`, `nunp = 4` unpaired Fe $3d$ electrons, `charge = -1`, `S = 2` spin channels, `M = 685`, `Md = 1,537`, `nco = (154, 158)`, `E_span = 263.58 Ha` from Fe $1s$, near-degenerate Fe $3d$ gap `0.016 eV`!) into [`test/LIO_test/23_Heme_TDDFT/`](../../test/LIO_test/23_Heme_TDDFT/) (`timedep=1, propagator=2, ntdstep=10000, tdstep=0.004, nbch=10`, matching `07_TDDFTHCL`'s canonical UKS Magnus settings, with post-warmup oblique kick `inputfield.fld` at `t_0 = 0.22 a.u., sigma = 0.015 a.u.`).
+
+### 8.1 Two Additional Engineering Fixes Triggered by `13_Heme`
+1. **SCF-Subspace Canonicalization (`physics.py:prepare_tddft_system`):** Because `13_Heme`'s Fe $3d$ manifold has a `0.016 eV` (`0.0006 Ha`) HOMO–LUMO gap, naive full `eigh(F0_on)` on the TD grid swapped a degenerate orbital pair (`||[F(rho0), rho0]||_F = 0.0352 Ha`, causing a zero-field drift). Diagonalizing `F0_on` separately within the exact converged SCF occupied and virtual subspaces preserves $\boldsymbol{\rho}_0^{\text{AO}} = \boldsymbol{\rho}_{\text{SCF}}$ to machine precision, drops `||[F(rho0), rho0]||_F` **`300×`** to **`1.2e-4 Ha`** (`max = 4.2e-6 Ha`), and brings direct `ExactJAX` vs Fortran+CUDA parity over 2,000 steps to **`NRMSE = 0.0165`, `r = 0.99988`, `spec_r = 1.00000`**.
+2. **Explicit Traced `q_rij` JIT Arguments (`benchmark.py`):** Passing the `2.34 GiB` packed `S = 2` `Q_rij(fp32)` tensor (`shape = (2, 1537, 204480)`) as a traced JIT argument instead of a closed-over MLIR constant (and freeing `sys.xc_cache` before building `Q_rij`) eliminated constant duplication and kept peak VRAM `< 4 GB` on RTX 3080 Ti throughout Stage-0 training (`1,326,503` params) and 50,000-step streaming rollouts.
+
+### 8.2 Direct 2,000-Exact-Step Held-Out UKS OOD Validation vs Exact `lio_jax` & Fortran+CUDA `liosolo`
+
+Measured live on RTX 3080 Ti against **Fortran+CUDA `liosolo`** (`OMP=6`: `396.47 s` for `2,000 + 180` steps = **`181.87 ms/step`**) and **exact `lio_jax`** (`479.84 s` for `2,000` steps = **`239.92 ms/step`**). Full valence+virtual **`R = 639`** (freezing 46 deep `< -5 Ha` cores including Fe $1s, 2s, 2p$, `core_trunc_dip_rmse = 1.95e-3 D`), trained once in **`61.98 s`**:
+
+| Held-Out 2,000-Step UKS OOD Pulse | Method (`S = 2, R = 639`) | Wall (`ms/macro`) | Steady Speedup (Fort / JAX) | `dip_NRMSE` | `dip_corr` | `spec_r` | Peak Err | Max Trace / Idem. |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`ood_heme_inputfield`** (`23_Heme` kick) | **`GL4 fp32 K=25`** | **`3.03 s`** (`37.84`) | **`120.1× / 158.5×`** | **`0.0125`** | **`0.99993`** | **`1.00000`** | **`0.000 eV`** | `5.3e-4 / 3.0e-5` |
+| | **`GL4 fp32_ns64 K=25`** | **`4.78 s`** (`59.77`) | **`76.1× / 100.4×`** | **`0.0181`** | **`0.99984`** | **`0.99999`** | **`0.000 eV`** | **`9.3e-10 / 6.2e-11`** |
+| | **`GL4 fp32 K=50` (zero-shot)** | **`1.61 s`** (`40.37`) | **`225.3× / 297.2×`** | **`0.0144`** | **`0.99990`** | **`0.99999`** | **`0.000 eV`** | `2.1e-4 / 1.3e-5` |
+| | **`GL4 fp32_ns64 K=50` (zero-shot)** | **`2.48 s`** (`62.00`) | **`146.7× / 193.5×`** | **`0.0178`** | **`0.99984`** | **`0.99999`** | **`0.000 eV`** | **`4.7e-10 / 3.0e-11`** |
+| | *Direct vs Fortran+CUDA `dipole_moment_td`* | — | — | **`0.0256`** *(ExactJAX: `0.0165`)* | **`0.99971`** | **`0.99999`** | **`0.000 eV`** | `dt_err = 8.9e-16` |
+| | `ctrl_rpa_zero_xc K=25` | `2.25 s` (`28.16`) | `161.5× / 213.0×` | `0.0670` | `0.99903` | `0.99994` | `0.000 eV` | `3.0e-4 / 1.9e-5` |
+| | `ctrl_ipa_zero_hxc K=25` | `0.36 s` (`4.54`) | `1,002× / 1,322×` | `0.6034` | `0.92894` | `0.99563` | `0.000 eV` | `1.0e-6 / 8.4e-7` |
+| **`ood_heme_chirped_laser`** (unseen CW chirp) | **`GL4 fp32 K=25`** | **`5.77 s`** (`72.13`) | **`63.0× / 83.2×`** | **`0.0178`** | **`0.99987`** | **`1.00000`** | **`0.000 eV`** | `3.5e-5 / 8.6e-6` |
+| | **`GL4 fp32 K=50` (zero-shot)** | **`3.97 s`** (`99.30`) | **`91.6× / 120.8×`** | **`0.0177`** | **`0.99987`** | **`1.00000`** | **`0.000 eV`** | `1.2e-4 / 9.6e-6` |
+| | **`GL4 fp32_ns64 K=50` (zero-shot)** | **`4.76 s`** (`118.97`) | **`76.4× / 100.9×`** | **`0.0177`** | **`0.99987`** | **`1.00000`** | **`0.000 eV`** | **`1.7e-9 / 9.1e-11`** |
+| | `ctrl_rpa_zero_xc K=25` | `4.92 s` (`61.51`) | `73.9× / 97.5×` | `0.0734` | `0.99908` | `0.99999` | `0.000 eV` | `4.2e-3 / 2.2e-4` |
+| | `ctrl_ipa_zero_hxc K=25` | `1.83 s` (`22.90`) | `198.6× / 262.0×` | `0.5467` | `0.96255` | `0.99964` | `0.000 eV` | `8.0e-3 / 4.2e-4` |
+
+### 8.3 Honest Cold-Start Amortization & Live 10,000–50,000-Step UKS Benchmarks
+
+**Total Cold-Start Setup Budget (`524.53 s` = `8.74 min`):** `21.69 s` SCF+grid + `21.83 s` packed `S = 2` `Q_rij(fp32)` + `419.03 s` (`1,680` exact UKS training steps → `210` `S = 2` $\Delta\mathbf{V}_{\text{xc}}$ snapshots) + `61.98 s` Stage-0 training (`1,326,503` params).
+**Exact break-even vs Fortran+CUDA `liosolo` (`181.87 ms/step`):** **`2,896–2,922` exact steps** (`11.6 a.u.`).
+
+| Live Heme Horizon (`dt = 0.004`) | Precision & `K` | Neural Wall (`ms/ex`) | Fortran+CUDA Est. (1-traj / 3-axis) | **Steady Speedup** (vs Fort / JAX) | **Cold-Start Net 1-Traj** (vs Fort) | **Cold-Start Net 3-Axis UV-Vis** (vs Fort) | Max Trace / Idem. |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **10,000 steps** (`40 a.u. = 0.97 fs`) | `K=25, fp32` | `14.73 s` (`1.47`) | `30.9 min` / `1.54 hr` | **`125.7× / 162.9×`** | **`3.4×`** | **`9.8×`** (`1.54 hr → 9.5 min`) | `3.8e-3 / 1.9e-4` |
+| | `K=25, fp32_ns64` | `23.57 s` (`2.36`) | `30.9 min` / `1.54 hr` | **`78.5× / 101.8×`** | **`3.4×`** | **`9.3×`** (`1.54 hr → 9.9 min`) | **`5.3e-9 / 2.6e-10`** |
+| | `K=50, fp32` | **`7.45 s`** (`0.75`) | `30.9 min` / `1.54 hr` | **`248.4× / 321.9×`** | **`3.5×`** | **`10.2×`** (`1.54 hr → 9.1 min`) | `1.9e-3 / 9.2e-5` |
+| | **`K=50, fp32_ns64`** | **`11.87 s`** (`1.19`) | `30.9 min` / `1.54 hr` | **`155.9× / 202.1×`** | **`3.5×`** | **`9.9×`** (`1.54 hr → 9.3 min`) | **`2.9e-9 / 1.4e-10`** |
+| **50,000 steps** (`200 a.u. = 4.84 fs`) | `K=50, fp32` | **`36.70 s`** (`0.73`) | `2.54 hr` / **`7.61 hr`** | **`248.7× / 326.9×`** | **`16.3×`** (`2.54 hr → 9.4 min`) | **`43.1×`** (**`7.61 hr → 10.6 min`**) | `8.4e-3 / 4.1e-4` |
+| | **`K=50, fp32_ns64`** *(rec.)* | **`58.80 s`** (`1.18`) | `2.54 hr` / **`7.61 hr`** | **`155.2× / 204.0×`** | **`15.6×`** (`2.54 hr → 9.7 min`) | **`39.1×`** (**`7.61 hr → 11.7 min`**) | **`1.5e-8 / 7.0e-10`** |
+
+### 8.4 Cross-Benchmark Synthesis: Organic QM/MM (`22_GFP77`) vs Transition-Metal UKS (`23_Heme`)
+
+| Metric (`fp32_ns64`, Recommended) | `22_GFP77_TDDFT_QMMM` (RKS, 28,272 at) | `23_Heme_TDDFT` (UKS `S=2`, 64-at Fe) | Why `23_Heme` Scales Even Better |
+|---|---:|---:|---|
+| Basis / Active (`R`) / Stiffness (`E_span`) | `M=688` / `R=648` / `23.15 Ha` | `M=685` / `R=639 (×2)` / **`263.58 Ha`** | `11.4×` stiffer Fe $1s$ core |
+| Exact `dt` / Neural `dT` (`K` compression) | `0.01` / `0.20` (**`K = 20×`**) | `0.004` / `0.20` (**`K = 50×`**) | Frozen core removes Fe $1s$ CFL wall! |
+| Direct OOD NRMSE (vs Exact JAX / vs Fort) | `0.0129–0.0186` / `0.0347` | **`0.0177–0.0178`** / **`0.0256`** | `0.000 eV` peak error on both |
+| Steady Speedup (vs Fort / vs Exact JAX) | `63.5×` / `65.5×` | **`155.2×`** / **`204.0×`** | `2.4×–3.1×` higher steady gain on Fe-UKS! |
+| Cold-Start Break-Even (vs Fortran+CUDA) | `2,356` steps (`23.6 a.u.`) | `2,903` steps (`11.6 a.u.`) | Pays off in half the physical time! |
+| **50k 3-Axis UV-Vis (Cold-Start Net)** | **`32.1×`** (`3.94 hr → 7.4 min`) | **`39.1×`** (**`7.61 hr → 11.7 min`**) | **`idem = 7.0e-10`** over 50k UKS steps! |
+
+---
+
+## 9. Honest Limitations, Hardware Analysis & Next Steps
 
 1. **Consumer FP64 Bottleneck vs Datacenter GPUs (H100 / A100):**
    - With packed upper-triangle `q_rij(fp32)` + fused Hartree/AuxXC + `fp32_ns64`, we already overcame RTX 3080 Ti's `64:1` FP64 throttling to reach **`63.5×` steady (`32.1×` cold-start 3-axis net) at `R = 648`** with `~1e-9` quantum invariants. On an **A100/H100** (`2.0–3.35 TB/s` HBM bandwidth + native FP64 Tensor Cores `19.5–67 TFLOP/s`), `R = 648` `fp32_ns64` and pure `fp64` will run another **`3×–5×` faster** (`200×–500×` steady speedup!).

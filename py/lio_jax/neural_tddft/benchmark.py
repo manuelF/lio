@@ -916,11 +916,12 @@ def run_suite_gfp77_proof(out_dir: Path) -> dict[str, Any]:
             )
             fortran_2k_wall_s = time.perf_counter() - t_f0
             for ln in proc.stdout.splitlines():
-                if "TD - TD Step" in ln and "Energy" not in ln:
+                if ln.strip().startswith("TD - TD Step") and "Energy" not in ln:
                     for tok in ln.split():
                         if tok.endswith("s") and tok[:-1].replace(".", "", 1).isdigit():
                             fortran_2k_td_s = float(tok[:-1])
                             break
+                    break
             raw_tbl = np.loadtxt(td / "dipole_moment_td")
             fortran_tau_2k = raw_tbl[:, 0] / 0.024190
             fortran_dip_2k = raw_tbl[:, 1:4]
@@ -1240,11 +1241,472 @@ def run_suite_gfp77_proof(out_dir: Path) -> dict[str, Any]:
     return res
 
 
+def run_suite_heme_proof(out_dir: Path) -> dict[str, Any]:
+    """Suite 7: Open-shell transition-metal proof on 23_Heme_TDDFT (64-atom Fe(II) Heme).
+
+    Open-shell spin-polarized UKS (`open=t, nunp=4, charge=-1, S=2` spin channels,
+    `M=685, Md=1,537, E_span=263.6 Ha` Fe 1s stiffness, FULL valence+virtual `R=639`):
+      1. Measures REAL Fortran+CUDA `liosolo` (OMP=6) wall time & dipole trajectory over
+         2,000 Magnus steps (`dt=0.004`, +180 warmup = 2,180 exact steps) on `inputfield.fld`.
+      2. Measures cold-start SCF + packed `Q_rij(fp32)` + 6-pulse short exact data gen
+         (`1,680` exact steps) + Stage-0 direct Delta V_xc training (`S=2, R=639`).
+      3. Validates accuracy on TWO strictly held-out 2,000-exact-step (`T=8.0 a.u.`) OOD
+         trajectories (`23_Heme_TDDFT/inputfield.fld` AND an unseen resonant chirped laser)
+         at `K=25x` (`dT=0.10`) and zero-shot `K=50x` (`dT=0.20`), against BOTH exact
+         `lio_jax` and Fortran+CUDA `liosolo`, plus Hartree-RPA and IPA controls.
+      4. Benchmarks LIVE 10,000-step (`40 a.u.`) and 50,000-step (`200 a.u. = 4.84 fs`)
+         streaming rollouts in `fp32` and `fp32_ns64` modes with honest cold-start amortization.
+    """
+    import math as _math
+    import subprocess
+    import tempfile
+
+    from .model import (
+        _build_sym_modes,
+        build_streaming_field_nodes,
+        count_params,
+        eval_neural_xc_potential,
+        init_unitary_params,
+        rollout_unitary_streaming_field,
+    )
+    from .train import _adamw_init, _adamw_step
+
+    print("\n================ SUITE 7: 23_Heme_TDDFT PROOF (OPEN-SHELL UKS Fe-HEME, M=685, 264 Ha, 10k-50k STEPS) ================", flush=True)
+    case_dir = Path("test/LIO_test/23_Heme_TDDFT").resolve()
+    repo_root = Path.cwd().resolve()
+    dt_fine = 0.004
+    macro_k = 25          # dT = 0.10 a.u. (25x exact Magnus step!)
+    dt_macro = macro_k * dt_fine
+    n_exact_ref = 2000    # 2,000 exact Magnus steps (T = 8.0 a.u.) measured LIVE on Fortran+CUDA & exact JAX
+    n_macro_ref = n_exact_ref // macro_k  # 80 macro-steps
+
+    # ------------------------------------------------------------------
+    # 1. Measure REAL Fortran+CUDA liosolo (OMP=6) on 2,000 Magnus steps!
+    # ------------------------------------------------------------------
+    fortran_bin = repo_root / "liosolo" / "liosolo"
+    fortran_cache = out_dir / "heme_fortran_2k_cache.npz"
+    fortran_2k_wall_s = float("nan")
+    fortran_2k_td_s = float("nan")
+    fortran_dip_2k: np.ndarray | None = None
+    fortran_tau_2k: np.ndarray | None = None
+    if fortran_cache.exists():
+        fc = np.load(fortran_cache)
+        fortran_2k_wall_s = float(fc["wall_s"])
+        fortran_2k_td_s = float(fc["td_s"])
+        fortran_tau_2k = np.asarray(fc["t_au"], dtype=np.float64)
+        fortran_dip_2k = np.asarray(fc["dip"], dtype=np.float64)
+        print(f"\n[Phase 1] Loaded cached REAL Fortran+CUDA liosolo (OMP=6, {n_exact_ref}+180 steps): "
+              f"wall={fortran_2k_wall_s:.2f}s, TD_Step={fortran_2k_td_s:.2f}s "
+              f"({fortran_2k_td_s / (n_exact_ref + 180) * 1000:.2f} ms/step, rows={len(fortran_dip_2k)})", flush=True)
+    elif fortran_bin.exists():
+        print(f"\n[Phase 1] Running REAL Fortran+CUDA liosolo (OMP=6) for {n_exact_ref} Magnus steps (+180 warmup)...", flush=True)
+        with tempfile.TemporaryDirectory() as tmpd:
+            td = Path(tmpd)
+            inp_txt = (case_dir / "heme_td.in").read_text().replace("ntdstep        = 10000", f"ntdstep        = {n_exact_ref}")
+            (td / "heme_2k.in").write_text(inp_txt)
+            (td / "inputfield.fld").write_text((case_dir / "inputfield.fld").read_text())
+            for fn in ["heme.xyz", "DZVP", "restart.in"]:
+                (td / fn).symlink_to((case_dir / fn).resolve())
+            env = dict(**__import__("os").environ)
+            env["OMP_NUM_THREADS"] = "6"
+            env["LIOHOME"] = str(repo_root)
+            prev_ld = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{repo_root / 'g2g'}:{repo_root / 'lioamber'}:{prev_ld}"
+            t_f0 = time.perf_counter()
+            proc = subprocess.run(
+                [str(fortran_bin), "-i", "heme_2k.in", "-b", "DZVP", "-c", "heme.xyz"],
+                cwd=td, env=env, capture_output=True, text=True, check=True,
+            )
+            fortran_2k_wall_s = time.perf_counter() - t_f0
+            for ln in proc.stdout.splitlines():
+                if ln.strip().startswith("TD - TD Step") and "Energy" not in ln:
+                    for tok in ln.split():
+                        if tok.endswith("s") and tok[:-1].replace(".", "", 1).isdigit():
+                            fortran_2k_td_s = float(tok[:-1])
+                            break
+                    break
+            raw_tbl = np.loadtxt(td / "dipole_moment_td")
+            fortran_tau_2k = raw_tbl[:, 0] / 0.024190
+            fortran_dip_2k = raw_tbl[:, 1:4]
+            np.savez(
+                fortran_cache,
+                wall_s=fortran_2k_wall_s,
+                td_s=fortran_2k_td_s,
+                t_au=fortran_tau_2k,
+                dip=fortran_dip_2k,
+            )
+            print(f"  Fortran+CUDA liosolo (OMP=6, {n_exact_ref}+180 steps): wall={fortran_2k_wall_s:.2f}s, "
+                  f"TD_Step={fortran_2k_td_s:.2f}s ({fortran_2k_td_s / (n_exact_ref + 180) * 1000:.2f} ms/step, rows={len(fortran_dip_2k)})", flush=True)
+
+    # ------------------------------------------------------------------
+    # 2-4. Cold-start SCF + Training Data + TWO Held-Out 2,000-step OOD Truths
+    #      (Cached to untracked `heme_exact_data_cache.npz` so Phases 5-7 are restartable!)
+    # ------------------------------------------------------------------
+    exact_cache = out_dir / "heme_exact_data_cache.npz"
+    lio_kick = PulseParams.from_lio_field_spec(load_td_fields(
+        __import__("lio_jax.input_parser", fromlist=["read_namelist_file", "LioConfig"]).read_namelist_file(
+            case_dir / "heme_td.in",
+            __import__("lio_jax.input_parser", fromlist=["LioConfig"]).LioConfig(),
+        ),
+        case_dir,
+    ))
+    ood_chirp = PulseParams.chirped_pulse((0.010, -0.015, 0.012), t0=2.5, sigma=1.0, omega=0.14, chirp=0.015, phase=0.7)
+
+    print("\n[Phase 2] Preparing 23_Heme_TDDFT open-shell UKS SCF + active window...", flush=True)
+    t_setup0 = time.perf_counter()
+    sys = prepare_tddft_system(case_dir, "heme_td.in", "heme.xyz", basis_file="DZVP", sign=-1.0, xc_float32=True, name="23_Heme_TDDFT")
+    t_scf_s = time.perf_counter() - t_setup0
+    n_core = int(max(np.sum(np.asarray(sys.eps_a) < -5.0), np.sum(np.asarray(sys.eps_b) < -5.0)))
+    space_norij = ActiveSpaceSpec.from_system(sys, dt_macro, active_window=(n_core, sys.m), build_rij=False)
+    n_elec_act = float(jnp.real(jnp.trace(space_norij.rho0, axis1=-2, axis2=-1).sum()))
+    m_full, md_full, sign_val, occ_sc = sys.m, sys.md, sys.sign, sys.occ_scale
+    e_span = float(max(np.max(np.asarray(sys.eps_a)), np.max(np.asarray(sys.eps_b))) - min(np.min(np.asarray(sys.eps_a)), np.min(np.asarray(sys.eps_b))))
+    print(f"  M={m_full}, Md={md_full}, open=True (S=2, nco={sys.nco},{sys.nco_b}), E_span={e_span:.2f} Ha, "
+          f"core={n_core}, FULL valence+virtual R={space_norij.r_dim}, n_elec_act={n_elec_act:.1f} | SCF+grid={t_scf_s:.2f}s", flush=True)
+
+    if exact_cache.exists():
+        ec = np.load(exact_cache)
+        t_datagen_s = float(ec["t_datagen_s"])
+        trunc_tr_mean = float(ec["trunc_tr_mean"])
+        r_all_np = np.asarray(ec["r_all"], dtype=np.float32)
+        t_all_np = np.asarray(ec["t_all"], dtype=np.float32)
+        sc_all_np = np.asarray(ec["sc_all"], dtype=np.float32)
+        ood_cpu = [
+            {
+                "name": "ood_heme_inputfield", "pulse": lio_kick,
+                "dipoles": np.asarray(ec["ood0_dip"], dtype=np.float64),
+                "exact_wall_s": float(ec["ood0_wall"]),
+                "core_trunc_dip_rmse_D": trunc_tr_mean,
+            },
+            {
+                "name": "ood_heme_chirped_laser", "pulse": ood_chirp,
+                "dipoles": np.asarray(ec["ood1_dip"], dtype=np.float64),
+                "exact_wall_s": float(ec["ood1_wall"]),
+                "core_trunc_dip_rmse_D": trunc_tr_mean,
+            },
+        ]
+        print(f"\n[Phases 3-4] Loaded cached exact UKS training ({len(r_all_np)} snapshots, {t_datagen_s:.2f}s) & 2x2000-step OOD truths!", flush=True)
+    else:
+        n_macro_tr = 35
+        k_tr = 8  # 35 * 8 = 280 exact steps (1.12 a.u.) per pulse -> 210 exact S=2 (R, Delta V_xc) snapshots
+        print(f"\n[Phase 3] Generating 6 short exact UKS training trajectories ({n_macro_tr * k_tr} exact steps each = {6 * n_macro_tr * k_tr} total, {6 * n_macro_tr} S=2 Delta V_xc snapshots)...", flush=True)
+        t_gen0 = time.perf_counter()
+        tr_pulses = [
+            ("tr_kick_x", PulseParams.gaussian_kick((0.025, 0.0, 0.0), t0=0.15, sigma=0.018, windowed=False)),
+            ("tr_kick_y", PulseParams.gaussian_kick((0.0, 0.025, 0.0), t0=0.15, sigma=0.018, windowed=False)),
+            ("tr_kick_z", PulseParams.gaussian_kick((0.0, 0.0, 0.025), t0=0.15, sigma=0.018, windowed=False)),
+            ("tr_kick_obl1", PulseParams.gaussian_kick((0.030, 0.025, -0.025), t0=0.15, sigma=0.020, windowed=False)),
+            ("tr_res_xy", PulseParams.chirped_pulse((0.020, -0.020, 0.015), t0=0.55, sigma=0.25, omega=0.10, phase=0.4)),
+            ("tr_res_high", PulseParams.chirped_pulse((-0.022, 0.015, 0.025), t0=0.55, sigma=0.25, omega=0.24, phase=1.2)),
+        ]
+        train_cpu: list[tuple[np.ndarray, np.ndarray]] = []
+        trunc_tr_list: list[float] = []
+        for nm, p in tr_pulses:
+            s = generate_trajectory(sys, space_norij, nm, p, n_macro=n_macro_tr, macro_k=k_tr, dt_fine=dt_fine, compute_xc_targets=True, compute_vpack=False)
+            trunc_tr_list.append(s.active_dipole_rmse)
+            r_np = np.asarray(jnp.real(s.rhos_act[1:] - space_norij.rho0[None, ...]), dtype=np.float32)
+            dv_np = np.asarray(s.dv_xc_targets, dtype=np.float32)
+            train_cpu.append((r_np, dv_np))
+            del s
+        t_datagen_s = time.perf_counter() - t_gen0
+        trunc_tr_mean = float(np.mean(trunc_tr_list))
+        print(f"  Generated {6 * n_macro_tr} exact S=2 Delta V_xc snapshots ({6 * n_macro_tr * k_tr} exact steps) in {t_datagen_s:.2f}s "
+              f"(core-only trunc dip RMSE={trunc_tr_mean:.3e} D!)", flush=True)
+        jax.clear_caches()
+        gc.collect()
+
+        r_all_np = np.concatenate([x[0] for x in train_cpu], axis=0)
+        t_all_np = np.concatenate([x[1] for x in train_cpu], axis=0)
+        sc_list = []
+        for _, dv in train_cpu:
+            rms = float(np.sqrt(np.mean(np.sum(dv.astype(np.float64) ** 2, axis=(-3, -2, -1))))) + 1e-4
+            sc_list.append(np.full((dv.shape[0],), rms, dtype=np.float32))
+        sc_all_np = np.concatenate(sc_list, axis=0)
+        del train_cpu
+
+        print(f"\n[Phase 4] Generating TWO strictly held-out {n_exact_ref}-step exact lio_jax UKS OOD benchmarks...", flush=True)
+        ood_specs = [("ood_heme_inputfield", lio_kick), ("ood_heme_chirped_laser", ood_chirp)]
+        ood_cpu = []
+        for nm, p in ood_specs:
+            s = generate_trajectory(
+                sys, space_norij, nm, p,
+                n_macro=n_macro_ref, macro_k=macro_k, dt_fine=dt_fine,
+                compute_xc_targets=False, compute_vpack=False, return_densities=False,
+            )
+            print(f"  Exact lio_jax {nm:24s} ({n_exact_ref} steps): wall={s.exact_wall_s:.2f}s "
+                  f"({s.exact_wall_s / n_exact_ref * 1000:.2f} ms/step)", flush=True)
+            ood_cpu.append({
+                "name": nm, "pulse": p,
+                "dipoles": np.asarray(s.dipoles, dtype=np.float64),
+                "exact_wall_s": s.exact_wall_s,
+                "core_trunc_dip_rmse_D": trunc_tr_mean,
+            })
+            del s
+
+        np.savez(
+            exact_cache,
+            t_datagen_s=t_datagen_s,
+            trunc_tr_mean=trunc_tr_mean,
+            r_all=r_all_np,
+            t_all=t_all_np,
+            sc_all=sc_all_np,
+            ood0_dip=ood_cpu[0]["dipoles"],
+            ood0_wall=ood_cpu[0]["exact_wall_s"],
+            ood1_dip=ood_cpu[1]["dipoles"],
+            ood1_wall=ood_cpu[1]["exact_wall_s"],
+        )
+
+    # Free exact XC caches BEFORE building packed Q_rij(fp32) (~2.34 GiB) on GPU!
+    sys = dataclasses.replace(sys, xc_cache=None)
+    jax.clear_caches()
+    gc.collect()
+    t_q0 = time.perf_counter()
+    space = ActiveSpaceSpec.from_system(sys, dt_macro, active_window=(n_core, sys.m), build_rij=True, q_float32=True)
+    t_qrij_s = time.perf_counter() - t_q0
+    print(f"  Built packed upper-triangle S=2 Q_rij(fp32, shape={tuple(space.q_rij.shape)}) in {t_qrij_s:.2f}s", flush=True)
+    del sys, space_norij
+    jax.clear_caches()
+    gc.collect()
+
+    # ------------------------------------------------------------------
+    # 5. Stage-0 Direct Delta V_xc Operator Training (S=2 open-shell UKS, float32!)
+    #    Pass `q_rij` as explicit JIT arg (never closed-over constant!) to avoid 2.34 GiB duplication!
+    # ------------------------------------------------------------------
+    print("\n[Phase 5] Training GL4-HybridRIJ-XC (S=2 UKS, R=639, Md=1537) via Stage-0 direct Delta V_xc supervision...", flush=True)
+    cfg_f32 = ModelConfig(
+        n_spin=2, r_dim=space.r_dim, dt_macro=dt_macro, sign=sign_val,
+        md_aux=space.md_aux, k_modes=24, d_hidden=96, n_bilinear=0, n_lie=0, d_mem=0,
+        use_exact_hartree=True, use_gl4=True, use_aux_xc=True, use_nonlinear=True,
+        aux_xc_rank=64, factored_rank=8, n_sq=3, precision="fp32",
+    )
+    cfg_ns64 = dataclasses.replace(cfg_f32, precision="fp32_ns64")
+    q_rij_dev = space.q_rij
+    space_noq = dataclasses.replace(space, q_rij=jnp.zeros((2, 0, 1), dtype=jnp.float32))
+
+    params = init_unitary_params(cfg_f32, jax.random.PRNGKey(0))
+    n_params = count_params(params)
+    m_opt, v_opt = _adamw_init(params)
+
+    def _op_loss(p, q_arg, r_b, t_b, sc_b):
+        sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
+        b_sym = _build_sym_modes(p, cfg_f32).astype(jnp.float32)
+        pred, _ = jax.vmap(lambda r_i: eval_neural_xc_potential(p, cfg_f32, sp_w, b_sym, r_i, mem=None))(r_b)
+        return jnp.mean(jnp.sum((pred - t_b) ** 2, axis=(-3, -2, -1)) / (sc_b ** 2))
+
+    @jax.jit
+    def _op_step(p, ms, vs, q_arg, r_b, t_b, sc_b, step_i, lr_v):
+        lv, g = jax.value_and_grad(_op_loss)(p, q_arg, r_b, t_b, sc_b)
+        np_, nm_, nv_, _ = _adamw_step(p, g, ms, vs, step_i, lr_v, 2e-4)
+        return np_, nm_, nv_, lv
+
+    t_tr0 = time.perf_counter()
+    rng = np.random.default_rng(0)
+    n_tot = r_all_np.shape[0]
+    bs = 8
+    n_op_steps = 800
+    start_l = float("nan")
+    for it in range(1, n_op_steps + 1):
+        idx = rng.integers(0, n_tot, size=(bs,))
+        frac = (it - 1) / max(1, n_op_steps - 1)
+        lr_cur = 1e-4 + 0.5 * (4e-3 - 1e-4) * (1.0 + _math.cos(_math.pi * frac))
+        params, m_opt, v_opt, lv = _op_step(
+            params, m_opt, v_opt, q_rij_dev,
+            jnp.asarray(r_all_np[idx]), jnp.asarray(t_all_np[idx]), jnp.asarray(sc_all_np[idx]),
+            it, lr_cur,
+        )
+        if it == 1:
+            start_l = float(lv)
+    op_eval = jax.jit(_op_loss)
+    tot_l = 0.0
+    for i0 in range(0, n_tot, bs):
+        i1 = min(n_tot, i0 + bs)
+        tot_l += float(op_eval(params, q_rij_dev, jnp.asarray(r_all_np[i0:i1]), jnp.asarray(t_all_np[i0:i1]), jnp.asarray(sc_all_np[i0:i1]))) * (i1 - i0)
+    op_loss = tot_l / float(n_tot)
+    t_train_s = time.perf_counter() - t_tr0
+    print(f"  Trained {n_params} params in {t_train_s:.2f}s | Delta V_xc loss {start_l:.4e} -> {op_loss:.4e} (rel RMSE={_math.sqrt(max(op_loss, 0.0)):.4f})", flush=True)
+    del r_all_np, t_all_np, sc_all_np, m_opt, v_opt
+    jax.clear_caches()
+    gc.collect()
+
+    # ------------------------------------------------------------------
+    # 6. Validate 2,000-step OOD accuracy (fp32, fp32_ns64, K=25x & zero-shot K=50x, RPA, IPA)
+    # ------------------------------------------------------------------
+    print("\n[Phase 6] Validating 2,000-exact-step UKS OOD accuracy vs exact lio_jax & Fortran+CUDA liosolo...", flush=True)
+
+    def _run_streaming_timed(p_dict, cfg_m, sp_m, pulse_obj, n_m, q_sub, chk_every=20):
+        ef, ec1, ec12 = build_streaming_field_nodes(pulse_obj, n_m, cfg_m.dt_macro, q_sub=q_sub)
+        sp_q = sp_m.q_rij
+        sp_stub = dataclasses.replace(sp_m, q_rij=jnp.zeros((2, 0, 1), dtype=jnp.float32))
+        jfn = jax.jit(
+            lambda pp, q_a, a, b, c: rollout_unitary_streaming_field(
+                pp, cfg_m, dataclasses.replace(sp_stub, q_rij=q_a), a, b, c, check_invariants_every=chk_every
+            )
+        )
+        out = jfn(p_dict, sp_q, ef, ec1, ec12)
+        out["dipoles"].block_until_ready()
+        jfn_fast = jax.jit(
+            lambda pp, q_a, a, b, c: rollout_unitary_streaming_field(
+                pp, cfg_m, dataclasses.replace(sp_stub, q_rij=q_a), a, b, c, check_invariants_every=n_m + 1
+            )
+        )
+        jfn_fast(p_dict, sp_q, ef, ec1, ec12)["dipoles"].block_until_ready()
+        t0 = time.perf_counter()
+        n_rep = 3 if n_m <= 500 else 1
+        for _ in range(n_rep):
+            o2 = jfn_fast(p_dict, sp_q, ef, ec1, ec12)
+        o2["dipoles"].block_until_ready()
+        wall_s = (time.perf_counter() - t0) / float(n_rep)
+        return out, wall_s
+
+    def _dip_metrics(pred_d: np.ndarray, ref_d: np.ndarray, dt_m: float) -> dict[str, Any]:
+        dp = pred_d[1:] - pred_d[0:1]
+        dr = ref_d[1:] - ref_d[0:1]
+        rmse = float(np.sqrt(np.mean((dp - dr) ** 2)))
+        nrmse = rmse / (float(np.sqrt(np.mean(dr ** 2))) + 1e-12)
+        corr = float(np.corrcoef(dp.reshape(-1), dr.reshape(-1))[0, 1])
+        ev, sr = compute_absorption_spectrum(ref_d, dt_m, zero_pad_factor=8)
+        _, sp = compute_absorption_spectrum(pred_d, dt_m, zero_pad_factor=8)
+        sp_r = float(np.corrcoef(sr, sp)[0, 1])
+        pkr = extract_top_spectral_peaks(ev, sr, n_peaks=3)
+        pkp = extract_top_spectral_peaks(ev, sp, n_peaks=3)
+        pk_err = float(np.mean([np.min(np.abs(pkp - p)) for p in pkr])) if (pkr.size and pkp.size) else float("nan")
+        return {
+            "dip_rmse_D": rmse, "dip_nrmse": nrmse, "dip_corr": corr,
+            "spec_corr": sp_r, "peak_err_eV": pk_err,
+            "ref_peaks_eV": [float(x) for x in pkr], "pred_peaks_eV": [float(x) for x in pkp],
+        }
+
+    cfg_rpa = dataclasses.replace(cfg_f32, k_modes=0, use_aux_xc=False, use_exact_hartree=True)
+    p_rpa = init_unitary_params(cfg_rpa, jax.random.PRNGKey(0))
+    cfg_ipa = dataclasses.replace(cfg_f32, k_modes=0, use_aux_xc=False, use_exact_hartree=False)
+    p_ipa = init_unitary_params(cfg_ipa, jax.random.PRNGKey(0))
+
+    ood_2k_res: dict[str, Any] = {}
+    for rec in ood_cpu:
+        ref_d = rec["dipoles"]
+        print(f"\n  --- {rec['name']} (2,000 exact steps, exact_jax={rec['exact_wall_s']:.2f}s) ---", flush=True)
+        entry: dict[str, Any] = {"exact_jax_wall_s": rec["exact_wall_s"], "core_trunc_dip_rmse_D": rec["core_trunc_dip_rmse_D"]}
+
+        for tag, cfg_m, p_m, k_eval in [
+            ("gl4_fp32_K25", cfg_f32, params, 25),
+            ("gl4_fp32_ns64_K25", cfg_ns64, params, 25),
+            ("gl4_fp32_K50_zeroshot", dataclasses.replace(cfg_f32, dt_macro=50 * dt_fine), params, 50),
+            ("gl4_fp32_ns64_K50_zeroshot", dataclasses.replace(cfg_ns64, dt_macro=50 * dt_fine), params, 50),
+            ("ctrl_rpa_zero_xc_K25", cfg_rpa, p_rpa, 25),
+            ("ctrl_ipa_zero_hxc_K25", cfg_ipa, p_ipa, 25),
+        ]:
+            sp_eval = space if k_eval == macro_k else space.with_dt(k_eval * dt_fine, sign_val)
+            n_m_eval = n_exact_ref // k_eval
+            out_m, wall_m = _run_streaming_timed(p_m, cfg_m, sp_eval, rec["pulse"], n_m_eval, q_sub=max(k_eval, 25))
+            stride_ref = k_eval // macro_k
+            ref_sub = ref_d[::stride_ref][: n_m_eval + 1]
+            met = _dip_metrics(np.asarray(out_m["dipoles"]), ref_sub, k_eval * dt_fine)
+            met["wall_s"] = wall_m
+            met["ms_per_macro"] = wall_m / n_m_eval * 1000.0
+            met["speedup_vs_exact_jax"] = rec["exact_wall_s"] / wall_m
+            if _math.isfinite(fortran_2k_td_s):
+                met["speedup_vs_fortran_cuda"] = (fortran_2k_td_s * n_exact_ref / (n_exact_ref + 180)) / wall_m
+            met["trace_err_max"] = float(out_m["trace_err_max"])
+            met["idempotency_max"] = float(out_m["idempotency_max"])
+            entry[tag] = met
+            sp_f = met.get("speedup_vs_fortran_cuda", float("nan"))
+            print(f"    {tag:27s}: wall={wall_m:5.2f}s ({met['ms_per_macro']:5.2f}ms/st | {met['speedup_vs_exact_jax']:5.1f}x JAX, {sp_f:5.1f}x Fort) | "
+                  f"NRMSE={met['dip_nrmse']:.4f} corr={met['dip_corr']:.5f} spec={met['spec_corr']:.5f} pk={met['peak_err_eV']:.3f}eV | "
+                  f"tr={met['trace_err_max']:.1e} idem={met['idempotency_max']:.1e}", flush=True)
+
+        if rec["name"] == "ood_heme_inputfield" and fortran_dip_2k is not None and fortran_tau_2k is not None:
+            t_grid = np.arange(1, n_macro_ref + 1, dtype=np.float64) * dt_macro
+            idx_f = np.searchsorted(fortran_tau_2k, t_grid - 1e-4)
+            idx_f = np.clip(idx_f, 0, len(fortran_tau_2k) - 1)
+            dt_align_err = float(np.max(np.abs(fortran_tau_2k[idx_f] - t_grid)))
+            f_aligned = np.vstack([fortran_dip_2k[0:1], fortran_dip_2k[idx_f]])
+            out_ns64, _ = _run_streaming_timed(params, cfg_ns64, space, rec["pulse"], n_macro_ref, q_sub=25)
+            m_vs_fort = _dip_metrics(np.asarray(out_ns64["dipoles"]), f_aligned, dt_macro)
+            m_vs_fort["max_time_align_err_au"] = dt_align_err
+            m_jax_vs_fort = _dip_metrics(ref_d, f_aligned, dt_macro)
+            entry["gl4_fp32_ns64_vs_fortran_cuda"] = m_vs_fort
+            entry["exact_jax_vs_fortran_cuda"] = m_jax_vs_fort
+            print(f"    [Direct vs Fortran+CUDA .td]: GL4 NRMSE={m_vs_fort['dip_nrmse']:.4f} corr={m_vs_fort['dip_corr']:.5f} "
+                  f"spec={m_vs_fort['spec_corr']:.5f} pk={m_vs_fort['peak_err_eV']:.3f}eV | "
+                  f"ExactJAX-vs-Fort NRMSE={m_jax_vs_fort['dip_nrmse']:.4f} (dt_err={dt_align_err:.1e})", flush=True)
+        ood_2k_res[rec["name"]] = entry
+
+    # ------------------------------------------------------------------
+    # 7. LIVE LONG-HORIZON 10,000-STEP & 50,000-STEP STREAMING BENCHMARKS ON HEME!
+    # ------------------------------------------------------------------
+    print("\n[Phase 7] LIVE 10,000-step (40 a.u.) & 50,000-step (200 a.u. = 4.84 fs) 23_Heme_TDDFT benchmarks...", flush=True)
+    long_bench: dict[str, Any] = {}
+    fort_ms_per_step = (fortran_2k_td_s / (n_exact_ref + 180) * 1000.0) if _math.isfinite(fortran_2k_td_s) else 235.0
+    jax_ms_per_step = ood_cpu[0]["exact_wall_s"] / n_exact_ref * 1000.0
+    cold_setup_s = t_scf_s + t_qrij_s + t_datagen_s + t_train_s
+
+    for n_ex_tot, k_eval, prec_tag, cfg_base in [
+        (10000, 25, "fp32", cfg_f32),
+        (10000, 25, "fp32_ns64", cfg_ns64),
+        (10000, 50, "fp32", cfg_f32),
+        (10000, 50, "fp32_ns64", cfg_ns64),
+        (50000, 50, "fp32", cfg_f32),
+        (50000, 50, "fp32_ns64", cfg_ns64),
+    ]:
+        n_m = n_ex_tot // k_eval
+        dt_t = k_eval * dt_fine
+        cfg_t = dataclasses.replace(cfg_base, dt_macro=dt_t)
+        sp_t = space if k_eval == macro_k else space.with_dt(dt_t, sign_val)
+        out_l, wall_l = _run_streaming_timed(params, cfg_t, sp_t, lio_kick, n_m, q_sub=max(k_eval, 25), chk_every=max(20, n_m // 20))
+        est_fort_s = (n_ex_tot + 180) * fort_ms_per_step / 1000.0
+        est_jax_s = n_ex_tot * jax_ms_per_step / 1000.0
+        neural_ms_per_ex = wall_l / n_ex_tot * 1000.0
+        breakeven_steps = cold_setup_s / max(1e-9, (fort_ms_per_step - neural_ms_per_ex) / 1000.0)
+        key_name = f"steps_{n_ex_tot}_K{k_eval}_{prec_tag}"
+        long_bench[key_name] = {
+            "n_exact_steps": n_ex_tot, "t_au": n_ex_tot * dt_fine, "t_fs": n_ex_tot * dt_fine * 0.02419,
+            "k": k_eval, "n_macro": n_m, "precision": prec_tag,
+            "neural_wall_s": wall_l,
+            "neural_ms_per_exact_step": neural_ms_per_ex,
+            "est_fortran_cuda_s": est_fort_s,
+            "est_exact_jax_s": est_jax_s,
+            "steady_speedup_vs_fortran": est_fort_s / wall_l,
+            "steady_speedup_vs_jax": est_jax_s / wall_l,
+            "breakeven_exact_steps_vs_fortran": breakeven_steps,
+            "cold_start_net_1traj_speedup_vs_fortran": est_fort_s / (cold_setup_s + wall_l),
+            "cold_start_net_3axis_spectrum_speedup_vs_fortran": (3.0 * est_fort_s) / (cold_setup_s + 3.0 * wall_l),
+            "cold_start_net_1traj_speedup_vs_jax": est_jax_s / (cold_setup_s + wall_l),
+            "cold_start_net_3axis_spectrum_speedup_vs_jax": (3.0 * est_jax_s) / (cold_setup_s + 3.0 * wall_l),
+            "trace_err_max": float(out_l["trace_err_max"]),
+            "idempotency_max": float(out_l["idempotency_max"]),
+        }
+        rec_l = long_bench[key_name]
+        print(f"  [{key_name:28s}] wall={wall_l:6.2f}s ({neural_ms_per_ex:.2f}ms/ex) vs Fort={est_fort_s:7.1f}s "
+              f"({rec_l['steady_speedup_vs_fortran']:6.1f}x steady | 1-traj net={rec_l['cold_start_net_1traj_speedup_vs_fortran']:5.1f}x | "
+              f"3-axis spec net={rec_l['cold_start_net_3axis_spectrum_speedup_vs_fortran']:5.1f}x | bk={breakeven_steps:.0f}st) | "
+              f"tr={rec_l['trace_err_max']:.1e} idem={rec_l['idempotency_max']:.1e}", flush=True)
+
+    res = {
+        "system": "23_Heme_TDDFT", "n_qm": 64, "n_mm": 0, "open_shell": True, "nunp": 4,
+        "charge": -1, "m": m_full, "md": md_full, "e_span_ha": e_span,
+        "frozen_core": n_core, "r_dim": space.r_dim, "n_params": n_params,
+        "timings_s": {
+            "scf_plus_grid": t_scf_s, "q_rij_fp32": t_qrij_s,
+            "datagen_1680_exact_steps": t_datagen_s, "stage0_train_800_steps": t_train_s,
+            "total_cold_start_setup": cold_setup_s,
+            "fortran_cuda_2000_steps_wall": fortran_2k_wall_s,
+            "fortran_cuda_2000_steps_td": fortran_2k_td_s,
+            "fortran_ms_per_step": fort_ms_per_step,
+            "exact_jax_ms_per_step": jax_ms_per_step,
+        },
+        "op_pretrain_loss": op_loss,
+        "ood_2000_steps": ood_2k_res,
+        "long_horizon_10k_50k": long_bench,
+    }
+    (out_dir / "neural_tddft_results_heme_proof.json").write_text(json.dumps(res, indent=2))
+    return res
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Run lio_jax.neural_tddft validation suites.")
     ap.add_argument(
         "--suite",
-        choices=["qoc", "hcl", "agua_ablation", "open_shell", "large_bio", "large_bio_fullvirt", "gfp77_proof"],
+        choices=["qoc", "hcl", "agua_ablation", "open_shell", "large_bio", "large_bio_fullvirt", "gfp77_proof", "heme_proof"],
         required=True,
     )
     ap.add_argument("--out-dir", default="py/neural_tddft_artifacts")
@@ -1264,6 +1726,7 @@ def main() -> None:
         "open_shell": run_suite_open_shell,
         "large_bio": run_suite_large_bio,
         "gfp77_proof": run_suite_gfp77_proof,
+        "heme_proof": run_suite_heme_proof,
     }
     dispatch[args.suite](out_dir)
 

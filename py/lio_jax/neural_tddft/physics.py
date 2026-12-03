@@ -350,9 +350,34 @@ def prepare_tddft_system(
         f0_ao_a = 0.5 * ((f_hj_ao + vxc_a) + (f_hj_ao + vxc_a).T)
         f0_ao_b = f0_ao_a
 
+    y_mat_np = np.asarray(y_mat_j, dtype=np.float64)
+
+    def _canonicalize_spin(f0_on_mat: np.ndarray, rho_ao_scf: np.ndarray, n_occ: int) -> tuple[np.ndarray, np.ndarray]:
+        """Diagonalize `F0_on` within the exact converged SCF occupied & virtual subspaces.
+
+        Identical to `eigh(F0_on)` on gapped molecules, while preventing spurious HOMO/LUMO
+        orbital swaps on near-degenerate transition-metal systems (e.g. `13_Heme`, 0.016 eV gap)
+        so `c_mo @ diag(occ) @ c_mo^T == rho_scf` and `[F(rho0), rho0] ~ 0`!
+        """
+        rho_on = y_mat_np.T @ rho_ao_scf @ y_mat_np
+        rho_on = 0.5 * (rho_on + rho_on.T)
+        evals_p, u_p = np.linalg.eigh(rho_on)
+        # Largest `n_occ` eigenvalues of `rho_on` span the exact SCF occupied subspace
+        u_occ = u_p[:, m - n_occ :]
+        u_virt = u_p[:, : m - n_occ]
+        f_oo = u_occ.T @ f0_on_mat @ u_occ
+        f_oo = 0.5 * (f_oo + f_oo.T)
+        e_occ, w_occ = np.linalg.eigh(f_oo)
+        f_vv = u_virt.T @ f0_on_mat @ u_virt
+        f_vv = 0.5 * (f_vv + f_vv.T)
+        e_virt, w_virt = np.linalg.eigh(f_vv)
+        v0 = np.concatenate([u_occ @ w_occ, u_virt @ w_virt], axis=1)
+        eps = np.concatenate([e_occ, e_virt], axis=0)
+        return eps, v0
+
     f0_on_a = x_mat_j.T @ f0_ao_a @ x_mat_j
     f0_on_a = 0.5 * (f0_on_a + f0_on_a.T)
-    eps_a_np, v0_a_np = np.linalg.eigh(np.asarray(f0_on_a))
+    eps_a_np, v0_a_np = _canonicalize_spin(np.asarray(f0_on_a), ra_scf_np, nco)
     v0_a_j = jnp.asarray(v0_a_np, dtype=jnp.float64)
     eps_a_j = jnp.asarray(eps_a_np, dtype=jnp.float64)
     c_mo_a_j = x_mat_j @ v0_a_j
@@ -360,7 +385,7 @@ def prepare_tddft_system(
     if cfg.open_shell:
         f0_on_b = x_mat_j.T @ f0_ao_b @ x_mat_j
         f0_on_b = 0.5 * (f0_on_b + f0_on_b.T)
-        eps_b_np, v0_b_np = np.linalg.eigh(np.asarray(f0_on_b))
+        eps_b_np, v0_b_np = _canonicalize_spin(np.asarray(f0_on_b), rb_scf_np, nco_b)
         v0_b_j = jnp.asarray(v0_b_np, dtype=jnp.float64)
         eps_b_j = jnp.asarray(eps_b_np, dtype=jnp.float64)
         c_mo_b_j = x_mat_j @ v0_b_j
