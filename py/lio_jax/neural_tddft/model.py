@@ -567,11 +567,14 @@ def unitary_step(
     space: ActiveSpaceSpec,
     b_sym: jax.Array,
     carry: tuple[jax.Array, jax.Array],
-    v_pack: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    v_pack: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array] | None,
 ) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
-    """Single macro-step of `GL4UnitaryNeuralTDDFT` (supports `fp64`, `fp32`, and `fp32_ns64`)."""
+    """Single macro-step of `GL4UnitaryNeuralTDDFT` (supports `fp64`, `fp32`, and `fp32_ns64`).
+
+    Passing `v_pack=None` executes the exact field-free (`E(t) = 0`) fast path with zero
+    external-field allocations or rotations.
+    """
     rho, mem = carry
-    v_full, v_h1, v_h2, v_c1, v_c12 = v_pack
     dt = cfg.dt_macro
     sign = cfg.sign
     use_f32_work = cfg.precision in ("fp32", "fp32_ns64")
@@ -579,11 +582,15 @@ def unitary_step(
     rdtype_w = jnp.float32 if use_f32_work else jnp.float64
 
     rho_w = rho.astype(cdtype_w)
-    vf_w = v_full.astype(cdtype_w)
-    vh1_w = v_h1.astype(cdtype_w)
-    vh2_w = v_h2.astype(cdtype_w)
-    vc1_w = v_c1.astype(cdtype_w)
-    vc12_w = v_c12.astype(cdtype_w)
+    if v_pack is not None:
+        v_full, v_h1, v_h2, v_c1, v_c12 = v_pack
+        vf_w = v_full.astype(cdtype_w)
+        vh1_w = v_h1.astype(cdtype_w)
+        vh2_w = v_h2.astype(cdtype_w)
+        vc1_w = v_c1.astype(cdtype_w)
+        vc12_w = v_c12.astype(cdtype_w)
+    else:
+        vf_w = vh1_w = vh2_w = vc1_w = vc12_w = None
     p_half_w = space.half_phase.astype(cdtype_w)
     p_c1_w = space.p_c1_half.astype(cdtype_w)
     p_c12_w = space.p_c12_half.astype(cdtype_w)
@@ -597,7 +604,9 @@ def unitary_step(
     if cfg.use_gl4:
         df0, z0 = eval_total_dhxc(params, cfg, space, b_sym, rho_w, mem=mem)
         rho_c1_in = apply_free_rotation(rho_w, p_c1_w)
-        h_p1 = vc1_w + apply_free_rotation(df0.astype(cdtype_w), p_c1_w)
+        h_p1 = apply_free_rotation(df0.astype(cdtype_w), p_c1_w)
+        if vc1_w is not None:
+            h_p1 = vc1_w + h_p1
         u_c1 = expm_unitary_ps12(h_p1, GL_C1 * dt, sign=sign, n_sq=max(1, cfg.n_sq - 1))
         rho_tau1 = apply_free_rotation(
             jnp.matmul(jnp.matmul(u_c1, rho_c1_in), jnp.conj(jnp.swapaxes(u_c1, -1, -2))),
@@ -607,7 +616,9 @@ def unitary_step(
         df1, z1 = eval_total_dhxc(params, cfg, space, b_sym, rho_tau1, mem=mem)
 
         rho_c12_in = apply_free_rotation(rho_tau1, p_c12_w)
-        h_p2 = vc12_w + apply_free_rotation(df1.astype(cdtype_w), p_c12_w)
+        h_p2 = apply_free_rotation(df1.astype(cdtype_w), p_c12_w)
+        if vc12_w is not None:
+            h_p2 = vc12_w + h_p2
         u_c12 = expm_unitary_ps12(h_p2, (GL_C2 - GL_C1) * dt, sign=sign, n_sq=max(1, cfg.n_sq - 1))
         rho_tau2 = apply_free_rotation(
             jnp.matmul(jnp.matmul(u_c12, rho_c12_in), jnp.conj(jnp.swapaxes(u_c12, -1, -2))),
@@ -619,24 +630,27 @@ def unitary_step(
         h_i1 = apply_free_rotation(df1.astype(cdtype_w), p_mt1_w)
         h_i2 = apply_free_rotation(df2.astype(cdtype_w), p_mt2_w)
 
-        g1 = h_i1 + apply_free_rotation(vh1_w, p_q1_w)
-        g2 = h_i2 + apply_free_rotation(vh2_w, p_q2_w)
+        g1 = h_i1 + apply_free_rotation(vh1_w, p_q1_w) if vh1_w is not None else h_i1
+        g2 = h_i2 + apply_free_rotation(vh2_w, p_q2_w) if vh2_w is not None else h_i2
         comm_gl = jnp.asarray(1j * sign * dt * GL_MAGNUS_COEF, dtype=cdtype_w) * (
             jnp.matmul(g2, g1) - jnp.matmul(g1, g2)
         )
-        h1 = vf_w + jnp.asarray(0.5, dtype=rdtype_w) * (h_i1 + h_i2) + params["gl_comm_scale"].astype(rdtype_w)[:, None, None] * comm_gl
+        h1 = jnp.asarray(0.5, dtype=rdtype_w) * (h_i1 + h_i2) + params["gl_comm_scale"].astype(rdtype_w)[:, None, None] * comm_gl
+        if vf_w is not None:
+            h1 = vf_w + h1
         z_mem = jnp.asarray(0.5, dtype=rdtype_w) * (z1 + z2)
     else:
         df0, z0 = eval_total_dhxc(params, cfg, space, b_sym, rho_mid_free_w, mem=mem)
-        h_pred = vf_w + df0.astype(cdtype_w)
+        h_pred = df0.astype(cdtype_w) if vf_w is None else (vf_w + df0.astype(cdtype_w))
         u_h = expm_unitary_ps12(h_pred, 0.5 * dt, sign=sign, n_sq=max(1, cfg.n_sq - 1))
         rho_p = jnp.matmul(jnp.matmul(u_h, rho_mid_free_w), jnp.conj(jnp.swapaxes(u_h, -1, -2)))
         df_m, z_mem = eval_total_dhxc(params, cfg, space, b_sym, rho_p, mem=mem)
-        h1 = vf_w + df_m.astype(cdtype_w)
+        h1 = df_m.astype(cdtype_w) if vf_w is None else (vf_w + df_m.astype(cdtype_w))
 
     if cfg.n_lie > 0:
         d_rho_mid = rho_mid_free_w - space.rho0.astype(cdtype_w)
-        basis_h = jnp.stack([h1, vf_w, d_rho_mid], axis=1)
+        vf_lie = jnp.zeros_like(h1) if vf_w is None else vf_w
+        basis_h = jnp.stack([h1, vf_lie, d_rho_mid], axis=1)
         a_mats = jnp.einsum("snm,smab->snab", params["lie_wa"].astype(rdtype_w), basis_h)
         b_mats = jnp.einsum("snm,smab->snab", params["lie_wb"].astype(rdtype_w), basis_h)
         ab = jnp.matmul(a_mats, b_mats)

@@ -486,7 +486,10 @@ def run_simulation(args: argparse.Namespace) -> Path:
             t_end=jnp.asarray([t_end_p], dtype=jnp.float64),
             windowed=jnp.asarray([True], dtype=bool),
         )
-        pulse_desc = f"2 fs Broadband Vis-UV Pump ({omega_ha * 27.211:.1f} eV) + {t_total_au * FS_PER_AU:.1f} fs Free Evolution"
+        if t_total_au > 2000.0:
+            pulse_desc = f"2 fs Vis-UV Pump + {t_total_au * FS_PER_AU:.0f} fs Free Evolution"
+        else:
+            pulse_desc = f"2 fs Broadband Vis-UV Pump ({omega_ha * 27.211:.1f} eV) + {t_total_au * FS_PER_AU:.1f} fs Free Evolution"
     else:
         # Multi-cycle resonant oscillating optical pulse (~3.5 cycles inside envelope -> back-and-forth sloshing!)
         omega_ha = 0.24 if case == "heme" else 0.22
@@ -503,8 +506,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         pulse_desc = f"Multi-Cycle In-Plane Laser ({omega_ha * 27.211:.1f} eV)"
 
     # 4. Run streaming fp32_ns64 rollout capturing Mulliken charges, dipoles, AND strided active Re(Delta rho)!
-    print(f"  [4/5] Running {n_exact_steps}-step GL4-HybridRIJ-XC (fp32_ns64) rollout ({pulse_desc})...", flush=True)
-    ef, ec1, ec12 = build_streaming_field_nodes(pulse, n_macro, dt_macro, q_sub=max(k_roll, 25))
+    print(f"  [4/5] Running {n_exact_steps:,d}-step GL4-HybridRIJ-XC (fp32_ns64) rollout ({pulse_desc})...", flush=True)
 
     c_act_j = jnp.asarray(c_act_np, dtype=jnp.float32)                      # (S, M, R)
     sc_act_j = jnp.asarray(np.einsum("ij,sja->sia", s_mat_np, c_act_np), dtype=jnp.float32)  # (S, M, R)
@@ -512,115 +514,307 @@ def run_simulation(args: argparse.Namespace) -> Path:
     natom = len(iz)
     n_elec_act = float(jnp.real(jnp.trace(space.rho0, axis1=-2, axis2=-1).sum()))
     occ_scale = space.occ_scale
+    n_saved = n_macro // frame_stride
+    n_macro_exec = n_saved * frame_stride
+
+    # Choose clean divisor of frame_stride for Mulliken sampling (full rate for <=10k macro-steps; ~4-10k pts for 100x)
+    mull_stride = 1
+    if n_macro_exec > 8000:
+        target_ms = max(1, n_macro_exec // 5000)
+        divs = [dv for dv in range(1, frame_stride + 1) if (frame_stride % dv) == 0]
+        mull_stride = min(divs, key=lambda dv: abs(dv - target_ms))
+    n_mull_per_frame = frame_stride // mull_stride
 
     from .model import GL_C1, GL_C2
 
-    def _rollout_with_mulliken(p_dict, q_arg, ef_a, ec1_a, ec12_a):
-        sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
-        b_sym = _build_sym_modes(p_dict, cfg).astype(jnp.float32)
-        rho0 = sp_w.rho0.astype(jnp.complex128)
-        mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
-        q_half = (ef_a.shape[1] - 1) // 2
+    def _mull_from_dr(dr_f32):
+        # dr_f32: (S, R, R) -> exact per-spin Mulliken electron shift dn_A (S, natom)
+        tmp = jnp.matmul(sc_act_j, dr_f32)         # (S, M, R)
+        diag_ao = jnp.sum(c_act_j * tmp, axis=-1)  # (S, M)
+        return jax.vmap(lambda d_s: jax.ops.segment_sum(d_s, func_atom_j, num_segments=natom))(diag_ao)
 
-        def _vpack(ef_i, ec1_i, ec12_i):
-            has_e = jnp.max(jnp.abs(ef_i)) > 1e-15
-
-            def _nz(_):
-                if not sp_w.open_shell:
-                    return (
-                        compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i, dt_macro, sign_val)[None],
-                        compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i[: q_half + 1], 0.5 * dt_macro, sign_val)[None],
-                        compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i[q_half:], 0.5 * dt_macro, sign_val)[None],
-                        compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ec1_i, GL_C1 * dt_macro, sign_val)[None],
-                        compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ec12_i, (GL_C2 - GL_C1) * dt_macro, sign_val)[None],
-                    )
-                return tuple(
-                    jnp.stack(
-                        [compute_filon_field_matrix(sp_w.eps[s], sp_w.dip_mo[s], arr, d_i, sign_val) for s in range(2)],
-                        axis=0,
-                    )
-                    for arr, d_i in [
-                        (ef_i, dt_macro),
-                        (ef_i[: q_half + 1], 0.5 * dt_macro),
-                        (ef_i[q_half:], 0.5 * dt_macro),
-                        (ec1_i, GL_C1 * dt_macro),
-                        (ec12_i, (GL_C2 - GL_C1) * dt_macro),
-                    ]
-                )
-
-            def _zr(_):
-                z = jnp.zeros((cfg.n_spin, cfg.r_dim, cfg.r_dim), dtype=jnp.complex128)
-                return z, z, z, z, z
-
-            return jax.lax.cond(has_e, _nz, _zr, None)
-
-        def _mull_from_dr(dr_f32):
-            # dr_f32: (S, R, R) -> exact per-spin Mulliken electron shift dn_A (S, natom)
-            tmp = jnp.matmul(sc_act_j, dr_f32)         # (S, M, R)
-            diag_ao = jnp.sum(c_act_j * tmp, axis=-1)  # (S, M)
-            return jax.vmap(lambda d_s: jax.ops.segment_sum(d_s, func_atom_j, num_segments=natom))(diag_ao)
-
-        # Run in blocks of `frame_stride` so we only store `n_saved` dr matrices on GPU!
-        n_saved = n_macro // frame_stride
-        ef_b = ef_a[: n_saved * frame_stride].reshape((n_saved, frame_stride) + ef_a.shape[1:])
-        ec1_b = ec1_a[: n_saved * frame_stride].reshape((n_saved, frame_stride) + ec1_a.shape[1:])
-        ec12_b = ec12_a[: n_saved * frame_stride].reshape((n_saved, frame_stride) + ec12_a.shape[1:])
-
-        def _inner(carry, inp):
-            rho, mem = carry
-            ef_i, ec1_i, ec12_i = inp
-            vp = _vpack(ef_i, ec1_i, ec12_i)
-            (rho_n, mem_n), (dip, _) = unitary_step(p_dict, cfg, sp_w, b_sym, (rho, mem), vp)
-            dr_i = jnp.real(rho_n - rho0).astype(jnp.float32)
-            dn_i = _mull_from_dr(dr_i)
-            return (rho_n, mem_n), (dip, dn_i)
-
-        def _outer(carry, blk):
-            rho, mem, max_tr, max_idem = carry
-            (rho_n, mem_n), (dips_blk, dn_blk) = jax.lax.scan(_inner, (rho, mem), blk)
-            dr_f32 = jnp.real(rho_n - rho0).astype(jnp.float32)
-            tr_e = jnp.abs(jnp.real(jnp.trace(rho_n, axis1=-2, axis2=-1).sum()) - n_elec_act)
-            r2 = jnp.matmul(rho_n, rho_n)
-            idem_e = jnp.max(jnp.linalg.norm(r2 - occ_scale * rho_n, axis=(-2, -1)))
-            return (rho_n, mem_n, jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)), (dips_blk, dn_blk, dr_f32)
-
-        (_, _, max_tr, max_idem), (dips_all, dn_all, dr_f) = jax.lax.scan(
-            _outer,
-            (rho0, mem0, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
-            (ef_b, ec1_b, ec12_b),
-        )
-        return dips_all, dn_all, dr_f, max_tr, max_idem
-
-    roll_jit = jax.jit(_rollout_with_mulliken)
-    t_r0 = time.perf_counter()
-    dips_all, dn_all, dr_f, max_tr, max_idem = roll_jit(params, q_rij_dev, ef, ec1, ec12)
-    dips_all.block_until_ready()
-    t_roll_s = time.perf_counter() - t_r0
-
-    n_saved = int(dips_all.shape[0])
-    n_macro_exec = n_saved * frame_stride
+    use_two_phase = (args.pulse == "long_pump") and (n_macro_exec > 8000)
     dip0_np = np.asarray(space.dipole_from_active(space.rho0), dtype=np.float64)
-    # Full-resolution (n_macro_exec + 1) dipole & Mulliken time series for unaliased 24 fs FFT spectra!
-    dips_full_np = np.vstack([dip0_np[None, :], np.asarray(dips_all, dtype=np.float64).reshape((n_macro_exec, 3))])
-    dn_full_np = np.concatenate(
-        [
-            np.zeros((1, space.n_spin, natom), dtype=np.float32),
-            np.asarray(dn_all, dtype=np.float32).reshape((n_macro_exec, space.n_spin, natom)),
-        ],
-        axis=0,
-    )
-    # Frame-strided series matching the 2D real-space density frames
-    dips_np = dips_full_np[::frame_stride]
-    dn_spin_np = dn_full_np[::frame_stride]
-    dr_frames_np = np.concatenate(
-        [np.zeros((1, space.n_spin, space.r_dim, space.r_dim), dtype=np.float32), np.asarray(dr_f, dtype=np.float32)],
-        axis=0,
-    )
-    tr_max_v = float(max_tr)
-    idem_max_v = float(max_idem)
+
+    if use_two_phase:
+        # Phase 1: Laser-on frames with exact Filon quadrature; Phase 2: Chunked field-free (v_pack=None) fast path!
+        t_end_p_au = float(np.asarray(pulse.t_end)[0])
+        n_pump_frames = min(n_saved, max(1, int(np.ceil((t_end_p_au + 1.0) / (frame_stride * dt_macro)))))
+        n_pump_macro = n_pump_frames * frame_stride
+        n_free_frames = n_saved - n_pump_frames
+        ef_p, ec1_p, ec12_p = build_streaming_field_nodes(pulse, n_pump_macro, dt_macro, q_sub=max(k_roll, 25))
+        q_half = (ef_p.shape[1] - 1) // 2
+
+        def _run_pump_phase(p_dict, q_arg, ef_a, ec1_a, ec12_a):
+            sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
+            b_sym = _build_sym_modes(p_dict, cfg).astype(jnp.float32)
+            rho0 = sp_w.rho0.astype(jnp.complex128)
+            mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
+
+            def _vpack(ef_i, ec1_i, ec12_i):
+                has_e = jnp.max(jnp.abs(ef_i)) > 1e-15
+
+                def _nz(_):
+                    if not sp_w.open_shell:
+                        return (
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i, dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i[: q_half + 1], 0.5 * dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i[q_half:], 0.5 * dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ec1_i, GL_C1 * dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ec12_i, (GL_C2 - GL_C1) * dt_macro, sign_val)[None],
+                        )
+                    return tuple(
+                        jnp.stack(
+                            [compute_filon_field_matrix(sp_w.eps[s], sp_w.dip_mo[s], arr, d_i, sign_val) for s in range(2)],
+                            axis=0,
+                        )
+                        for arr, d_i in [
+                            (ef_i, dt_macro),
+                            (ef_i[: q_half + 1], 0.5 * dt_macro),
+                            (ef_i[q_half:], 0.5 * dt_macro),
+                            (ec1_i, GL_C1 * dt_macro),
+                            (ec12_i, (GL_C2 - GL_C1) * dt_macro),
+                        ]
+                    )
+
+                def _zr(_):
+                    z = jnp.zeros((cfg.n_spin, cfg.r_dim, cfg.r_dim), dtype=jnp.complex128)
+                    return z, z, z, z, z
+
+                return jax.lax.cond(has_e, _nz, _zr, None)
+
+            ef_b = ef_a.reshape((n_pump_frames, n_mull_per_frame, mull_stride) + ef_a.shape[1:])
+            ec1_b = ec1_a.reshape((n_pump_frames, n_mull_per_frame, mull_stride) + ec1_a.shape[1:])
+            ec12_b = ec12_a.reshape((n_pump_frames, n_mull_per_frame, mull_stride) + ec12_a.shape[1:])
+
+            def _sub_step(c, inp):
+                vp = _vpack(inp[0], inp[1], inp[2])
+                cn, (dip, _) = unitary_step(p_dict, cfg, sp_w, b_sym, c, vp)
+                return cn, dip
+
+            def _mull_blk(c, blk):
+                cn, dips_s = jax.lax.scan(_sub_step, c, blk)
+                dn_s = _mull_from_dr(jnp.real(cn[0] - rho0).astype(jnp.float32))
+                return cn, (dips_s, dn_s)
+
+            def _frame_blk(carry, fblk):
+                rho, mem, m_tr, m_id = carry
+                (rho_n, mem_n), (dips_f, dn_f) = jax.lax.scan(_mull_blk, (rho, mem), fblk)
+                dr_f32 = jnp.real(rho_n - rho0).astype(jnp.float32)
+                tr_e = jnp.abs(jnp.real(jnp.trace(rho_n, axis1=-2, axis2=-1).sum()) - n_elec_act)
+                r2 = jnp.matmul(rho_n, rho_n)
+                idem_e = jnp.max(jnp.linalg.norm(r2 - occ_scale * rho_n, axis=(-2, -1)))
+                return (rho_n, mem_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (dips_f, dn_f, dr_f32)
+
+            (rho_e, mem_e, max_tr, max_idem), (dips_p, dn_p, dr_p) = jax.lax.scan(
+                _frame_blk,
+                (rho0, mem0, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
+                (ef_b, ec1_b, ec12_b),
+            )
+            return rho_e, mem_e, dips_p, dn_p, dr_p, max_tr, max_idem
+
+        def _make_free_chunk_fn(n_chunk_f: int):
+            def _run_free_chunk(p_dict, q_arg, rho_in, mem_in):
+                sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
+                b_sym = _build_sym_modes(p_dict, cfg).astype(jnp.float32)
+                rho0 = sp_w.rho0.astype(jnp.complex128)
+
+                def _sub_step(c, _):
+                    cn, (dip, _) = unitary_step(p_dict, cfg, sp_w, b_sym, c, None)
+                    return cn, dip
+
+                def _mull_blk(c, _):
+                    cn, dips_s = jax.lax.scan(_sub_step, c, None, length=mull_stride)
+                    dn_s = _mull_from_dr(jnp.real(cn[0] - rho0).astype(jnp.float32))
+                    return cn, (dips_s, dn_s)
+
+                def _frame_blk(carry, _):
+                    rho, mem, m_tr, m_id = carry
+                    (rho_n, mem_n), (dips_f, dn_f) = jax.lax.scan(_mull_blk, (rho, mem), None, length=n_mull_per_frame)
+                    dr_f32 = jnp.real(rho_n - rho0).astype(jnp.float32)
+                    tr_e = jnp.abs(jnp.real(jnp.trace(rho_n, axis1=-2, axis2=-1).sum()) - n_elec_act)
+                    r2 = jnp.matmul(rho_n, rho_n)
+                    idem_e = jnp.max(jnp.linalg.norm(r2 - occ_scale * rho_n, axis=(-2, -1)))
+                    return (rho_n, mem_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (dips_f, dn_f, dr_f32)
+
+                (rho_e, mem_e, max_tr, max_idem), (dips_c, dn_c, dr_c) = jax.lax.scan(
+                    _frame_blk,
+                    (rho_in, mem_in, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
+                    None,
+                    length=n_chunk_f,
+                )
+                return rho_e, mem_e, dips_c, dn_c, dr_c, max_tr, max_idem
+
+            return jax.jit(_run_free_chunk)
+
+        # Pick clean chunk size in [20, 50] frames (ideally dividing n_free_frames evenly!)
+        exact_divs = [d for d in range(50, 19, -1) if (n_free_frames % d) == 0]
+        chunk_f = exact_divs[0] if exact_divs else min(40, max(1, n_free_frames))
+        n_full_chunks = n_free_frames // chunk_f
+        rem_f = n_free_frames - n_full_chunks * chunk_f
+        print(
+            f"    Two-phase chunked mode: pump={n_pump_frames} frames ({n_pump_macro} macro) + "
+            f"free={n_free_frames} frames ({n_full_chunks}x{chunk_f}" + (f"+{rem_f}" if rem_f else "") +
+            f", v_pack=None, mull_stride={mull_stride})",
+            flush=True,
+        )
+
+        t_r0 = time.perf_counter()
+        rho_cur, mem_cur, dips_p, dn_p, dr_p, tr_p, id_p = jax.jit(_run_pump_phase)(
+            params, q_rij_dev, ef_p, ec1_p, ec12_p
+        )
+        dips_p.block_until_ready()
+        tr_max_v = float(tr_p)
+        idem_max_v = float(id_p)
+
+        dips_chunks = [np.asarray(dips_p, dtype=np.float64).reshape((-1, 3))]
+        dn_chunks = [np.asarray(dn_p, dtype=np.float32).reshape((-1, space.n_spin, natom))]
+        dr_chunks = [np.asarray(dr_p, dtype=np.float32)]
+        del dips_p, dn_p, dr_p
+        print(
+            f"      [pump] done in {time.perf_counter() - t_r0:.1f}s | t={n_pump_macro * dt_macro * FS_PER_AU:.2f} fs | "
+            f"tr={tr_max_v:.1e}, idem={idem_max_v:.1e}",
+            flush=True,
+        )
+
+        free_jit = _make_free_chunk_fn(chunk_f)
+        t_free0 = time.perf_counter()
+        frames_done = n_pump_frames
+        for ci in range(n_full_chunks):
+            rho_cur, mem_cur, d_c, dn_c, dr_c, tr_c, id_c = free_jit(params, q_rij_dev, rho_cur, mem_cur)
+            d_c.block_until_ready()
+            tr_max_v = max(tr_max_v, float(tr_c))
+            idem_max_v = max(idem_max_v, float(id_c))
+            dips_chunks.append(np.asarray(d_c, dtype=np.float64).reshape((-1, 3)))
+            dn_chunks.append(np.asarray(dn_c, dtype=np.float32).reshape((-1, space.n_spin, natom)))
+            dr_chunks.append(np.asarray(dr_c, dtype=np.float32))
+            del d_c, dn_c, dr_c
+            frames_done += chunk_f
+            el_f = time.perf_counter() - t_free0
+            eta_m = (el_f / (ci + 1)) * (n_full_chunks - ci - 1) / 60.0
+            print(
+                f"      [free {ci + 1}/{n_full_chunks}] t={frames_done * frame_stride * dt_macro * FS_PER_AU:6.2f} fs | "
+                f"steps={frames_done * frame_stride * k_roll:,d}/{n_macro_exec * k_roll:,d} | "
+                f"tr={tr_max_v:.1e}, idem={idem_max_v:.1e} | elapsed={el_f / 60.0:.1f}m | ETA={eta_m:.1f}m",
+                flush=True,
+            )
+        if rem_f > 0:
+            rem_jit = _make_free_chunk_fn(rem_f)
+            rho_cur, mem_cur, d_c, dn_c, dr_c, tr_c, id_c = rem_jit(params, q_rij_dev, rho_cur, mem_cur)
+            d_c.block_until_ready()
+            tr_max_v = max(tr_max_v, float(tr_c))
+            idem_max_v = max(idem_max_v, float(id_c))
+            dips_chunks.append(np.asarray(d_c, dtype=np.float64).reshape((-1, 3)))
+            dn_chunks.append(np.asarray(dn_c, dtype=np.float32).reshape((-1, space.n_spin, natom)))
+            dr_chunks.append(np.asarray(dr_c, dtype=np.float32))
+            del d_c, dn_c, dr_c, rem_jit
+
+        t_roll_s = time.perf_counter() - t_r0
+        dips_full_np = np.vstack([dip0_np[None, :]] + dips_chunks)
+        dn_full_np = np.concatenate([np.zeros((1, space.n_spin, natom), dtype=np.float32)] + dn_chunks, axis=0)
+        dr_frames_np = np.concatenate(
+            [np.zeros((1, space.n_spin, space.r_dim, space.r_dim), dtype=np.float32)] + dr_chunks, axis=0
+        )
+        dips_np = dips_full_np[::frame_stride]
+        dn_spin_np = dn_full_np[::n_mull_per_frame]
+        del dips_chunks, dn_chunks, dr_chunks, free_jit, rho_cur, mem_cur
+    else:
+        ef, ec1, ec12 = build_streaming_field_nodes(pulse, n_macro, dt_macro, q_sub=max(k_roll, 25))
+
+        def _rollout_with_mulliken(p_dict, q_arg, ef_a, ec1_a, ec12_a):
+            sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
+            b_sym = _build_sym_modes(p_dict, cfg).astype(jnp.float32)
+            rho0 = sp_w.rho0.astype(jnp.complex128)
+            mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
+            q_half = (ef_a.shape[1] - 1) // 2
+
+            def _vpack(ef_i, ec1_i, ec12_i):
+                has_e = jnp.max(jnp.abs(ef_i)) > 1e-15
+
+                def _nz(_):
+                    if not sp_w.open_shell:
+                        return (
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i, dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i[: q_half + 1], 0.5 * dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i[q_half:], 0.5 * dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ec1_i, GL_C1 * dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ec12_i, (GL_C2 - GL_C1) * dt_macro, sign_val)[None],
+                        )
+                    return tuple(
+                        jnp.stack(
+                            [compute_filon_field_matrix(sp_w.eps[s], sp_w.dip_mo[s], arr, d_i, sign_val) for s in range(2)],
+                            axis=0,
+                        )
+                        for arr, d_i in [
+                            (ef_i, dt_macro),
+                            (ef_i[: q_half + 1], 0.5 * dt_macro),
+                            (ef_i[q_half:], 0.5 * dt_macro),
+                            (ec1_i, GL_C1 * dt_macro),
+                            (ec12_i, (GL_C2 - GL_C1) * dt_macro),
+                        ]
+                    )
+
+                def _zr(_):
+                    z = jnp.zeros((cfg.n_spin, cfg.r_dim, cfg.r_dim), dtype=jnp.complex128)
+                    return z, z, z, z, z
+
+                return jax.lax.cond(has_e, _nz, _zr, None)
+
+            ef_b = ef_a[:n_macro_exec].reshape((n_saved, frame_stride) + ef_a.shape[1:])
+            ec1_b = ec1_a[:n_macro_exec].reshape((n_saved, frame_stride) + ec1_a.shape[1:])
+            ec12_b = ec12_a[:n_macro_exec].reshape((n_saved, frame_stride) + ec12_a.shape[1:])
+
+            def _inner(carry, inp):
+                rho, mem = carry
+                ef_i, ec1_i, ec12_i = inp
+                vp = _vpack(ef_i, ec1_i, ec12_i)
+                (rho_n, mem_n), (dip, _) = unitary_step(p_dict, cfg, sp_w, b_sym, (rho, mem), vp)
+                dr_i = jnp.real(rho_n - rho0).astype(jnp.float32)
+                dn_i = _mull_from_dr(dr_i)
+                return (rho_n, mem_n), (dip, dn_i)
+
+            def _outer(carry, blk):
+                rho, mem, max_tr, max_idem = carry
+                (rho_n, mem_n), (dips_blk, dn_blk) = jax.lax.scan(_inner, (rho, mem), blk)
+                dr_f32 = jnp.real(rho_n - rho0).astype(jnp.float32)
+                tr_e = jnp.abs(jnp.real(jnp.trace(rho_n, axis1=-2, axis2=-1).sum()) - n_elec_act)
+                r2 = jnp.matmul(rho_n, rho_n)
+                idem_e = jnp.max(jnp.linalg.norm(r2 - occ_scale * rho_n, axis=(-2, -1)))
+                return (rho_n, mem_n, jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)), (dips_blk, dn_blk, dr_f32)
+
+            (_, _, max_tr, max_idem), (dips_all, dn_all, dr_f) = jax.lax.scan(
+                _outer,
+                (rho0, mem0, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
+                (ef_b, ec1_b, ec12_b),
+            )
+            return dips_all, dn_all, dr_f, max_tr, max_idem
+
+        roll_jit = jax.jit(_rollout_with_mulliken)
+        t_r0 = time.perf_counter()
+        dips_all, dn_all, dr_f, max_tr, max_idem = roll_jit(params, q_rij_dev, ef, ec1, ec12)
+        dips_all.block_until_ready()
+        t_roll_s = time.perf_counter() - t_r0
+
+        dips_full_np = np.vstack([dip0_np[None, :], np.asarray(dips_all, dtype=np.float64).reshape((n_macro_exec, 3))])
+        dn_full_np = np.concatenate(
+            [
+                np.zeros((1, space.n_spin, natom), dtype=np.float32),
+                np.asarray(dn_all, dtype=np.float32).reshape((n_macro_exec, space.n_spin, natom)),
+            ],
+            axis=0,
+        )
+        dips_np = dips_full_np[::frame_stride]
+        dn_spin_np = dn_full_np[::frame_stride]
+        dr_frames_np = np.concatenate(
+            [np.zeros((1, space.n_spin, space.r_dim, space.r_dim), dtype=np.float32), np.asarray(dr_f, dtype=np.float32)],
+            axis=0,
+        )
+        tr_max_v = float(max_tr)
+        idem_max_v = float(max_idem)
+        del dips_all, dn_all, dr_f, roll_jit
 
     # Free q_rij before real-space electron density plane evaluation
-    del q_rij_dev, space, space_noq, dips_all, dn_all, dr_f, roll_jit
+    del q_rij_dev, space, space_noq
     jax.clear_caches()
     gc.collect()
 
@@ -687,14 +881,15 @@ def run_simulation(args: argparse.Namespace) -> Path:
     print(f"    Evaluated {n_f_tot} frames x {ngrid}x{ngrid}x{len(w_slices)} voxels in {time.perf_counter() - t_d0:.2f}s "
           f"(max |Delta Sigma|={np.max(np.abs(rho_diff_2d)):.4e} e/Bohr^2)", flush=True)
 
-    # Time & electric field series at frame timestamps AND full macro-step timestamps
+    # Time & electric field series at frame timestamps, Mulliken timestamps, AND full macro-step timestamps
     t_au_frames = np.arange(n_f_tot, dtype=np.float64) * (frame_stride * dt_macro)
     t_fs_frames = t_au_frames * FS_PER_AU
     t_au_full = np.arange(n_macro_exec + 1, dtype=np.float64) * dt_macro
     t_fs_full = t_au_full * FS_PER_AU
+    t_fs_mull = np.arange(dq_full.shape[0], dtype=np.float64) * (mull_stride * dt_macro * FS_PER_AU)
     e_frames = np.asarray(eval_pulse_waveform(pulse, jnp.asarray(t_au_frames)), dtype=np.float64)
     # Fine waveform for smooth plotting on telemetry panels
-    t_au_fine = np.linspace(0.0, t_au_frames[-1], 2000, dtype=np.float64)
+    t_au_fine = np.linspace(0.0, t_au_frames[-1], 4000, dtype=np.float64)
     e_fine = np.asarray(eval_pulse_waveform(pulse, jnp.asarray(t_au_fine)), dtype=np.float64)
 
     base_name = args.out_name if args.out_name else f"anim_{case}_data"
@@ -721,11 +916,13 @@ def run_simulation(args: argparse.Namespace) -> Path:
         dipoles=dips_np,
         dipoles_full=dips_full_np,
         frame_stride=int(frame_stride),
+        mull_stride=int(mull_stride),
         e_frames=e_frames,
         t_au_frames=t_au_frames,
         t_fs_frames=t_fs_frames,
         t_au_full=t_au_full,
         t_fs_full=t_fs_full,
+        t_fs_mull=t_fs_mull,
         t_au_fine=t_au_fine,
         t_fs_fine=t_au_fine * FS_PER_AU,
         e_fine=e_fine,
@@ -779,16 +976,18 @@ def _compute_uvvis_np(
     d_dip_sub: np.ndarray,
     dt_au: float,
     *,
-    n_fft: int = 16384,
+    n_fft: int = 0,
     e_max_ev: float = 12.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute damped optical absorption strength `S(omega) ~ omega * |FFT(Delta mu)|` in [0, e_max_ev]."""
+    """Compute damped optical absorption strength `S(omega) ~ omega * |FFT(Delta mu)|` in [0.3, e_max_ev]."""
     n = d_dip_sub.shape[0]
+    if n_fft <= 0:
+        n_fft = 131072 if n > 8000 else 16384
     if n < 8:
         freqs = np.fft.rfftfreq(n_fft, d=dt_au) * (2.0 * np.pi * 27.211386245988)
-        m = freqs <= e_max_ev
+        m = (freqs >= 0.3) & (freqs <= e_max_ev)
         return freqs[m], np.zeros(int(np.sum(m)), dtype=np.float64)
-    # Cosine-tapered window (Hann right-half) + gentle damping for crisp spectral peaks
+    # Cosine-tapered window (Hann right-half) for clean sidelobe suppression
     t_idx = np.arange(n, dtype=np.float64)
     win = np.cos(0.5 * np.pi * t_idx / max(1.0, float(n - 1))) ** 2
     sig = d_dip_sub * win[:, None]
@@ -800,6 +999,8 @@ def _compute_uvvis_np(
 
 
 def _fmt_duration(seconds: float) -> str:
+    if seconds >= 48.0 * 3600.0:
+        return f"{seconds / 86400.0:.1f} days"
     if seconds >= 3600.0:
         return f"{seconds / 3600.0:.1f} hr"
     if seconds >= 120.0:
@@ -824,17 +1025,20 @@ def _render_single_frame(frame_idx: int) -> bytes:
     t_fs = st["t_fs_frames"]
     t_now = float(t_fs[frame_idx])
     t_fs_plot = st["t_fs_plot"]
+    t_fs_mull = st["t_fs_mull"]
     d_dip = st["d_dip"]
     d_dip_plot = st["d_dip_plot"]
     k_plot_now = min(len(t_fs_plot) - 1, frame_idx * st["plot_stride"])
+    k_mull_now = min(len(t_fs_mull) - 1, frame_idx * st["mull_frame_stride"])
     e_fine = st["e_fine"]
     t_fs_fine = st["t_fs_fine"]
     e_now = st["e_frames"][frame_idx]
-    frag_dq = st["frag_dq"]  # list of (name, color, series_me) at t_fs_plot resolution
+    frag_dq = st["frag_dq"]  # list of (name, color, series_me) at t_fs_mull resolution
     fe_spin_me = st["fe_spin_me"]
     cov_bonds = st["cov_bonds"]
     coord_bonds = st["coord_bonds"]
     is_long_mode = st["is_long_mode"]
+    is_ultra_long = st["is_ultra_long"]
     cmap = _make_diverging_cmap()
 
     # Smooth power-law compression so both strong core peaks & delicate ring ripples shine
@@ -863,15 +1067,20 @@ def _render_single_frame(frame_idx: int) -> bytes:
         f"ΔTr={st['trace_err_max']:.1e} · Idem={st['idempotency_max']:.1e}",
         color="#94A3B8", fontsize=8.1, family="DejaVu Sans",
     )
+    time_lbl = (
+        f"t = {t_now:6.2f} fs  ({t_now / 1000.0:.3f} ps)"
+        if is_ultra_long
+        else f"t = {t_now:6.3f} fs  ({t_now * 1000:7.1f} as)"
+    )
     fig.text(
         0.975, 0.949,
-        f"t = {t_now:6.3f} fs  ({t_now * 1000:7.1f} as)",
+        time_lbl,
         color="#38BDF8", fontsize=13.2, fontweight="bold", ha="right", family="DejaVu Sans Mono",
     )
     fig.text(
         0.975, 0.914,
-        f"Step {step_now:7,d} / {n_ex_tot:,d}  ·  Fort {st['fort_str']} → Neural {st['neural_str']}",
-        color="#A7F3D0", fontsize=8.3, ha="right", family="DejaVu Sans Mono",
+        f"Step {step_now:,d} / {n_ex_tot:,d}  ·  Fort {st['fort_str']} → Neural {st['neural_str']}",
+        color="#A7F3D0", fontsize=8.1, ha="right", family="DejaVu Sans Mono",
     )
 
     # ---------------- Left Main Panel: Molecular Electron Density + Mulliken Charges ----------------
@@ -1060,16 +1269,29 @@ def _render_single_frame(frame_idx: int) -> bytes:
         ev_grid, spec_cur = _compute_uvvis_np(d_dip_plot[: max(12, k_plot_now + 1)], st["dt_macro"], e_max_ev=10.0)
         s_peak_cur = float(np.max(spec_cur))
         spec_norm = (spec_cur / s_peak_cur) if s_peak_cur > 1e-12 else spec_cur
-        # Overlay blurry 2.4 fs short-run spectrum for direct visual comparison of 10x sharpening!
-        ax1.plot(
-            st["ev_short"], st["spec_short"], color="#64748B", lw=1.1, ls="--",
-            label="2.4 fs res (blurry)",
-        )
-        ax1.fill_between(ev_grid, 0.0, spec_norm, color="#38BDF8", alpha=0.22)
-        ax1.plot(ev_grid, spec_norm, color="#38BDF8", lw=1.45, label=f"Live {t_now:.1f} fs UV-Vis")
+        if is_ultra_long:
+            # 3-tier resolution comparison: 2.4 fs (1x blurry) vs 24 fs (10x bands) vs live ->240 fs (100x lines)!
+            ax1.plot(
+                st["ev_short"], st["spec_short"], color="#475569", lw=0.95, ls=":",
+                label="2.4 fs (1x)",
+            )
+            ax1.plot(
+                st["ev_mid"], st["spec_mid"], color="#F59E0B", lw=1.05, ls="--", alpha=0.82,
+                label="24 fs (10x)",
+            )
+            ax1.fill_between(ev_grid, 0.0, spec_norm, color="#38BDF8", alpha=0.22)
+            ax1.plot(ev_grid, spec_norm, color="#38BDF8", lw=1.25, label=f"Live {t_now:.0f} fs")
+        else:
+            ax1.plot(
+                st["ev_short"], st["spec_short"], color="#64748B", lw=1.1, ls="--",
+                label="2.4 fs res (blurry)",
+            )
+            ax1.fill_between(ev_grid, 0.0, spec_norm, color="#38BDF8", alpha=0.22)
+            ax1.plot(ev_grid, spec_norm, color="#38BDF8", lw=1.45, label=f"Live {t_now:.1f} fs UV-Vis")
         res_ev = (2.0 * np.pi * 27.211386) / max(10.0, float(k_plot_now) * st["dt_macro"])
+        res_str = f"{res_ev * 1000.0:.0f} meV" if res_ev < 0.10 else f"{min(res_ev, 9.9):.2f} eV"
         ax1.set_title(
-            f"Live Sharpening UV-Vis Spectrum S(ω) [ΔE ≈ {min(res_ev, 9.9):.2f} eV]",
+            f"Live Sharpening UV-Vis Spectrum S(ω) [ΔE ≈ {res_str}]",
             color="#E2E8F0", fontsize=9.0, fontweight="bold", pad=4,
         )
         ax1.set_xlabel("Excitation Energy [eV]", color="#94A3B8", fontsize=7.5, labelpad=1)
@@ -1077,8 +1299,8 @@ def _render_single_frame(frame_idx: int) -> bytes:
         ax1.set_ylim(0.0, 1.24)
         ax1.set_yticks([0.0, 0.5, 1.0])
         ax1.legend(
-            loc="upper right", fontsize=7.0, frameon=True, facecolor="#111827",
-            edgecolor="none", framealpha=0.78, labelcolor="#CBD5E1", ncol=2,
+            loc="upper right", fontsize=6.8 if is_ultra_long else 7.0, frameon=True, facecolor="#111827",
+            edgecolor="none", framealpha=0.80, labelcolor="#CBD5E1", ncol=3 if is_ultra_long else 2,
         )
     else:
         e_mag_f = np.linalg.norm(e_fine, axis=1)
@@ -1098,31 +1320,44 @@ def _render_single_frame(frame_idx: int) -> bytes:
     ax2 = fig.add_subplot(gs[1, 1])
     ax2.set_facecolor("#111827")
     if is_long_mode and st["pump_end_fs"] > 0.0:
-        ax2.axvspan(0.0, st["pump_end_fs"], color="#84CC16", alpha=0.10, label="Pump")
-    d_mag_p = np.linalg.norm(d_dip_plot, axis=1)
-    ax2.plot(t_fs_plot, d_dip_plot[:, 0], color="#38BDF8", lw=0.85, alpha=0.75, label="Δμ_x")
-    ax2.plot(t_fs_plot, d_dip_plot[:, 1], color="#F472B6", lw=0.85, alpha=0.75, label="Δμ_y")
-    ax2.plot(t_fs_plot, d_dip_plot[:, 2], color="#FBBF24", lw=0.85, alpha=0.75, label="Δμ_z")
-    ax2.plot(t_fs_plot[: k_plot_now + 1], d_mag_p[: k_plot_now + 1], color="#F8FAFC", lw=1.25, alpha=0.92, label="|Δμ|")
+        ax2.axvspan(0.0, st["pump_end_fs"], color="#84CC16", alpha=0.14, label="Pump")
+    d_mag_p = st["d_mag_plot"]
+    lw_c = 0.45 if is_ultra_long else 0.85
+    al_c = 0.52 if is_ultra_long else 0.75
+    step_d = st["dip_draw_step"]
+    ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 0], color="#38BDF8", lw=lw_c, alpha=al_c, label="Δμ_x")
+    ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 1], color="#F472B6", lw=lw_c, alpha=al_c, label="Δμ_y")
+    ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 2], color="#FBBF24", lw=lw_c, alpha=al_c, label="Δμ_z")
+    if is_ultra_long:
+        env_p = st["d_env_plot"]
+        ax2.plot(t_fs_plot[: k_plot_now + 1 : step_d], env_p[: k_plot_now + 1 : step_d], color="#F8FAFC", lw=1.35, alpha=0.95, label="Beat Env.")
+        ax2.scatter([t_now], [env_p[k_plot_now]], color="#F472B6", s=28, zorder=5)
+    else:
+        ax2.plot(t_fs_plot[: k_plot_now + 1], d_mag_p[: k_plot_now + 1], color="#F8FAFC", lw=1.25, alpha=0.92, label="|Δμ|")
+        ax2.scatter([t_now], [d_mag_p[k_plot_now]], color="#F472B6", s=28, zorder=5)
     ax2.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
-    ax2.scatter([t_now], [d_mag_p[k_plot_now]], color="#F472B6", s=28, zorder=5)
     ax2.set_title("Induced Molecular Dipole Δμ(t) [Debye]", color="#E2E8F0", fontsize=9.2, fontweight="bold", pad=4)
     ax2.set_xlim(0.0, float(t_fs[-1]))
     ax2.set_ylim(-1.15 * d_max, 1.15 * d_max)
-    ax2.legend(loc="upper right", fontsize=6.7, frameon=False, labelcolor="#CBD5E1", ncol=5 if is_long_mode else 4)
+    ax2.legend(
+        loc="upper right", fontsize=6.7, frameon=True, facecolor="#111827",
+        edgecolor="none", framealpha=0.78, labelcolor="#CBD5E1", ncol=5 if is_long_mode else 4,
+    )
 
     # ---------------- Right Telemetry Panel 3: Fragment Charge & Spin Transfer ----------------
     ax3 = fig.add_subplot(gs[2, 1])
     ax3.set_facecolor("#111827")
     ax3.axhline(0.0, color="#334155", lw=0.8)
     if is_long_mode and st["pump_end_fs"] > 0.0:
-        ax3.axvspan(0.0, st["pump_end_fs"], color="#84CC16", alpha=0.08)
+        ax3.axvspan(0.0, st["pump_end_fs"], color="#84CC16", alpha=0.12)
+    lw_f_bg = 0.55 if is_ultra_long else 0.9
+    lw_f_fg = 0.85 if is_ultra_long else 1.35
     for f_name, f_col, f_ser in frag_dq:
-        ax3.plot(t_fs_plot, f_ser, color=f_col, lw=0.9, alpha=0.28)
-        ax3.plot(t_fs_plot[: k_plot_now + 1], f_ser[: k_plot_now + 1], color=f_col, lw=1.35, label=f_name)
-        ax3.scatter([t_now], [f_ser[k_plot_now]], color=f_col, s=24, zorder=5)
+        ax3.plot(t_fs_mull, f_ser, color=f_col, lw=lw_f_bg, alpha=0.25)
+        ax3.plot(t_fs_mull[: k_mull_now + 1], f_ser[: k_mull_now + 1], color=f_col, lw=lw_f_fg, label=f_name)
+        ax3.scatter([t_now], [f_ser[k_mull_now]], color=f_col, s=24, zorder=5)
     if fe_spin_me is not None:
-        ax3.plot(t_fs_plot[: k_plot_now + 1], fe_spin_me[: k_plot_now + 1], color="#FDE047", lw=1.1, ls=":", label="Fe ΔSpin")
+        ax3.plot(t_fs_mull[: k_mull_now + 1], fe_spin_me[: k_mull_now + 1], color="#FDE047", lw=0.95 if is_ultra_long else 1.1, ls=":", label="Fe ΔSpin")
     ax3.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
     ax3.set_title("Fragment Mulliken Charge Transfer ΔQ(t) [me⁻]", color="#E2E8F0", fontsize=9.2, fontweight="bold", pad=4)
     ax3.set_xlabel("Time [fs]", color="#94A3B8", fontsize=8.5)
@@ -1175,12 +1410,17 @@ def run_render(args: argparse.Namespace) -> None:
         ds_plot = np.asarray(d["ds_full"], dtype=np.float32)
         t_fs_plot = np.asarray(d["t_fs_full"], dtype=np.float64)
         plot_stride = int(d["frame_stride"])
+        mull_stride = int(d["mull_stride"]) if "mull_stride" in d.files else 1
+        t_fs_mull = np.asarray(d["t_fs_mull"], dtype=np.float64) if "t_fs_mull" in d.files else t_fs_plot
+        mull_frame_stride = max(1, plot_stride // mull_stride)
     else:
         d_dip_plot = d_dip
         dq_plot = dq_mull
         ds_plot = ds_mull
         t_fs_plot = np.asarray(d["t_fs_frames"], dtype=np.float64)
+        t_fs_mull = t_fs_plot
         plot_stride = 1
+        mull_frame_stride = 1
 
     e_frames = np.asarray(d["e_frames"], dtype=np.float64)
     e_fine = np.asarray(d["e_fine"], dtype=np.float64)
@@ -1188,18 +1428,38 @@ def run_render(args: argparse.Namespace) -> None:
     t_fs_fine = np.asarray(d["t_fs_fine"], dtype=np.float64)
     dt_macro = float(d["dt_macro"])
     is_long_mode = float(t_fs_frames[-1]) >= 8.0
+    is_ultra_long = float(t_fs_frames[-1]) >= 80.0
 
-    # Precompute blurry 2.4 fs baseline spectrum for direct 10x resolution comparison!
+    # Precompute 2.4 fs (1x) and 24 fs (10x) reference spectra for live sharpening comparison!
     ev_short = spec_short = np.zeros((0,), dtype=np.float64)
+    ev_mid = spec_mid = np.zeros((0,), dtype=np.float64)
     pump_end_fs = 0.0
     if is_long_mode:
         n_short = min(len(d_dip_plot), max(32, int(round(2.4 / (dt_macro * FS_PER_AU)))))
         ev_short, s_sh = _compute_uvvis_np(d_dip_plot[:n_short], dt_macro, e_max_ev=10.0)
         if np.max(s_sh) > 1e-12:
             spec_short = s_sh / float(np.max(s_sh))
+        if is_ultra_long:
+            n_mid = min(len(d_dip_plot), max(64, int(round(24.0 / (dt_macro * FS_PER_AU)))))
+            ev_mid, s_md = _compute_uvvis_np(d_dip_plot[:n_mid], dt_macro, e_max_ev=10.0)
+            if np.max(s_md) > 1e-12:
+                spec_mid = s_md / float(np.max(s_md))
         e_norm_f = np.linalg.norm(e_fine, axis=1)
         nz = np.where(e_norm_f > 0.02 * float(np.max(e_norm_f)))[0]
         pump_end_fs = float(t_fs_fine[nz[-1]]) if len(nz) > 0 else 0.0
+
+    d_mag_plot = np.linalg.norm(d_dip_plot, axis=1)
+    dip_draw_step = max(1, len(d_dip_plot) // 6000)
+    # Smooth sliding RMS beat envelope for 100x (~240 fs) dipole panel
+    if is_ultra_long:
+        win_pts = max(11, int(round(2.5 / (dt_macro * FS_PER_AU))))
+        kern = np.ones(win_pts, dtype=np.float64) / float(win_pts)
+        d_env_plot = np.sqrt(np.convolve(d_mag_plot ** 2, kern, mode="same")) * np.sqrt(2.0)
+        # Preserve sharp initial pump spike accurately
+        n_p_env = min(len(d_env_plot), int(round(3.0 / (dt_macro * FS_PER_AU))))
+        d_env_plot[:n_p_env] = np.maximum(d_env_plot[:n_p_env], d_mag_plot[:n_p_env])
+    else:
+        d_env_plot = d_mag_plot
 
     coords_ang = rqm_bohr * BOHR_TO_ANG
     rel_ang = (rqm_bohr - origin_bohr[None, :]) * BOHR_TO_ANG
@@ -1241,12 +1501,20 @@ def run_render(args: argparse.Namespace) -> None:
         "dq_mull": dq_mull,
         "d_dip": d_dip,
         "d_dip_plot": d_dip_plot,
+        "d_mag_plot": d_mag_plot,
+        "d_env_plot": d_env_plot,
+        "dip_draw_step": dip_draw_step,
         "t_fs_plot": t_fs_plot,
+        "t_fs_mull": t_fs_mull,
         "plot_stride": plot_stride,
+        "mull_frame_stride": mull_frame_stride,
         "dt_macro": dt_macro,
         "is_long_mode": is_long_mode,
+        "is_ultra_long": is_ultra_long,
         "ev_short": ev_short,
         "spec_short": spec_short,
+        "ev_mid": ev_mid,
+        "spec_mid": spec_mid,
         "pump_end_fs": pump_end_fs,
         "e_frames": e_frames,
         "e_fine": e_fine,
