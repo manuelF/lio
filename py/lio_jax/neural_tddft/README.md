@@ -44,15 +44,15 @@ For the mathematical derivation and complete 8-system quantitative evaluation, s
 
 | File | Responsibility |
 |---|---|
-| [`physics.py`](physics.py) | `prepare_tddft_system` (with SCF-subspace canonicalization), `PulseParams`, `eval_pulse_waveform`, alias-free `compute_filon_field_matrix`, `expm_unitary_ps12`, `expm_unitary_pade6`, `unitary_newton_schulz_polish`, `compute_quantum_invariants`, `compute_absorption_spectrum` |
+| [`physics.py`](physics.py) | `prepare_tddft_system` (with SCF-subspace canonicalization), `PulseParams`, `eval_pulse_waveform`, alias-free `compute_filon_field_matrix`, `expm_unitary_ps12`, `expm_orbital_action`, `expm_unitary_pade6`, `unitary_newton_schulz_polish`, `compute_quantum_invariants`, `compute_absorption_spectrum` |
 | [`diff_tddft.py`](diff_tddft.py) | Checkpointed exact MO-basis unitary Magnus `propagate_exact_tddft`, plus IPA (`propagate_ipa`) and naive macro-step Magnus (`propagate_naive_macro_magnus`) controls |
 | [`optimal_control.py`](optimal_control.py) | Reverse-mode AD finite-difference verifier (`verify_tddft_gradients`) and laser-pulse optimal control (`optimize_laser_pulse`, `optimize_laser_pulse_neural`) |
-| [`model.py`](model.py) | `ActiveSpaceSpec` (packed upper-triangle `q_rij` + exact RI-J projection/lift), `ModelConfig`, fused single-pass Hartree + Neural XC (`eval_neural_xc_potential`), `GL4-IP` unitary step (`unitary_step`), `rollout_unitary_neural_tddft`, `rollout_unitary_streaming_field`, `propagate_hartree_rpa`, `rollout_unconstrained_ode`, checkpoint I/O |
+| [`model.py`](model.py) | `ActiveSpaceSpec` (packed upper-triangle `q_rij` in `fp64`/`fp32`/row-scaled `fp16` + `optimization_barrier` RI-J projection/lift + orbital helpers), `ModelConfig`, fused single-pass Hartree + Neural XC (`eval_neural_xc_potential`), `GL4-IP` density & rank-$N_{\text{occ}}$ orbital steps (`unitary_step`, `unitary_step_orbital`, `orbital_newton_schulz_polish`), `rollout_unitary_neural_tddft`, `rollout_unitary_streaming_field`, `propagate_hartree_rpa`, `rollout_unconstrained_ode`, checkpoint I/O |
 | [`data.py`](data.py) | Multi-regime training/OOD pulse builders (`build_training_pulses`, `build_ood_test_pulses`), exact trajectory & $\Delta\mathbf{V}_{\text{xc}}$ snapshot generation (`generate_trajectory`, `compute_exact_dvxc_targets`) |
 | [`train.py`](train.py) | AdamW Stage-0 direct $\Delta\mathbf{V}_{\text{xc}}$ operator training + optional curriculum BPTT (`train_unitary_neural_tddft`, `train_unconstrained_ode`) |
 | [`benchmark.py`](benchmark.py) | CLI validation & proof runner (`--suite {qoc,hcl,agua_ablation,open_shell,large_bio,large_bio_fullvirt,gfp77_proof,heme_proof}`) |
-| [`animate.py`](animate.py) | Two-stage real-time TD-DFT charge & quantum electron-density animator (`--mode simulate` on GPU via `GL4-HybridRIJ-XC` + `--mode render` via multiprocess `matplotlib`/`ffmpeg` to 1280×720 MP4, GIF, and PNG keyframes) |
-| [`../../tests/test_neural_tddft.py`](../../tests/test_neural_tddft.py) | Automated `9`-test pytest suite covering unitarity, Filon exactness, exact parity vs `05_TDDFTField`, RKS+UKS AD gradients, packed `q_rij` algebra & gradients, invariants, checkpoints, OOD training, QOC, and mixed-precision streaming |
+| [`animate.py`](animate.py) | Two-stage real-time TD-DFT charge & quantum electron-density animator (`--mode simulate` on GPU via `GL4-HybridRIJ-XC` `fp32_psi64` + `--q-dtype {fp32,fp16}` + `--mode render` via multiprocess `matplotlib`/`ffmpeg` to 1280×720 MP4, GIF, and PNG keyframes) |
+| [`../../tests/test_neural_tddft.py`](../../tests/test_neural_tddft.py) | Automated `10`-test pytest suite covering unitarity, Filon exactness, exact parity vs `05_TDDFTField`, RKS+UKS AD gradients, packed `q_rij` algebra & gradients, invariants, checkpoints, OOD training, QOC, mixed-precision streaming, `fp32_psi64` orbital propagation, `expm_orbital_action`, and row-scaled `fp16` `q_rij` |
 
 ---
 
@@ -280,3 +280,20 @@ print(f"HOMO->LUMO excitation: {qoc.initial_metric:.5f} -> {qoc.final_metric:.5f
 | **`23_Heme_TDDFT`** | 64-at Fe(II) Heme (**UKS `S=2`**, `M=685, R=639, 264 Ha`) | `0.0177–0.0178` (`0.99984–0.99987`) | `0.0256` (`0.000 eV`) | **`155.2× / 204.0×`** (`K=50`) | `2,903` steps | **`39.1×`** (`7.61 hr → 11.7 min`) | **`7.0e-10`** |
 | **`03_fosfatoQMMM`** | 34 QM + 2,954 MM (RKS, `M=364, R=340`, `fp64`) | `0.0032–0.0145` (`0.99990–1.00000`) | — | **`15.0×`** (`fp64`) / `137×` (active) | — | — | `4.7e-12` |
 | **`05_TDDFTField`** | HCl (`M=21, 105 Ha`, 100k-step zero-shot `K=100`, `fp64`) | `0.0219–0.0800` (20k) | `0.1988` (100k, `spec_r=0.99984`) | **`17.1× / 19.3×`** (100k `fp64`) | — | — | `1.8e-12` |
+
+---
+
+## 8. GPU Roofline Optimizations (`fp32_psi64` + `expm_orbital_action` + Row-Scaled `fp16` `q_rij`)
+
+Four `nsys`-guided optimizations push `GL4-HybridRIJ-XC` to **`70%–72%`** of RTX 3080 Ti's `912 GB/s` GDDR6X hardware ceiling (lossless `q_dtype="fp32"`) and **`3.87×–3.91×` faster** than baseline `fp32_ns64` (opt-in `q_dtype="fp16"`), while tightening quantum invariants by **100×–1000×** to machine epsilon (`~10^-14`):
+
+1. **Cycle 1 (`jax.lax.optimization_barrier` in `ActiveSpaceSpec.project_rij`):** Stops XLA multi-consumer fusion from duplicating the `2.51 GB` `q_rij` DRAM read on open-shell (`S = 2`) Heme (`57.70 → 48.14 ms/step`, `1.20×`, zero numerical change).
+2. **Cycle 2 (`precision="fp32_psi64"` rank-$N_{\text{occ}}$ orbital propagation):** Propagates occupied Slater orbitals $\mathbf{\Psi} \in \mathbb{C}^{S \times R \times N_{\text{occ}}}$ (`N_occ = 112–113` vs `R = 639–648`) with $O(R N_{\text{occ}}^2)$ FP64 polar Newton–Schulz orthonormalization instead of `4` full $R \times R$ FP64 `zgemm`s (`48.14 → 27.46 ms` Heme, `29.71 → 15.18 ms` GFP77).
+3. **Cycle 3 (opt-in `q_dtype="fp16"` row-scaled packed `q_rij`):** Per-auxiliary-row `float32` scaling (`max |Q_k| / 32768`) with fused `fp16 → fp32` loads and FP32 accumulation halves GDDR6X bandwidth (`2.51 → 1.26 GB` Heme, `1.29 → 0.65 GB` GFP77) with `0.026%` relative Hartree error and zero subnormals.
+4. **Cycle 4 (`expm_orbital_action` + Hermitian commutator halving):** Replaces 3 dense $R \times R$ `expm_unitary_ps12` calls + FP64 `U_64 @ Psi_64` with scaling-and-Horner skinny `(R, R) @ (R, N_occ)` actions + FP64 residual accumulation (`Psi_64 + Delta Psi`), plus exact `G2 G1 - (G2 G1)^H` (`1` `cgemm` instead of `2`).
+
+| System (RTX 3080 Ti, `dt_macro=0.20`, `v_pack=None`) | Baseline `fp32_ns64` | Lossless `fp32_psi64` (`q=fp32`) | Max-Speed `fp32_psi64` (`q=fp16`) | Speedup vs Baseline | Speedup vs Fortran+CUDA | Same-SCF 50k-Step Dipole `r` (`NRMSE`) | Max `tr / idem` Drift |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **64-at Heme (`S=2, R=639, N_occ=112, K=50`)** | `57.70 ms` | **`22.88 ms`** (`72.3%` DRAM ceil) | **`14.76 ms`** | **`2.52×` / `3.91×`** | **`397×` / `616×`** | `1.00000000` (`5.3e-5`) / `0.99999996` (`3.0e-4`) | `0.0e+0 / 1.9e-14` |
+| **77-at GFP77 (`S=1, R=648, N_occ=113, K=20`)** | `29.71 ms` | **`12.05 ms`** (`70.5%` DRAM ceil) | **`7.68 ms`** | **`2.47×` / `3.87×`** | **`157×` / `246×`** | `0.9994` (`0.000 eV` @ 24 fs) | `0.0e+0 / 4.1e-14` |
+| **HCl (`S=2, R=16, N_occ=4, K=50`)** | `0.259 ms` | **`0.245 ms`** (`B=256 vmap`: **`2.79 us/pulse`**) | `0.253 ms` | `1.06×` (`92.9×` batched) | `24.8×` (`2,170×` batched) | `spec_r=0.9942` @ 1M exact | `8.9e-16 / 1.0e-15` |

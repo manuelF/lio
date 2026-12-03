@@ -21,12 +21,14 @@ from lio_jax.neural_tddft import (
     compute_gl4_field_pack,
     compute_quantum_invariants,
     eval_pulse_waveform,
+    expm_orbital_action,
     expm_unitary_pade6,
     expm_unitary_ps12,
     generate_trajectory,
     init_unitary_params,
     load_checkpoint,
     optimize_laser_pulse,
+    orbital_newton_schulz_polish,
     prepare_tddft_system,
     propagate_exact_tddft,
     propagate_hartree_rpa,
@@ -35,6 +37,7 @@ from lio_jax.neural_tddft import (
     save_checkpoint,
     train_unitary_neural_tddft,
     unitary_newton_schulz_polish,
+    unitary_step_orbital,
     verify_tddft_gradients,
 )
 from lio_jax.neural_tddft.benchmark import _eval_ipa_for_space, evaluate_prediction
@@ -296,3 +299,99 @@ def test_mixed_precision_streaming_and_packed_rij_grad(h2o_system):
     assert float(jnp.max(jnp.abs(out_ref["dipoles"] - out_f32["dipoles"]))) < 1e-4
     assert float(out_f32["idempotency_max"]) < 1e-4
     assert float(out_f32["trace_err_max"]) < 1e-4
+
+
+def test_orbital_propagation_expm_action_and_fp16_rij(h2o_system):
+    # 1. Verify expm_orbital_action parity (fp32 and residual_fp64) + AD differentiability
+    key = jax.random.PRNGKey(21)
+    a = jax.random.normal(key, (1, 20, 20), dtype=jnp.float32) + 1j * jax.random.normal(
+        jax.random.PRNGKey(22), (1, 20, 20), dtype=jnp.float32
+    )
+    h32 = jnp.asarray(0.25, dtype=jnp.float32) * (a + jnp.conj(jnp.swapaxes(a, -1, -2)))
+    psi0 = jnp.eye(20, 5, dtype=jnp.complex128)[None, :, :]
+    u_ref = expm_unitary_ps12(h32.astype(jnp.complex128), dt=0.2, sign=-1.0, n_sq=3)
+    p_ref = jnp.matmul(u_ref, psi0)
+
+    p_act32 = expm_orbital_action(h32, 0.2, psi0.astype(jnp.complex64), sign=-1.0, m_sub=2, degree=8, residual_fp64=False)
+    p_act64 = expm_orbital_action(h32, 0.2, psi0, sign=-1.0, m_sub=2, degree=8, residual_fp64=True)
+    assert p_act32.dtype == jnp.complex64
+    assert p_act64.dtype == jnp.complex128
+    assert float(jnp.max(jnp.abs(p_act32.astype(jnp.complex128) - p_ref))) < 1e-6
+    assert float(jnp.max(jnp.abs(p_act64 - p_ref))) < 1e-6
+
+    p_pol = orbital_newton_schulz_polish(p_act64, jnp.ones((1, 5), dtype=jnp.float64), to_fp64=True)
+    g_err = float(jnp.linalg.norm(jnp.matmul(jnp.conj(jnp.swapaxes(p_pol, -1, -2)), p_pol) - jnp.eye(5)[None]))
+    assert g_err < 1e-12
+
+    g_h = jax.grad(lambda x: jnp.real(jnp.sum(jnp.abs(expm_orbital_action(x, 0.2, psi0, m_sub=2, degree=6, residual_fp64=True)) ** 2)))(h32)
+    assert bool(jnp.all(jnp.isfinite(g_h))) and float(jnp.linalg.norm(g_h)) > 0.0
+
+    # 2. Verify fp32_psi64 orbital rollout + streaming rollout vs fp64 density-matrix reference
+    space = ActiveSpaceSpec.from_system(h2o_system, dt_macro=0.10, build_rij=True, q_dtype="fp32")
+    cfg64 = ModelConfig(
+        n_spin=1, r_dim=space.r_dim, dt_macro=0.10, sign=h2o_system.sign,
+        md_aux=space.md_aux, k_modes=12, d_hidden=32, n_bilinear=1, n_lie=2, d_mem=8,
+        use_exact_hartree=True, use_gl4=True, use_aux_xc=True, factored_rank=4, precision="fp64",
+    )
+    params = init_unitary_params(cfg64, jax.random.PRNGKey(5))
+    pulse = PulseParams.gaussian_kick((0.025, -0.02, 0.015), t0=0.15, sigma=0.02, windowed=False)
+    n_m = 25
+    vp = compute_gl4_field_pack(space, pulse, n_m, 0.10, h2o_system.sign, q_sub=16)
+    ef, ec1, ec12 = build_streaming_field_nodes(pulse, n_m, 0.10, q_sub=16)
+
+    out_ref = rollout_unitary_neural_tddft(params, cfg64, space, vp)
+    cfg_psi = dataclasses.replace(cfg64, precision="fp32_psi64")
+    out_psi = rollout_unitary_neural_tddft(params, cfg_psi, space, vp)
+    out_str_psi = rollout_unitary_streaming_field(params, cfg_psi, space, ef, ec1, ec12, check_invariants_every=5)
+
+    assert float(jnp.max(jnp.abs(out_ref["dipoles"] - out_psi["dipoles"]))) < 1e-5
+    assert float(jnp.max(jnp.abs(out_psi["dipoles"] - out_str_psi["dipoles"]))) < 1e-12
+    assert float(out_str_psi["trace_err_max"]) < 1e-12
+    assert float(out_str_psi["idempotency_max"]) < 1e-12
+
+    # 3. Verify asymmetric open-shell (nco_a != nco_b) orbital padding + exact invariants
+    d_uks = LIO_TEST / "07_TDDFTHCL"
+    sys_uks = prepare_tddft_system(d_uks, "chloride.in", "chloride.xyz", int_basis=True, xc_float32=False, sign=-1.0)
+    sp_uks = ActiveSpaceSpec.from_system(sys_uks, dt_macro=0.10, active_window=(5, sys_uks.m), build_rij=True, q_dtype="fp32")
+    rho0_asym = sp_uks.rho0.at[1, 2, 2].set(0.0).at[1, 3, 3].set(0.0)
+    sp_asym = dataclasses.replace(sp_uks, nco_b=sp_uks.nco_a - 2, rho0=rho0_asym)
+    psi_a0, mask_a0 = sp_asym.psi0_active()
+    assert float(jnp.max(jnp.abs(sp_asym.rho_from_orbitals(psi_a0) - sp_asym.rho0))) == 0.0
+    cfg_u = ModelConfig(
+        n_spin=2, r_dim=sp_asym.r_dim, dt_macro=0.10, sign=sys_uks.sign,
+        md_aux=sp_asym.md_aux, k_modes=8, d_hidden=16, n_bilinear=0, n_lie=0, d_mem=0,
+        precision="fp32_ns64",
+    )
+    p_u = init_unitary_params(cfg_u, jax.random.PRNGKey(11))
+    vp_u = compute_gl4_field_pack(sp_asym, pulse, 15, 0.10, sys_uks.sign, q_sub=16)
+    out_u_ns = rollout_unitary_neural_tddft(p_u, cfg_u, sp_asym, vp_u)
+    out_u_psi = rollout_unitary_neural_tddft(p_u, dataclasses.replace(cfg_u, precision="fp32_psi64"), sp_asym, vp_u)
+    assert float(jnp.max(jnp.abs(out_u_ns["dipoles"] - out_u_psi["dipoles"]))) < 1e-5
+    assert float(jnp.max(jnp.abs(out_u_ns["final_rho"] - out_u_psi["final_rho"]))) < 1e-5
+
+    # 4. Verify row-scaled float16 packed q_rij accuracy, with_dt preservation, and project_rij AD parity
+    sp_f16 = ActiveSpaceSpec.from_system(h2o_system, dt_macro=0.10, build_rij=True, q_dtype="fp16")
+    assert sp_f16.q_rij.dtype == jnp.float16
+    assert sp_f16.q_rij_scale is not None and sp_f16.q_rij_scale.dtype == jnp.float32
+    assert sp_f16.with_dt(0.20, h2o_system.sign).q_rij_scale is not None
+
+    rng = np.random.default_rng(42)
+    r_np = rng.normal(0.0, 1e-2, size=(1, space.r_dim, space.r_dim)).astype(np.float32)
+    r_j = jnp.asarray(0.5 * (r_np + np.swapaxes(r_np, -1, -2)))
+    c32, df32 = space.exact_hartree_active(r_j)
+    c16, df16 = sp_f16.exact_hartree_active(r_j)
+    assert float(jnp.linalg.norm(c16 - c32) / jnp.linalg.norm(c32)) < 1e-3
+    assert float(jnp.linalg.norm(df16 - df32) / jnp.linalg.norm(df32)) < 1e-3
+
+    # Verify optimization_barrier in project_rij preserves exact reverse-mode AD!
+    w_c = jnp.asarray(rng.normal(size=c32.shape), dtype=jnp.float64)
+    sp64 = ActiveSpaceSpec.from_system(h2o_system, dt_macro=0.10, build_rij=True, q_dtype="fp64")
+    r64 = r_j.astype(jnp.float64)
+    fn_p = lambda rm: jnp.sum(sp64.project_rij(rm) * w_c)
+    g_p = np.asarray(jax.grad(fn_p)(r64))
+    eps_fd = 1e-6
+    for i, j in [(0, 0), (1, 4), (space.r_dim - 1, space.r_dim - 1)]:
+        e = np.zeros_like(r64)
+        e[0, i, j] = eps_fd
+        g_fd = float((fn_p(r64 + e) - fn_p(r64 - e)) / (2.0 * eps_fd))
+        assert abs(g_p[0, i, j] - g_fd) < 1e-7

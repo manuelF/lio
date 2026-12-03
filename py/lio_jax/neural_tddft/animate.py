@@ -290,7 +290,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         init_unitary_params,
         load_checkpoint,
         save_checkpoint,
-        unitary_step,
+        unitary_step_orbital,
     )
     from .physics import (
         PulseParams,
@@ -449,19 +449,20 @@ def run_simulation(args: argparse.Namespace) -> Path:
     gc.collect()
 
     t_q0 = time.perf_counter()
-    space = ActiveSpaceSpec.from_system(sys_noxc, dt_macro, active_window=(n_core, sys_noxc.m), build_rij=True, q_float32=True)
+    q_dtype = getattr(args, "q_dtype", "fp32")
+    space = ActiveSpaceSpec.from_system(sys_noxc, dt_macro, active_window=(n_core, sys_noxc.m), build_rij=True, q_dtype=q_dtype)
     sign_val = sys_noxc.sign
-    print(f"  [2b/5] Built packed Q_rij(fp32, shape={tuple(space.q_rij.shape)}) in {time.perf_counter() - t_q0:.2f}s", flush=True)
+    print(f"  [2b/5] Built packed Q_rij({q_dtype}, shape={tuple(space.q_rij.shape)}) in {time.perf_counter() - t_q0:.2f}s", flush=True)
     del sys_noxc
     jax.clear_caches()
     gc.collect()
 
     q_rij_dev = space.q_rij
-    space_noq = dataclasses.replace(space, q_rij=jnp.zeros((space.n_spin, 0, 1), dtype=jnp.float32))
+    space_noq = dataclasses.replace(space, q_rij=jnp.zeros((space.n_spin, 0, 1), dtype=q_rij_dev.dtype))
 
     if ckpt_path.exists():
         cfg_l, params, _ = load_checkpoint(ckpt_path)
-        cfg = dataclasses.replace(cfg_l, dt_macro=dt_macro, precision="fp32_ns64")
+        cfg = dataclasses.replace(cfg_l, dt_macro=dt_macro, precision="fp32_psi64")
         print(f"  [3/5] Loaded trained checkpoint {ckpt_path.name} ({count_params(params)} params)", flush=True)
     else:
         cfg_tr = ModelConfig(
@@ -502,7 +503,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
                 it, lr_cur,
             )
         print(f"  [3/5] Trained {count_params(params)} params in {time.perf_counter() - t_tr0:.2f}s (final batch loss={float(lv):.4e})", flush=True)
-        cfg = dataclasses.replace(cfg_tr, dt_macro=dt_macro, precision="fp32_ns64")
+        cfg = dataclasses.replace(cfg_tr, dt_macro=dt_macro, precision="fp32_psi64")
         save_checkpoint(ckpt_path, cfg, params, {"case": case})
         del r_all_np, t_all_np, sc_all_np, m_opt, v_opt
         jax.clear_caches()
@@ -560,8 +561,8 @@ def run_simulation(args: argparse.Namespace) -> Path:
         )
         pulse_desc = f"Multi-Cycle In-Plane Laser ({omega_ha * 27.211:.1f} eV)"
 
-    # 4. Run streaming fp32_ns64 rollout capturing Mulliken charges, dipoles, AND strided active Re(Delta rho)!
-    print(f"  [4/5] Running {n_exact_steps:,d}-step GL4-HybridRIJ-XC (fp32_ns64) rollout ({pulse_desc})...", flush=True)
+    # 4. Run streaming fp32_psi64 (rank-N_occ orbital) rollout capturing Mulliken charges, dipoles, AND strided active Re(Delta rho)!
+    print(f"  [4/5] Running {n_exact_steps:,d}-step GL4-HybridRIJ-XC (fp32_psi64, q={q_dtype}) rollout ({pulse_desc})...", flush=True)
 
     c_act_j = jnp.asarray(c_act_np, dtype=jnp.float32)                      # (S, M, R)
     sc_act_j = jnp.asarray(np.einsum("ij,sja->sia", s_mat_np, c_act_np), dtype=jnp.float32)  # (S, M, R)
@@ -594,6 +595,15 @@ def run_simulation(args: argparse.Namespace) -> Path:
     )
     dip0_np = np.asarray(space.dipole_from_active(space.rho0), dtype=np.float64)
 
+    psi0_dev, occ_mask_dev = space.psi0_active()
+    rho0_re_f32 = jnp.real(space.rho0).astype(jnp.float32)
+
+    def _orb_invariants(psi_n):
+        g = jnp.matmul(jnp.conj(jnp.swapaxes(psi_n, -1, -2)), psi_n)
+        tr_e = jnp.abs(occ_scale * jnp.real(jnp.trace(g, axis1=-2, axis2=-1).sum()) - n_elec_act)
+        idem_e = (occ_scale * occ_scale) * jnp.max(jnp.linalg.norm(jnp.matmul(g, g) - g, axis=(-2, -1)))
+        return tr_e, idem_e
+
     if use_two_phase:
         # Phase 1: Laser-on frames with exact Filon quadrature; Phase 2: Chunked field-free (v_pack=None) fast path!
         t_end_p_au = float(np.asarray(pulse.t_end)[0])
@@ -606,7 +616,6 @@ def run_simulation(args: argparse.Namespace) -> Path:
         def _run_pump_phase(p_dict, q_arg, ef_a, ec1_a, ec12_a):
             sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
             b_sym = _build_sym_modes(p_dict, cfg).astype(jnp.float32)
-            rho0 = sp_w.rho0.astype(jnp.complex128)
             mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
 
             def _vpack(ef_i, ec1_i, ec12_i):
@@ -647,61 +656,58 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
             def _sub_step(c, inp):
                 vp = _vpack(inp[0], inp[1], inp[2])
-                cn, (dip, _) = unitary_step(p_dict, cfg, sp_w, b_sym, c, vp)
+                cn, (dip, _, _) = unitary_step_orbital(p_dict, cfg, sp_w, b_sym, occ_mask_dev, c, vp)
                 return cn, dip
 
             def _mull_blk(c, blk):
                 cn, dips_s = jax.lax.scan(_sub_step, c, blk)
-                dn_s = _mull_from_dr(jnp.real(cn[0] - rho0).astype(jnp.float32))
+                dr_s = sp_w.rho_real_from_orbitals(cn[0].astype(jnp.complex64)) - rho0_re_f32
+                dn_s = _mull_from_dr(dr_s)
                 return cn, (dips_s, dn_s)
 
             def _frame_blk(carry, fblk):
-                rho, mem, m_tr, m_id = carry
-                (rho_n, mem_n), (dips_f, dn_f) = jax.lax.scan(_mull_blk, (rho, mem), fblk)
-                dr_f32 = jnp.real(rho_n - rho0).astype(jnp.float32)
-                tr_e = jnp.abs(jnp.real(jnp.trace(rho_n, axis1=-2, axis2=-1).sum()) - n_elec_act)
-                r2 = jnp.matmul(rho_n, rho_n)
-                idem_e = jnp.max(jnp.linalg.norm(r2 - occ_scale * rho_n, axis=(-2, -1)))
-                return (rho_n, mem_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (dips_f, dn_f, dr_f32)
+                psi_c, mem, m_tr, m_id = carry
+                (psi_n, mem_n), (dips_f, dn_f) = jax.lax.scan(_mull_blk, (psi_c, mem), fblk)
+                dr_f32 = sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64)) - rho0_re_f32
+                tr_e, idem_e = _orb_invariants(psi_n)
+                return (psi_n, mem_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (dips_f, dn_f, dr_f32)
 
-            (rho_e, mem_e, max_tr, max_idem), (dips_p, dn_p, dr_p) = jax.lax.scan(
+            (psi_e, mem_e, max_tr, max_idem), (dips_p, dn_p, dr_p) = jax.lax.scan(
                 _frame_blk,
-                (rho0, mem0, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
+                (psi0_dev, mem0, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
                 (ef_b, ec1_b, ec12_b),
             )
-            return rho_e, mem_e, dips_p, dn_p, dr_p, max_tr, max_idem
+            return psi_e, mem_e, dips_p, dn_p, dr_p, max_tr, max_idem
 
         def _make_free_chunk_fn(n_chunk_f: int):
-            def _run_free_chunk(p_dict, q_arg, rho_in, mem_in):
+            def _run_free_chunk(p_dict, q_arg, psi_in, mem_in):
                 sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
                 b_sym = _build_sym_modes(p_dict, cfg).astype(jnp.float32)
-                rho0 = sp_w.rho0.astype(jnp.complex128)
 
                 def _sub_step(c, _):
-                    cn, (dip, _) = unitary_step(p_dict, cfg, sp_w, b_sym, c, None)
+                    cn, (dip, _, _) = unitary_step_orbital(p_dict, cfg, sp_w, b_sym, occ_mask_dev, c, None)
                     return cn, dip
 
                 def _mull_blk(c, _):
                     cn, dips_s = jax.lax.scan(_sub_step, c, None, length=mull_stride)
-                    dn_s = _mull_from_dr(jnp.real(cn[0] - rho0).astype(jnp.float32))
+                    dr_s = sp_w.rho_real_from_orbitals(cn[0].astype(jnp.complex64)) - rho0_re_f32
+                    dn_s = _mull_from_dr(dr_s)
                     return cn, (dips_s, dn_s)
 
                 def _frame_blk(carry, _):
-                    rho, mem, m_tr, m_id = carry
-                    (rho_n, mem_n), (dips_f, dn_f) = jax.lax.scan(_mull_blk, (rho, mem), None, length=n_mull_per_frame)
-                    dr_f32 = jnp.real(rho_n - rho0).astype(jnp.float32)
-                    tr_e = jnp.abs(jnp.real(jnp.trace(rho_n, axis1=-2, axis2=-1).sum()) - n_elec_act)
-                    r2 = jnp.matmul(rho_n, rho_n)
-                    idem_e = jnp.max(jnp.linalg.norm(r2 - occ_scale * rho_n, axis=(-2, -1)))
-                    return (rho_n, mem_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (dips_f, dn_f, dr_f32)
+                    psi_c, mem, m_tr, m_id = carry
+                    (psi_n, mem_n), (dips_f, dn_f) = jax.lax.scan(_mull_blk, (psi_c, mem), None, length=n_mull_per_frame)
+                    dr_f32 = sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64)) - rho0_re_f32
+                    tr_e, idem_e = _orb_invariants(psi_n)
+                    return (psi_n, mem_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (dips_f, dn_f, dr_f32)
 
-                (rho_e, mem_e, max_tr, max_idem), (dips_c, dn_c, dr_c) = jax.lax.scan(
+                (psi_e, mem_e, max_tr, max_idem), (dips_c, dn_c, dr_c) = jax.lax.scan(
                     _frame_blk,
-                    (rho_in, mem_in, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
+                    (psi_in, mem_in, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
                     None,
                     length=n_chunk_f,
                 )
-                return rho_e, mem_e, dips_c, dn_c, dr_c, max_tr, max_idem
+                return psi_e, mem_e, dips_c, dn_c, dr_c, max_tr, max_idem
 
             return jax.jit(_run_free_chunk)
 
@@ -711,14 +717,14 @@ def run_simulation(args: argparse.Namespace) -> Path:
         n_full_chunks = n_free_frames // chunk_f
         rem_f = n_free_frames - n_full_chunks * chunk_f
         print(
-            f"    Two-phase chunked mode: pump={n_pump_frames} frames ({n_pump_macro} macro) + "
+            f"    Two-phase chunked orbital mode: pump={n_pump_frames} frames ({n_pump_macro} macro) + "
             f"free={n_free_frames} frames ({n_full_chunks}x{chunk_f}" + (f"+{rem_f}" if rem_f else "") +
             f", v_pack=None, mull_stride={mull_stride})",
             flush=True,
         )
 
         t_r0 = time.perf_counter()
-        rho_cur, mem_cur, dips_p, dn_p, dr_p, tr_p, id_p = jax.jit(_run_pump_phase)(
+        psi_cur, mem_cur, dips_p, dn_p, dr_p, tr_p, id_p = jax.jit(_run_pump_phase)(
             params, q_rij_dev, ef_p, ec1_p, ec12_p
         )
         dips_p.block_until_ready()
@@ -739,7 +745,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         t_free0 = time.perf_counter()
         frames_done = n_pump_frames
         for ci in range(n_full_chunks):
-            rho_cur, mem_cur, d_c, dn_c, dr_c, tr_c, id_c = free_jit(params, q_rij_dev, rho_cur, mem_cur)
+            psi_cur, mem_cur, d_c, dn_c, dr_c, tr_c, id_c = free_jit(params, q_rij_dev, psi_cur, mem_cur)
             d_c.block_until_ready()
             tr_max_v = max(tr_max_v, float(tr_c))
             idem_max_v = max(idem_max_v, float(id_c))
@@ -758,7 +764,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
             )
         if rem_f > 0:
             rem_jit = _make_free_chunk_fn(rem_f)
-            rho_cur, mem_cur, d_c, dn_c, dr_c, tr_c, id_c = rem_jit(params, q_rij_dev, rho_cur, mem_cur)
+            psi_cur, mem_cur, d_c, dn_c, dr_c, tr_c, id_c = rem_jit(params, q_rij_dev, psi_cur, mem_cur)
             d_c.block_until_ready()
             tr_max_v = max(tr_max_v, float(tr_c))
             idem_max_v = max(idem_max_v, float(id_c))
@@ -775,14 +781,13 @@ def run_simulation(args: argparse.Namespace) -> Path:
         )
         dips_np = dips_full_np[::frame_stride]
         dn_spin_np = dn_full_np[::n_mull_per_frame]
-        del dips_chunks, dn_chunks, dr_chunks, free_jit, rho_cur, mem_cur
+        del dips_chunks, dn_chunks, dr_chunks, free_jit, psi_cur, mem_cur
     else:
         ef, ec1, ec12 = build_streaming_field_nodes(pulse, n_macro, dt_macro, q_sub=max(k_roll, 25))
 
         def _rollout_with_mulliken(p_dict, q_arg, ef_a, ec1_a, ec12_a):
             sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
             b_sym = _build_sym_modes(p_dict, cfg).astype(jnp.float32)
-            rho0 = sp_w.rho0.astype(jnp.complex128)
             mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
             q_half = (ef_a.shape[1] - 1) // 2
 
@@ -823,26 +828,26 @@ def run_simulation(args: argparse.Namespace) -> Path:
             ec12_b = ec12_a[:n_macro_exec].reshape((n_saved, frame_stride) + ec12_a.shape[1:])
 
             def _inner(carry, inp):
-                rho, mem = carry
+                psi_c, mem = carry
                 ef_i, ec1_i, ec12_i = inp
                 vp = _vpack(ef_i, ec1_i, ec12_i)
-                (rho_n, mem_n), (dip, _) = unitary_step(p_dict, cfg, sp_w, b_sym, (rho, mem), vp)
-                dr_i = jnp.real(rho_n - rho0).astype(jnp.float32)
+                (psi_n, mem_n), (dip, _, rho_re_64) = unitary_step_orbital(
+                    p_dict, cfg, sp_w, b_sym, occ_mask_dev, (psi_c, mem), vp
+                )
+                dr_i = rho_re_64.astype(jnp.float32) - rho0_re_f32
                 dn_i = _mull_from_dr(dr_i)
-                return (rho_n, mem_n), (dip, dn_i)
+                return (psi_n, mem_n), (dip, dn_i)
 
             def _outer(carry, blk):
-                rho, mem, max_tr, max_idem = carry
-                (rho_n, mem_n), (dips_blk, dn_blk) = jax.lax.scan(_inner, (rho, mem), blk)
-                dr_f32 = jnp.real(rho_n - rho0).astype(jnp.float32)
-                tr_e = jnp.abs(jnp.real(jnp.trace(rho_n, axis1=-2, axis2=-1).sum()) - n_elec_act)
-                r2 = jnp.matmul(rho_n, rho_n)
-                idem_e = jnp.max(jnp.linalg.norm(r2 - occ_scale * rho_n, axis=(-2, -1)))
-                return (rho_n, mem_n, jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)), (dips_blk, dn_blk, dr_f32)
+                psi_c, mem, max_tr, max_idem = carry
+                (psi_n, mem_n), (dips_blk, dn_blk) = jax.lax.scan(_inner, (psi_c, mem), blk)
+                dr_f32 = sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64)) - rho0_re_f32
+                tr_e, idem_e = _orb_invariants(psi_n)
+                return (psi_n, mem_n, jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)), (dips_blk, dn_blk, dr_f32)
 
             (_, _, max_tr, max_idem), (dips_all, dn_all, dr_f) = jax.lax.scan(
                 _outer,
-                (rho0, mem0, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
+                (psi0_dev, mem0, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
                 (ef_b, ec1_b, ec12_b),
             )
             return dips_all, dn_all, dr_f, max_tr, max_idem
@@ -1734,6 +1739,7 @@ def main() -> None:
     ap.add_argument("--out-dir", default="py/neural_tddft_artifacts")
     ap.add_argument("--out-name", default="")
     ap.add_argument("--ref-dipole", default="")
+    ap.add_argument("--q-dtype", choices=["fp32", "fp16"], default="fp32")
     # Render options
     ap.add_argument("--data", default="py/neural_tddft_artifacts/anim_heme_data.npz")
     ap.add_argument("--out", default="py/neural_tddft_artifacts/anim_heme_tddft")

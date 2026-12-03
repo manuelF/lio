@@ -669,6 +669,48 @@ def expm_unitary_ps12(
     return u
 
 
+@partial(jax.jit, static_argnames=("m_sub", "degree", "residual_fp64"))
+def expm_orbital_action(
+    h_herm: jax.Array,
+    dt: float | jax.Array,
+    psi: jax.Array,
+    *,
+    sign: float = -1.0,
+    m_sub: int = 2,
+    degree: int = 8,
+    residual_fp64: bool = False,
+) -> jax.Array:
+    """Matrix-free scaling-and-Horner action `exp(i * sign * dt * H) @ psi` on `(S, R, N_occ)`.
+
+    Avoids forming the dense `(S, R, R)` matrix exponential (`8-9` full `R x R` GEMMs) by
+    applying `m_sub` degree-`degree` Horner Taylor substeps strictly via tall-skinny
+    `(R, R) @ (R, N_occ)` products (`~5-7x` fewer FLOPs when `N_occ << R`).
+
+    When `residual_fp64=True`, evaluates each substep increment `Delta psi = (exp(A) - I) @ psi`
+    in fast `complex64` while accumulating `psi_64 <- psi_64 + Delta psi` in full `complex128`,
+    eliminating the FP64 `(R, R) @ (R, N_occ)` `zgemm` without truncating `psi_64`'s mantissa.
+    """
+    is_f32_h = h_herm.dtype in (jnp.float32, jnp.complex64)
+    rdtype_h = jnp.float32 if is_f32_h else jnp.float64
+    cdtype_h = jnp.complex64 if is_f32_h else jnp.complex128
+
+    h_sym = (
+        jnp.asarray(0.5, dtype=rdtype_h) * (h_herm + jnp.conj(jnp.swapaxes(h_herm, -1, -2)))
+    ).astype(cdtype_h)
+    a_mat = jnp.asarray(1j * sign, dtype=cdtype_h) * (
+        jnp.asarray(dt, dtype=rdtype_h) / jnp.asarray(float(m_sub), dtype=rdtype_h)
+    ) * h_sym
+
+    p = psi.astype(jnp.complex128) if residual_fp64 else psi.astype(cdtype_h)
+    for _ in range(m_sub):
+        p_w = p.astype(cdtype_h) if residual_fp64 else p
+        w = jnp.asarray(1.0 / float(degree), dtype=rdtype_h) * jnp.matmul(a_mat, p_w)
+        for k in range(degree - 1, 0, -1):
+            w = jnp.asarray(1.0 / float(k), dtype=rdtype_h) * jnp.matmul(a_mat, p_w + w)
+        p = p + (w.astype(jnp.complex128) if residual_fp64 else w)
+    return p
+
+
 @partial(jax.jit, static_argnames=("to_fp64",))
 def unitary_newton_schulz_polish(u: jax.Array, to_fp64: bool = False) -> jax.Array:
     """Single Newton-Schulz polar unitary polish `U <- 0.5 * U * (3I - U^H U)`.
