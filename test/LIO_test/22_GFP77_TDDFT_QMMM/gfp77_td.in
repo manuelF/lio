@@ -1,0 +1,23 @@
+&lio
+ nsol        = 28188
+ natom       = 84
+ charge      = 0
+ int_basis   = t
+ basis_set   = "DZVP"
+ writeforces = f
+ mulliken    = f
+ dipole      = t
+ nmax        = 200
+ energy_all_iterations = f
+
+ timedep        = 1
+ propagator     = 2
+ ntdstep        = 10000
+ tdstep         = 0.01
+ nbch           = 10
+ nfields_iso    = 1
+ field_iso_file = 'inputfield.fld'
+
+ free_global_memory = -1
+ timers = 2
+&end

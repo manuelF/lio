@@ -98,6 +98,7 @@ def generate_trajectory(
     q_sub: int | None = None,
     compute_xc_targets: bool = False,
     compute_vpack: bool = True,
+    return_densities: bool = True,
 ) -> TrajectorySample:
     """Run exact fine-step `lio_jax` RT-TDDFT and package macro-step ground truth."""
     dt_macro = macro_k * dt_fine
@@ -108,20 +109,26 @@ def generate_trajectory(
     e_t = eval_pulse_waveform(pulse, t_fine)
     e_m = eval_pulse_waveform(pulse, t_mid)
 
+    need_rho = bool(return_densities or compute_xc_targets)
     t0 = time.perf_counter()
     out = propagate_exact_tddft(
-        sys, e_t, dt_fine, stride=macro_k, checkpoint=False, return_densities=True, e_mid_series=e_m
+        sys, e_t, dt_fine, stride=macro_k, checkpoint=False, return_densities=need_rho, e_mid_series=e_m
     )
     out["dipoles"].block_until_ready()
     exact_wall_s = time.perf_counter() - t0
 
-    rhos_full = out["rhos"]
-    rhos_act = space.slice_rho(rhos_full)
     dips_full = out["dipoles"]
-    dips_from_act = jax.vmap(space.dipole_from_active)(rhos_act)
-    trunc_rmse = float(jnp.sqrt(jnp.mean((dips_from_act - dips_full) ** 2)))
+    if need_rho:
+        rhos_full = out["rhos"]
+        rhos_act = space.slice_rho(rhos_full)
+        dips_from_act = jax.lax.map(space.dipole_from_active, rhos_act)
+        trunc_rmse = float(jnp.sqrt(jnp.mean((dips_from_act - dips_full) ** 2)))
+        dv_xc = compute_exact_dvxc_targets(sys, space, rhos_full[1:]) if compute_xc_targets else None
+    else:
+        rhos_act = jnp.zeros((0,), dtype=jnp.complex128)
+        trunc_rmse = 0.0
+        dv_xc = None
 
-    dv_xc = compute_exact_dvxc_targets(sys, space, rhos_full[1:]) if compute_xc_targets else None
     if compute_vpack:
         v_pack = compute_gl4_field_pack(space, pulse, n_macro, dt_macro, sys.sign, q_sub=q_eff)
     else:

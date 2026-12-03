@@ -15,6 +15,7 @@ from .diff_tddft import (
 from .model import (
     ActiveSpaceSpec,
     ModelConfig,
+    build_streaming_field_nodes,
     compute_gl4_field_pack,
     count_params,
     eval_neural_xc_potential,
@@ -24,6 +25,7 @@ from .model import (
     propagate_hartree_rpa,
     rollout_unconstrained_ode,
     rollout_unitary_neural_tddft,
+    rollout_unitary_streaming_field,
     save_checkpoint,
 )
 from .optimal_control import (
@@ -44,6 +46,7 @@ from .physics import (
     expm_unitary_ps12,
     extract_top_spectral_peaks,
     prepare_tddft_system,
+    unitary_newton_schulz_polish,
 )
 from .train import (
     TrainResult,

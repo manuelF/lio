@@ -15,6 +15,7 @@ from lio_jax.neural_tddft import (
     ActiveSpaceSpec,
     ModelConfig,
     PulseParams,
+    build_streaming_field_nodes,
     build_training_pulses,
     compute_filon_field_matrix,
     compute_gl4_field_pack,
@@ -30,8 +31,10 @@ from lio_jax.neural_tddft import (
     propagate_exact_tddft,
     propagate_hartree_rpa,
     rollout_unitary_neural_tddft,
+    rollout_unitary_streaming_field,
     save_checkpoint,
     train_unitary_neural_tddft,
+    unitary_newton_schulz_polish,
     verify_tddft_gradients,
 )
 from lio_jax.neural_tddft.benchmark import _eval_ipa_for_space, evaluate_prediction
@@ -234,3 +237,62 @@ def test_quantum_optimal_control_improves_excitation(h2o_system):
     )
     assert q.final_metric > 10.0 * q.initial_metric
     assert q.final_loss < q.initial_loss
+
+
+def test_mixed_precision_streaming_and_packed_rij_grad(h2o_system):
+    # 1. Verify complex64 expm + Newton-Schulz FP64 polish unitarity
+    key = jax.random.PRNGKey(9)
+    a = jax.random.normal(key, (16, 16), dtype=jnp.float32) + 1j * jax.random.normal(
+        jax.random.PRNGKey(10), (16, 16), dtype=jnp.float32
+    )
+    h32 = jnp.asarray(0.5, dtype=jnp.float32) * (a + jnp.conj(a.T))
+    u32 = expm_unitary_ps12(h32, dt=0.2, sign=-1.0, n_sq=3)
+    assert u32.dtype == jnp.complex64
+    u64 = unitary_newton_schulz_polish(u32, to_fp64=True)
+    assert u64.dtype == jnp.complex128
+    assert float(jnp.linalg.norm(u64 @ jnp.conj(u64.T) - jnp.eye(16, dtype=jnp.complex128))) < 1e-10
+
+    # 2. Verify packed upper-triangle lift_rij reverse-mode AD matches central finite differences
+    space = ActiveSpaceSpec.from_system(h2o_system, dt_macro=0.10, build_rij=True, q_float32=False)
+    rng = np.random.default_rng(7)
+    coeff = jnp.asarray(rng.normal(size=(1, space.md_aux)), dtype=jnp.float64)
+    w_probe = jnp.asarray(rng.normal(size=(1, space.r_dim, space.r_dim)), dtype=jnp.float64)
+    fn = lambda c: jnp.sum(space.lift_rij(c) * w_probe)
+    g_ad = np.asarray(jax.grad(fn)(coeff))
+    eps_fd = 1e-6
+    for idx in [0, space.md_aux // 2, space.md_aux - 1]:
+        e = np.zeros_like(coeff)
+        e[0, idx] = eps_fd
+        g_fd = float((fn(coeff + e) - fn(coeff - e)) / (2.0 * eps_fd))
+        assert abs(g_ad[0, idx] - g_fd) < 1e-7
+
+    # 3. Verify streaming field rollout matches pre-materialized v_pack in fp64, fp32_ns64, and fp32
+    cfg64 = ModelConfig(
+        n_spin=1, r_dim=space.r_dim, dt_macro=0.10, sign=h2o_system.sign,
+        md_aux=space.md_aux, k_modes=12, d_hidden=32, n_bilinear=0, n_lie=0, d_mem=0,
+        use_exact_hartree=True, use_gl4=True, use_aux_xc=True, factored_rank=4, precision="fp64",
+    )
+    params = init_unitary_params(cfg64, jax.random.PRNGKey(3))
+    pulse = PulseParams.gaussian_kick((0.03, -0.02, 0.025), t0=0.2, sigma=0.03, windowed=False)
+    n_m = 30
+    vp = compute_gl4_field_pack(space, pulse, n_m, 0.10, h2o_system.sign, q_sub=16)
+    ef, ec1, ec12 = build_streaming_field_nodes(pulse, n_m, 0.10, q_sub=16)
+
+    out_ref = rollout_unitary_neural_tddft(params, cfg64, space, vp)
+    out_str64 = rollout_unitary_streaming_field(params, cfg64, space, ef, ec1, ec12, check_invariants_every=5)
+    assert float(jnp.max(jnp.abs(out_ref["dipoles"] - out_str64["dipoles"]))) < 1e-13
+    assert float(out_str64["idempotency_max"]) < 1e-11
+    assert float(out_str64["trace_err_max"]) < 1e-11
+
+    space_f32 = ActiveSpaceSpec.from_system(h2o_system, dt_macro=0.10, build_rij=True, q_float32=True)
+    cfg_ns64 = dataclasses.replace(cfg64, precision="fp32_ns64")
+    out_ns64 = rollout_unitary_streaming_field(params, cfg_ns64, space_f32, ef, ec1, ec12, check_invariants_every=5)
+    assert float(jnp.max(jnp.abs(out_ref["dipoles"] - out_ns64["dipoles"]))) < 1e-5
+    assert float(out_ns64["idempotency_max"]) < 1e-10
+    assert float(out_ns64["trace_err_max"]) < 1e-10
+
+    cfg_f32 = dataclasses.replace(cfg64, precision="fp32")
+    out_f32 = rollout_unitary_streaming_field(params, cfg_f32, space_f32, ef, ec1, ec12, check_invariants_every=5)
+    assert float(jnp.max(jnp.abs(out_ref["dipoles"] - out_f32["dipoles"]))) < 1e-4
+    assert float(out_f32["idempotency_max"]) < 1e-4
+    assert float(out_f32["trace_err_max"]) < 1e-4

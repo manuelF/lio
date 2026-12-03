@@ -597,17 +597,20 @@ def expm_unitary_ps12(
 ) -> jax.Array:
     """Paterson-Stockmeyer degree-12 scaling-and-squaring `exp(i * sign * dt * H)`.
 
-    Uses only 6 + `n_sq` pure `jnp.matmul`s with ZERO `cuSolver` (`linalg.solve`) calls:
-      - Eliminates ~0.35 ms/call GPU solver launch overhead (5-10x faster for `R <= 64`)
-      - Eliminates XLA `vmap(solve)` layout warnings inside `jax.checkpoint`
-      - Achieves < 1e-15 error and exact ~1e-15 unitarity whenever `dt * ||H|| / 2^{n_sq} <= 0.35`.
+    Preserves input precision (`complex64` for `float32`/`complex64` inputs, `complex128`
+    for `float64`/`complex128` inputs). Uses only `6 + n_sq` pure `jnp.matmul`s with ZERO
+    `cuSolver` (`linalg.solve`) calls.
     """
     m = h_herm.shape[-1]
-    h_sym = 0.5 * (h_herm + jnp.conj(jnp.swapaxes(h_herm, -1, -2)))
-    scale = jnp.asarray(dt, dtype=jnp.float64) * (0.5 ** n_sq)
-    z = (1j * sign) * scale * h_sym
+    is_f32 = h_herm.dtype in (jnp.float32, jnp.complex64)
+    rdtype = jnp.float32 if is_f32 else jnp.float64
+    cdtype = jnp.complex64 if is_f32 else jnp.complex128
 
-    eye = jnp.eye(m, dtype=jnp.complex128)
+    h_sym = (0.5 * (h_herm + jnp.conj(jnp.swapaxes(h_herm, -1, -2)))).astype(cdtype)
+    scale = jnp.asarray(dt, dtype=rdtype) * jnp.asarray(0.5 ** n_sq, dtype=rdtype)
+    z = jnp.asarray(1j * sign, dtype=cdtype) * scale * h_sym
+
+    eye = jnp.eye(m, dtype=cdtype)
     if h_herm.ndim == 3:
         eye = eye[None, :, :]
 
@@ -615,18 +618,47 @@ def expm_unitary_ps12(
     z3 = jnp.matmul(z2, z)
     z6 = jnp.matmul(z3, z3)
 
-    p0 = eye + z + (1.0 / 2.0) * z2
-    p1 = (1.0 / 6.0) * eye + (1.0 / 24.0) * z + (1.0 / 120.0) * z2
-    p2 = (1.0 / 720.0) * eye + (1.0 / 5040.0) * z + (1.0 / 40320.0) * z2
-    p3 = (1.0 / 362880.0) * eye + (1.0 / 3628800.0) * z + (1.0 / 39916800.0) * z2
+    p0 = eye + z + jnp.asarray(1.0 / 2.0, dtype=rdtype) * z2
+    p1 = (
+        jnp.asarray(1.0 / 6.0, dtype=rdtype) * eye
+        + jnp.asarray(1.0 / 24.0, dtype=rdtype) * z
+        + jnp.asarray(1.0 / 120.0, dtype=rdtype) * z2
+    )
+    p2 = (
+        jnp.asarray(1.0 / 720.0, dtype=rdtype) * eye
+        + jnp.asarray(1.0 / 5040.0, dtype=rdtype) * z
+        + jnp.asarray(1.0 / 40320.0, dtype=rdtype) * z2
+    )
+    p3 = (
+        jnp.asarray(1.0 / 362880.0, dtype=rdtype) * eye
+        + jnp.asarray(1.0 / 3628800.0, dtype=rdtype) * z
+        + jnp.asarray(1.0 / 39916800.0, dtype=rdtype) * z2
+    )
 
     p_lo = p0 + jnp.matmul(z3, p1)
-    p_hi = p2 + jnp.matmul(z3, p3) + (1.0 / 479001600.0) * z6
+    p_hi = p2 + jnp.matmul(z3, p3) + jnp.asarray(1.0 / 479001600.0, dtype=rdtype) * z6
     u = p_lo + jnp.matmul(z6, p_hi)
 
     for _ in range(n_sq):
         u = jnp.matmul(u, u)
     return u
+
+
+@partial(jax.jit, static_argnames=("to_fp64",))
+def unitary_newton_schulz_polish(u: jax.Array, to_fp64: bool = False) -> jax.Array:
+    """Single Newton-Schulz polar unitary polish `U <- 0.5 * U * (3I - U^H U)`.
+
+    Quadratically squares unitarity error `eps -> 0.75 * eps^2`: when applied with
+    `to_fp64=True` to an IEEE FP32 (`complex64`) unitary matrix (`eps ~ 5e-7`), restores
+    full FP64 unitarity (`~2e-13`) in just 2 `complex128` matmuls!
+    """
+    u_w = u.astype(jnp.complex128) if to_fp64 else u
+    m = u_w.shape[-1]
+    eye = jnp.eye(m, dtype=u_w.dtype)
+    if u_w.ndim == 3:
+        eye = eye[None, :, :]
+    uh_u = jnp.matmul(jnp.conj(jnp.swapaxes(u_w, -1, -2)), u_w)
+    return 0.5 * jnp.matmul(u_w, 3.0 * eye - uh_u)
 
 
 def apply_free_rotation(rho_mo: jax.Array, phase_mat: jax.Array) -> jax.Array:
