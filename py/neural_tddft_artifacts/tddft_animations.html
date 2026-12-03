@@ -1,0 +1,782 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LIO-JAX Neural Unitary RT-TDDFT — Real-Time Electron Charge Animations</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --surface: #0f172a;
+      --surface-2: #111c33;
+      --border: #1e293b;
+      --border-hi: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --orange: #fb923c;
+      --emerald: #34d399;
+      --pink: #f472b6;
+      --amber: #fbbf24;
+      --violet: #a78bfa;
+      --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background:
+        radial-gradient(1200px 600px at 15% -10%, rgba(56, 189, 248, 0.12), transparent 60%),
+        radial-gradient(900px 500px at 85% 0%, rgba(251, 146, 60, 0.10), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.55;
+      min-height: 100vh;
+    }
+
+    .container {
+      max-width: 1420px;
+      margin: 0 auto;
+      padding: 28px 24px 64px;
+    }
+
+    /* Header */
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 18px;
+      padding-bottom: 22px;
+      margin-bottom: 26px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .pill {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hi);
+      background: rgba(15, 23, 42, 0.85);
+      color: var(--muted);
+    }
+    .pill.cyan { color: var(--cyan); border-color: rgba(56, 189, 248, 0.4); }
+    .pill.emerald { color: var(--emerald); border-color: rgba(52, 211, 153, 0.4); }
+    .pill.orange { color: var(--orange); border-color: rgba(251, 146, 60, 0.4); }
+
+    h1 {
+      font-size: clamp(1.65rem, 2.8vw, 2.35rem);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+      color: #f8fafc;
+    }
+
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.98rem;
+      max-width: 780px;
+      margin-top: 6px;
+    }
+
+    .global-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+
+    button, .btn-link {
+      font-family: var(--sans);
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text);
+      background: var(--surface-2);
+      border: 1px solid var(--border-hi);
+      border-radius: 8px;
+      padding: 7px 12px;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: border-color 0.15s ease, background 0.15s ease, transform 0.1s ease;
+    }
+    button:hover, .btn-link:hover {
+      border-color: var(--cyan);
+      background: #172544;
+    }
+    button:active { transform: translateY(1px); }
+    button.active {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: var(--cyan);
+      color: var(--cyan);
+    }
+
+    /* Legend strip */
+    .legend-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid var(--border);
+      margin-bottom: 24px;
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+    .legend-items {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      align-items: center;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      color: #cbd5e1;
+    }
+    .dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .dot.orange { background: var(--orange); box-shadow: 0 0 8px rgba(251, 146, 60, 0.8); }
+    .dot.cyan { background: var(--cyan); box-shadow: 0 0 8px rgba(56, 189, 248, 0.8); }
+    .dot.pink { background: var(--pink); box-shadow: 0 0 8px rgba(244, 114, 182, 0.8); }
+    .dot.lime { background: #a3e635; box-shadow: 0 0 8px rgba(163, 230, 53, 0.7); }
+
+    /* Showcase layout */
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 28px;
+    }
+    .grid.side-by-side {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    @media (max-width: 1100px) {
+      .grid.side-by-side { grid-template-columns: 1fr; }
+    }
+
+    .card {
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.94), rgba(11, 17, 32, 0.98));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: 0 18px 45px rgba(0, 0, 0, 0.42);
+    }
+
+    .card-head {
+      padding: 18px 22px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .card-title {
+      font-size: 1.22rem;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .card-sub {
+      color: var(--muted);
+      font-size: 0.88rem;
+      margin-top: 3px;
+    }
+
+    .media-wrap {
+      position: relative;
+      background: #090d16;
+      aspect-ratio: 16 / 9;
+      width: 100%;
+      overflow: hidden;
+    }
+    .media-wrap video,
+    .media-wrap img.gif-view {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+      background: #090d16;
+    }
+    .hidden { display: none !important; }
+
+    /* Custom control bar */
+    .controls {
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: rgba(9, 13, 22, 0.72);
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+    .ctrl-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .ctrl-label {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: var(--muted);
+      margin-right: 4px;
+    }
+    .speed-btn {
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      padding: 5px 8px;
+    }
+
+    /* Stats strip inside card */
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 10px;
+      padding: 16px 20px;
+    }
+    .stat {
+      background: rgba(17, 28, 51, 0.6);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .stat-k {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .stat-v {
+      font-family: var(--mono);
+      font-size: 0.98rem;
+      font-weight: 700;
+      margin-top: 3px;
+      color: #f8fafc;
+    }
+    .stat-v.cyan { color: var(--cyan); }
+    .stat-v.emerald { color: var(--emerald); }
+    .stat-v.orange { color: var(--orange); }
+
+    /* Keyframes gallery */
+    .keyframes {
+      padding: 0 20px 20px;
+    }
+    .kf-title {
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+    .kf-row {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 680px) {
+      .kf-row { grid-template-columns: 1fr; }
+    }
+    .kf-card {
+      background: #090d16;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      cursor: zoom-in;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .kf-card:hover {
+      border-color: var(--cyan);
+      transform: translateY(-2px);
+    }
+    .kf-card img {
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      object-fit: cover;
+      display: block;
+    }
+    .kf-cap {
+      font-size: 0.76rem;
+      color: #cbd5e1;
+      padding: 7px 10px;
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--mono);
+    }
+
+    /* Summary Benchmark Table */
+    .section {
+      margin-top: 34px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px 24px;
+    }
+    .section h2 {
+      font-size: 1.15rem;
+      margin-bottom: 8px;
+      color: #f8fafc;
+    }
+    .section p {
+      color: var(--muted);
+      font-size: 0.9rem;
+      margin-bottom: 16px;
+    }
+
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+    th, td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.76rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    td.num { font-family: var(--mono); text-align: right; }
+    th.num { text-align: right; }
+    tr:last-child td { border-bottom: none; }
+    .hi { color: var(--emerald); font-weight: 700; }
+    .hi-cyan { color: var(--cyan); font-weight: 700; }
+
+    /* Lightbox */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      background: rgba(3, 6, 12, 0.92);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      z-index: 999;
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox-inner {
+      max-width: min(1320px, 95vw);
+      max-height: 92vh;
+      text-align: center;
+    }
+    .lightbox-inner img {
+      max-width: 100%;
+      max-height: 84vh;
+      border-radius: 10px;
+      border: 1px solid var(--border-hi);
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.75);
+    }
+    .lightbox-caption {
+      margin-top: 10px;
+      font-family: var(--mono);
+      font-size: 0.85rem;
+      color: #cbd5e1;
+    }
+
+    footer {
+      margin-top: 28px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.8rem;
+      font-family: var(--mono);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <div class="badge-row">
+          <span class="pill cyan">lio_jax.neural_tddft</span>
+          <span class="pill emerald">GL4-HybridRIJ-XC · fp32_ns64</span>
+          <span class="pill orange">7-Plane Quantum Δρ(r,t) + Exact Mulliken Δq(t)</span>
+        </div>
+        <h1>Real-Time TD-DFT Electron Charge Animations</h1>
+        <p class="subtitle">
+          Attosecond-resolved quantum electron-density waves and Mulliken charge/spin transfer simulated with
+          structure-preserving Lie-group unitary neural RT-TDDFT on RTX 3080 Ti — preserving exact electron
+          number (<code>ΔTr ~ 10⁻⁸</code>) and idempotency (<code>~10⁻⁹</code>) across tens of thousands of steps.
+        </p>
+      </div>
+      <div class="global-controls">
+        <button id="btn-sync-play" onclick="toggleAll()">⏸ Pause Both</button>
+        <button id="btn-sync-restart" onclick="restartAll()">↺ Sync Restart</button>
+        <button id="btn-layout" onclick="toggleLayout()">◫ Side-by-Side View</button>
+      </div>
+    </header>
+
+    <div class="legend-bar">
+      <div class="legend-items">
+        <span class="legend-item"><span class="dot orange"></span> Electron accumulation (Δρ &gt; 0, −Δq)</span>
+        <span class="legend-item"><span class="dot cyan"></span> Electron depletion (Δρ &lt; 0, +Δq)</span>
+        <span class="legend-item"><span class="dot pink"></span> Induced molecular dipole Δμ(t)</span>
+        <span class="legend-item"><span class="dot lime"></span> Applied in-plane laser field E(t)</span>
+      </div>
+      <span style="font-family: var(--mono); font-size: 0.78rem;">
+        Tip: Try <code>0.25×</code> slow motion or <code>◀ / ▶</code> single-frame stepping to inspect attosecond π-wave nodes.
+      </span>
+    </div>
+
+    <div id="anim-grid" class="grid">
+      <!-- ==================== CARD 1: HEME ==================== -->
+      <article class="card" id="card-heme">
+        <div class="card-head">
+          <div>
+            <div class="card-title">1. 64-Atom Open-Shell Fe(II)-Porphyrin-His-NO Heme (<code>23_Heme_TDDFT</code>)</div>
+            <div class="card-sub">
+              Spin-polarized UKS (<code>S = 2, nunp = 4, M = 685, R = 639, E_span = 263.6 Ha</code>) ·
+              24,000 exact steps (<code>2.32 fs</code>) under multi-cycle 6.5 eV in-plane laser
+            </div>
+          </div>
+          <div class="badge-row" style="margin:0;">
+            <span class="pill emerald">155×–249× vs Fortran+CUDA</span>
+            <span class="pill cyan">Direct Fort NRMSE: 2.56%</span>
+          </div>
+        </div>
+
+        <div class="media-wrap">
+          <video id="vid-heme" autoplay loop muted playsinline controls poster="anim_heme_tddft_peak_dipole.png">
+            <source src="anim_heme_tddft.mp4" type="video/mp4" />
+          </video>
+          <img id="gif-heme" class="gif-view hidden" src="anim_heme_tddft.gif" alt="Heme TDDFT GIF animation" />
+        </div>
+
+        <div class="controls">
+          <div class="ctrl-group">
+            <button onclick="togglePlay('heme')" id="play-heme">⏸ Pause</button>
+            <button onclick="stepFrame('heme', -1)" title="Step back 1 frame">◀ −1f</button>
+            <button onclick="stepFrame('heme', 1)" title="Step forward 1 frame">+1f ▶</button>
+            <button onclick="restartOne('heme')">↺</button>
+          </div>
+          <div class="ctrl-group">
+            <span class="ctrl-label">SPEED:</span>
+            <button class="speed-btn" onclick="setSpeed('heme', 0.25, this)">0.25×</button>
+            <button class="speed-btn" onclick="setSpeed('heme', 0.5, this)">0.5×</button>
+            <button class="speed-btn active" onclick="setSpeed('heme', 1.0, this)">1×</button>
+            <button class="speed-btn" onclick="setSpeed('heme', 1.5, this)">1.5×</button>
+            <button class="speed-btn" onclick="setSpeed('heme', 2.0, this)">2×</button>
+          </div>
+          <div class="ctrl-group">
+            <button onclick="toggleFormat('heme')" id="fmt-heme">Switch to GIF</button>
+            <a class="btn-link" href="anim_heme_tddft.mp4" download>↓ MP4 (1.3 MB)</a>
+          </div>
+        </div>
+
+        <div class="stats">
+          <div class="stat">
+            <div class="stat-k">Exact Horizon</div>
+            <div class="stat-v cyan">24,000 steps (2.32 fs)</div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">Neural vs Fortran</div>
+            <div class="stat-v emerald">59.6 s vs 73.3 min</div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">Max Atomic |Δq|</div>
+            <div class="stat-v orange">118.5 me⁻ (0.119 e)</div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">Charge Neutrality</div>
+            <div class="stat-v">1.94 × 10⁻⁷ e</div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">Quantum Invariants</div>
+            <div class="stat-v emerald">ΔTr 2.4e-8 · Idem 1.2e-9</div>
+          </div>
+        </div>
+
+        <div class="keyframes">
+          <div class="kf-title">Keyframe Snapshots (Click to Zoom)</div>
+          <div class="kf-row">
+            <div class="kf-card" onclick="openLightbox('anim_heme_tddft_peak_laser.png', 'Heme — Peak Laser Pumping (Multi-Cycle 6.5 eV)')">
+              <img src="anim_heme_tddft_peak_laser.png" alt="Heme peak laser" loading="lazy" />
+              <div class="kf-cap"><span>Peak Laser Pumping</span><span>Zoom ↗</span></div>
+            </div>
+            <div class="kf-card" onclick="openLightbox('anim_heme_tddft_peak_dipole.png', 'Heme — Peak Induced Dipole & Macrocycle π-Polarization (t = 0.900 fs)')">
+              <img src="anim_heme_tddft_peak_dipole.png" alt="Heme peak dipole" loading="lazy" />
+              <div class="kf-cap"><span>Peak Dipole (0.900 fs)</span><span>Zoom ↗</span></div>
+            </div>
+            <div class="kf-card" onclick="openLightbox('anim_heme_tddft_coherent_ringing.png', 'Heme — Post-Laser Coherent Fe ↔ Porphyrin ↔ NO Breathing (t = 1.896 fs)')">
+              <img src="anim_heme_tddft_coherent_ringing.png" alt="Heme coherent ringing" loading="lazy" />
+              <div class="kf-cap"><span>Coherent Ringing (1.896 fs)</span><span>Zoom ↗</span></div>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <!-- ==================== CARD 2: GFP77 ==================== -->
+      <article class="card" id="card-gfp77">
+        <div class="card-head">
+          <div>
+            <div class="card-title">2. 28,272-Atom Solvated GFP Chromophore QM/MM (<code>22_GFP77_TDDFT_QMMM</code>)</div>
+            <div class="card-sub">
+              Closed-shell RKS in 28,188-MM-atom protein/water pocket (<code>84 QM, M = 688, R = 648</code>) ·
+              10,000 exact steps (<code>2.42 fs</code>) under multi-cycle 6.0 eV in-plane laser
+            </div>
+          </div>
+          <div class="badge-row" style="margin:0;">
+            <span class="pill emerald">63.5×–130× vs Fortran+CUDA</span>
+            <span class="pill cyan">Direct Fort NRMSE: 3.47%</span>
+          </div>
+        </div>
+
+        <div class="media-wrap">
+          <video id="vid-gfp77" autoplay loop muted playsinline controls poster="anim_gfp77_tddft_peak_dipole.png">
+            <source src="anim_gfp77_tddft.mp4" type="video/mp4" />
+          </video>
+          <img id="gif-gfp77" class="gif-view hidden" src="anim_gfp77_tddft.gif" alt="GFP77 TDDFT GIF animation" />
+        </div>
+
+        <div class="controls">
+          <div class="ctrl-group">
+            <button onclick="togglePlay('gfp77')" id="play-gfp77">⏸ Pause</button>
+            <button onclick="stepFrame('gfp77', -1)" title="Step back 1 frame">◀ −1f</button>
+            <button onclick="stepFrame('gfp77', 1)" title="Step forward 1 frame">+1f ▶</button>
+            <button onclick="restartOne('gfp77')">↺</button>
+          </div>
+          <div class="ctrl-group">
+            <span class="ctrl-label">SPEED:</span>
+            <button class="speed-btn" onclick="setSpeed('gfp77', 0.25, this)">0.25×</button>
+            <button class="speed-btn" onclick="setSpeed('gfp77', 0.5, this)">0.5×</button>
+            <button class="speed-btn active" onclick="setSpeed('gfp77', 1.0, this)">1×</button>
+            <button class="speed-btn" onclick="setSpeed('gfp77', 1.5, this)">1.5×</button>
+            <button class="speed-btn" onclick="setSpeed('gfp77', 2.0, this)">2×</button>
+          </div>
+          <div class="ctrl-group">
+            <button onclick="toggleFormat('gfp77')" id="fmt-gfp77">Switch to GIF</button>
+            <a class="btn-link" href="anim_gfp77_tddft.mp4" download>↓ MP4 (1.2 MB)</a>
+          </div>
+        </div>
+
+        <div class="stats">
+          <div class="stat">
+            <div class="stat-k">Exact Horizon</div>
+            <div class="stat-v cyan">10,000 steps (2.42 fs)</div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">Neural vs Fortran</div>
+            <div class="stat-v emerald">28.9 s vs 16.0 min</div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">Max Atomic |Δq|</div>
+            <div class="stat-v orange">162.0 me⁻ (0.162 e)</div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">Charge Neutrality</div>
+            <div class="stat-v">2.33 × 10⁻⁷ e</div>
+          </div>
+          <div class="stat">
+            <div class="stat-k">Quantum Invariants</div>
+            <div class="stat-v emerald">ΔTr 2.6e-8 · Idem 5.0e-9</div>
+          </div>
+        </div>
+
+        <div class="keyframes">
+          <div class="kf-title">Keyframe Snapshots (Click to Zoom)</div>
+          <div class="kf-row">
+            <div class="kf-card" onclick="openLightbox('anim_gfp77_tddft_peak_laser.png', 'GFP77 QM/MM — Peak Laser Pumping (Multi-Cycle 6.0 eV)')">
+              <img src="anim_gfp77_tddft_peak_laser.png" alt="GFP77 peak laser" loading="lazy" />
+              <div class="kf-cap"><span>Peak Laser Pumping</span><span>Zoom ↗</span></div>
+            </div>
+            <div class="kf-card" onclick="openLightbox('anim_gfp77_tddft_peak_dipole.png', 'GFP77 QM/MM — Peak Intermolecular Chromophore ↔ Pocket Charge Transfer (t = 0.910 fs)')">
+              <img src="anim_gfp77_tddft_peak_dipole.png" alt="GFP77 peak dipole" loading="lazy" />
+              <div class="kf-cap"><span>Peak Dipole (0.910 fs)</span><span>Zoom ↗</span></div>
+            </div>
+            <div class="kf-card" onclick="openLightbox('anim_gfp77_tddft_coherent_ringing.png', 'GFP77 QM/MM — Post-Laser Coherent Chromophore Breathing (t = 1.983 fs)')">
+              <img src="anim_gfp77_tddft_coherent_ringing.png" alt="GFP77 coherent ringing" loading="lazy" />
+              <div class="kf-cap"><span>Coherent Ringing (1.983 fs)</span><span>Zoom ↗</span></div>
+            </div>
+          </div>
+        </div>
+      </article>
+    </div>
+
+    <!-- ==================== QUANTITATIVE PROOF SUMMARY ==================== -->
+    <section class="section">
+      <h2>Verified End-to-End Speedup &amp; Accuracy Proof (RTX 3080 Ti, Recommended <code>fp32_ns64</code> Mode)</h2>
+      <p>
+        Head-to-head live timings against legacy Fortran+CUDA <code>liosolo</code> (<code>OMP=6</code>) and exact
+        <code>lio_jax</code>. Cold-start net speedups include 100% of setup: ground-state SCF, packed
+        <code>Q_rij(fp32)</code> build, 6 short exact training pulses, and Stage-0 neural training.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Benchmark Case</th>
+              <th>Regime &amp; Basis</th>
+              <th class="num">OOD Dipole NRMSE</th>
+              <th class="num">Direct vs Fortran</th>
+              <th class="num">Steady Speedup</th>
+              <th class="num">Break-Even</th>
+              <th class="num">50k 3-Axis UV-Vis Net</th>
+              <th class="num">50k Max Idem.</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong><code>23_Heme_TDDFT</code></strong></td>
+              <td>64-at Fe(II) Heme · UKS <code>S=2</code> · <code>M=685, R=639, 264 Ha</code></td>
+              <td class="num hi-cyan">0.0177–0.0178 (r=0.9999)</td>
+              <td class="num">0.0256 (0.000 eV)</td>
+              <td class="num hi">155.2× Fort / 204× JAX</td>
+              <td class="num">2,903 steps</td>
+              <td class="num hi">39.1× (7.61 hr → 11.7 min)</td>
+              <td class="num">7.0 × 10⁻¹⁰</td>
+            </tr>
+            <tr>
+              <td><strong><code>22_GFP77_TDDFT_QMMM</code></strong></td>
+              <td>84 QM + 28,188 MM · RKS · <code>M=688, R=648, 23 Ha</code></td>
+              <td class="num hi-cyan">0.0129–0.0186 (r=0.9999)</td>
+              <td class="num">0.0347 (0.000 eV)</td>
+              <td class="num hi">63.5× Fort / 65.5× JAX</td>
+              <td class="num">2,356 steps</td>
+              <td class="num hi">32.1× (3.94 hr → 7.4 min)</td>
+              <td class="num">6.9 × 10⁻⁹</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <footer>
+      LIO-JAX · branch <code>neural-tddft</code> · Generated by <code>py/lio_jax/neural_tddft/animate.py</code>
+    </footer>
+  </div>
+
+  <!-- Full-screen Keyframe Lightbox -->
+  <div id="lightbox" class="lightbox" onclick="closeLightbox()">
+    <div class="lightbox-inner" onclick="event.stopPropagation()">
+      <img id="lb-img" src="" alt="Keyframe zoom" />
+      <div id="lb-cap" class="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <script>
+    const IDS = ["heme", "gfp77"];
+    const FPS = 30.0;
+
+    function getVid(id) { return document.getElementById("vid-" + id); }
+
+    function togglePlay(id) {
+      const v = getVid(id);
+      const btn = document.getElementById("play-" + id);
+      if (v.paused) {
+        v.play();
+        btn.textContent = "⏸ Pause";
+      } else {
+        v.pause();
+        btn.textContent = "▶ Play";
+      }
+    }
+
+    function stepFrame(id, delta) {
+      const v = getVid(id);
+      v.pause();
+      document.getElementById("play-" + id).textContent = "▶ Play";
+      const nextT = Math.max(0, Math.min(v.duration || 8.0, v.currentTime + delta / FPS));
+      v.currentTime = nextT;
+    }
+
+    function restartOne(id) {
+      const v = getVid(id);
+      v.currentTime = 0;
+      v.play();
+      document.getElementById("play-" + id).textContent = "⏸ Pause";
+    }
+
+    function setSpeed(id, rate, el) {
+      const v = getVid(id);
+      v.playbackRate = rate;
+      const card = document.getElementById("card-" + id);
+      card.querySelectorAll(".speed-btn").forEach(b => b.classList.remove("active"));
+      el.classList.add("active");
+    }
+
+    function toggleFormat(id) {
+      const v = getVid(id);
+      const g = document.getElementById("gif-" + id);
+      const btn = document.getElementById("fmt-" + id);
+      const showingGif = !g.classList.contains("hidden");
+      if (showingGif) {
+        g.classList.add("hidden");
+        v.classList.remove("hidden");
+        v.play();
+        btn.textContent = "Switch to GIF";
+      } else {
+        v.pause();
+        v.classList.add("hidden");
+        g.classList.remove("hidden");
+        btn.textContent = "Switch to MP4";
+      }
+    }
+
+    let allPlaying = true;
+    function toggleAll() {
+      allPlaying = !allPlaying;
+      IDS.forEach(id => {
+        const v = getVid(id);
+        const btn = document.getElementById("play-" + id);
+        if (allPlaying) { v.play(); btn.textContent = "⏸ Pause"; }
+        else { v.pause(); btn.textContent = "▶ Play"; }
+      });
+      document.getElementById("btn-sync-play").textContent = allPlaying ? "⏸ Pause Both" : "▶ Play Both";
+    }
+
+    function restartAll() {
+      IDS.forEach(restartOne);
+      allPlaying = true;
+      document.getElementById("btn-sync-play").textContent = "⏸ Pause Both";
+    }
+
+    function toggleLayout() {
+      const grid = document.getElementById("anim-grid");
+      const btn = document.getElementById("btn-layout");
+      const side = grid.classList.toggle("side-by-side");
+      btn.textContent = side ? "▭ Stacked Full-Width" : "◫ Side-by-Side View";
+    }
+
+    function openLightbox(src, caption) {
+      document.getElementById("lb-img").src = src;
+      document.getElementById("lb-cap").textContent = caption + "  (Click outside or press Esc to close)";
+      document.getElementById("lightbox").classList.add("open");
+    }
+
+    function closeLightbox() {
+      document.getElementById("lightbox").classList.remove("open");
+    }
+
+    document.addEventListener("keydown", e => {
+      if (e.key === "Escape") closeLightbox();
+    });
+  </script>
+</body>
+</html>
