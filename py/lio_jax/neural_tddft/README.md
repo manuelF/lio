@@ -51,6 +51,7 @@ For the mathematical derivation and complete 8-system quantitative evaluation, s
 | [`data.py`](data.py) | Multi-regime training/OOD pulse builders (`build_training_pulses`, `build_ood_test_pulses`), exact trajectory & $\Delta\mathbf{V}_{\text{xc}}$ snapshot generation (`generate_trajectory`, `compute_exact_dvxc_targets`) |
 | [`train.py`](train.py) | AdamW Stage-0 direct $\Delta\mathbf{V}_{\text{xc}}$ operator training + optional curriculum BPTT (`train_unitary_neural_tddft`, `train_unconstrained_ode`) |
 | [`benchmark.py`](benchmark.py) | CLI validation & proof runner (`--suite {qoc,hcl,agua_ablation,open_shell,large_bio,large_bio_fullvirt,gfp77_proof,heme_proof}`) |
+| [`animate.py`](animate.py) | Two-stage real-time TD-DFT charge & quantum electron-density animator (`--mode simulate` on GPU via `GL4-HybridRIJ-XC` + `--mode render` via multiprocess `matplotlib`/`ffmpeg` to 1280×720 MP4, GIF, and PNG keyframes) |
 | [`../../tests/test_neural_tddft.py`](../../tests/test_neural_tddft.py) | Automated `9`-test pytest suite covering unitarity, Filon exactness, exact parity vs `05_TDDFTField`, RKS+UKS AD gradients, packed `q_rij` algebra & gradients, invariants, checkpoints, OOD training, QOC, and mixed-precision streaming |
 
 ---
@@ -148,6 +149,28 @@ Both new large-molecule TDDFT cases can also be executed standalone with `liosol
 (cd test/LIO_test/23_Heme_TDDFT && OMP_NUM_THREADS=6 ./run_bench.sh output_fortran)
 (cd test/LIO_test/23_Heme_TDDFT && LIOBIN=../../../py/liosolo_jax OMP_NUM_THREADS=6 ./run_bench.sh output_jax)
 ```
+
+### 5.4 Real-Time Charge & Electron-Density Animations (`animate.py`)
+
+Generates synchronized 1280×720 30 fps MP4 + looping GIF animations showing 7-plane column-integrated quantum $\Delta\rho(\mathbf{r}, t)$, pulsing Mulliken atomic charge halos $\Delta q_A(t)$, live laser field $\mathbf{E}(t)$, induced dipole $\Delta\boldsymbol{\mu}(t)$, and fragment charge/spin transfer (`Fe`, `Porphyrin`, `Axial NO`, `Axial His` on Heme; chromophore + catalytic pocket on GFP77):
+
+```bash
+# 1. 64-atom Open-Shell Fe(II) Heme (24,000 exact steps = 2.32 fs, K=50x, fp32_ns64)
+source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_ALLOCATOR=platform \
+  JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
+  py/.venv/bin/python -m lio_jax.neural_tddft.animate --mode simulate --case heme --pulse soret_laser --n-exact-steps 24000 --macro-k 50 --n-frames 240
+PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
+  --data py/neural_tddft_artifacts/anim_heme_data.npz --out py/neural_tddft_artifacts/anim_heme_tddft --fps 30 --workers 6
+
+# 2. 28,272-atom Solvated GFP77 QM/MM (10,000 exact steps = 2.42 fs, K=20x, fp32_ns64)
+source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_ALLOCATOR=platform \
+  JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
+  py/.venv/bin/python -m lio_jax.neural_tddft.animate --mode simulate --case gfp77 --pulse soret_laser --n-exact-steps 10000 --macro-k 20 --n-frames 250
+PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
+  --data py/neural_tddft_artifacts/anim_gfp77_data.npz --out py/neural_tddft_artifacts/anim_gfp77_tddft --fps 30 --workers 6
+```
+
+*(Pass `--pulse kick` for a broadband impulse instead of a multi-cycle resonant laser. Checkpoints are cached automatically to `py/neural_tddft_artifacts/ckpt_{case}_gl4_ns64.npz` so re-simulating new pulses skips training.)*
 
 ---
 
