@@ -313,26 +313,22 @@ def _eval_ao_basis_at_points_gpu(
 
 
 def run_simulation(args: argparse.Namespace) -> Path:
-    """Train/load `GL4-HybridRIJ-XC` (`fp32_ns64`), roll out long TD-DFT, and save `.npz` bundle."""
+    """Build generalized first-principles GL4-IP propagator, roll out long TD-DFT, and save `.npz` bundle."""
     import dataclasses
     import gc
-    import math as _math
     import time
 
     import jax
     import jax.numpy as jnp
 
-    from .data import generate_trajectory
     from .model import (
         ActiveSpaceSpec,
         ModelConfig,
         _build_sym_modes,
         build_streaming_field_nodes,
         count_params,
-        eval_neural_xc_potential,
         init_unitary_params,
-        load_checkpoint,
-        save_checkpoint,
+        prepare_fast_tddft_propagator,
         unitary_step_orbital,
     )
     from .physics import (
@@ -341,79 +337,81 @@ def run_simulation(args: argparse.Namespace) -> Path:
         eval_pulse_waveform,
         prepare_tddft_system,
     )
-    from .train import _adamw_init, _adamw_step
     from ..properties import compute_mulliken_charges
 
     case = args.case
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    use_crpa = bool(getattr(args, "use_crpa", False))
+    crpa_dress_dipole = not bool(getattr(args, "no_crpa_dress_dipole", False))
+    xc_mode_arg = str(getattr(args, "xc_mode", "auto"))
+    q_dtype_arg = str(getattr(args, "q_dtype", "auto"))
 
     if case == "heme":
         case_dir = Path("test/LIO_test/23_Heme_TDDFT").resolve()
         inp_name, xyz_name, basis_file, int_basis = "heme_td.in", "heme.xyz", "DZVP", None
-        dt_fine, macro_k_train = 0.004, 25
+        dt_fine = 0.004
         k_roll = args.macro_k if args.macro_k > 0 else 50
-        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 24000  # 96 a.u. = 2.32 fs
-        exact_cache_path = out_dir / "heme_exact_data_cache.npz"
-        ckpt_path = out_dir / "ckpt_heme_gl4_ns64.npz"
+        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 24000
         fort_ms_per_step = 181.87
         title = "64-Atom Open-Shell Fe(II)-Porphyrin-His-NO Heme (UKS S=2, 264 Ha)"
     elif case == "gfp77":
         case_dir = Path("test/LIO_test/22_GFP77_TDDFT_QMMM").resolve()
         inp_name, xyz_name, basis_file, int_basis = "gfp77_td.in", "gfp77.xyz", None, True
-        dt_fine, macro_k_train = 0.01, 10
+        dt_fine = 0.01
         k_roll = args.macro_k if args.macro_k > 0 else 20
-        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 10000  # 100 a.u. = 2.42 fs
-        exact_cache_path = out_dir / "gfp77_exact_data_cache.npz"
-        ckpt_path = out_dir / "ckpt_gfp77_gl4_ns64.npz"
+        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 10000
         fort_ms_per_step = 94.26
         title = "28,272-Atom Solvated GFP Chromophore QM/MM (84 QM + 28,188 MM)"
     elif case == "hcl":
         case_dir = Path("test/LIO_test/07_TDDFTHCL").resolve()
         inp_name, xyz_name, basis_file, int_basis = "chloride.in", "chloride.xyz", None, True
-        dt_fine, macro_k_train = 0.004, 25
+        dt_fine = 0.004
         k_roll = args.macro_k if args.macro_k > 0 else 50
-        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 1000000  # 4000 a.u. = 96.76 fs
-        exact_cache_path = out_dir / "hcl_exact_data_cache.npz"
-        ckpt_path = out_dir / "ckpt_hcl_gl4_ns64.npz"
+        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 1000000
         fort_ms_per_step = 0.12106
-        title = "2-Atom Open-Shell HCl (07_TDDFTHCL · UKS M=21, R=16)"
+        title = "2-Atom Open-Shell HCl (07_TDDFTHCL · UKS M=21, Full R=21)"
     elif case == "crambin":
         case_dir = Path("test/LIO_test/24_Crambin_TDDFT").resolve()
         inp_name, xyz_name, basis_file, int_basis = "crambin_td.in", "crambin.xyz", None, True
-        dt_fine, macro_k_train = 0.004, 50
+        dt_fine = 0.004
         k_roll = args.macro_k if args.macro_k > 0 else 50
-        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 10000  # 40 a.u. = 0.97 fs
-        exact_cache_path = out_dir / "crambin_xc_train_r256.npz"
-        ckpt_path = out_dir / "ckpt_crambin_gl4_psi64.npz"
+        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 10000
         fort_ms_per_step = 12192.25  # Measured exact full-space M=5,559 lio_jax ms/step on RTX 3080 Ti
-        title = "642-Atom Full Protein Crambin (24_Crambin_TDDFT · M=5,559, R=256)"
+        if use_crpa:
+            title = "642-Atom Crambin (M=5,559, R=256 · Exact M_xc + cRPA)"
+        else:
+            title = "642-Atom Crambin (M=5,559, R=256 · Exact M_xc Unscreened)"
     else:
         raise ValueError(f"Unsupported case: {case}")
 
-    dt_macro_train = dt_fine * macro_k_train
     dt_macro = dt_fine * k_roll
     n_macro = n_exact_steps // k_roll
     n_frames = min(args.n_frames, n_macro)
     frame_stride = max(1, n_macro // n_frames)
 
-    print(f"\n================ NEURAL TD-DFT ANIMATION SIMULATOR: {case.upper()} ================", flush=True)
-    print(f"  Target: {n_exact_steps} exact steps (K={k_roll}x, {n_macro} macro-steps, dT={dt_macro:.3f} a.u., T={n_exact_steps*dt_fine*FS_PER_AU:.2f} fs)", flush=True)
+    print(f"\n================ FIRST-PRINCIPLES TD-DFT ANIMATION SIMULATOR: {case.upper()} ================", flush=True)
+    print(f"  Target: {n_exact_steps:,d} exact steps (K={k_roll}x, {n_macro} macro-steps, dT={dt_macro:.3f} a.u., T={n_exact_steps*dt_fine*FS_PER_AU:.2f} fs)", flush=True)
 
-    # 1. SCF + canonical MO basis (fast cached path for 642-atom Crambin!)
+    # 1-2. Build generalized zero-training propagator (cached first-principles operators for 642-atom Crambin)
     t0 = time.perf_counter()
-    q_dtype = getattr(args, "q_dtype", "fp32")
     sc_act_np: np.ndarray | None = None
+    xc_mode_eff = xc_mode_arg
+    q_dtype_eff = q_dtype_arg
     if case == "crambin":
         from ..basis import load_basis_sets
         from ..input_parser import LioConfig, read_namelist_file, read_xyz_coords
         from .model import GL_C1 as _GL_C1, GL_C2 as _GL_C2
 
         q_cache_p = out_dir / "crambin_qrij_r256_fp32.npz"
+        mxc_cache_p = out_dir / "crambin_mxc_fp32.npz"
+        crpa_cache_p = out_dir / "crambin_crpa_r128.npz"
         basis_cache_p = out_dir / "crambin_anim_basis_cache.npz"
         scf_cache_p = out_dir / "crambin_scf_cache.npz"
-        if not (q_cache_p.exists() and ckpt_path.exists()):
-            raise FileNotFoundError(f"Expected cached {q_cache_p.name} and {ckpt_path.name} for Crambin animation")
+        if not (q_cache_p.exists() and mxc_cache_p.exists()):
+            raise FileNotFoundError(f"Expected cached {q_cache_p.name} and {mxc_cache_p.name} for Crambin animation")
+        if use_crpa and not crpa_cache_p.exists():
+            raise FileNotFoundError(f"Expected cached {crpa_cache_p.name} for Crambin cRPA animation")
 
         cfg_lio = read_namelist_file(case_dir / inp_name, LioConfig())
         geom = read_xyz_coords(case_dir / xyz_name, natom=cfg_lio.natom, nsol=cfg_lio.nsol)
@@ -431,13 +429,15 @@ def run_simulation(args: argparse.Namespace) -> Path:
         r_c = hi_c - lo_c
         eps_a = np.asarray(q_c["eps_a"], dtype=np.float64)
         q_f32_np = np.asarray(q_c["q_rij"], dtype=np.float32)
+        if q_f32_np.ndim == 2:
+            q_f32_np = q_f32_np[None, :, :]
 
         if basis_cache_p.exists():
             bc = np.load(basis_cache_p)
             c_act_np = np.asarray(bc["c_act"], dtype=np.float32)
             sc_act_np = np.asarray(bc["sc_act"], dtype=np.float32)
             q0_mull = np.asarray(bc["q0_mull"], dtype=np.float64)
-            print(f"  [1/5] Loaded cached Crambin basis & active MOs in {time.perf_counter() - t0:.2f}s (M={ao_basis.num_functions}, R={r_c})", flush=True)
+            print(f"  [1/4] Loaded cached Crambin basis & active MOs in {time.perf_counter() - t0:.2f}s (M={ao_basis.num_functions}, R={r_c})", flush=True)
         else:
             rho_scf_np = np.asarray(np.load(scf_cache_p)["rho_a"], dtype=np.float64)
             sys_cr = prepare_tddft_system(
@@ -452,7 +452,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
             sc_act_np = (s_mat_cr @ c_mo_cr[:, lo_c:hi_c])[None, :, :].astype(np.float32)
             q0_mull, _ = compute_mulliken_charges(ao_basis, iz, s_mat_cr, rho_scf_np, None)
             np.savez(basis_cache_p, c_act=c_act_np, sc_act=sc_act_np, q0_mull=q0_mull)
-            print(f"  [1/5] Built & cached Crambin active basis ({basis_cache_p.name}) in {time.perf_counter() - t0:.2f}s", flush=True)
+            print(f"  [1/4] Built & cached Crambin active basis ({basis_cache_p.name}) in {time.perf_counter() - t0:.2f}s", flush=True)
             del sys_cr, s_mat_cr, c_mo_cr, rho_scf_np
             jax.clear_caches()
             gc.collect()
@@ -468,18 +468,45 @@ def run_simulation(args: argparse.Namespace) -> Path:
         rho0_c = np.zeros((1, r_c, r_c), dtype=np.complex128)
         for idx_o in range(nco_c - lo_c):
             rho0_c[0, idx_o, idx_o] = 2.0
-        if q_dtype == "fp16":
+
+        q_dtype_eff = "fp16" if q_dtype_arg in ("auto", "fp16") else q_dtype_arg
+        if q_dtype_eff == "fp16":
             rs_c = np.maximum(np.max(np.abs(q_f32_np), axis=-1), 1e-12) / np.float32(32768.0)
             q_j = jnp.asarray(np.clip(q_f32_np / rs_c[:, :, None], -65504.0, 65504.0).astype(np.float16), dtype=jnp.float16)
             qs_j = jnp.asarray(rs_c, dtype=jnp.float32)
         else:
             q_j = jnp.asarray(q_f32_np, dtype=jnp.float32)
             qs_j = None
+        del q_f32_np
+
+        m_c = np.load(mxc_cache_p)
+        m_xc_j = jnp.asarray(np.asarray(m_c["m_xc"], dtype=np.float32), dtype=jnp.float32)
+        m_xc_scale_j = (
+            jnp.asarray(np.asarray(m_c["m_xc_scale"], dtype=np.float32), dtype=jnp.float32)
+            if "m_xc_scale" in m_c.files
+            else None
+        )
+        mxc_build_s = float(m_c["build_wall_s"]) if "build_wall_s" in m_c.files else 77.59
+
+        dip_mo_use = np.asarray(q_c["dip_mo_act"], dtype=np.float64)
+        if dip_mo_use.ndim == 3:
+            dip_mo_use = dip_mo_use[None, :, :, :]
+        u_crpa_j: jax.Array | None = None
+        crpa_rank_eff = 0
+        if use_crpa:
+            cr_c = np.load(crpa_cache_p)
+            u_crpa_j = jnp.asarray(np.asarray(cr_c["u_scr"], dtype=np.float32), dtype=jnp.float32)
+            crpa_rank_eff = int(u_crpa_j.shape[1])
+            if crpa_dress_dipole:
+                dip_mo_use = np.asarray(cr_c["dip_mo_dressed"], dtype=np.float64)
+                if dip_mo_use.ndim == 3:
+                    dip_mo_use = dip_mo_use[None, :, :, :]
+
         space = ActiveSpaceSpec(
             m_full=int(eps_a.shape[0]), lo=lo_c, hi=hi_c, open_shell=False,
-            occ_scale=2.0, nco_a=nco_c, nco_b=0, eps=eps_act,
+            occ_scale=2.0, nco_a=nco_c, nco_b=nco_c, eps=eps_act,
             rho0=jnp.asarray(rho0_c, dtype=jnp.complex128),
-            dip_mo=jnp.asarray(q_c["dip_mo_act"], dtype=jnp.float64),
+            dip_mo=jnp.asarray(dip_mo_use, dtype=jnp.float64),
             dip0_debye=jnp.asarray(q_c["dip0_debye"], dtype=jnp.float64),
             dip_factor=float(q_c["dip_factor"]), omega_mat=omega_c,
             q_rij=q_j, triu_i=jnp.asarray(iu_r, dtype=jnp.int32),
@@ -490,13 +517,28 @@ def run_simulation(args: argparse.Namespace) -> Path:
             p_mtau1=_ph_c(-(_GL_C1 - 0.5) * dt_macro), p_mtau2=_ph_c(-(_GL_C2 - 0.5) * dt_macro),
             p_q1_ip=_ph_c(+0.25 * dt_macro), p_q2_ip=_ph_c(-0.25 * dt_macro),
             sinc_half=sinc_c, q_rij_scale=qs_j,
+            m_xc_aux=m_xc_j, m_xc_aux_scale=m_xc_scale_j, u_crpa_scr=u_crpa_j,
         )
-        print(f"  [2b/5] Loaded cached Q_rij({q_dtype}, shape={tuple(space.q_rij.shape)})", flush=True)
-        q_rij_dev = space.q_rij
-        space_noq = dataclasses.replace(space, q_rij=jnp.zeros((space.n_spin, 0, 1), dtype=q_rij_dev.dtype))
-        cfg_l, params, _ = load_checkpoint(ckpt_path)
-        cfg = dataclasses.replace(cfg_l, dt_macro=dt_macro, precision="fp32_psi64")
-        print(f"  [3/5] Loaded trained checkpoint {ckpt_path.name} ({count_params(params)} params)", flush=True)
+        cfg = ModelConfig(
+            n_spin=1, r_dim=r_c, dt_macro=dt_macro, sign=sign_val, md_aux=space.md_aux,
+            k_modes=0, d_hidden=0, n_bilinear=0, n_lie=0, d_mem=0,
+            use_exact_hartree=True, use_gl4=True, use_nonlinear=False, use_aux_xc=False,
+            n_sq=3, precision="fp32_psi64",
+            use_analytic_xc=True, use_crpa_screening=use_crpa,
+        )
+        params = init_unitary_params(cfg, jax.random.PRNGKey(0))
+        xc_mode_eff = "aux_kernel"
+        setup_wall_s = mxc_build_s + (270.42 if use_crpa else 0.0)
+        method_label = (
+            f"GL4-IP Exact M_xc + cRPA (rank={crpa_rank_eff}, 0 trained)"
+            if use_crpa
+            else "GL4-IP Exact M_xc (0 trained)"
+        )
+        print(
+            f"  [2/4] Loaded first-principles Crambin operators: Q_rij({q_dtype_eff}, {tuple(space.q_rij.shape)}), "
+            f"M_xc{tuple(m_xc_j.shape)}, cRPA={use_crpa} (rank={crpa_rank_eff}), params={count_params(params)}",
+            flush=True,
+        )
         s_mat_np = np.zeros((0, 0), dtype=np.float64)
     else:
         sys = prepare_tddft_system(
@@ -504,19 +546,14 @@ def run_simulation(args: argparse.Namespace) -> Path:
             basis_file=basis_file, int_basis=int_basis,
             sign=-1.0, xc_float32=(case != "hcl"), name=case,
         )
-        print(f"  [1/5] SCF + canonical MOs ready in {time.perf_counter() - t0:.2f}s (M={sys.m}, Md={sys.md}, open={sys.open_shell})", flush=True)
+        t_scf_s = time.perf_counter() - t0
+        print(f"  [1/4] SCF + canonical MOs ready in {t_scf_s:.2f}s (M={sys.m}, Md={sys.md}, open={sys.open_shell})", flush=True)
 
-        n_core = int(max(np.sum(np.asarray(sys.eps_a) < -5.0), np.sum(np.asarray(sys.eps_b) < -5.0)))
         rqm_bohr = np.asarray(sys.geom.rqm, dtype=np.float64)
         iz = np.asarray(sys.geom.iz, dtype=np.int32)
         ao_basis = sys.ao_basis
         func_atom = np.asarray(ao_basis.func_atom, dtype=np.int32)
         s_mat_np = np.asarray(sys.s_mat, dtype=np.float64)
-        c_act_np = (
-            np.stack([np.asarray(sys.c_mo_a[:, n_core:]), np.asarray(sys.c_mo_b[:, n_core:])], axis=0)
-            if sys.open_shell
-            else np.asarray(sys.c_mo_a[:, n_core:])[None, :, :]
-        )  # (S, M, R)
         normalize_flag = bool(sys.cfg.norm)
 
         # Ground-state Mulliken charges for reference
@@ -528,134 +565,46 @@ def run_simulation(args: argparse.Namespace) -> Path:
         )
         q0_mull, s0_mull = compute_mulliken_charges(ao_basis, iz, s_mat_np, ra0_ao, rb0_ao)
 
-        # 2. Load cached checkpoint OR train Stage-0 GL4-HybridRIJ-XC!
-        need_train = not ckpt_path.exists()
-        r_all_np = t_all_np = sc_all_np = None
-        if need_train and case == "hcl":
-            from .data import build_training_pulses
-            from .train import train_unitary_neural_tddft
-
-            space_tr64 = ActiveSpaceSpec.from_system(sys, dt_macro_train, active_window=(n_core, sys.m), build_rij=True, q_float32=False)
-            pulses_tr = build_training_pulses(sys, t_total=40 * dt_macro_train, n_pulses=6)
-            train_data = [
-                generate_trajectory(sys, space_tr64, nm, pl, n_macro=40, macro_k=macro_k_train, dt_fine=dt_fine, compute_xc_targets=True, compute_vpack=False)
-                for nm, pl in pulses_tr
-            ]
-            cfg_tr64 = ModelConfig(
-                n_spin=space_tr64.n_spin, r_dim=space_tr64.r_dim, dt_macro=dt_macro_train, sign=sys.sign,
-                md_aux=space_tr64.md_aux, k_modes=24, d_hidden=96, n_bilinear=0, n_lie=0, d_mem=0,
-                use_exact_hartree=True, use_gl4=True, use_aux_xc=True, use_nonlinear=True,
-                aux_xc_rank=32, factored_rank=8, n_sq=3, precision="fp64",
-            )
-            res_tr = train_unitary_neural_tddft(cfg_tr64, space_tr64, train_data, stages=[], op_pretrain_steps=1000, verbose=False)
-            cfg_save = dataclasses.replace(cfg_tr64, dt_macro=dt_macro, precision="fp32_ns64")
-            save_checkpoint(ckpt_path, cfg_save, res_tr.params, {"case": case})
-            print(f"  [2-3/5] Trained FP64 Stage-0 checkpoint {ckpt_path.name} ({count_params(res_tr.params)} params, op_loss={res_tr.op_pretrain_loss:.3e})", flush=True)
-            need_train = False
-            del space_tr64, train_data, res_tr
-            jax.clear_caches()
-            gc.collect()
-
-        if need_train:
-            if exact_cache_path.exists():
-                ec = np.load(exact_cache_path)
-                r_all_np = np.asarray(ec["r_all"], dtype=np.float32)
-                t_all_np = np.asarray(ec["t_all"], dtype=np.float32)
-                sc_all_np = np.asarray(ec["sc_all"], dtype=np.float32)
-                print(f"  [2/5] Loaded cached exact Delta V_xc dataset ({len(r_all_np)} snapshots) from {exact_cache_path.name}", flush=True)
-            else:
-                print("  [2/5] Generating 6 short exact training pulses for Stage-0 supervision...", flush=True)
-                space_norij = ActiveSpaceSpec.from_system(sys, dt_macro_train, active_window=(n_core, sys.m), build_rij=False)
-                n_macro_tr, k_tr = (35, 8) if case == "heme" else ((40, 25) if case == "hcl" else (50, 6))
-                t_pulse = n_macro_tr * k_tr * dt_fine
-                tr_pulses = [
-                    ("tr_x", PulseParams.gaussian_kick((0.025, 0.0, 0.0), t0=0.15, sigma=0.02, windowed=False)),
-                    ("tr_y", PulseParams.gaussian_kick((0.0, 0.025, 0.0), t0=0.15, sigma=0.02, windowed=False)),
-                    ("tr_z", PulseParams.gaussian_kick((0.0, 0.0, 0.025), t0=0.15, sigma=0.02, windowed=False)),
-                    ("tr_obl", PulseParams.gaussian_kick((0.032, 0.025, -0.028), t0=0.15, sigma=0.025, windowed=False)),
-                    ("tr_r1", PulseParams.chirped_pulse((0.020, -0.020, 0.015), t0=0.45 * t_pulse, sigma=0.20 * t_pulse, omega=0.12, phase=0.4)),
-                    ("tr_r2", PulseParams.chirped_pulse((-0.022, 0.015, 0.025), t0=0.45 * t_pulse, sigma=0.20 * t_pulse, omega=0.26, phase=1.2)),
-                ]
-                r_list, dv_list, sc_list = [], [], []
-                for nm, p in tr_pulses:
-                    s = generate_trajectory(sys, space_norij, nm, p, n_macro=n_macro_tr, macro_k=k_tr, dt_fine=dt_fine, compute_xc_targets=True, compute_vpack=False)
-                    r_list.append(np.asarray(jnp.real(s.rhos_act[1:] - space_norij.rho0[None, ...]), dtype=np.float32))
-                    dv_np = np.asarray(s.dv_xc_targets, dtype=np.float32)
-                    dv_list.append(dv_np)
-                    rms = float(np.sqrt(np.mean(np.sum(dv_np.astype(np.float64) ** 2, axis=(-3, -2, -1))))) + 1e-4
-                    sc_list.append(np.full((dv_np.shape[0],), rms, dtype=np.float32))
-                    del s
-                r_all_np = np.concatenate(r_list, axis=0)
-                t_all_np = np.concatenate(dv_list, axis=0)
-                sc_all_np = np.concatenate(sc_list, axis=0)
-                np.savez(exact_cache_path, r_all=r_all_np, t_all=t_all_np, sc_all=sc_all_np)
-                del space_norij
-
-        # Free exact XC cache BEFORE building packed Q_rij(fp32)
-        sys_noxc = dataclasses.replace(sys, xc_cache=None)
+        # Build generalized zero-training first-principles propagator!
+        space, cfg, params, prep_info = prepare_fast_tddft_propagator(
+            sys, dt_macro,
+            xc_mode=xc_mode_arg,
+            use_crpa=use_crpa,
+            crpa_dress_dipole=crpa_dress_dipole,
+            q_dtype=q_dtype_arg,
+            precision="auto",
+            free_sys_caches=True,
+        )
+        lo_w, hi_w = space.lo, space.hi
+        c_act_np = (
+            np.stack([np.asarray(sys.c_mo_a[:, lo_w:hi_w]), np.asarray(sys.c_mo_b[:, lo_w:hi_w])], axis=0)
+            if sys.open_shell
+            else np.asarray(sys.c_mo_a[:, lo_w:hi_w])[None, :, :]
+        )  # (S, M, R)
+        sign_val = sys.sign
+        xc_mode_eff = str(prep_info["xc_mode"])
+        q_dtype_eff = str(prep_info["q_dtype"])
+        setup_wall_s = t_scf_s + float(prep_info["total_prepare_s"])
+        xc_tag = "Exact-MO PBE" if xc_mode_eff == "exact_mo" else ("Exact M_xc" if xc_mode_eff == "aux_kernel" else xc_mode_eff)
+        method_label = f"GL4-IP {xc_tag}" + (" + cRPA" if cfg.use_crpa_screening else "") + " (0 trained)"
+        print(
+            f"  [2/4] Built first-principles propagator in {prep_info['total_prepare_s']:.2f}s "
+            f"(active=[{lo_w},{hi_w}) R={space.r_dim}, xc={xc_mode_eff} [{prep_info['xc_kernel_build_s']:.2f}s], "
+            f"Q_rij({q_dtype_eff}) [{prep_info['q_rij_build_s']:.2f}s], prec={cfg.precision}, params={prep_info['n_params']})",
+            flush=True,
+        )
         del sys
         jax.clear_caches()
         gc.collect()
 
-        t_q0 = time.perf_counter()
-        space = ActiveSpaceSpec.from_system(sys_noxc, dt_macro, active_window=(n_core, sys_noxc.m), build_rij=True, q_dtype=q_dtype)
-        sign_val = sys_noxc.sign
-        print(f"  [2b/5] Built packed Q_rij({q_dtype}, shape={tuple(space.q_rij.shape)}) in {time.perf_counter() - t_q0:.2f}s", flush=True)
-        del sys_noxc
-        jax.clear_caches()
-        gc.collect()
-
-        q_rij_dev = space.q_rij
-        space_noq = dataclasses.replace(space, q_rij=jnp.zeros((space.n_spin, 0, 1), dtype=q_rij_dev.dtype))
-
-        if ckpt_path.exists():
-            cfg_l, params, _ = load_checkpoint(ckpt_path)
-            cfg = dataclasses.replace(cfg_l, dt_macro=dt_macro, precision="fp32_psi64")
-            print(f"  [3/5] Loaded trained checkpoint {ckpt_path.name} ({count_params(params)} params)", flush=True)
-        else:
-            cfg_tr = ModelConfig(
-                n_spin=space.n_spin, r_dim=space.r_dim, dt_macro=dt_macro_train, sign=sign_val,
-                md_aux=space.md_aux, k_modes=min(24, space.r_dim), d_hidden=96, n_bilinear=0, n_lie=0, d_mem=0,
-                use_exact_hartree=True, use_gl4=True, use_aux_xc=True, use_nonlinear=True,
-                aux_xc_rank=min(64, max(16, space.md_aux // 2 if case == "hcl" else 64)),
-                factored_rank=8, n_sq=3, precision="fp32",
-            )
-            params = init_unitary_params(cfg_tr, jax.random.PRNGKey(0))
-            m_opt, v_opt = _adamw_init(params)
-
-            def _op_loss(p, q_arg, r_b, t_b, sc_b):
-                sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
-                b_sym = _build_sym_modes(p, cfg_tr).astype(jnp.float32)
-                pred, _ = jax.vmap(lambda r_i: eval_neural_xc_potential(p, cfg_tr, sp_w, b_sym, r_i, mem=None))(r_b)
-                return jnp.mean(jnp.sum((pred - t_b) ** 2, axis=(-3, -2, -1)) / (sc_b ** 2))
-
-            @jax.jit
-            def _op_step(p, ms, vs, q_arg, r_b, t_b, sc_b, step_i, lr_v):
-                lv, g = jax.value_and_grad(_op_loss)(p, q_arg, r_b, t_b, sc_b)
-                np_, nm_, nv_, _ = _adamw_step(p, g, ms, vs, step_i, lr_v, 2e-4)
-                return np_, nm_, nv_, lv
-
-            t_tr0 = time.perf_counter()
-            rng = np.random.default_rng(0)
-            assert r_all_np is not None and t_all_np is not None and sc_all_np is not None
-            n_tot = r_all_np.shape[0]
-            bs = 32 if case == "hcl" else (8 if space.n_spin == 2 else 12)
-            n_op_steps = 1000 if case == "hcl" else 800
-            for it in range(1, n_op_steps + 1):
-                idx = rng.integers(0, n_tot, size=(bs,))
-                frac = (it - 1) / max(1, n_op_steps - 1)
-                lr_cur = 1e-4 + 0.5 * (4e-3 - 1e-4) * (1.0 + _math.cos(_math.pi * frac))
-                params, m_opt, v_opt, lv = _op_step(
-                    params, m_opt, v_opt, q_rij_dev,
-                    jnp.asarray(r_all_np[idx]), jnp.asarray(t_all_np[idx]), jnp.asarray(sc_all_np[idx]),
-                    it, lr_cur,
-                )
-            print(f"  [3/5] Trained {count_params(params)} params in {time.perf_counter() - t_tr0:.2f}s (final batch loss={float(lv):.4e})", flush=True)
-            cfg = dataclasses.replace(cfg_tr, dt_macro=dt_macro, precision="fp32_psi64")
-            save_checkpoint(ckpt_path, cfg, params, {"case": case})
-            del r_all_np, t_all_np, sc_all_np, m_opt, v_opt
-            jax.clear_caches()
-            gc.collect()
+    heavy_dev = (space.q_rij, space.m_xc_aux, space.k_xc_mo, space.u_crpa_scr)
+    space_noheavy = dataclasses.replace(
+        space,
+        q_rij=jnp.zeros((space.n_spin, 0, 1), dtype=space.q_rij.dtype),
+        m_xc_aux=None,
+        k_xc_mo=None,
+        u_crpa_scr=None,
+    )
 
     # 3. Design an in-plane laser pulse aligned with the molecular ring!
     origin_bohr, u_vec, v_vec, w_vec = compute_view_frame(rqm_bohr, iz, case, tilt_deg=(14.0 if case == "heme" else 8.0))
@@ -715,8 +664,8 @@ def run_simulation(args: argparse.Namespace) -> Path:
         )
         pulse_desc = f"Multi-Cycle In-Plane Laser ({omega_ha * 27.211:.1f} eV)"
 
-    # 4. Run streaming fp32_psi64 (rank-N_occ orbital) rollout capturing Mulliken charges, dipoles, AND strided active Re(Delta rho)!
-    print(f"  [4/5] Running {n_exact_steps:,d}-step GL4-HybridRIJ-XC (fp32_psi64, q={q_dtype}) rollout ({pulse_desc})...", flush=True)
+    # 4. Run streaming rank-N_occ orbital rollout capturing Mulliken charges, dipoles, AND strided active Re(Delta rho)!
+    print(f"  [3/4] Running {n_exact_steps:,d}-step {method_label} ({cfg.precision}, q={q_dtype_eff}) rollout ({pulse_desc})...", flush=True)
 
     c_act_j = jnp.asarray(c_act_np, dtype=jnp.float32)                      # (S, M, R)
     sc_act_j = (
@@ -731,7 +680,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
     n_saved = n_macro // frame_stride
     n_macro_exec = n_saved * frame_stride
 
-    # Choose clean divisor of frame_stride for Mulliken sampling (full rate for <=10k macro-steps; ~4-10k pts for 100x)
+    # Choose clean divisor of frame_stride for Mulliken sampling (full rate for <=8k macro-steps; ~5k pts for 100x)
     mull_stride = 1
     if n_macro_exec > 8000:
         target_ms = max(1, n_macro_exec // 5000)
@@ -741,11 +690,25 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
     from .model import GL_C1, GL_C2
 
+    work_rdtype = jnp.float64 if cfg.precision == "fp64" else jnp.float32
+    rho0_re_64 = jnp.real(space.rho0)
+    rho0_re_f32 = rho0_re_64.astype(jnp.float32)
+    use_fp64_mull = cfg.precision == "fp64"
+
     def _mull_from_dr(dr_f32):
         # dr_f32: (S, R, R) -> exact per-spin Mulliken electron shift dn_A (S, natom)
         tmp = jnp.matmul(sc_act_j, dr_f32)         # (S, M, R)
         diag_ao = jnp.sum(c_act_j * tmp, axis=-1)  # (S, M)
         return jax.vmap(lambda d_s: jax.ops.segment_sum(d_s, func_atom_j, num_segments=natom))(diag_ao)
+
+    def _dr_from_psi_vis(sp_w, psi_n):
+        if use_fp64_mull:
+            return (sp_w.rho_real_from_orbitals(psi_n) - rho0_re_64).astype(jnp.float32)
+        return sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64)) - rho0_re_f32
+
+    def _rehydrate_space(hv):
+        q_a, m_a, k_a, u_a = hv
+        return dataclasses.replace(space_noheavy, q_rij=q_a, m_xc_aux=m_a, k_xc_mo=k_a, u_crpa_scr=u_a)
 
     use_two_phase = (
         (args.pulse == "long_pump" and n_macro_exec > 8000)
@@ -754,7 +717,6 @@ def run_simulation(args: argparse.Namespace) -> Path:
     dip0_np = np.asarray(space.dipole_from_active(space.rho0), dtype=np.float64)
 
     psi0_dev, occ_mask_dev = space.psi0_active()
-    rho0_re_f32 = jnp.real(space.rho0).astype(jnp.float32)
 
     def _orb_invariants(psi_n):
         g = jnp.matmul(jnp.conj(jnp.swapaxes(psi_n, -1, -2)), psi_n)
@@ -771,9 +733,9 @@ def run_simulation(args: argparse.Namespace) -> Path:
         ef_p, ec1_p, ec12_p = build_streaming_field_nodes(pulse, n_pump_macro, dt_macro, q_sub=max(k_roll, 25))
         q_half = (ef_p.shape[1] - 1) // 2
 
-        def _run_pump_phase(p_dict, q_arg, ef_a, ec1_a, ec12_a):
-            sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
-            b_sym = _build_sym_modes(p_dict, cfg).astype(jnp.float32)
+        def _run_pump_phase(p_dict, hv, ef_a, ec1_a, ec12_a):
+            sp_w = _rehydrate_space(hv)
+            b_sym = _build_sym_modes(p_dict, cfg).astype(work_rdtype)
             mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
 
             def _vpack(ef_i, ec1_i, ec12_i):
@@ -819,14 +781,14 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
             def _mull_blk(c, blk):
                 cn, dips_s = jax.lax.scan(_sub_step, c, blk)
-                dr_s = sp_w.rho_real_from_orbitals(cn[0].astype(jnp.complex64)) - rho0_re_f32
+                dr_s = _dr_from_psi_vis(sp_w, cn[0])
                 dn_s = _mull_from_dr(dr_s)
                 return cn, (dips_s, dn_s)
 
             def _frame_blk(carry, fblk):
                 psi_c, mem, m_tr, m_id = carry
                 (psi_n, mem_n), (dips_f, dn_f) = jax.lax.scan(_mull_blk, (psi_c, mem), fblk)
-                dr_f32 = sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64)) - rho0_re_f32
+                dr_f32 = _dr_from_psi_vis(sp_w, psi_n)
                 tr_e, idem_e = _orb_invariants(psi_n)
                 return (psi_n, mem_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (dips_f, dn_f, dr_f32)
 
@@ -838,9 +800,9 @@ def run_simulation(args: argparse.Namespace) -> Path:
             return psi_e, mem_e, dips_p, dn_p, dr_p, max_tr, max_idem
 
         def _make_free_chunk_fn(n_chunk_f: int):
-            def _run_free_chunk(p_dict, q_arg, psi_in, mem_in):
-                sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
-                b_sym = _build_sym_modes(p_dict, cfg).astype(jnp.float32)
+            def _run_free_chunk(p_dict, hv, psi_in, mem_in):
+                sp_w = _rehydrate_space(hv)
+                b_sym = _build_sym_modes(p_dict, cfg).astype(work_rdtype)
 
                 def _sub_step(c, _):
                     cn, (dip, _, _) = unitary_step_orbital(p_dict, cfg, sp_w, b_sym, occ_mask_dev, c, None)
@@ -848,14 +810,14 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
                 def _mull_blk(c, _):
                     cn, dips_s = jax.lax.scan(_sub_step, c, None, length=mull_stride)
-                    dr_s = sp_w.rho_real_from_orbitals(cn[0].astype(jnp.complex64)) - rho0_re_f32
+                    dr_s = _dr_from_psi_vis(sp_w, cn[0])
                     dn_s = _mull_from_dr(dr_s)
                     return cn, (dips_s, dn_s)
 
                 def _frame_blk(carry, _):
                     psi_c, mem, m_tr, m_id = carry
                     (psi_n, mem_n), (dips_f, dn_f) = jax.lax.scan(_mull_blk, (psi_c, mem), None, length=n_mull_per_frame)
-                    dr_f32 = sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64)) - rho0_re_f32
+                    dr_f32 = _dr_from_psi_vis(sp_w, psi_n)
                     tr_e, idem_e = _orb_invariants(psi_n)
                     return (psi_n, mem_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (dips_f, dn_f, dr_f32)
 
@@ -883,7 +845,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
         t_r0 = time.perf_counter()
         psi_cur, mem_cur, dips_p, dn_p, dr_p, tr_p, id_p = jax.jit(_run_pump_phase)(
-            params, q_rij_dev, ef_p, ec1_p, ec12_p
+            params, heavy_dev, ef_p, ec1_p, ec12_p
         )
         dips_p.block_until_ready()
         tr_max_v = float(tr_p)
@@ -903,7 +865,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         t_free0 = time.perf_counter()
         frames_done = n_pump_frames
         for ci in range(n_full_chunks):
-            psi_cur, mem_cur, d_c, dn_c, dr_c, tr_c, id_c = free_jit(params, q_rij_dev, psi_cur, mem_cur)
+            psi_cur, mem_cur, d_c, dn_c, dr_c, tr_c, id_c = free_jit(params, heavy_dev, psi_cur, mem_cur)
             d_c.block_until_ready()
             tr_max_v = max(tr_max_v, float(tr_c))
             idem_max_v = max(idem_max_v, float(id_c))
@@ -922,7 +884,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
             )
         if rem_f > 0:
             rem_jit = _make_free_chunk_fn(rem_f)
-            psi_cur, mem_cur, d_c, dn_c, dr_c, tr_c, id_c = rem_jit(params, q_rij_dev, psi_cur, mem_cur)
+            psi_cur, mem_cur, d_c, dn_c, dr_c, tr_c, id_c = rem_jit(params, heavy_dev, psi_cur, mem_cur)
             d_c.block_until_ready()
             tr_max_v = max(tr_max_v, float(tr_c))
             idem_max_v = max(idem_max_v, float(id_c))
@@ -943,9 +905,9 @@ def run_simulation(args: argparse.Namespace) -> Path:
     else:
         ef, ec1, ec12 = build_streaming_field_nodes(pulse, n_macro, dt_macro, q_sub=max(k_roll, 25))
 
-        def _rollout_with_mulliken(p_dict, q_arg, ef_a, ec1_a, ec12_a):
-            sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
-            b_sym = _build_sym_modes(p_dict, cfg).astype(jnp.float32)
+        def _rollout_with_mulliken(p_dict, hv, ef_a, ec1_a, ec12_a):
+            sp_w = _rehydrate_space(hv)
+            b_sym = _build_sym_modes(p_dict, cfg).astype(work_rdtype)
             mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
             q_half = (ef_a.shape[1] - 1) // 2
 
@@ -992,14 +954,14 @@ def run_simulation(args: argparse.Namespace) -> Path:
                 (psi_n, mem_n), (dip, _, rho_re_64) = unitary_step_orbital(
                     p_dict, cfg, sp_w, b_sym, occ_mask_dev, (psi_c, mem), vp
                 )
-                dr_i = rho_re_64.astype(jnp.float32) - rho0_re_f32
+                dr_i = (rho_re_64 - rho0_re_64).astype(jnp.float32) if use_fp64_mull else (rho_re_64.astype(jnp.float32) - rho0_re_f32)
                 dn_i = _mull_from_dr(dr_i)
                 return (psi_n, mem_n), (dip, dn_i)
 
             def _outer(carry, blk):
                 psi_c, mem, max_tr, max_idem = carry
                 (psi_n, mem_n), (dips_blk, dn_blk) = jax.lax.scan(_inner, (psi_c, mem), blk)
-                dr_f32 = sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64)) - rho0_re_f32
+                dr_f32 = _dr_from_psi_vis(sp_w, psi_n)
                 tr_e, idem_e = _orb_invariants(psi_n)
                 return (psi_n, mem_n, jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)), (dips_blk, dn_blk, dr_f32)
 
@@ -1012,7 +974,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
         roll_jit = jax.jit(_rollout_with_mulliken)
         t_r0 = time.perf_counter()
-        dips_all, dn_all, dr_f, max_tr, max_idem = roll_jit(params, q_rij_dev, ef, ec1, ec12)
+        dips_all, dn_all, dr_f, max_tr, max_idem = roll_jit(params, heavy_dev, ef, ec1, ec12)
         dips_all.block_until_ready()
         t_roll_s = time.perf_counter() - t_r0
 
@@ -1034,8 +996,8 @@ def run_simulation(args: argparse.Namespace) -> Path:
         idem_max_v = float(max_idem)
         del dips_all, dn_all, dr_f, roll_jit
 
-    # Free q_rij before real-space electron density plane evaluation
-    del q_rij_dev, space, space_noq
+    # Free heavy operator tensors before real-space electron density plane evaluation
+    del heavy_dev, space, space_noheavy
     jax.clear_caches()
     gc.collect()
 
@@ -1051,7 +1013,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
           f"tr={tr_max_v:.1e}, idem={idem_max_v:.1e}", flush=True)
 
     # 5. Evaluate column-integrated real-space quantum electron density difference Delta Sigma(u, v, t)!
-    print("  [5/5] Evaluating 7-plane column-integrated quantum Delta rho(u, v, t) from exact Gaussian AOs...", flush=True)
+    print("  [4/4] Evaluating column-integrated quantum Delta rho(u, v, t) from exact Gaussian AOs...", flush=True)
     t_d0 = time.perf_counter()
     rel_bohr = rqm_bohr - origin_bohr[None, :]
     u_coords = rel_bohr @ u_vec
@@ -1128,10 +1090,18 @@ def run_simulation(args: argparse.Namespace) -> Path:
     t_au_fine = np.linspace(0.0, t_au_frames[-1], 4000, dtype=np.float64)
     e_fine = np.asarray(eval_pulse_waveform(pulse, jnp.asarray(t_au_fine)), dtype=np.float64)
 
-    # Optional exact ground-truth reference spectrum (e.g., 1M-step exact lio_jax on HCl!)
+    # Optional exact ground-truth reference spectrum (from raw dipole file OR precomputed .npz!)
     ev_ref_exact = np.zeros((0,), dtype=np.float64)
     spec_ref_exact = np.zeros((0,), dtype=np.float64)
-    if getattr(args, "ref_dipole", ""):
+    ref_label = str(getattr(args, "ref_label", "Exact 1M JAX"))
+    if getattr(args, "ref_spectrum", ""):
+        rs_p = Path(args.ref_spectrum)
+        if rs_p.is_file():
+            rs_d = np.load(rs_p, allow_pickle=False)
+            ev_ref_exact = np.asarray(rs_d["ev_ref_exact"], dtype=np.float64)
+            spec_ref_exact = np.asarray(rs_d["spec_ref_exact"], dtype=np.float64)
+            print(f"    Embedded precomputed reference spectrum from {rs_p.name} ({len(ev_ref_exact)} pts)", flush=True)
+    elif getattr(args, "ref_dipole", ""):
         ref_p = Path(args.ref_dipole)
         if ref_p.is_file():
             arr_r = np.loadtxt(ref_p, comments="#", dtype=np.float64)
@@ -1153,6 +1123,11 @@ def run_simulation(args: argparse.Namespace) -> Path:
         case=case,
         title=title,
         pulse_desc=pulse_desc,
+        method_label=method_label,
+        xc_mode=xc_mode_eff,
+        use_crpa=int(cfg.use_crpa_screening),
+        setup_wall_s=float(setup_wall_s),
+        ref_label=ref_label,
         iz=iz,
         rqm_bohr=rqm_bohr,
         origin_bohr=origin_bohr,
@@ -1191,7 +1166,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         fort_ms_per_step=float(fort_ms_per_step),
         trace_err_max=float(tr_max_v),
         idempotency_max=float(idem_max_v),
-        precision_label=f"{cfg.precision} q={q_dtype}",
+        precision_label=f"{cfg.precision} q={q_dtype_eff}",
     )
     print(f"  Saved animation data bundle -> {bundle_path} ({bundle_path.stat().st_size / 1e6:.1f} MB)", flush=True)
     return bundle_path
@@ -1322,9 +1297,9 @@ def _render_single_frame(frame_idx: int) -> bytes:
     p_desc_hud = st["pulse_desc"].replace(" (inputfield.fld)", "").replace(" Free Evolution", " Free") if case == "crambin" else st["pulse_desc"]
     fig.text(
         0.035, 0.914,
-        f"{p_desc_hud}  ·  GL4-HybridRIJ-XC {st['precision_label']} (K={st['k_roll']}x)  ·  "
+        f"{p_desc_hud}  ·  {st['method_label']} {st['precision_label']} (K={st['k_roll']}x)  ·  "
         f"ΔTr={st['trace_err_max']:.1e} · Idem={st['idempotency_max']:.1e}",
-        color="#94A3B8", fontsize=(7.6 if case == "crambin" else 8.1), family="DejaVu Sans",
+        color="#94A3B8", fontsize=(7.3 if case == "crambin" else 7.8), family="DejaVu Sans",
     )
     time_lbl = (
         f"t = {t_now:6.2f} fs  ({t_now / 1000.0:.3f} ps)"
@@ -1339,8 +1314,8 @@ def _render_single_frame(frame_idx: int) -> bytes:
     ref_lbl = "Exact" if case == "crambin" else "Fort"
     fig.text(
         0.975, 0.914,
-        f"Step {step_now:,d} / {n_ex_tot:,d}  ·  {ref_lbl} {st['fort_str']} → Neural {st['neural_str']}",
-        color="#A7F3D0", fontsize=(7.6 if case == "crambin" else 8.1), ha="right", family="DejaVu Sans Mono",
+        f"Step {step_now:,d} / {n_ex_tot:,d}  ·  {ref_lbl} {st['fort_str']} → Fast {st['neural_str']}",
+        color="#A7F3D0", fontsize=(7.5 if case == "crambin" else 8.0), ha="right", family="DejaVu Sans Mono",
     )
 
     # ---------------- Left Main Panel: Molecular Electron Density + Mulliken Charges ----------------
@@ -1560,10 +1535,10 @@ def _render_single_frame(frame_idx: int) -> bytes:
         if has_exact_ref:
             ax1.plot(
                 st["ev_ref_exact"], st["spec_ref_exact"], color="#F59E0B", lw=1.15, ls="--", alpha=0.88,
-                label="Exact 1M JAX",
+                label=st["ref_label"],
             )
             ax1.fill_between(ev_grid, 0.0, spec_norm, color="#38BDF8", alpha=0.22)
-            ax1.plot(ev_grid, spec_norm, color="#38BDF8", lw=1.35, label=f"Neural {t_now:.1f} fs")
+            ax1.plot(ev_grid, spec_norm, color="#38BDF8", lw=1.35, label=f"Fast {t_now:.1f} fs")
         elif is_ultra_long:
             # 3-tier resolution comparison: 1x (blurry) vs 10x (bands) vs live ->100x (lines)!
             lbl_1x = "1.0 fs (1x)" if case == "crambin" else "2.4 fs (1x)"
@@ -1846,6 +1821,8 @@ def run_render(args: argparse.Namespace) -> None:
         "fort_str": _fmt_duration(est_fort_s),
         "neural_str": _fmt_duration(est_neural_s),
         "precision_label": str(d["precision_label"]) if "precision_label" in d.files else "fp32_ns64",
+        "method_label": str(d["method_label"]) if "method_label" in d.files else "GL4-HybridRIJ-XC",
+        "ref_label": str(d["ref_label"]) if "ref_label" in d.files else "Exact 1M JAX",
     }
 
     out_prefix = Path(args.out)
@@ -1933,7 +1910,12 @@ def main() -> None:
     ap.add_argument("--out-dir", default="py/neural_tddft_artifacts")
     ap.add_argument("--out-name", default="")
     ap.add_argument("--ref-dipole", default="")
-    ap.add_argument("--q-dtype", choices=["fp32", "fp16"], default="fp32")
+    ap.add_argument("--ref-spectrum", default="")
+    ap.add_argument("--ref-label", default="Exact 1M JAX")
+    ap.add_argument("--xc-mode", choices=["auto", "exact_mo", "aux_kernel", "none"], default="auto")
+    ap.add_argument("--use-crpa", action="store_true")
+    ap.add_argument("--no-crpa-dress-dipole", action="store_true")
+    ap.add_argument("--q-dtype", choices=["auto", "fp64", "fp32", "fp16"], default="auto")
     # Render options
     ap.add_argument("--data", default="py/neural_tddft_artifacts/anim_heme_data.npz")
     ap.add_argument("--out", default="py/neural_tddft_artifacts/anim_heme_tddft")
