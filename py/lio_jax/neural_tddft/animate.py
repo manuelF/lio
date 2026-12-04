@@ -566,14 +566,24 @@ def run_simulation(args: argparse.Namespace) -> Path:
         q0_mull, s0_mull = compute_mulliken_charges(ao_basis, iz, s_mat_np, ra0_ao, rb0_ao)
 
         # Build generalized zero-training first-principles propagator!
+        ehrenfest_flag = bool(getattr(args, "ehrenfest", False))
+        vib_cache_arg = str(getattr(args, "vib_cache", "")).strip()
+        vib_loaded = None
+        vib_active_win = None
+        if ehrenfest_flag and vib_cache_arg and Path(vib_cache_arg).is_file():
+            from .ehrenfest import load_vibronic_model
+            vib_loaded = load_vibronic_model(vib_cache_arg)
+            vib_active_win = vib_loaded.active_window
+        need_build_vib = ehrenfest_flag and (vib_loaded is None)
         space, cfg, params, prep_info = prepare_fast_tddft_propagator(
             sys, dt_macro,
+            active_window=vib_active_win,
             xc_mode=xc_mode_arg,
             use_crpa=use_crpa,
             crpa_dress_dipole=crpa_dress_dipole,
             q_dtype=q_dtype_arg,
             precision="auto",
-            free_sys_caches=True,
+            free_sys_caches=(not need_build_vib),
         )
         lo_w, hi_w = space.lo, space.hi
         c_act_np = (
@@ -593,6 +603,16 @@ def run_simulation(args: argparse.Namespace) -> Path:
             f"Q_rij({q_dtype_eff}) [{prep_info['q_rij_build_s']:.2f}s], prec={cfg.precision}, params={prep_info['n_params']})",
             flush=True,
         )
+        if need_build_vib:
+            from .ehrenfest import build_vibronic_model, save_vibronic_model
+            vib_loaded = build_vibronic_model(
+                sys, space, cfg, params,
+                n_modes=(None if case == "hcl" else int(getattr(args, "n_vib_modes", 8))),
+                free_sys_xc_during_build=(sys.m > 150),
+                verbose=True,
+            )
+            if vib_cache_arg:
+                save_vibronic_model(vib_cache_arg, vib_loaded)
         del sys
         jax.clear_caches()
         gc.collect()
@@ -623,9 +643,18 @@ def run_simulation(args: argparse.Namespace) -> Path:
             pulse = PulseParams.from_lio_field_spec(load_td_fields(cfg_p, case_dir))
             pulse_desc = f"3D Optical Kick + {t_total_au * FS_PER_AU:.1f} fs Free"
         else:
-            amp_vec = tuple((0.025 * pol).tolist())
-            pulse = PulseParams.gaussian_kick(amp_vec, t0=0.06 * t_total_au, sigma=0.025, windowed=False)
-            pulse_desc = "Broadband In-Plane Gaussian Kick"
+            amp_mag_k = 0.004 if bool(getattr(args, "ehrenfest", False)) else 0.025
+            amp_vec = tuple((amp_mag_k * pol).tolist())
+            t0_k = min(2.0, 0.06 * t_total_au) if bool(getattr(args, "ehrenfest", False)) else (0.06 * t_total_au)
+            pulse = PulseParams.gaussian_kick(
+                amp_vec, t0=t0_k, sigma=0.025, t_start=0.0, t_end=t0_k + 0.5,
+                windowed=bool(getattr(args, "ehrenfest", False)),
+            )
+            pulse_desc = (
+                f"Broadband In-Plane Kick + {t_total_au * FS_PER_AU:.1f} fs Coupled Ehrenfest"
+                if bool(getattr(args, "ehrenfest", False))
+                else "Broadband In-Plane Gaussian Kick"
+            )
     elif args.pulse == "long_pump":
         # Few-cycle ~2 fs broadband visible-UV pump cleanly windowed to 0 after 2.2 fs -> 21+ fs free evolution!
         omega_ha = 0.145 if case == "heme" else 0.135
@@ -724,7 +753,258 @@ def run_simulation(args: argparse.Namespace) -> Path:
         idem_e = (occ_scale * occ_scale) * jnp.max(jnp.linalg.norm(jnp.matmul(g, g) - g, axis=(-2, -1)))
         return tr_e, idem_e
 
-    if use_two_phase:
+    # Optional Tier-2 Symplectic Vibronic-Ehrenfest moving-nuclei + 300 K thermal ensemble mode!
+    ehrenfest_mode = bool(getattr(args, "ehrenfest", False))
+    ehr_extra: dict[str, Any] = {"ehrenfest_mode": 0}
+    if ehrenfest_mode:
+        from .ehrenfest import (
+            DEBYE_LIO,
+            load_vibronic_model,
+            rollout_vibronic_thermal_ensemble,
+            sample_vibronic_initial_conditions,
+            solve_adiabatic_ground_state_at_q,
+        )
+        from .model import eval_neural_xc_potential, rollout_unitary_streaming_field
+
+        vib_cache_p = Path(str(getattr(args, "vib_cache", "")).strip())
+        vib = vib_loaded if ("vib_loaded" in locals() and vib_loaded is not None) else load_vibronic_model(vib_cache_p)
+        temp_k = float(getattr(args, "temp_k", 300.0))
+        n_ens_traj = int(getattr(args, "n_ens_traj", 16))
+        vis_amp_arg = float(getattr(args, "vib_vis_amp", 0.0))
+        vis_amp = vis_amp_arg if vis_amp_arg > 0.0 else (4.0 if case == "hcl" else (24.0 if case == "crambin" else 16.0))
+        method_label = f"GL4-IP Ehrenfest {temp_k:.0f}K ({vib.n_modes} modes)"
+
+        # Representative live moving-nuclei trajectory initialized from a typical 300 K Wigner sample
+        q0_pair, p0_pair = sample_vibronic_initial_conditions(vib, n_traj=2, temp_k=temp_k, sampling="wigner", seed=7)
+        q0_vis = jnp.asarray(q0_pair[0], dtype=jnp.float64)
+        p0_vis = jnp.asarray(p0_pair[0], dtype=jnp.float64)
+        g_mo_64 = jnp.asarray(vib.g_mo, dtype=jnp.float64)
+        d_mo_64 = jnp.asarray(vib.d_mo, dtype=jnp.float64)
+        g_mo_w = g_mo_64.astype(work_rdtype)
+        d_mo_w = d_mo_64.astype(work_rdtype)
+        omega2_64 = jnp.asarray(vib.omega_eff_au ** 2, dtype=jnp.float64)
+        z_eff_64 = jnp.asarray(vib.z_eff_au, dtype=jnp.float64)
+        eps_64 = space.eps.astype(jnp.float64)
+        b_sym_vis = _build_sym_modes(params, cfg).astype(work_rdtype)
+        rho_init_64, psi_init_64 = solve_adiabatic_ground_state_at_q(params, cfg, space, b_sym_vis, g_mo_64, q0_vis)
+        rho_init_re_64 = jnp.real(rho_init_64).astype(jnp.float64)
+        rho_init_re_f32 = rho_init_re_64.astype(jnp.float32)
+
+        def _ehr_force_energy(sp_w, b_s, rho_re, q_v, p_v, e_v):
+            dr = rho_re - rho0_re_64
+            df_w, _ = eval_neural_xc_potential(params, cfg, sp_w, b_s, dr.astype(work_rdtype), mem=None, include_hartree=cfg.use_exact_hartree)
+            df64 = df_w.astype(jnp.float64)
+            e_free = jnp.sum(eps_64 * jnp.diagonal(dr, axis1=-2, axis2=-1))
+            e_hxc = 0.5 * jnp.sum(dr * df64)
+            tr_g = jnp.einsum("ksab,sab->k", g_mo_64, dr)
+            e_el = e_free + e_hxc + jnp.dot(q_v, tr_g)
+            e_nuc = 0.5 * jnp.sum(p_v * p_v) + 0.5 * jnp.sum(omega2_64 * q_v * q_v)
+            v_q = jnp.einsum("k,ksab->sab", q_v, g_mo_64)
+            h_el = jax.vmap(jnp.diag)(eps_64) + df64 + v_q + jnp.einsum("d,sdab->sab", e_v, sp_w.dip_mo.astype(jnp.float64))
+            f_nac = 2.0 * jnp.einsum("ksab,sba->k", d_mo_64, jnp.matmul(rho_re, h_el))
+            f_k = -omega2_64 * q_v - tr_g + f_nac + jnp.einsum("kd,d->k", z_eff_64, e_v)
+            return f_k, e_el, e_nuc
+
+        ef_all, ec1_all, ec12_all = build_streaming_field_nodes(pulse, n_macro_exec, dt_macro, q_sub=max(k_roll, 16))
+        q_half_e = (ef_all.shape[1] - 1) // 2
+        f0_vis, e_el0_v, e_nuc0_v = _ehr_force_energy(space, b_sym_vis, rho_init_re_64, q0_vis, p0_vis, ef_all[0, 0, :])
+        dip0_vis = np.asarray(space.dipole_from_active(rho_init_64) + jnp.einsum("k,kd->d", q0_vis, z_eff_64) * DEBYE_LIO, dtype=np.float64)
+
+        def _rollout_ehrenfest_vis(p_dict, hv, ef_a, ec1_a, ec12_a):
+            sp_w = _rehydrate_space(hv)
+            b_sym = _build_sym_modes(p_dict, cfg).astype(work_rdtype)
+            mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
+            cdt_w = jnp.complex64 if work_rdtype == jnp.float32 else jnp.complex128
+
+            def _vpack(ef_i, ec1_i, ec12_i):
+                has_e = jnp.max(jnp.abs(ef_i)) > 1e-15
+
+                def _nz(_):
+                    if not sp_w.open_shell:
+                        return (
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i, dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i[: q_half_e + 1], 0.5 * dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ef_i[q_half_e:], 0.5 * dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ec1_i, GL_C1 * dt_macro, sign_val)[None],
+                            compute_filon_field_matrix(sp_w.eps[0], sp_w.dip_mo[0], ec12_i, (GL_C2 - GL_C1) * dt_macro, sign_val)[None],
+                        )
+                    return tuple(
+                        jnp.stack(
+                            [compute_filon_field_matrix(sp_w.eps[s], sp_w.dip_mo[s], arr, d_i, sign_val) for s in range(2)],
+                            axis=0,
+                        )
+                        for arr, d_i in [
+                            (ef_i, dt_macro),
+                            (ef_i[: q_half_e + 1], 0.5 * dt_macro),
+                            (ef_i[q_half_e:], 0.5 * dt_macro),
+                            (ec1_i, GL_C1 * dt_macro),
+                            (ec12_i, (GL_C2 - GL_C1) * dt_macro),
+                        ]
+                    )
+
+                def _zr(_):
+                    z = jnp.zeros((cfg.n_spin, cfg.r_dim, cfg.r_dim), dtype=jnp.complex128)
+                    return z, z, z, z, z
+
+                return jax.lax.cond(has_e, _nz, _zr, None)
+
+            ef_b = ef_a.reshape((n_saved, n_mull_per_frame, mull_stride) + ef_a.shape[1:])
+            ec1_b = ec1_a.reshape((n_saved, n_mull_per_frame, mull_stride) + ec1_a.shape[1:])
+            ec12_b = ec12_a.reshape((n_saved, n_mull_per_frame, mull_stride) + ec12_a.shape[1:])
+
+            def _sub_step(c, inp):
+                psi_c, mem_c, q_c, p_c, f_c = c
+                ef_i, ec1_i, ec12_i = inp
+                p_half = p_c + (0.5 * dt_macro) * f_c
+                q_mid = q_c + (0.5 * dt_macro) * p_half
+                hv_re = jnp.einsum("k,ksab->sab", q_mid.astype(work_rdtype), g_mo_w).astype(cdt_w)
+                hv_im = jnp.einsum("k,ksab->sab", p_half.astype(work_rdtype), d_mo_w).astype(cdt_w)
+                h_vib = hv_re + jnp.asarray(1j * sign_val, dtype=cdt_w) * hv_im
+                vp = _vpack(ef_i, ec1_i, ec12_i)
+                (psi_n, mem_n), (dip_el, _, _) = unitary_step_orbital(
+                    p_dict, cfg, sp_w, b_sym, occ_mask_dev, (psi_c, mem_c), vp, h_extra=h_vib
+                )
+                q_n = q_c + dt_macro * p_half
+                rho_re_n = sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex128))
+                f_n, e_el_n, _ = _ehr_force_energy(sp_w, b_sym, rho_re_n, q_n, p_half, ef_i[-1, :])
+                p_n = p_half + (0.5 * dt_macro) * f_n
+                e_nuc_n = 0.5 * jnp.sum(p_n * p_n) + 0.5 * jnp.sum(omega2_64 * q_n * q_n)
+                dip_n = dip_el + jnp.einsum("k,kd->d", q_n, z_eff_64) * DEBYE_LIO
+                return (psi_n, mem_n, q_n, p_n, f_n), (dip_n, q_n, e_el_n, e_nuc_n)
+
+            def _mull_blk(c, blk):
+                cn, (dips_s, qs_s, eels_s, enucs_s) = jax.lax.scan(_sub_step, c, blk)
+                dr_s = (sp_w.rho_real_from_orbitals(cn[0]) - rho_init_re_64).astype(jnp.float32) if use_fp64_mull else (
+                    sp_w.rho_real_from_orbitals(cn[0].astype(jnp.complex64)) - rho_init_re_f32
+                )
+                dn_s = _mull_from_dr(dr_s)
+                return cn, (dips_s, dn_s, qs_s, eels_s, enucs_s)
+
+            def _frame_blk(carry, fblk):
+                psi_c, mem_c, q_c, p_c, f_c, m_tr, m_id = carry
+                (psi_n, mem_n, q_n, p_n, f_n), (dips_f, dn_f, qs_f, eels_f, enucs_f) = jax.lax.scan(
+                    _mull_blk, (psi_c, mem_c, q_c, p_c, f_c), fblk
+                )
+                dr_f32 = (sp_w.rho_real_from_orbitals(psi_n) - rho_init_re_64).astype(jnp.float32) if use_fp64_mull else (
+                    sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64)) - rho_init_re_f32
+                )
+                tr_e, idem_e = _orb_invariants(psi_n)
+                return (psi_n, mem_n, q_n, p_n, f_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (
+                    dips_f, dn_f, dr_f32, qs_f, eels_f, enucs_f
+                )
+
+            (_, _, _, _, _, max_tr, max_idem), (dips_all, dn_all, dr_f, qs_all, eels_all, enucs_all) = jax.lax.scan(
+                _frame_blk,
+                (psi_init_64, mem0, q0_vis, p0_vis, f0_vis, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
+                (ef_b, ec1_b, ec12_b),
+            )
+            return dips_all, dn_all, dr_f, qs_all, eels_all, enucs_all, max_tr, max_idem
+
+        print(f"    [Ehrenfest] Running live moving-nuclei trajectory ({temp_k:.0f} K, {vib.n_modes} modes) + clamped & {n_ens_traj}-traj ensemble...", flush=True)
+        t_r0 = time.perf_counter()
+        dips_all, dn_all, dr_f, qs_all, eels_all, enucs_all, max_tr, max_idem = jax.jit(_rollout_ehrenfest_vis)(
+            params, heavy_dev, ef_all, ec1_all, ec12_all
+        )
+        dips_all.block_until_ready()
+        t_roll_s = time.perf_counter() - t_r0
+
+        dips_vis_full = np.vstack([dip0_vis[None, :], np.asarray(dips_all, dtype=np.float64).reshape((n_macro_exec, 3))])
+        dn_full_np = np.concatenate(
+            [np.zeros((1, space.n_spin, natom), dtype=np.float32), np.asarray(dn_all, dtype=np.float32).reshape((-1, space.n_spin, natom))],
+            axis=0,
+        )
+        dr_frames_np = np.concatenate(
+            [np.zeros((1, space.n_spin, space.r_dim, space.r_dim), dtype=np.float32), np.asarray(dr_f, dtype=np.float32)],
+            axis=0,
+        )
+        q_full_np = np.vstack([np.asarray(q0_vis)[None, :], np.asarray(qs_all, dtype=np.float64).reshape((n_macro_exec, vib.n_modes))])
+        e_el_full = np.concatenate([[float(e_el0_v)], np.asarray(eels_all, dtype=np.float64).reshape((-1,))])
+        e_nuc_full = np.concatenate([[float(e_nuc0_v)], np.asarray(enucs_all, dtype=np.float64).reshape((-1,))])
+        e_tot_full = e_el_full + e_nuc_full
+        t_pulse_off = max(
+            float(np.max(pulse.t_end)),
+            float(np.max(pulse.t0 + 8.0 * pulse.sigma)),
+        )
+        t_end_e_idx = min(len(e_tot_full) - 2, max(25, int(np.ceil((t_pulse_off + 2.0) / dt_macro))))
+        e_tot_drift_ha = float(np.max(np.abs(e_tot_full[t_end_e_idx:] - e_tot_full[t_end_e_idx])))
+        tr_max_v = float(max_tr)
+        idem_max_v = float(max_idem)
+        del dips_all, dn_all, dr_f, qs_all, eels_all, enucs_all
+
+        # Compute exact per-frame 3D moving nuclear positions & real-pm key bond trace!
+        q_frames_np = q_full_np[::frame_stride]
+        rqm_frames_bohr = vib.coords0_bohr[None, :, :] + np.einsum("fk,kac->fac", q_frames_np, vib.modes_cart)
+        # Instantaneous RMS nuclear displacement (pm) across all atoms
+        # Avoid allocating (n_macro, N_atom, 3) for 642 atoms: ||sum_k q_k v_k||^2 = sum_{j,k} q_j q_k G_{jk}!
+        v_gram = np.einsum("jac,kac->jk", vib.modes_cart, vib.modes_cart) / float(natom)  # (K, K)
+        rms_nuc_disp_pm = np.sqrt(np.maximum(np.einsum("tj,jk,tk->t", q_full_np, v_gram, q_full_np), 0.0)) * (BOHR_TO_ANG * 100.0)
+
+        # Pick chemically prominent active bond (automatically from covalent/coordination bonds!)
+        meta_b = detect_bonds_and_fragments(rqm_bohr * BOHR_TO_ANG, iz, case)
+        cand_bonds = [tuple(map(int, b)) for b in meta_b["coord_bonds"]] + [tuple(map(int, b)) for b in meta_b["cov_bonds"]]
+        best_pair = (0, 1)
+        best_amp = -1.0
+        for bi, bj in cand_bonds:
+            dv_pair = vib.modes_cart[:, bi, :] - vib.modes_cart[:, bj, :]  # (K, 3)
+            r0_ij = rqm_bohr[bi] - rqm_bohr[bj]
+            r0_nrm = max(float(np.linalg.norm(r0_ij)), 1e-8)
+            u_ij = r0_ij / r0_nrm
+            proj_k = dv_pair @ u_ij  # (K,)
+            amp_b = float(np.max(np.abs(q_frames_np @ proj_k)))
+            if amp_b > best_amp:
+                best_amp = amp_b
+                best_pair = (bi, bj)
+        bi, bj = best_pair
+        r0_ij = rqm_bohr[bi] - rqm_bohr[bj]
+        dv_pair = vib.modes_cart[:, bi, :] - vib.modes_cart[:, bj, :]
+        r_ij_t = r0_ij[None, :] + q_full_np @ dv_pair  # (T, 3)
+        bond_trace_pm = (np.linalg.norm(r_ij_t, axis=-1) - float(np.linalg.norm(r0_ij))) * (BOHR_TO_ANG * 100.0)
+        bond_trace_label = f"{Z_TO_SYM.get(int(iz[bi]), str(iz[bi]))}{bi+1}–{Z_TO_SYM.get(int(iz[bj]), str(iz[bj]))}{bj+1} ΔR"
+        if case == "hcl":
+            bond_trace_label = "H–Cl Bond ΔR"
+
+        # Run Clamped-Nuclei baseline & 300 K Wigner Thermal Ensemble for Panel 1 & Panel 2!
+        cl_res = jax.jit(lambda: rollout_unitary_streaming_field(params, cfg, space, ef_all, ec1_all, ec12_all))()
+        dips_clamped_full = np.asarray(cl_res["dipoles"], dtype=np.float64)
+        del cl_res
+        ens_bs = 4 if case == "crambin" else min(8, n_ens_traj)
+        ens_res = rollout_vibronic_thermal_ensemble(
+            params, cfg, space, vib, pulse, n_macro_exec,
+            n_traj=n_ens_traj, temp_k=temp_k, sampling="wigner", seed=42,
+            include_g0=False, include_nac=True, subtract_thermal_bg=True,
+            batch_size=ens_bs, q_sub=max(k_roll, 16),
+        )
+        dips_ens300_full = np.asarray(ens_res["dipoles_induced_mean"], dtype=np.float64)
+        tr_max_v = max(tr_max_v, float(ens_res["trace_err_max"]))
+        idem_max_v = max(idem_max_v, float(ens_res["idempotency_max"]))
+        print(
+            f"    [Ehrenfest] Single live={t_roll_s:.2f}s | 300K ensemble ({n_ens_traj}x2 traj)={ens_res['wall_s']:.1f}s | "
+            f"ΔE_tot={e_tot_drift_ha:.2e} Ha | {bond_trace_label} max={np.max(np.abs(bond_trace_pm)):.2f} pm | "
+            f"RMS disp={np.mean(rms_nuc_disp_pm):.2f} pm",
+            flush=True,
+        )
+        # Use ensemble-averaged induced dipole as primary dipole signal for crisp 300 K spectrum & dephasing!
+        dips_full_np = dips_ens300_full
+        dips_np = dips_full_np[::frame_stride]
+        dn_spin_np = dn_full_np[::n_mull_per_frame]
+        ehr_extra = {
+            "ehrenfest_mode": 1,
+            "temp_k": float(temp_k),
+            "n_vib_modes": int(vib.n_modes),
+            "bo_freqs_cm1": np.asarray(vib.freqs_bo_cm1, dtype=np.float64),
+            "vib_vis_amp": float(vis_amp),
+            "rqm_frames_bohr": rqm_frames_bohr.astype(np.float64),
+            "dips_clamped_full": dips_clamped_full.astype(np.float64),
+            "dips_vis_full": dips_vis_full.astype(np.float64),
+            "bond_trace_pm": bond_trace_pm.astype(np.float64),
+            "bond_trace_label": bond_trace_label,
+            "rms_nuc_disp_pm": rms_nuc_disp_pm.astype(np.float64),
+            "e_tot_drift_ha": float(e_tot_drift_ha),
+            "e_nuc_full": e_nuc_full.astype(np.float64),
+            "n_ens_traj": int(n_ens_traj),
+        }
+        del ens_res
+    elif use_two_phase:
         # Phase 1: Laser-on frames with exact Filon quadrature; Phase 2: Chunked field-free (v_pack=None) fast path!
         t_end_p_au = float(np.asarray(pulse.t_end)[0])
         n_pump_frames = min(n_saved, max(1, int(np.ceil((t_end_p_au + 1.0) / (frame_stride * dt_macro)))))
@@ -1167,6 +1447,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         trace_err_max=float(tr_max_v),
         idempotency_max=float(idem_max_v),
         precision_label=f"{cfg.precision} q={q_dtype_eff}",
+        **ehr_extra,
     )
     print(f"  Saved animation data bundle -> {bundle_path} ({bundle_path.stat().st_size / 1e6:.1f} MB)", flush=True)
     return bundle_path
@@ -1251,7 +1532,14 @@ def _render_single_frame(frame_idx: int) -> bytes:
     st = _RENDER_STATE
     case = st["case"]
     iz = st["iz"]
-    u_at, v_at, w_at = st["u_at"], st["v_at"], st["w_at"]
+    ehrenfest_mode = bool(st.get("ehrenfest_mode", False))
+    u_at_eq, v_at_eq, w_at_eq = st["u_at"], st["v_at"], st["w_at"]
+    if ehrenfest_mode and st.get("u_at_frames") is not None:
+        u_at = st["u_at_frames"][frame_idx]
+        v_at = st["v_at_frames"][frame_idx]
+        w_at = st["w_at_frames"][frame_idx]
+    else:
+        u_at, v_at, w_at = u_at_eq, v_at_eq, w_at_eq
     u_lin, v_lin = st["u_lin_ang"], st["v_lin_ang"]
     rho_2d = st["rho_diff_2d"][frame_idx]
     dq = st["dq_mull"][frame_idx]
@@ -1351,6 +1639,19 @@ def _render_single_frame(frame_idx: int) -> bytes:
     w_min, w_max = float(np.min(w_at)), float(np.max(w_at))
     w_span = max(w_max - w_min, 1e-3)
     depth_norm = (w_at - w_min) / w_span
+
+    # In Ehrenfest mode, draw faint equilibrium ghost skeleton underneath moving bonds/atoms!
+    if ehrenfest_mode and len(cov_bonds) > 0:
+        segs_eq = np.stack(
+            [
+                np.column_stack([u_at_eq[cov_bonds[:, 0]], v_at_eq[cov_bonds[:, 0]]]),
+                np.column_stack([u_at_eq[cov_bonds[:, 1]], v_at_eq[cov_bonds[:, 1]]]),
+            ],
+            axis=1,
+        )
+        ax_m.add_collection(
+            LineCollection(segs_eq, colors="#64748B", linewidths=(0.6 if case == "crambin" else 1.2), linestyles="dotted", alpha=0.28, zorder=2.6)
+        )
 
     if len(cov_bonds) > 0:
         b_depth = 0.5 * (depth_norm[cov_bonds[:, 0]] + depth_norm[cov_bonds[:, 1]])
@@ -1490,6 +1791,21 @@ def _render_single_frame(frame_idx: int) -> bytes:
     ax_m.plot([sx0, sx0 + bar_ang], [sy0, sy0], color="#E2E8F0", linewidth=2.2, zorder=7)
     ax_m.text(sx0 + 0.5 * bar_ang, sy0 + 0.042 * v_lim, f"{bar_ang:.1f} Å", color="#E2E8F0", fontsize=8.2, ha="center", zorder=7)
 
+    if ehrenfest_mode:
+        rms_now = float(st["rms_nuc_disp_pm"][k_plot_now])
+        b_now = float(st["bond_trace_pm"][k_plot_now])
+        n_vm = int(st["n_vib_modes"])
+        m_lbl = "mode" if n_vm == 1 else "modes"
+        ax_m.text(
+            0.982, 0.905,
+            f"Ehrenfest {st['temp_k']:.0f} K · {n_vm} DFT {m_lbl} · ×{st['vib_vis_amp']:.0f} visual\n"
+            f"{st['bond_trace_label']}: {b_now:+.2f} pm · RMS disp: {rms_now:.2f} pm",
+            transform=ax_m.transAxes, ha="right", va="top",
+            color="#A7F3D0", fontsize=7.5, fontweight="bold", family="DejaVu Sans Mono",
+            bbox=dict(boxstyle="round,pad=0.35", facecolor="#0B1324", edgecolor="#10B981", alpha=0.88, linewidth=1.0),
+            zorder=8.5,
+        )
+
     # Color-coded legend pill at top of molecular canvas
     from matplotlib.lines import Line2D
     leg_handles = [
@@ -1524,7 +1840,32 @@ def _render_single_frame(frame_idx: int) -> bytes:
     # ---------------- Right Telemetry Panel 1: Live Sharpening UV-Vis Spectrum (long mode) OR Laser E(t) ----------------
     ax1 = fig.add_subplot(gs[0, 1])
     ax1.set_facecolor("#111827")
-    if is_long_mode:
+    if ehrenfest_mode:
+        e_lo, e_hi = st["e_min_ev"], st["e_max_ev"]
+        ev_grid, spec_cur = _compute_uvvis_np(
+            d_dip_plot[: max(12, k_plot_now + 1)], st["dt_macro"], e_min_ev=e_lo, e_max_ev=e_hi
+        )
+        s_peak_cur = float(np.max(spec_cur))
+        spec_norm = (spec_cur / s_peak_cur) if s_peak_cur > 1e-12 else spec_cur
+        ax1.plot(
+            st["ev_clamped_full"], st["spec_clamped_full"], color="#F59E0B", lw=1.15, ls="--", alpha=0.86,
+            label="Clamped Nuclei",
+        )
+        ax1.fill_between(ev_grid, 0.0, spec_norm, color="#34D399", alpha=0.24)
+        ax1.plot(ev_grid, spec_norm, color="#34D399", lw=1.40, label=f"Ehrenfest {st['temp_k']:.0f}K ({t_now:.1f} fs)")
+        ax1.set_title(
+            f"Clamped vs {st['temp_k']:.0f} K Ehrenfest Spectrum (Vibronic Broadening)",
+            color="#E2E8F0", fontsize=8.7, fontweight="bold", pad=4,
+        )
+        ax1.set_xlabel("Excitation Energy [eV]", color="#94A3B8", fontsize=7.5, labelpad=1)
+        ax1.set_xlim(e_lo, e_hi)
+        ax1.set_ylim(0.0, 1.24)
+        ax1.set_yticks([0.0, 0.5, 1.0])
+        ax1.legend(
+            loc="upper right", fontsize=6.9, frameon=True, facecolor="#111827",
+            edgecolor="none", framealpha=0.82, labelcolor="#CBD5E1", ncol=2,
+        )
+    elif is_long_mode:
         e_lo, e_hi = st["e_min_ev"], st["e_max_ev"]
         ev_grid, spec_cur = _compute_uvvis_np(
             d_dip_plot[: max(12, k_plot_now + 1)], st["dt_macro"], e_min_ev=e_lo, e_max_ev=e_hi
@@ -1598,48 +1939,81 @@ def _render_single_frame(frame_idx: int) -> bytes:
     lw_c = 0.45 if is_ultra_long else 0.85
     al_c = 0.52 if is_ultra_long else 0.75
     step_d = st["dip_draw_step"]
-    ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 0], color="#38BDF8", lw=lw_c, alpha=al_c, label="Δμ_x")
-    ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 1], color="#F472B6", lw=lw_c, alpha=al_c, label="Δμ_y")
-    ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 2], color="#FBBF24", lw=lw_c, alpha=al_c, label="Δμ_z")
-    if is_ultra_long:
-        env_p = st["d_env_plot"]
-        ax2.plot(t_fs_plot[: k_plot_now + 1 : step_d], env_p[: k_plot_now + 1 : step_d], color="#F8FAFC", lw=1.35, alpha=0.95, label="Beat Env.")
-        ax2.scatter([t_now], [env_p[k_plot_now]], color="#F472B6", s=28, zorder=5)
+    if ehrenfest_mode and st.get("d_clamped_env") is not None:
+        cl_env = st["d_clamped_env"]
+        ehr_env = st["d_env_plot"]
+        ax2.plot(t_fs_plot[::step_d], cl_env[::step_d], color="#F59E0B", lw=0.95, ls="--", alpha=0.68, label="Clamped |Δμ|")
+        ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 0], color="#38BDF8", lw=0.65, alpha=0.55, label="Ehr Δμ_x")
+        ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 1], color="#F472B6", lw=0.65, alpha=0.50, label="Ehr Δμ_y")
+        ax2.plot(t_fs_plot[: k_plot_now + 1 : step_d], ehr_env[: k_plot_now + 1 : step_d], color="#34D399", lw=1.45, alpha=0.96, label="300K Env.")
+        ax2.scatter([t_now], [ehr_env[k_plot_now]], color="#34D399", s=28, zorder=5)
+        ax2.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
+        ax2.set_title(f"Dipole Vibronic Decoherence: Clamped vs {st['temp_k']:.0f} K Ensemble [Debye]", color="#E2E8F0", fontsize=8.6, fontweight="bold", pad=4)
+        ax2.set_xlim(0.0, float(t_fs[-1]))
+        ax2.set_ylim(-1.15 * d_max, 1.15 * d_max)
+        ax2.legend(loc="upper right", fontsize=6.6, frameon=True, facecolor="#111827", edgecolor="none", framealpha=0.80, labelcolor="#CBD5E1", ncol=4)
     else:
-        ax2.plot(t_fs_plot[: k_plot_now + 1], d_mag_p[: k_plot_now + 1], color="#F8FAFC", lw=1.25, alpha=0.92, label="|Δμ|")
-        ax2.scatter([t_now], [d_mag_p[k_plot_now]], color="#F472B6", s=28, zorder=5)
-    ax2.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
-    ax2.set_title("Induced Molecular Dipole Δμ(t) [Debye]", color="#E2E8F0", fontsize=9.2, fontweight="bold", pad=4)
-    ax2.set_xlim(0.0, float(t_fs[-1]))
-    ax2.set_ylim(-1.15 * d_max, 1.15 * d_max)
-    ax2.legend(
-        loc="upper right", fontsize=6.7, frameon=True, facecolor="#111827",
-        edgecolor="none", framealpha=0.78, labelcolor="#CBD5E1", ncol=5 if is_long_mode else 4,
-    )
+        ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 0], color="#38BDF8", lw=lw_c, alpha=al_c, label="Δμ_x")
+        ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 1], color="#F472B6", lw=lw_c, alpha=al_c, label="Δμ_y")
+        ax2.plot(t_fs_plot[::step_d], d_dip_plot[::step_d, 2], color="#FBBF24", lw=lw_c, alpha=al_c, label="Δμ_z")
+        if is_ultra_long:
+            env_p = st["d_env_plot"]
+            ax2.plot(t_fs_plot[: k_plot_now + 1 : step_d], env_p[: k_plot_now + 1 : step_d], color="#F8FAFC", lw=1.35, alpha=0.95, label="Beat Env.")
+            ax2.scatter([t_now], [env_p[k_plot_now]], color="#F472B6", s=28, zorder=5)
+        else:
+            ax2.plot(t_fs_plot[: k_plot_now + 1], d_mag_p[: k_plot_now + 1], color="#F8FAFC", lw=1.25, alpha=0.92, label="|Δμ|")
+            ax2.scatter([t_now], [d_mag_p[k_plot_now]], color="#F472B6", s=28, zorder=5)
+        ax2.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
+        ax2.set_title("Induced Molecular Dipole Δμ(t) [Debye]", color="#E2E8F0", fontsize=9.2, fontweight="bold", pad=4)
+        ax2.set_xlim(0.0, float(t_fs[-1]))
+        ax2.set_ylim(-1.15 * d_max, 1.15 * d_max)
+        ax2.legend(
+            loc="upper right", fontsize=6.7, frameon=True, facecolor="#111827",
+            edgecolor="none", framealpha=0.78, labelcolor="#CBD5E1", ncol=5 if is_long_mode else 4,
+        )
 
-    # ---------------- Right Telemetry Panel 3: Fragment Charge & Spin Transfer ----------------
+    # ---------------- Right Telemetry Panel 3: Nuclear Vibrational Motion (Ehrenfest) OR Fragment Charge Transfer ----------------
     ax3 = fig.add_subplot(gs[2, 1])
     ax3.set_facecolor("#111827")
     ax3.axhline(0.0, color="#334155", lw=0.8)
-    if is_long_mode and st["pump_end_fs"] > 0.0:
-        ax3.axvspan(0.0, st["pump_end_fs"], color="#84CC16", alpha=0.12)
-    lw_f_bg = 0.55 if is_ultra_long else 0.9
-    lw_f_fg = 0.85 if is_ultra_long else 1.35
-    for f_name, f_col, f_ser in frag_dq:
-        ax3.plot(t_fs_mull, f_ser, color=f_col, lw=lw_f_bg, alpha=0.25)
-        ax3.plot(t_fs_mull[: k_mull_now + 1], f_ser[: k_mull_now + 1], color=f_col, lw=lw_f_fg, label=f_name)
-        ax3.scatter([t_now], [f_ser[k_mull_now]], color=f_col, s=24, zorder=5)
-    if fe_spin_me is not None:
-        ax3.plot(t_fs_mull[: k_mull_now + 1], fe_spin_me[: k_mull_now + 1], color="#FDE047", lw=0.95 if is_ultra_long else 1.1, ls=":", label="Fe ΔSpin")
-    ax3.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
-    ax3.set_title("Fragment Mulliken Charge Transfer ΔQ(t) [me⁻]", color="#E2E8F0", fontsize=9.2, fontweight="bold", pad=4)
-    ax3.set_xlabel("Time [fs]", color="#94A3B8", fontsize=8.5)
-    ax3.set_xlim(0.0, float(t_fs[-1]))
-    ax3.set_ylim(-1.20 * st["frag_max_me"], 1.48 * st["frag_max_me"])
-    ax3.legend(
-        loc="upper right", fontsize=6.8, frameon=True, facecolor="#111827",
-        edgecolor="none", framealpha=0.80, labelcolor="#CBD5E1", ncol=2,
-    )
+    if ehrenfest_mode:
+        b_tr = st["bond_trace_pm"]
+        r_tr = st["rms_nuc_disp_pm"]
+        ax3.plot(t_fs_plot[::step_d], b_tr[::step_d], color="#34D399", lw=0.75, alpha=0.28)
+        ax3.plot(t_fs_plot[: k_plot_now + 1 : step_d], b_tr[: k_plot_now + 1 : step_d], color="#34D399", lw=1.45, label=st["bond_trace_label"])
+        ax3.scatter([t_now], [b_tr[k_plot_now]], color="#34D399", s=28, zorder=5)
+        ax3.plot(t_fs_plot[: k_plot_now + 1 : step_d], r_tr[: k_plot_now + 1 : step_d], color="#A78BFA", lw=1.15, ls="--", label="All-atom RMS disp")
+        ax3.scatter([t_now], [r_tr[k_plot_now]], color="#A78BFA", s=22, zorder=5)
+        ax3.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
+        y_lim_pm = max(0.5, 1.25 * max(float(np.max(np.abs(b_tr))), float(np.max(r_tr))))
+        ax3.set_title(
+            f"Live Nuclear Motion [pm]  (Symplectic ΔE_tot = {st['e_tot_drift_ha']:.1e} Ha)",
+            color="#E2E8F0", fontsize=8.6, fontweight="bold", pad=4,
+        )
+        ax3.set_xlabel("Time [fs]", color="#94A3B8", fontsize=8.5)
+        ax3.set_xlim(0.0, float(t_fs[-1]))
+        ax3.set_ylim(-y_lim_pm, 1.15 * y_lim_pm)
+        ax3.legend(loc="upper right", fontsize=6.9, frameon=True, facecolor="#111827", edgecolor="none", framealpha=0.82, labelcolor="#CBD5E1", ncol=2)
+    else:
+        if is_long_mode and st["pump_end_fs"] > 0.0:
+            ax3.axvspan(0.0, st["pump_end_fs"], color="#84CC16", alpha=0.12)
+        lw_f_bg = 0.55 if is_ultra_long else 0.9
+        lw_f_fg = 0.85 if is_ultra_long else 1.35
+        for f_name, f_col, f_ser in frag_dq:
+            ax3.plot(t_fs_mull, f_ser, color=f_col, lw=lw_f_bg, alpha=0.25)
+            ax3.plot(t_fs_mull[: k_mull_now + 1], f_ser[: k_mull_now + 1], color=f_col, lw=lw_f_fg, label=f_name)
+            ax3.scatter([t_now], [f_ser[k_mull_now]], color=f_col, s=24, zorder=5)
+        if fe_spin_me is not None:
+            ax3.plot(t_fs_mull[: k_mull_now + 1], fe_spin_me[: k_mull_now + 1], color="#FDE047", lw=0.95 if is_ultra_long else 1.1, ls=":", label="Fe ΔSpin")
+        ax3.axvline(t_now, color="#F8FAFC", lw=1.2, ls="--", alpha=0.85)
+        ax3.set_title("Fragment Mulliken Charge Transfer ΔQ(t) [me⁻]", color="#E2E8F0", fontsize=9.2, fontweight="bold", pad=4)
+        ax3.set_xlabel("Time [fs]", color="#94A3B8", fontsize=8.5)
+        ax3.set_xlim(0.0, float(t_fs[-1]))
+        ax3.set_ylim(-1.20 * st["frag_max_me"], 1.48 * st["frag_max_me"])
+        ax3.legend(
+            loc="upper right", fontsize=6.8, frameon=True, facecolor="#111827",
+            edgecolor="none", framealpha=0.80, labelcolor="#CBD5E1", ncol=2,
+        )
 
     for ax in (ax1, ax2, ax3):
         ax.tick_params(colors="#94A3B8", labelsize=7.6)
@@ -1764,6 +2138,46 @@ def run_render(args: argparse.Namespace) -> None:
     est_fort_s = (n_exact_steps if case == "crambin" else (n_exact_steps + 180)) * float(d["fort_ms_per_step"]) / 1000.0
     est_neural_s = float(d["roll_wall_s"])
 
+    # Unpack optional Ehrenfest moving-nuclei & Clamped-vs-300K comparison arrays
+    ehrenfest_mode = int(d["ehrenfest_mode"]) == 1 if "ehrenfest_mode" in d.files else False
+    u_at_frames = v_at_frames = w_at_frames = None
+    ev_clamped_full = spec_clamped_full = np.zeros((0,), dtype=np.float64)
+    d_clamped_env = None
+    bond_trace_pm = rms_nuc_disp_pm = np.zeros_like(t_fs_plot)
+    bond_trace_label = ""
+    temp_k_r = 0.0
+    n_vib_modes_r = 0
+    vib_vis_amp_r = 1.0
+    e_tot_drift_ha_r = 0.0
+    if ehrenfest_mode:
+        temp_k_r = float(d["temp_k"])
+        n_vib_modes_r = int(d["n_vib_modes"])
+        vib_vis_amp_r = float(d["vib_vis_amp"])
+        e_tot_drift_ha_r = float(d["e_tot_drift_ha"])
+        bond_trace_pm = np.asarray(d["bond_trace_pm"], dtype=np.float64)
+        bond_trace_label = str(d["bond_trace_label"])
+        rms_nuc_disp_pm = np.asarray(d["rms_nuc_disp_pm"], dtype=np.float64)
+        rqm_f = np.asarray(d["rqm_frames_bohr"], dtype=np.float64)  # (N_frames, N_atom, 3)
+        rqm_vis = rqm_bohr[None, :, :] + vib_vis_amp_r * (rqm_f - rqm_bohr[None, :, :])
+        rel_f_ang = (rqm_vis - origin_bohr[None, None, :]) * BOHR_TO_ANG
+        u_at_frames = np.einsum("fac,c->fa", rel_f_ang, u_vec)
+        v_at_frames = np.einsum("fac,c->fa", rel_f_ang, v_vec)
+        w_at_frames = np.einsum("fac,c->fa", rel_f_ang, w_vec)
+        dips_cl = np.asarray(d["dips_clamped_full"], dtype=np.float64)
+        d_cl = dips_cl - dips_cl[0:1]
+        ev_c_f, s_c_f = _compute_uvvis_np(d_cl, dt_macro, e_min_ev=e_min_ev, e_max_ev=e_max_ev)
+        if np.max(s_c_f) > 1e-12:
+            ev_clamped_full = ev_c_f
+            spec_clamped_full = s_c_f / float(np.max(s_c_f))
+        win_e = max(11, int(round(1.5 / (dt_macro * FS_PER_AU))))
+        kern_e = np.ones(win_e, dtype=np.float64) / float(win_e)
+        d_cl_mag = np.linalg.norm(d_cl, axis=1)
+        d_clamped_env = np.sqrt(np.convolve(d_cl_mag ** 2, kern_e, mode="same")) * np.sqrt(2.0)
+        d_env_plot = np.sqrt(np.convolve(d_mag_plot ** 2, kern_e, mode="same")) * np.sqrt(2.0)
+        n_p_e = min(len(d_env_plot), int(round(1.0 / (dt_macro * FS_PER_AU))))
+        d_clamped_env[:n_p_e] = np.maximum(d_clamped_env[:n_p_e], d_cl_mag[:n_p_e])
+        d_env_plot[:n_p_e] = np.maximum(d_env_plot[:n_p_e], d_mag_plot[:n_p_e])
+
     state = {
         "case": case,
         "title": str(d["title"]),
@@ -1772,6 +2186,20 @@ def run_render(args: argparse.Namespace) -> None:
         "u_at": u_at,
         "v_at": v_at,
         "w_at": w_at,
+        "u_at_frames": u_at_frames,
+        "v_at_frames": v_at_frames,
+        "w_at_frames": w_at_frames,
+        "ehrenfest_mode": ehrenfest_mode,
+        "temp_k": temp_k_r,
+        "n_vib_modes": n_vib_modes_r,
+        "vib_vis_amp": vib_vis_amp_r,
+        "ev_clamped_full": ev_clamped_full,
+        "spec_clamped_full": spec_clamped_full,
+        "d_clamped_env": d_clamped_env,
+        "bond_trace_pm": bond_trace_pm,
+        "bond_trace_label": bond_trace_label,
+        "rms_nuc_disp_pm": rms_nuc_disp_pm,
+        "e_tot_drift_ha": e_tot_drift_ha_r,
         "u_vec": u_vec,
         "v_vec": v_vec,
         "u_lin_ang": np.asarray(d["u_lin_ang"], dtype=np.float32),
@@ -1916,6 +2344,13 @@ def main() -> None:
     ap.add_argument("--use-crpa", action="store_true")
     ap.add_argument("--no-crpa-dress-dipole", action="store_true")
     ap.add_argument("--q-dtype", choices=["auto", "fp64", "fp32", "fp16"], default="auto")
+    # Ehrenfest moving-nuclei & thermal ensemble options
+    ap.add_argument("--ehrenfest", action="store_true")
+    ap.add_argument("--vib-cache", default="")
+    ap.add_argument("--n-vib-modes", type=int, default=8)
+    ap.add_argument("--temp-k", type=float, default=300.0)
+    ap.add_argument("--n-ens-traj", type=int, default=16)
+    ap.add_argument("--vib-vis-amp", type=float, default=0.0)
     # Render options
     ap.add_argument("--data", default="py/neural_tddft_artifacts/anim_heme_data.npz")
     ap.add_argument("--out", default="py/neural_tddft_artifacts/anim_heme_tddft")

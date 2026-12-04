@@ -1,0 +1,188 @@
+{
+  "h2o_eq": {
+    "bo_freqs_cm1": [
+      1642.1,
+      3731.1,
+      3870.7
+    ]
+  },
+  "hcl": {
+    "horizon_fs": 96.76,
+    "n_modes": 1,
+    "method": "full_hessian",
+    "bo_freqs_cm1": [
+      3109.8
+    ],
+    "build_wall_s": 0.77,
+    "clamped_wall_s": 7.83,
+    "ehr0_wall_s": 9.92,
+    "ens300_wall_s": 44.73,
+    "ehr0_de_tot_ha": 2.77e-08,
+    "ehr0_tr_max": 3.02e-10,
+    "ens300_tr_max": 2.21e-10,
+    "ens300_idem_max": 4.57e-11,
+    "thermal_rms_disp_pm": 2.45,
+    "coh_clamped": 0.896,
+    "coh_300k": 0.516,
+    "peaks_clamped_ev": [
+      13.527
+    ],
+    "peaks_300k_ev": [
+      12.294,
+      13.09,
+      13.52,
+      13.899,
+      14.277
+    ]
+  },
+  "heme": {
+    "horizon_fs": 48.38,
+    "n_modes": 8,
+    "method": "fc_lanczos",
+    "bo_freqs_cm1": [
+      967.1,
+      1083.8,
+      1527.7,
+      1584.6,
+      1686.1,
+      2181.1,
+      2552.1,
+      3106.2
+    ],
+    "eff_freqs_cm1": [
+      1275.1,
+      1303.6,
+      2025.2,
+      2127.1,
+      2029.8,
+      2477.8,
+      2948.1,
+      3516.8
+    ],
+    "build_wall_s": 61.8,
+    "clamped_wall_s": 29.14,
+    "ehr0_wall_s": 37.66,
+    "ens300_wall_s": 327.59,
+    "ehr0_de_tot_ha": 2.3621955104806027e-10,
+    "ehr0_tr_max": 2.523847797419876e-11,
+    "ens300_tr_max": 1.1169731806148775e-10,
+    "ens300_idem_max": 9.793642824088417e-12,
+    "thermal_rms_disp_pm": 0.843,
+    "coh_clamped": 0.3464,
+    "coh_300k": 1.416,
+    "main_peak_clamped_ev": 6.5482,
+    "fwhm_clamped_ev": 0.6522,
+    "main_peak_300k_ev": 6.5613,
+    "fwhm_300k_ev": 1.5131,
+    "peaks_clamped_ev": [
+      3.091,
+      6.548,
+      7.174,
+      7.448,
+      7.774
+    ],
+    "peaks_300k_ev": [
+      3.013,
+      5.283,
+      6.561,
+      7.227,
+      7.761
+    ]
+  },
+  "gfp77": {
+    "horizon_fs": 48.38,
+    "n_modes": 8,
+    "method": "fc_lanczos",
+    "bo_freqs_cm1": [
+      1349.0,
+      1550.2,
+      1576.5,
+      1829.5,
+      1896.4,
+      2399.0,
+      3089.2,
+      3161.4
+    ],
+    "eff_freqs_cm1": [
+      1756.1,
+      1781.8,
+      1867.6,
+      2087.2,
+      2208.3,
+      2725.2,
+      3438.7,
+      3478.8
+    ],
+    "build_wall_s": 211.8,
+    "clamped_wall_s": 18.48,
+    "ehr0_wall_s": 23.22,
+    "ens300_wall_s": 166.0,
+    "ehr0_de_tot_ha": 6.007448517007516e-11,
+    "ehr0_tr_max": 8.526512829121202e-13,
+    "ens300_tr_max": 6.491518433904275e-11,
+    "ens300_idem_max": 2.609497943347185e-11,
+    "thermal_rms_disp_pm": 0.93,
+    "coh_clamped": 0.5544,
+    "coh_300k": 0.4092,
+    "main_peak_clamped_ev": 6.0134,
+    "fwhm_clamped_ev": 0.7566,
+    "main_peak_300k_ev": 6.0004,
+    "fwhm_300k_ev": 1.2914,
+    "peaks_clamped_ev": [
+      5.166,
+      6.013,
+      6.535,
+      7.409,
+      7.735
+    ],
+    "peaks_300k_ev": [
+      5.166,
+      6.0,
+      6.548,
+      7.435,
+      7.722
+    ]
+  },
+  "crambin": {
+    "horizon_fs": 24.19,
+    "n_modes": 4,
+    "method": "fc_lanczos",
+    "bo_freqs_cm1": [
+      2352.9,
+      2920.9,
+      3299.0,
+      3710.3
+    ],
+    "eff_freqs_cm1": [
+      2369.0,
+      2938.2,
+      3319.4,
+      3724.1
+    ],
+    "build_wall_s": 910.7,
+    "clamped_wall_s": 49.29,
+    "ehr0_wall_s": 65.65,
+    "ens300_wall_s": 359.48,
+    "ehr0_de_tot_ha": 4.219998846211974e-10,
+    "ehr0_tr_max": 5.6076032706187107e-11,
+    "ens300_tr_max": 8.65156835061498e-11,
+    "ens300_idem_max": 3.86073419390841e-11,
+    "thermal_rms_disp_pm": 0.223,
+    "coh_clamped": 0.1598,
+    "coh_300k": 1.0235,
+    "peaks_clamped_ev": [
+      6.313,
+      7.514,
+      7.931,
+      8.427,
+      8.87
+    ],
+    "peaks_300k_ev": [
+      5.374,
+      6.287,
+      7.566,
+      8.14,
+      8.609
+    ]
+  }
+}

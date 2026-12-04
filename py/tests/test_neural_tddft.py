@@ -25,8 +25,13 @@ from lio_jax.neural_tddft import (
     build_exact_mo_xc_kernel,
     build_streaming_field_nodes,
     build_training_pulses,
+    build_vibronic_model,
+    compute_dds_berry_force,
+    compute_ehrenfest_basis_forces,
     compute_filon_field_matrix,
     compute_gl4_field_pack,
+    compute_lowdin_dmat,
+    compute_overlap_grad_and_bmat,
     compute_quantum_invariants,
     count_params,
     eval_equivariant_xc_energy_from_a,
@@ -39,15 +44,20 @@ from lio_jax.neural_tddft import (
     init_equivariant_xc_params,
     init_unitary_params,
     load_checkpoint,
+    load_vibronic_model,
     optimize_laser_pulse,
     orbital_newton_schulz_polish,
     prepare_fast_tddft_propagator,
     prepare_tddft_system,
+    propagate_ehrenfest_exact,
     propagate_exact_tddft,
     propagate_hartree_rpa,
     rollout_unitary_neural_tddft,
     rollout_unitary_streaming_field,
+    rollout_vibronic_ehrenfest,
+    rollout_vibronic_thermal_ensemble,
     save_checkpoint,
+    save_vibronic_model,
     select_active_window,
     train_equivariant_xc_residual,
     train_unitary_neural_tddft,
@@ -640,3 +650,201 @@ def test_prepare_fast_tddft_propagator_generic_auto(h2o_system, hcl_uks_system):
     assert errs["aux_kernel"] < 0.05
     assert errs["exact_mo"] < 0.1 * errs["none"]
     assert errs["aux_kernel"] < 0.5 * errs["none"]
+
+
+# ---------------------------------------------------------------------------
+# First-Principles Ehrenfest (Tier-1 Exact AO & Tier-2 Symplectic Vibronic)
+# ---------------------------------------------------------------------------
+
+def test_ehrenfest_overlap_grad_lowdin_dmat_and_berry_zero_work(h2o_system, hcl_uks_system):
+    from lio_jax.forces import compute_all_forces
+    from lio_jax.integrals import compute_one_electron_integrals
+    from lio_jax.neural_tddft.ehrenfest import _build_geometry_state, _eval_fock_and_energy_at_geom
+
+    rng = np.random.default_rng(123)
+    eps = 1e-6
+
+    for sys in (h2o_system, hcl_uks_system):
+        rqm0 = np.asarray(sys.geom.rqm, dtype=np.float64)
+        vel = rng.normal(0.0, 2e-3, size=rqm0.shape)
+        b_grad, b_mat = compute_overlap_grad_and_bmat(sys.ao_basis, rqm0, vel, normalize=bool(sys.cfg.norm))
+        s0, _, _ = compute_one_electron_integrals(
+            sys.ao_basis, sys.geom.iz, rqm0, rmax=sys.cfg.rmax, normalize=bool(sys.cfg.norm)
+        )
+
+        # 1. Analytical dS/dR and dS/dt match central finite differences to < 1e-9
+        sp_t, _, _ = compute_one_electron_integrals(
+            sys.ao_basis, sys.geom.iz, rqm0 + eps * vel, rmax=sys.cfg.rmax, normalize=bool(sys.cfg.norm)
+        )
+        sm_t, _, _ = compute_one_electron_integrals(
+            sys.ao_basis, sys.geom.iz, rqm0 - eps * vel, rmax=sys.cfg.rmax, normalize=bool(sys.cfg.norm)
+        )
+        assert float(np.max(np.abs((sp_t - sm_t) / (2.0 * eps) - (b_mat + b_mat.T)))) < 1e-9
+
+        for a in range(len(rqm0)):
+            mask_a = (sys.ao_basis.func_atom == a).astype(np.float64)
+            rp = rqm0.copy(); rp[a, 0] += eps
+            rm = rqm0.copy(); rm[a, 0] -= eps
+            sp, _, _ = compute_one_electron_integrals(sys.ao_basis, sys.geom.iz, rp, rmax=sys.cfg.rmax, normalize=bool(sys.cfg.norm))
+            sm, _, _ = compute_one_electron_integrals(sys.ao_basis, sys.geom.iz, rm, rmax=sys.cfg.rmax, normalize=bool(sys.cfg.norm))
+            ds_an = b_grad[0] * mask_a[None, :] + (b_grad[0] * mask_a[None, :]).T
+            assert float(np.max(np.abs((sp - sm) / (2.0 * eps) - ds_an))) < 1e-9
+
+        # 2. Lowdin D_mat is strictly antisymmetric and matches FD of X^T B X + X^{-1} dX/dt
+        x0, xinv0, d_mat = compute_lowdin_dmat(s0, b_mat)
+        assert float(np.max(np.abs(d_mat + d_mat.T))) < 1e-14
+
+        def _low_x(s):
+            ev, ec = np.linalg.eigh(0.5 * (s + s.T))
+            return (ec * (1.0 / np.sqrt(ev))[None, :]) @ ec.T
+
+        d_fd = x0 @ b_mat @ x0 + xinv0 @ ((_low_x(sp_t) - _low_x(sm_t)) / (2.0 * eps))
+        assert float(np.max(np.abs(d_mat - d_fd))) < 1e-8
+
+        # 3. Equilibrium Pulay parity vs compute_all_forces AND exact zero Berry work
+        gst = _build_geometry_state(sys, rqm0, xc_float32=False)
+        if not sys.open_shell:
+            p0_ao = (np.asarray(sys.c_mo_a) @ np.asarray(sys.rho0_mo_a) @ np.asarray(sys.c_mo_a).T)[None]
+            w_eq = 2.0 * (np.asarray(sys.c_mo_a)[:, : sys.nco] * np.asarray(sys.eps_a)[: sys.nco][None, :]) @ np.asarray(sys.c_mo_a)[:, : sys.nco].T
+        else:
+            p0_ao = np.stack([
+                np.asarray(sys.c_mo_a) @ np.asarray(sys.rho0_mo_a) @ np.asarray(sys.c_mo_a).T,
+                np.asarray(sys.c_mo_b) @ np.asarray(sys.rho0_mo_b) @ np.asarray(sys.c_mo_b).T,
+            ], axis=0)
+            w_eq = (
+                (np.asarray(sys.c_mo_a)[:, : sys.nco] * np.asarray(sys.eps_a)[: sys.nco][None, :]) @ np.asarray(sys.c_mo_a)[:, : sys.nco].T
+                + (np.asarray(sys.c_mo_b)[:, : sys.nco_b] * np.asarray(sys.eps_b)[: sys.nco_b][None, :]) @ np.asarray(sys.c_mo_b)[:, : sys.nco_b].T
+            )
+        f0_ao, _, _ = _eval_fock_and_energy_at_geom(sys, gst, p0_ao, np.zeros(3))
+        g_w, _ = compute_all_forces(
+            sys.ao_basis, sys.aux_basis, gst["coulomb"], gst["xc_cache"], sys.geom.iz, rqm0,
+            np.real(p0_ao[0]), np.real(p0_ao[1]) if sys.open_shell else None, w_eq,
+            rmax=sys.cfg.rmax, rmaxs=sys.cfg.rmaxs, normalize=bool(sys.cfg.norm),
+        )
+        g_0, _ = compute_all_forces(
+            sys.ao_basis, sys.aux_basis, gst["coulomb"], gst["xc_cache"], sys.geom.iz, rqm0,
+            np.real(p0_ao[0]), np.real(p0_ao[1]) if sys.open_shell else None, np.zeros_like(w_eq),
+            rmax=sys.cfg.rmax, rmaxs=sys.cfg.rmaxs, normalize=bool(sys.cfg.norm),
+        )
+        f_pulay_ehr = compute_ehrenfest_basis_forces(
+            sys.ao_basis, rqm0, np.zeros_like(vel), p0_ao, f0_ao, gst["s_inv"], gst["b_grad"], np.zeros_like(b_mat),
+            sign=sys.sign, normalize=bool(sys.cfg.norm),
+        )
+        assert float(np.max(np.abs(-(g_w - g_0) - f_pulay_ehr))) < 1e-5
+
+        z = rng.normal(0.0, 0.05, size=(sys.m, sys.m))
+        p_im = z - z.T
+        p_cplx = p0_ao.copy()
+        p_cplx[0] = p_cplx[0] + 1j * p_im
+        f_tot = compute_ehrenfest_basis_forces(
+            sys.ao_basis, rqm0, vel, p_cplx, f0_ao, gst["s_inv"], gst["b_grad"], b_mat,
+            sign=sys.sign, normalize=bool(sys.cfg.norm),
+        )
+        f_dds = compute_dds_berry_force(sys.ao_basis, rqm0, vel, p_im, normalize=bool(sys.cfg.norm))
+        assert abs(float(np.sum(vel * (f_tot - f_pulay_ehr)))) < 1e-15
+        assert abs(float(np.sum(vel * f_dds))) < 1e-15
+
+
+def test_ehrenfest_exact_energy_conservation_rks_and_uks(h2o_system, hcl_uks_system):
+    import lio_jax.neural_tddft.ehrenfest as ehr_mod
+
+    pulse = PulseParams.gaussian_kick(amp_xyz=(0.04, 0.03, 0.035), t0=1.0, sigma=0.3, t_start=0.0, t_end=3.0)
+
+    for sys in (h2o_system, hcl_uks_system):
+        # Moving-nuclei Tier-1 Ehrenfest: field-free energy conservation & unitarity
+        res = propagate_ehrenfest_exact(
+            sys, pulse, n_nuc_steps=12, dt_nuc_au=1.0, n_el_sub=10,
+            temp_k=300.0, seed=7, xc_float32=False,
+        )
+        e_ff = res.e_tot_ha[4:]
+        assert float(np.max(np.abs(e_ff - e_ff[0]))) < 5e-5
+        assert res.trace_err_max < 1e-11
+        assert res.idempotency_max < 1e-11
+
+    # Clamped-nuclei limit matches exact fixed-nuclei propagate_exact_tddft on HCl UKS
+    dt_el = 0.05
+    t_grid = jnp.arange(60, dtype=jnp.float64) * dt_el
+    ref = propagate_exact_tddft(
+        hcl_uks_system,
+        eval_pulse_waveform(pulse, t_grid),
+        dt_el,
+        stride=1,
+        return_densities=False,
+        e_mid_series=eval_pulse_waveform(pulse, t_grid + 0.5 * dt_el),
+    )
+    orig_m = ehr_mod.get_atomic_masses_au
+    try:
+        ehr_mod.get_atomic_masses_au = lambda iz: orig_m(iz) * 1e12
+        clamped = propagate_ehrenfest_exact(
+            hcl_uks_system, pulse, n_nuc_steps=3, dt_nuc_au=1.0, n_el_sub=20, temp_k=0.0, xc_float32=False
+        )
+    finally:
+        ehr_mod.get_atomic_masses_au = orig_m
+    dip_ref = np.asarray(ref["dipoles"])
+    assert float(np.max(np.abs(dip_ref - clamped.dipoles_debye))) < 1e-5
+
+
+def test_vibronic_ehrenfest_matches_exact_and_thermal_broadening(hcl_uks_system, tmp_path):
+    # Build exact full-Hessian VibronicModel on HCl UKS and verify serialization round-trip
+    space, cfg, params, _ = prepare_fast_tddft_propagator(
+        hcl_uks_system, dt_macro=0.05, xc_mode="exact_mo", precision="fp64"
+    )
+    vib = build_vibronic_model(hcl_uks_system, space, cfg, params, xc_float32=False, verbose=False)
+    assert vib.method == "full_hessian"
+    assert vib.n_modes == 1
+    # Physical PBE/DZVP H-Cl stretch frequency (~2900-3200 cm^-1)
+    assert 2700.0 < float(vib.freqs_bo_cm1[0]) < 3400.0
+    assert float(np.max(np.abs(vib.d_mo + np.swapaxes(vib.d_mo, -1, -2)))) < 1e-14
+
+    cache_p = tmp_path / "hcl_vib.npz"
+    save_vibronic_model(cache_p, vib)
+    vib2 = load_vibronic_model(cache_p)
+    assert np.allclose(vib.g_mo, vib2.g_mo, atol=1e-14)
+    assert np.allclose(vib.omega_eff_au, vib2.omega_eff_au, atol=1e-14)
+
+    # 1. Symplectic total energy conservation with both G_k and D_k active
+    pulse = PulseParams.gaussian_kick(amp_xyz=(0.05, 0.03, 0.04), t0=1.0, sigma=0.3, t_start=0.0, t_end=3.0)
+    n_mac = 600  # 30 a.u.
+    ef, ec1, ec12 = build_streaming_field_nodes(pulse, n_mac, cfg.dt_macro, q_sub=16)
+    res_t2 = rollout_vibronic_ehrenfest(
+        params, cfg, space, vib, ef, ec1, ec12,
+        p0=np.array([0.04]), include_g0=True, include_nac=True, record_coords=True,
+    )
+    et_ff = np.asarray(res_t2["e_tot_t"])[80:]
+    assert float(np.max(np.abs(et_ff - et_ff[0]))) < 5e-6
+    assert float(res_t2["trace_err_max"]) < 1e-10
+    assert float(res_t2["idempotency_max"]) < 1e-10
+
+    # 2. Bond-length trajectory matches Tier-1 exact full-geometry Ehrenfest!
+    res_t1 = propagate_ehrenfest_exact(
+        hcl_uks_system, pulse, n_nuc_steps=15, dt_nuc_au=2.0, n_el_sub=20, temp_k=0.0, xc_float32=False
+    )
+    res_t2_0 = rollout_vibronic_ehrenfest(
+        params, cfg, space, vib, ef, ec1, ec12, include_g0=True, include_nac=True, record_coords=True
+    )
+    r_t1 = np.linalg.norm(res_t1.coords_bohr[:, 1] - res_t1.coords_bohr[:, 0], axis=-1)
+    c_t2 = np.asarray(res_t2_0["coords_bohr"])[::40]
+    r_t2 = np.linalg.norm(c_t2[:, 1] - c_t2[:, 0], axis=-1)
+    dr1 = r_t1 - r_t1[0]
+    dr2 = r_t2 - r_t2[0]
+    assert float(np.corrcoef(dr1, dr2)[0, 1]) > 0.99
+    assert abs(dr1[-1] - dr2[-1]) / max(abs(dr1[-1]), 1e-8) < 0.05
+
+    # 3. 300 K Wigner thermal ensemble introduces physical vibronic coherence damping
+    sp20, cfg20, p20, _ = prepare_fast_tddft_propagator(
+        hcl_uks_system, dt_macro=0.2, xc_mode="exact_mo", precision="fp64"
+    )
+    p_kick = PulseParams.gaussian_kick(amp_xyz=(0.005, 0.005, 0.005), t0=0.1, sigma=0.004, t_start=0.0, t_end=0.2)
+    n_l = 1200
+    ef_l, ec1_l, ec12_l = build_streaming_field_nodes(p_kick, n_l, 0.2, q_sub=16)
+    cl_d = np.asarray(rollout_unitary_streaming_field(p20, cfg20, sp20, ef_l, ec1_l, ec12_l)["dipoles"])
+    ens = rollout_vibronic_thermal_ensemble(
+        p20, cfg20, sp20, vib, p_kick, n_l, n_traj=8, temp_k=300.0, sampling="wigner", seed=0, batch_size=8
+    )
+    assert ens["trace_err_max"] < 1e-9
+    assert ens["idempotency_max"] < 1e-9
+    d_cl = cl_d - cl_d[0:1]
+    d_en = ens["dipoles_induced_mean"] - ens["dipoles_induced_mean"][0:1]
+    coh_cl = float(np.sqrt(np.mean(d_cl[-250:] ** 2)) / np.sqrt(np.mean(d_cl[20:270] ** 2)))
+    coh_en = float(np.sqrt(np.mean(d_en[-250:] ** 2)) / np.sqrt(np.mean(d_en[20:270] ** 2)))
+    assert coh_en < coh_cl * 0.92, f"Expected 300 K thermal decoherence: coh_en={coh_en:.3f} vs coh_cl={coh_cl:.3f}"

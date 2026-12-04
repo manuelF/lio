@@ -997,11 +997,14 @@ def unitary_step(
     b_sym: jax.Array,
     carry: tuple[jax.Array, jax.Array],
     v_pack: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array] | None,
+    *,
+    h_extra: jax.Array | None = None,
 ) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
     """Single macro-step of `GL4UnitaryNeuralTDDFT` (supports `fp64`, `fp32`, and `fp32_ns64`).
 
     Passing `v_pack=None` executes the exact field-free (`E(t) = 0`) fast path with zero
-    external-field allocations or rotations.
+    external-field allocations or rotations. Optional `h_extra` `(S, R, R)` adds a Hermitian
+    Schrodinger-picture perturbation (e.g., Ehrenfest vibronic coupling `sum Q_k G_k + i*sign*sum P_k D_k`).
     """
     rho, mem = carry
     dt = cfg.dt_macro
@@ -1020,6 +1023,27 @@ def unitary_step(
         vc12_w = v_c12.astype(cdtype_w)
     else:
         vf_w = vh1_w = vh2_w = vc1_w = vc12_w = None
+
+    # Exact Filon interaction-picture sinc averaging for constant-over-step h_extra:
+    # eliminates core-valence aliasing even for -101 Ha Cl 1s / -260 Ha Fe 1s at large dt!
+    if h_extra is not None:
+        h_ex_w = h_extra.astype(cdtype_w)
+        om = (space.eps[:, :, None] - space.eps[:, None, :]).astype(rdtype_w)
+        inv_2pi = jnp.asarray(1.0 / (2.0 * math.pi), dtype=rdtype_w)
+        s_full = jnp.sinc(om * (jnp.asarray(dt, dtype=rdtype_w) * inv_2pi))
+        s_half = jnp.sinc(om * (jnp.asarray(0.5 * dt, dtype=rdtype_w) * inv_2pi))
+        s_c1 = jnp.sinc(om * (jnp.asarray(GL_C1 * dt, dtype=rdtype_w) * inv_2pi))
+        s_c12 = jnp.sinc(om * (jnp.asarray((GL_C2 - GL_C1) * dt, dtype=rdtype_w) * inv_2pi))
+        hx_f = h_ex_w * s_full
+        hx_h = h_ex_w * s_half
+        hx_c1 = h_ex_w * s_c1
+        hx_c12 = h_ex_w * s_c12
+        vf_w = hx_f if vf_w is None else (vf_w + hx_f)
+        vh1_w = hx_h if vh1_w is None else (vh1_w + hx_h)
+        vh2_w = hx_h if vh2_w is None else (vh2_w + hx_h)
+        vc1_w = hx_c1 if vc1_w is None else (vc1_w + hx_c1)
+        vc12_w = hx_c12 if vc12_w is None else (vc12_w + hx_c12)
+
     p_half_w = space.half_phase.astype(cdtype_w)
     p_c1_w = space.p_c1_half.astype(cdtype_w)
     p_c12_w = space.p_c12_half.astype(cdtype_w)
@@ -1162,13 +1186,16 @@ def unitary_step_orbital(
     occ_mask: jax.Array,
     carry: tuple[jax.Array, jax.Array],
     v_pack: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array] | None,
+    *,
+    h_extra: jax.Array | None = None,
 ) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]]:
     """Single GL4-IP macro-step propagating rank-N_occ Slater orbitals `psi (S, R, N_occ)`.
 
     Mathematically equivalent to `unitary_step` on pure Kohn-Sham states `rho = c_occ psi psi^H`
     while replacing 4 full `R x R` FP64 `zgemm`s (`4 R^3`) with skinny `(R, N_occ)` orbital
     products + `N_occ x N_occ` FP64 Newton-Schulz orthonormalization (~13x fewer FP64 FLOPs
-    on Heme/GFP77, preserving trace & idempotency to ~1e-13).
+    on Heme/GFP77, preserving trace & idempotency to ~1e-13). Optional `h_extra` `(S, R, R)`
+    adds a Hermitian Schrodinger-picture perturbation (e.g., Ehrenfest vibronic coupling).
     """
     psi, mem = carry
     dt = cfg.dt_macro
@@ -1187,6 +1214,24 @@ def unitary_step_orbital(
         vc12_w = v_c12.astype(cdtype_w)
     else:
         vf_w = vh1_w = vh2_w = vc1_w = vc12_w = None
+
+    if h_extra is not None:
+        h_ex_w = h_extra.astype(cdtype_w)
+        om = (space.eps[:, :, None] - space.eps[:, None, :]).astype(rdtype_w)
+        inv_2pi = jnp.asarray(1.0 / (2.0 * math.pi), dtype=rdtype_w)
+        s_full = jnp.sinc(om * (jnp.asarray(dt, dtype=rdtype_w) * inv_2pi))
+        s_half = jnp.sinc(om * (jnp.asarray(0.5 * dt, dtype=rdtype_w) * inv_2pi))
+        s_c1 = jnp.sinc(om * (jnp.asarray(GL_C1 * dt, dtype=rdtype_w) * inv_2pi))
+        s_c12 = jnp.sinc(om * (jnp.asarray((GL_C2 - GL_C1) * dt, dtype=rdtype_w) * inv_2pi))
+        hx_f = h_ex_w * s_full
+        hx_h = h_ex_w * s_half
+        hx_c1 = h_ex_w * s_c1
+        hx_c12 = h_ex_w * s_c12
+        vf_w = hx_f if vf_w is None else (vf_w + hx_f)
+        vh1_w = hx_h if vh1_w is None else (vh1_w + hx_h)
+        vh2_w = hx_h if vh2_w is None else (vh2_w + hx_h)
+        vc1_w = hx_c1 if vc1_w is None else (vc1_w + hx_c1)
+        vc12_w = hx_c12 if vc12_w is None else (vc12_w + hx_c12)
 
     phi_half_64 = space.orbital_phase(0.5 * dt, sign)
     phi_half_w = phi_half_64.astype(cdtype_w)
