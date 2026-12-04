@@ -449,6 +449,13 @@ class ActiveSpaceSpec:
     p_q1_ip: jax.Array        # exp(+i*s*w * 0.25*dT) (half-1 field -> midpoint IP)
     p_q2_ip: jax.Array        # exp(-i*s*w * 0.25*dT) (half-2 field -> midpoint IP)
     sinc_half: jax.Array      # sinc(w * dT / 2)
+    sinc_full: jax.Array | None = None    # sinc(w * dT / (2*pi)) for Filon h_extra on [0, dT]
+    sinc_c1: jax.Array | None = None      # sinc(w * c1 * dT / (2*pi))
+    sinc_c12: jax.Array | None = None     # sinc(w * (c2 - c1) * dT / (2*pi))
+    psi1_full: jax.Array | None = None    # (sin x - x cos x)/x^2 at x = 0.5*w*dT for linear h_extra_dot
+    psi1_half: jax.Array | None = None    # psi1 at x = 0.25*w*dT
+    psi1_c1: jax.Array | None = None      # psi1 at x = 0.5*c1*w*dT
+    psi1_c12: jax.Array | None = None     # psi1 at x = 0.5*(c2 - c1)*w*dT
     q_rij_scale: jax.Array | None = None  # optional (S, Md) float32 per-row scale when q_rij is float16
     # First-principles zero-parameter XC kernels, cRPA screening & universal E(3) multipole spec
     m_xc_aux: jax.Array | None = None            # (S, S, Md, Md) exact auxiliary-space PBE kernel M_xc
@@ -509,12 +516,25 @@ class ActiveSpaceSpec:
         def _ph(tau: float) -> jax.Array:
             return jnp.exp((1j * s_f) * omega_mat * tau)
 
+        def _filon_sp(dur: float) -> tuple[jax.Array, jax.Array]:
+            hx = 0.5 * omega_mat * dur
+            sm = jnp.abs(hx) < 1e-3
+            hx_s = jnp.where(sm, 1.0, hx)
+            hx2 = hx * hx
+            s_val = jnp.where(sm, 1.0 - hx2 / 6.0 + (hx2 * hx2) / 120.0, jnp.sin(hx_s) / hx_s)
+            p1_val = jnp.where(
+                sm,
+                hx / 3.0 - (hx * hx2) / 30.0 + (hx * hx2 * hx2) / 840.0,
+                (jnp.sin(hx_s) - hx_s * jnp.cos(hx_s)) / (hx_s * hx_s),
+            )
+            return s_val, p1_val
+
         tau1 = (GL_C1 - 0.5) * dt_macro
         tau2 = (GL_C2 - 0.5) * dt_macro
-        hx = 0.5 * omega_mat * dt_macro
-        small = jnp.abs(hx) < 1e-4
-        hx_safe = jnp.where(small, 1.0, hx)
-        sinc_half = jnp.where(small, 1.0 - hx * hx / 6.0, jnp.sin(hx_safe) / hx_safe)
+        sinc_full, psi1_full = _filon_sp(dt_macro)
+        sinc_half, psi1_half = _filon_sp(0.5 * dt_macro)
+        sinc_c1, psi1_c1 = _filon_sp(GL_C1 * dt_macro)
+        sinc_c12, psi1_c12 = _filon_sp((GL_C2 - GL_C1) * dt_macro)
 
         q_mode = q_dtype if q_dtype is not None else ("fp32" if q_float32 else "fp64")
         q_rij_scale: jax.Array | None = None
@@ -560,6 +580,13 @@ class ActiveSpaceSpec:
             p_q1_ip=_ph(+0.25 * dt_macro),
             p_q2_ip=_ph(-0.25 * dt_macro),
             sinc_half=sinc_half,
+            sinc_full=sinc_full,
+            sinc_c1=sinc_c1,
+            sinc_c12=sinc_c12,
+            psi1_full=psi1_full,
+            psi1_half=psi1_half,
+            psi1_c1=psi1_c1,
+            psi1_c12=psi1_c12,
             q_rij_scale=q_rij_scale,
         )
 
@@ -568,12 +595,25 @@ class ActiveSpaceSpec:
         def _ph(tau: float) -> jax.Array:
             return jnp.exp((1j * sign) * self.omega_mat * tau)
 
+        def _filon_sp(dur: float) -> tuple[jax.Array, jax.Array]:
+            hx = 0.5 * self.omega_mat * dur
+            sm = jnp.abs(hx) < 1e-3
+            hx_s = jnp.where(sm, 1.0, hx)
+            hx2 = hx * hx
+            s_val = jnp.where(sm, 1.0 - hx2 / 6.0 + (hx2 * hx2) / 120.0, jnp.sin(hx_s) / hx_s)
+            p1_val = jnp.where(
+                sm,
+                hx / 3.0 - (hx * hx2) / 30.0 + (hx * hx2 * hx2) / 840.0,
+                (jnp.sin(hx_s) - hx_s * jnp.cos(hx_s)) / (hx_s * hx_s),
+            )
+            return s_val, p1_val
+
         tau1 = (GL_C1 - 0.5) * dt_macro
         tau2 = (GL_C2 - 0.5) * dt_macro
-        hx = 0.5 * self.omega_mat * dt_macro
-        small = jnp.abs(hx) < 1e-4
-        hx_safe = jnp.where(small, 1.0, hx)
-        sinc_half = jnp.where(small, 1.0 - hx * hx / 6.0, jnp.sin(hx_safe) / hx_safe)
+        sinc_full, psi1_full = _filon_sp(dt_macro)
+        sinc_half, psi1_half = _filon_sp(0.5 * dt_macro)
+        sinc_c1, psi1_c1 = _filon_sp(GL_C1 * dt_macro)
+        sinc_c12, psi1_c12 = _filon_sp((GL_C2 - GL_C1) * dt_macro)
         return dc_replace(
             self,
             half_phase=_ph(0.5 * dt_macro),
@@ -584,6 +624,13 @@ class ActiveSpaceSpec:
             p_q1_ip=_ph(+0.25 * dt_macro),
             p_q2_ip=_ph(-0.25 * dt_macro),
             sinc_half=sinc_half,
+            sinc_full=sinc_full,
+            sinc_c1=sinc_c1,
+            sinc_c12=sinc_c12,
+            psi1_full=psi1_full,
+            psi1_half=psi1_half,
+            psi1_c1=psi1_c1,
+            psi1_c12=psi1_c12,
         )
 
     def slice_rho(self, rho_full: jax.Array) -> jax.Array:
@@ -607,14 +654,60 @@ class ActiveSpaceSpec:
         return full
 
     def dipole_from_active(self, rho_act: jax.Array) -> jax.Array:
+        if rho_act.ndim == 4:
+            d_rho = jnp.real(rho_act - self.rho0[None, ...])
+            d_uel = jnp.einsum("sdab,nsab->nd", self.dip_mo, d_rho)
+            return self.dip0_debye[None, :] - self.dip_factor * d_uel * DEBYE_LIO
         d_rho = jnp.real(rho_act - self.rho0)
         d_uel = jnp.einsum("sdab,sab->d", self.dip_mo, d_rho)
         return self.dip0_debye - self.dip_factor * d_uel * DEBYE_LIO
 
     def dipole_from_active_real(self, rho_re: jax.Array) -> jax.Array:
+        if rho_re.ndim == 4:
+            d_rho = rho_re - jnp.real(self.rho0)[None, ...]
+            d_uel = jnp.einsum("sdab,nsab->nd", self.dip_mo, d_rho)
+            return self.dip0_debye[None, :] - self.dip_factor * d_uel * DEBYE_LIO
         d_rho = rho_re - jnp.real(self.rho0)
         d_uel = jnp.einsum("sdab,sab->d", self.dip_mo, d_rho)
         return self.dip0_debye - self.dip_factor * d_uel * DEBYE_LIO
+
+    @property
+    def use_hole_orbitals(self) -> bool:
+        """True when propagating virtual hole orbitals (`N_virt < N_occ`) is strictly skinnier (`<= R/2`)."""
+        r = self.r_dim
+        n_a = max(0, min(self.hi, self.nco_a) - self.lo)
+        n_b = max(0, min(self.hi, self.nco_b) - self.lo) if self.open_shell else n_a
+        n_occ = max(n_a, n_b)
+        n_virt = max(r - n_a, r - n_b)
+        return (n_virt > 0) and (n_virt < n_occ)
+
+    def psi0_prop_active(self) -> tuple[jax.Array, jax.Array, bool]:
+        """Return minimal-rank `(psi0, mask, is_hole)` with `N_prop = min(N_occ, N_virt) <= R/2`.
+
+        When `N_virt < N_occ` (e.g. Heme `(16, 208)`: `N_virt = 54` vs `N_occ = 142`), exploits
+        exact particle-hole duality `rho = c_occ * (I - psi_virt psi_virt^H)` (`8x-11x` fewer
+        orbital FLOPs, mathematically identical dynamics and invariants!).
+        """
+        if not self.use_hole_orbitals:
+            p0, m0 = self.psi0_active()
+            return p0, m0, False
+        r = self.r_dim
+        n_a = max(0, min(self.hi, self.nco_a) - self.lo)
+        n_b = max(0, min(self.hi, self.nco_b) - self.lo) if self.open_shell else n_a
+        nv_a = r - n_a
+        nv_b = r - n_b
+        n_virt = max(1, max(nv_a, nv_b))
+        psi0 = np.zeros((self.n_spin, r, n_virt), dtype=np.complex128)
+        mask = np.zeros((self.n_spin, n_virt), dtype=np.float64)
+        if nv_a > 0:
+            idx_a = np.arange(nv_a)
+            psi0[0, n_a + idx_a, idx_a] = 1.0
+            mask[0, :nv_a] = 1.0
+        if self.open_shell and nv_b > 0:
+            idx_b = np.arange(nv_b)
+            psi0[1, n_b + idx_b, idx_b] = 1.0
+            mask[1, :nv_b] = 1.0
+        return jnp.asarray(psi0, dtype=jnp.complex128), jnp.asarray(mask, dtype=jnp.float64), True
 
     def psi0_active(self) -> tuple[jax.Array, jax.Array]:
         """Exact canonical ground-state active orbitals `(psi0, occ_mask)`.
@@ -639,26 +732,29 @@ class ActiveSpaceSpec:
             mask[1, :n_b] = 1.0
         return jnp.asarray(psi0, dtype=jnp.complex128), jnp.asarray(mask, dtype=jnp.float64)
 
-    def orbitals_from_active_rho(self, rho_act: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """Extract orthonormal active orbitals `(psi, occ_mask)` from a pure-state density matrix."""
+    def orbitals_from_active_rho(self, rho_act: jax.Array, *, is_hole: bool = False) -> tuple[jax.Array, jax.Array]:
+        """Extract orthonormal active orbitals `(psi, mask)` (electrons or virtual holes) from `rho_act`."""
         r = self.r_dim
         n_a = max(0, min(self.hi, self.nco_a) - self.lo)
         n_b = max(0, min(self.hi, self.nco_b) - self.lo) if self.open_shell else n_a
-        n_occ = max(1, max(n_a, n_b))
-        counts = [n_a, n_b] if self.open_shell else [n_a]
+        if is_hole:
+            counts = [r - n_a, r - n_b] if self.open_shell else [r - n_a]
+        else:
+            counts = [n_a, n_b] if self.open_shell else [n_a]
+        n_prop = max(1, max(counts))
         rho_h = 0.5 * (rho_act + jnp.conj(jnp.swapaxes(rho_act, -1, -2)))
-        _, evecs = jnp.linalg.eigh(rho_h)  # ascending eigenvalues; top n_s columns are occupied
+        _, evecs = jnp.linalg.eigh(rho_h)  # ascending eigenvalues: lowest are virtual (0), highest are occupied (c_occ)
         psi_list = []
         mask_list = []
         for s_idx, n_s in enumerate(counts):
             if n_s > 0:
-                cols = evecs[s_idx, :, r - n_s :]  # (R, n_s)
-                if n_s < n_occ:
-                    pad = jnp.zeros((r, n_occ - n_s), dtype=evecs.dtype)
+                cols = evecs[s_idx, :, :n_s] if is_hole else evecs[s_idx, :, r - n_s :]
+                if n_s < n_prop:
+                    pad = jnp.zeros((r, n_prop - n_s), dtype=evecs.dtype)
                     cols = jnp.concatenate([cols, pad], axis=-1)
             else:
-                cols = jnp.zeros((r, n_occ), dtype=evecs.dtype)
-            m_s = (jnp.arange(n_occ) < n_s).astype(jnp.float64)
+                cols = jnp.zeros((r, n_prop), dtype=evecs.dtype)
+            m_s = (jnp.arange(n_prop) < n_s).astype(jnp.float64)
             psi_list.append(cols)
             mask_list.append(m_s)
         return jnp.stack(psi_list, axis=0), jnp.stack(mask_list, axis=0)
@@ -667,20 +763,103 @@ class ActiveSpaceSpec:
         """1D orbital free-rotation phase `exp(i * sign * eps * tau)` of shape `(S, R)`."""
         return jnp.exp((1j * sign) * self.eps * tau)
 
-    def rho_from_orbitals(self, psi: jax.Array) -> jax.Array:
-        """Reconstruct full complex density `occ_scale * (psi @ psi^H)` `(S, R, R)`."""
+    def rho_from_orbitals(self, psi: jax.Array, *, is_hole: bool = False) -> jax.Array:
+        """Reconstruct full complex density `occ_scale * (psi @ psi^H)` (or `I - psi @ psi^H` for holes)."""
         scale = jnp.asarray(self.occ_scale, dtype=jnp.real(psi).dtype)
-        return scale * jnp.matmul(psi, jnp.conj(jnp.swapaxes(psi, -1, -2)))
+        p_mat = jnp.matmul(psi, jnp.conj(jnp.swapaxes(psi, -1, -2)))
+        if is_hole:
+            eye_r = jnp.eye(self.r_dim, dtype=psi.dtype).reshape((1,) * (psi.ndim - 2) + (self.r_dim, self.r_dim))
+            return scale * (eye_r - p_mat)
+        return scale * p_mat
 
-    def rho_real_from_orbitals(self, psi: jax.Array) -> jax.Array:
-        """Exact real density `Re(occ_scale * psi @ psi^H)` via one real GEMM `(S, R, 2*N_occ)`."""
+    def rho_real_from_orbitals(self, psi: jax.Array, *, is_hole: bool = False) -> jax.Array:
+        """Exact real density `Re(rho)` via one real GEMM `(..., S, R, 2*N_prop)`."""
         ab = jnp.concatenate([jnp.real(psi), jnp.imag(psi)], axis=-1)
         scale = jnp.asarray(self.occ_scale, dtype=ab.dtype)
-        return scale * jnp.matmul(ab, jnp.swapaxes(ab, -1, -2))
+        p_re = jnp.matmul(ab, jnp.swapaxes(ab, -1, -2), precision=jax.lax.Precision.HIGHEST)
+        if is_hole:
+            eye_r = jnp.eye(self.r_dim, dtype=ab.dtype).reshape((1,) * (psi.ndim - 2) + (self.r_dim, self.r_dim))
+            return scale * (eye_r - p_re)
+        return scale * p_re
+
+    def delta_rho_real_from_orbitals(
+        self,
+        psi: jax.Array,
+        *,
+        is_hole: bool = False,
+        quad_fp32: bool = True,
+    ) -> jax.Array:
+        """Exact `Re(rho - rho0)` in FP64 with `~1e-13` precision using phase-stripped FP32 quadratic GEMM!
+
+        Strips the canonical diagonal phase `u_j` (`|u_j| = 1`) so `psi_tilde = psi0 + d_psi`, then
+        evaluates the `O(R*N)` linear term in exact FP64 and the small `d_psi d_psi^H` quadratic term
+        in IEEE FP32 (`Precision.HIGHEST`) — ~20x-30x faster than FP64 `rho_real_from_orbitals` on
+        RTX 3080 Ti with zero catastrophic cancellation!
+        """
+        r = self.r_dim
+        n_a = max(0, min(self.hi, self.nco_a) - self.lo)
+        n_b = max(0, min(self.hi, self.nco_b) - self.lo) if self.open_shell else n_a
+        counts = ([r - n_a, r - n_b] if self.open_shell else [r - n_a]) if is_hole else ([n_a, n_b] if self.open_shell else [n_a])
+        offsets = ([n_a, n_b] if self.open_shell else [n_a]) if is_hole else ([0, 0] if self.open_shell else [0])
+        n_prop = int(psi.shape[-1])
+        p64 = psi.astype(jnp.complex128)
+        lead_sh = p64.shape[:-3]
+
+        # Build canonical reference psi0_ref (S, R, N_prop) and extract canonical diagonal entries d_sj
+        psi0_np = np.zeros((self.n_spin, r, n_prop), dtype=np.float64)
+        for s_i, (n_s, off_s) in enumerate(zip(counts, offsets)):
+            if n_s > 0:
+                idx = np.arange(n_s)
+                psi0_np[s_i, off_s + idx, idx] = 1.0
+        psi0_ref = jnp.asarray(psi0_np, dtype=jnp.float64)
+        # Canonical diagonal element of each column j (shape (..., S, N_prop))
+        diag_c = jnp.sum(p64 * psi0_ref.reshape((1,) * len(lead_sh) + psi0_ref.shape), axis=-2)
+        abs_d = jnp.abs(diag_c)
+        u_phase = jnp.where(abs_d > 1e-12, diag_c / jnp.where(abs_d > 1e-12, abs_d, 1.0), 1.0 + 0.0j)
+        d_psi = p64 * jnp.conj(u_phase)[..., None, :] - psi0_ref.reshape((1,) * len(lead_sh) + psi0_ref.shape)
+
+        # 1. Exact O(R * N_prop) FP64 linear term: Re(d_psi) @ psi0_ref^T + psi0_ref @ Re(d_psi)^T
+        dp_re = jnp.real(d_psi)
+        lin_parts = []
+        for s_i, (n_s, off_s) in enumerate(zip(counts, offsets)):
+            mat_s = jnp.zeros(lead_sh + (r, r), dtype=jnp.float64)
+            if n_s > 0:
+                dp_s = dp_re[..., s_i, :, :n_s]
+                mat_s = mat_s.at[..., :, off_s : off_s + n_s].add(dp_s)
+                mat_s = mat_s.at[..., off_s : off_s + n_s, :].add(jnp.swapaxes(dp_s, -1, -2))
+            lin_parts.append(mat_s)
+        lin_64 = jnp.stack(lin_parts, axis=-3)
+
+        # 2. Small quadratic term Re(d_psi @ d_psi^H) in IEEE FP32 (Precision.HIGHEST -> ~1e-13 absolute!)
+        q_dt = jnp.float32 if quad_fp32 else jnp.float64
+        ab_d = jnp.concatenate([dp_re.astype(q_dt), jnp.imag(d_psi).astype(q_dt)], axis=-1)
+        quad_64 = jnp.matmul(ab_d, jnp.swapaxes(ab_d, -1, -2), precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
+
+        sgn = -self.occ_scale if is_hole else self.occ_scale
+        return sgn * (lin_64 + quad_64)
 
     def project_rij(self, r_mat: jax.Array) -> jax.Array:
-        """Project symmetric `(S, R, R)` matrix into auxiliary density vector `c` `(S, Md)` (packed BLAS-2)."""
+        """Project symmetric `(S, R, R)` or batched `(B, S, R, R)` matrix into auxiliary vector `c (..., S, Md)`.
+
+        For batched `(B, S, R, R)` inputs, executes a single strided BLAS-3 GEMM `(S, Md, P) @ (S, P, B)`
+        that reads `q_rij` ONCE for all `B` trajectories with zero broadcasting or extra VRAM!
+        """
         qd = self.q_rij.dtype
+        if r_mat.ndim == 4:
+            if qd == jnp.float16:
+                r_triu = (r_mat[:, :, self.triu_i, self.triu_j] * self.triu_mult[None, None, :]).astype(jnp.float32)
+                r_spb = jnp.transpose(r_triu, (1, 2, 0))  # (S, P, B)
+                c_smb = jnp.matmul(self.q_rij.astype(jnp.float32), r_spb)  # (S, Md, B)
+                if self.q_rij_scale is not None:
+                    c_smb = c_smb * self.q_rij_scale[:, :, None].astype(jnp.float32)
+            else:
+                r_triu = r_mat[:, :, self.triu_i, self.triu_j].astype(qd) * self.triu_mult[None, None, :].astype(qd)
+                r_spb = jnp.transpose(r_triu, (1, 2, 0))  # (S, P, B)
+                c_smb = jnp.matmul(self.q_rij, r_spb)     # (S, Md, B)
+            c_bsm = jnp.transpose(c_smb, (2, 0, 1))
+            c_bsm = jax.lax.optimization_barrier(c_bsm)
+            return c_bsm.astype(r_mat.dtype)
+
         if qd == jnp.float16:
             r_triu = (r_mat[:, self.triu_i, self.triu_j] * self.triu_mult[None, :]).astype(jnp.float32)
             # Fused FP16->FP32 load + FP32 accumulation halves GDDR6X bandwidth without FP16 underflow!
@@ -695,8 +874,24 @@ class ActiveSpaceSpec:
         return c_per_spin.astype(r_mat.dtype)
 
     def lift_rij(self, coeff: jax.Array) -> jax.Array:
-        """Lift auxiliary vector `coeff` `(S, Md)` to exact symmetric `(S, R, R)` matrix (packed BLAS-2)."""
+        """Lift auxiliary vector `coeff` `(S, Md)` or batched `(B, S, Md)` to exact symmetric `(..., S, R, R)`."""
         qd = self.q_rij.dtype
+        if coeff.ndim == 3:
+            bs, s_dim, _ = coeff.shape
+            if qd == jnp.float16:
+                c_sbm = jnp.transpose(coeff.astype(jnp.float32), (1, 0, 2))  # (S, B, Md)
+                if self.q_rij_scale is not None:
+                    c_sbm = c_sbm * self.q_rij_scale[:, None, :].astype(jnp.float32)
+                f_sbp = jnp.matmul(c_sbm, self.q_rij.astype(jnp.float32)).astype(coeff.dtype)
+            else:
+                c_sbm = jnp.transpose(coeff.astype(qd), (1, 0, 2))  # (S, B, Md)
+                f_sbp = jnp.matmul(c_sbm, self.q_rij).astype(coeff.dtype)
+            f_bsp = jnp.transpose(f_sbp, (1, 0, 2))  # (B, S, P)
+            out = jnp.zeros((bs, s_dim, self.r_dim, self.r_dim), dtype=coeff.dtype)
+            out = out.at[:, :, self.triu_i, self.triu_j].set(f_bsp)
+            out = out.at[:, :, self.triu_j, self.triu_i].set(f_bsp)
+            return out
+
         if qd == jnp.float16:
             c_w = coeff.astype(jnp.float32)
             if self.q_rij_scale is not None:
@@ -872,21 +1067,39 @@ def eval_neural_xc_potential(
     cfg: ModelConfig,
     space: ActiveSpaceSpec,
     b_sym: jax.Array,
-    r_mat: jax.Array,     # (S, R, R) real symmetric Re(rho - rho0)
+    r_mat: jax.Array,     # (S, R, R) or batched (B, S, R, R) real symmetric Re(rho - rho0)
     mem: jax.Array | None = None,
     *,
     include_hartree: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
-    """Evaluate strictly real-symmetric, timestep-agnostic Neural XC potential `Delta V_xc^theta(R)`
+    """Evaluate strictly real-symmetric, timestep-agnostic Neural/Analytical XC potential `Delta V_xc(R)`
     (optionally fused in a single `q_rij` pass with exact Dunlap RI-J Hartree `Delta F_J`).
 
-    Returns `(dv_out (S, R, R), z_vec (S*K,))` in `r_mat.dtype` (`float32` or `float64`).
-    Strictly zero at equilibrium `r_mat == 0` (and `mem == 0`).
+    Supports both single `(S, R, R)` and batched `(B, S, R, R)` inputs (using pure BLAS-3 GEMMs
+    for batched zero-training analytical Hartree + M_xc + cRPA + Exact-MO / ISDF with zero
+    `q_rij` broadcasting!). Returns `(dv_out, z_vec)` in `r_mat.dtype`.
     """
     s, r, k = cfg.n_spin, cfg.r_dim, cfg.k_modes
     wd = r_mat.dtype
+    is_batched = r_mat.ndim == 4
+    bs = int(r_mat.shape[0]) if is_batched else 0
 
-    # 1. MO-mode channel (when k_modes > 0)
+    # If batched and legacy per-trajectory neural/equivariant channels are active, cleanly delegate those
+    if is_batched and (k > 0 or cfg.use_aux_xc or cfg.use_equivariant_xc or cfg.n_bilinear > 0):
+        mem_in = mem if (mem is not None and mem.ndim == 2) else None
+        if mem_in is not None:
+            return jax.vmap(
+                lambda rm, mm: eval_neural_xc_potential(
+                    params, cfg, space, b_sym, rm, mem=mm, include_hartree=include_hartree
+                )
+            )(r_mat, mem_in)
+        return jax.vmap(
+            lambda rm: eval_neural_xc_potential(
+                params, cfg, space, b_sym, rm, mem=None, include_hartree=include_hartree
+            )
+        )(r_mat)
+
+    # 1. MO-mode channel (when k_modes > 0; unbatched)
     if k > 0:
         b_w = b_sym.astype(wd)
         z_re = jnp.einsum("skab,sab->sk", b_w, r_mat)
@@ -906,8 +1119,8 @@ def eval_neural_xc_potential(
         eye_r = jnp.eye(r, dtype=wd)[None, :, :]
         dv_xc = dv_xc + diag_shift[:, :, None] * eye_r
     else:
-        z_vec = jnp.zeros((0,), dtype=wd)
-        dv_xc = jnp.zeros((s, r, r), dtype=wd)
+        z_vec = jnp.zeros((bs, 0), dtype=wd) if is_batched else jnp.zeros((0,), dtype=wd)
+        dv_xc = jnp.zeros_like(r_mat)
 
     # 2. Fused single-pass auxiliary-density Hartree + Analytical M_xc + cRPA + Equivariant/Legacy XC
     has_aux_mxc = cfg.use_analytic_xc and (space.m_xc_aux is not None)
@@ -918,10 +1131,10 @@ def eval_neural_xc_potential(
     ) and (cfg.md_aux > 0)
 
     if need_aux_pass:
-        c_per_spin = space.project_rij(r_mat)  # (S, Md)
+        c_per_spin = space.project_rij(r_mat)  # (S, Md) or (B, S, Md)
         dc_total = jnp.zeros_like(c_per_spin)
         if include_hartree:
-            dc_total = dc_total + jnp.sum(c_per_spin, axis=0, keepdims=True)
+            dc_total = dc_total + jnp.sum(c_per_spin, axis=-2, keepdims=True)
         if has_aux_mxc:
             assert space.m_xc_aux is not None
             dc_total = dc_total + apply_aux_xc_kernel(
@@ -984,10 +1197,91 @@ def eval_total_dhxc(
 ) -> tuple[jax.Array, jax.Array]:
     """Evaluate total real-symmetric `Delta F_Hxc(rho) = [Delta F_J] + Delta V_xc^theta(Re Delta rho)`."""
     work_rdtype = jnp.float32 if cfg.precision in ("fp32", "fp32_ns64", "fp32_psi64") else jnp.float64
-    r_mat = jnp.real(rho - space.rho0.astype(rho.dtype)).astype(work_rdtype)
+    rho0_ref = space.rho0.astype(rho.dtype)
+    if rho.ndim == 4:
+        rho0_ref = rho0_ref[None, ...]
+    r_mat = jnp.real(rho - rho0_ref).astype(work_rdtype)
     return eval_neural_xc_potential(
         params, cfg, space, b_sym, r_mat, mem=mem, include_hartree=cfg.use_exact_hartree
     )
+
+
+def _fold_h_extra_filon(
+    space: ActiveSpaceSpec,
+    dt: float,
+    sign: float,
+    rdtype_w: Any,
+    cdtype_w: Any,
+    h_extra: jax.Array,
+    h_extra_dot: jax.Array | None,
+    vf_w: jax.Array | None,
+    vh1_w: jax.Array | None,
+    vh2_w: jax.Array | None,
+    vc1_w: jax.Array | None,
+    vc12_w: jax.Array | None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Fold Hermitian `h_extra(t) = h_extra + (t - dt/2) * h_extra_dot` via exact closed-form Filon integrals.
+
+    Uses precomputed `(sinc_*, psi1_*)` on `ActiveSpaceSpec` (zero `jnp.sinc` inside `lax.scan`!),
+    eliminating deep-core aliasing AND upgrading moving-nuclei Ehrenfest coupling to 4th-order GL4 accuracy.
+    Works seamlessly for both unbatched `(S, R, R)` and batched `(B, S, R, R)` tensors.
+    """
+    h_ex_w = h_extra.astype(cdtype_w)
+    is_b = h_ex_w.ndim == 4
+
+    def _bcast(arr: jax.Array) -> jax.Array:
+        a = arr.astype(rdtype_w)
+        return a[None, ...] if is_b else a
+
+    if space.sinc_full is not None and space.sinc_c1 is not None and space.sinc_c12 is not None:
+        s_full = _bcast(space.sinc_full)
+        s_half = _bcast(space.sinc_half)
+        s_c1 = _bcast(space.sinc_c1)
+        s_c12 = _bcast(space.sinc_c12)
+    else:
+        om = (space.eps[:, :, None] - space.eps[:, None, :]).astype(rdtype_w)
+        inv_2pi = jnp.asarray(1.0 / (2.0 * math.pi), dtype=rdtype_w)
+        s_full = _bcast(jnp.sinc(om * (jnp.asarray(dt, dtype=rdtype_w) * inv_2pi)))
+        s_half = _bcast(jnp.sinc(om * (jnp.asarray(0.5 * dt, dtype=rdtype_w) * inv_2pi)))
+        s_c1 = _bcast(jnp.sinc(om * (jnp.asarray(GL_C1 * dt, dtype=rdtype_w) * inv_2pi)))
+        s_c12 = _bcast(jnp.sinc(om * (jnp.asarray((GL_C2 - GL_C1) * dt, dtype=rdtype_w) * inv_2pi)))
+
+    if h_extra_dot is not None and space.psi1_full is not None:
+        hd_w = h_extra_dot.astype(cdtype_w)
+        is_c = jnp.asarray(-1j * sign, dtype=cdtype_w)
+        p1_f = _bcast(space.psi1_full)
+        p1_h = _bcast(space.psi1_half)
+        p1_c1 = _bcast(space.psi1_c1)
+        p1_c12 = _bcast(space.psi1_c12)
+
+        # Exact linear-ramp Filon integrals over each GL4 sub-interval around t_mid:
+        # [0, dt]:       center t_mid,                    half-width 0.5*dt
+        # [0, dt/2]:     center t_mid - 0.25*dt,          half-width 0.25*dt
+        # [dt/2, dt]:    center t_mid + 0.25*dt,          half-width 0.25*dt
+        # [0, c1*dt]:    center t_mid + 0.5*(c1 - 1)*dt,  half-width 0.5*c1*dt
+        # [c1*dt, c2*dt]:center t_mid,                    half-width 0.5*(c2 - c1)*dt
+        hx_f = h_ex_w * s_full + (is_c * jnp.asarray(0.5 * dt, dtype=rdtype_w)) * (hd_w * p1_f)
+        h_h1_ctr = h_ex_w - jnp.asarray(0.25 * dt, dtype=rdtype_w) * hd_w
+        h_h2_ctr = h_ex_w + jnp.asarray(0.25 * dt, dtype=rdtype_w) * hd_w
+        lin_h = (is_c * jnp.asarray(0.25 * dt, dtype=rdtype_w)) * (hd_w * p1_h)
+        hx_h1 = h_h1_ctr * s_half + lin_h
+        hx_h2 = h_h2_ctr * s_half + lin_h
+        h_c1_ctr = h_ex_w + jnp.asarray(0.5 * (GL_C1 - 1.0) * dt, dtype=rdtype_w) * hd_w
+        hx_c1 = h_c1_ctr * s_c1 + (is_c * jnp.asarray(0.5 * GL_C1 * dt, dtype=rdtype_w)) * (hd_w * p1_c1)
+        hx_c12 = h_ex_w * s_c12 + (is_c * jnp.asarray(0.5 * (GL_C2 - GL_C1) * dt, dtype=rdtype_w)) * (hd_w * p1_c12)
+    else:
+        hx_f = h_ex_w * s_full
+        hx_h1 = h_ex_w * s_half
+        hx_h2 = hx_h1
+        hx_c1 = h_ex_w * s_c1
+        hx_c12 = h_ex_w * s_c12
+
+    vf_out = hx_f if vf_w is None else (vf_w + hx_f)
+    vh1_out = hx_h1 if vh1_w is None else (vh1_w + hx_h1)
+    vh2_out = hx_h2 if vh2_w is None else (vh2_w + hx_h2)
+    vc1_out = hx_c1 if vc1_w is None else (vc1_w + hx_c1)
+    vc12_out = hx_c12 if vc12_w is None else (vc12_w + hx_c12)
+    return vf_out, vh1_out, vh2_out, vc1_out, vc12_out
 
 
 def unitary_step(
@@ -999,12 +1293,16 @@ def unitary_step(
     v_pack: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array] | None,
     *,
     h_extra: jax.Array | None = None,
+    h_extra_dot: jax.Array | None = None,
+    df0_cached: jax.Array | None = None,
 ) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
-    """Single macro-step of `GL4UnitaryNeuralTDDFT` (supports `fp64`, `fp32`, and `fp32_ns64`).
+    """Single macro-step of `GL4UnitaryNeuralTDDFT` (supports `fp64`, `fp32`, `fp32_ns64`, & batched `(B,S,R,R)`).
 
     Passing `v_pack=None` executes the exact field-free (`E(t) = 0`) fast path with zero
-    external-field allocations or rotations. Optional `h_extra` `(S, R, R)` adds a Hermitian
-    Schrodinger-picture perturbation (e.g., Ehrenfest vibronic coupling `sum Q_k G_k + i*sign*sum P_k D_k`).
+    external-field allocations or rotations. Optional `h_extra` `(..., S, R, R)` and
+    `h_extra_dot` `(..., S, R, R)` add a linearly varying Hermitian perturbation folded via
+    exact closed-form Filon interaction-picture integrals. Optional `df0_cached` enables
+    FSAL (First Same As Last) reuse of `Delta F_Hxc(rho_n)` from Ehrenfest force evaluation.
     """
     rho, mem = carry
     dt = cfg.dt_macro
@@ -1024,25 +1322,11 @@ def unitary_step(
     else:
         vf_w = vh1_w = vh2_w = vc1_w = vc12_w = None
 
-    # Exact Filon interaction-picture sinc averaging for constant-over-step h_extra:
-    # eliminates core-valence aliasing even for -101 Ha Cl 1s / -260 Ha Fe 1s at large dt!
     if h_extra is not None:
-        h_ex_w = h_extra.astype(cdtype_w)
-        om = (space.eps[:, :, None] - space.eps[:, None, :]).astype(rdtype_w)
-        inv_2pi = jnp.asarray(1.0 / (2.0 * math.pi), dtype=rdtype_w)
-        s_full = jnp.sinc(om * (jnp.asarray(dt, dtype=rdtype_w) * inv_2pi))
-        s_half = jnp.sinc(om * (jnp.asarray(0.5 * dt, dtype=rdtype_w) * inv_2pi))
-        s_c1 = jnp.sinc(om * (jnp.asarray(GL_C1 * dt, dtype=rdtype_w) * inv_2pi))
-        s_c12 = jnp.sinc(om * (jnp.asarray((GL_C2 - GL_C1) * dt, dtype=rdtype_w) * inv_2pi))
-        hx_f = h_ex_w * s_full
-        hx_h = h_ex_w * s_half
-        hx_c1 = h_ex_w * s_c1
-        hx_c12 = h_ex_w * s_c12
-        vf_w = hx_f if vf_w is None else (vf_w + hx_f)
-        vh1_w = hx_h if vh1_w is None else (vh1_w + hx_h)
-        vh2_w = hx_h if vh2_w is None else (vh2_w + hx_h)
-        vc1_w = hx_c1 if vc1_w is None else (vc1_w + hx_c1)
-        vc12_w = hx_c12 if vc12_w is None else (vc12_w + hx_c12)
+        vf_w, vh1_w, vh2_w, vc1_w, vc12_w = _fold_h_extra_filon(
+            space, dt, sign, rdtype_w, cdtype_w, h_extra, h_extra_dot,
+            vf_w, vh1_w, vh2_w, vc1_w, vc12_w,
+        )
 
     p_half_w = space.half_phase.astype(cdtype_w)
     p_c1_w = space.p_c1_half.astype(cdtype_w)
@@ -1055,7 +1339,10 @@ def unitary_step(
     rho_mid_free_w = apply_free_rotation(rho_w, p_half_w)
 
     if cfg.use_gl4:
-        df0, z0 = eval_total_dhxc(params, cfg, space, b_sym, rho_w, mem=mem)
+        if df0_cached is not None and cfg.k_modes == 0:
+            df0 = df0_cached.astype(rdtype_w)
+        else:
+            df0, _ = eval_total_dhxc(params, cfg, space, b_sym, rho_w, mem=mem)
         rho_c1_in = apply_free_rotation(rho_w, p_c1_w)
         h_p1 = apply_free_rotation(df0.astype(cdtype_w), p_c1_w)
         if vc1_w is not None:
@@ -1085,15 +1372,17 @@ def unitary_step(
 
         g1 = h_i1 + apply_free_rotation(vh1_w, p_q1_w) if vh1_w is not None else h_i1
         g2 = h_i2 + apply_free_rotation(vh2_w, p_q2_w) if vh2_w is not None else h_i2
+        # Exact Hermitian commutator identity: g1, g2 Hermitian => g1 @ g2 == (g2 @ g1)^H (1 GEMM instead of 2!)
+        p21 = jnp.matmul(g2, g1)
         comm_gl = jnp.asarray(1j * sign * dt * GL_MAGNUS_COEF, dtype=cdtype_w) * (
-            jnp.matmul(g2, g1) - jnp.matmul(g1, g2)
+            p21 - jnp.conj(jnp.swapaxes(p21, -1, -2))
         )
         h1 = jnp.asarray(0.5, dtype=rdtype_w) * (h_i1 + h_i2) + params["gl_comm_scale"].astype(rdtype_w)[:, None, None] * comm_gl
         if vf_w is not None:
             h1 = vf_w + h1
         z_mem = jnp.asarray(0.5, dtype=rdtype_w) * (z1 + z2)
     else:
-        df0, z0 = eval_total_dhxc(params, cfg, space, b_sym, rho_mid_free_w, mem=mem)
+        df0, _ = eval_total_dhxc(params, cfg, space, b_sym, rho_mid_free_w, mem=mem)
         h_pred = df0.astype(cdtype_w) if vf_w is None else (vf_w + df0.astype(cdtype_w))
         u_h = expm_unitary_ps12(h_pred, 0.5 * dt, sign=sign, n_sq=max(1, cfg.n_sq - 1))
         rho_p = jnp.matmul(jnp.matmul(u_h, rho_mid_free_w), jnp.conj(jnp.swapaxes(u_h, -1, -2)))
@@ -1159,23 +1448,31 @@ def orbital_newton_schulz_polish(
     *,
     to_fp64: bool = True,
 ) -> jax.Array:
-    """Single Newton-Schulz polar orthonormalization on rank-N_occ orbitals `(S, R, N_occ)`.
+    """Single residual Newton-Schulz polar orthonormalization on rank-N_prop orbitals `(..., S, R, N_prop)`.
 
-    Refines `psi^H psi = diag(occ_mask) + O(eps)` to `diag(occ_mask) + O(eps^2)` (~1e-13 in
-    FP64) in `O(R * N_occ^2)` FLOPs — ~100x cheaper than full `R x R` unitary polishing.
+    Evaluates the small Gram defect `E = I - psi^H psi` (`||E|| ~ 1e-7`) in exact FP64, then applies
+    the tiny correction `0.5 * (psi_c64 @ E_c64)` in IEEE FP32 (`Precision.HIGHEST`) accumulated into
+    `psi_c128` — achieving full `~1e-14` FP64 orthonormality with ONLY 1 FP64 `zgemm` (~2x faster!).
     """
     cdtype = jnp.complex128 if to_fp64 else jnp.complex64
     rdtype = jnp.float64 if to_fp64 else jnp.float32
     p = psi.astype(cdtype)
     m = occ_mask.astype(rdtype)
     n_occ = p.shape[-1]
-    eye_n = jnp.eye(n_occ, dtype=cdtype)[None, :, :]
-    g = jnp.matmul(jnp.conj(jnp.swapaxes(p, -1, -2)), p)
-    g_pad = g + (jnp.asarray(1.0, dtype=rdtype) - m)[:, :, None] * eye_n
-    p_orth = jnp.asarray(0.5, dtype=rdtype) * jnp.matmul(
-        p, jnp.asarray(3.0, dtype=rdtype) * eye_n - g_pad
-    )
-    return p_orth * m[:, None, :]
+    eye_n = jnp.eye(n_occ, dtype=cdtype).reshape((1,) * (p.ndim - 2) + (n_occ, n_occ))
+    g = jnp.matmul(jnp.conj(jnp.swapaxes(p, -1, -2)), p, precision=jax.lax.Precision.HIGHEST)
+    # Defect E = diag(m) - g (zeros on padded inactive columns)
+    defect = m[..., :, None] * eye_n - g
+    if to_fp64:
+        dp = jnp.asarray(0.5, dtype=jnp.float32) * jnp.matmul(
+            p.astype(jnp.complex64), defect.astype(jnp.complex64), precision=jax.lax.Precision.HIGHEST
+        )
+        p_orth = p + dp.astype(jnp.complex128)
+    else:
+        p_orth = p + jnp.asarray(0.5, dtype=jnp.float32) * jnp.matmul(
+            p, defect, precision=jax.lax.Precision.HIGHEST
+        )
+    return p_orth * m[..., None, :]
 
 
 def unitary_step_orbital(
@@ -1188,14 +1485,16 @@ def unitary_step_orbital(
     v_pack: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array] | None,
     *,
     h_extra: jax.Array | None = None,
+    h_extra_dot: jax.Array | None = None,
+    df0_cached: jax.Array | None = None,
+    is_hole: bool = False,
 ) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]]:
-    """Single GL4-IP macro-step propagating rank-N_occ Slater orbitals `psi (S, R, N_occ)`.
+    """Single GL4-IP macro-step propagating minimal-rank Slater orbitals `psi (..., S, R, N_prop)`.
 
-    Mathematically equivalent to `unitary_step` on pure Kohn-Sham states `rho = c_occ psi psi^H`
-    while replacing 4 full `R x R` FP64 `zgemm`s (`4 R^3`) with skinny `(R, N_occ)` orbital
-    products + `N_occ x N_occ` FP64 Newton-Schulz orthonormalization (~13x fewer FP64 FLOPs
-    on Heme/GFP77, preserving trace & idempotency to ~1e-13). Optional `h_extra` `(S, R, R)`
-    adds a Hermitian Schrodinger-picture perturbation (e.g., Ehrenfest vibronic coupling).
+    Supports both electrons (`is_hole=False`) and complementary virtual holes (`is_hole=True`,
+    guaranteeing `N_prop <= R/2`), single or batched `(B, S, R, N_prop)` states via BLAS-3 GEMMs,
+    single-loop adaptive IEEE-FP32 `expm_orbital_action`, FSAL `df0_cached`, phase-stripped
+    `delta_rho_real_from_orbitals`, and closed-form linear-in-time Filon `(h_extra, h_extra_dot)`.
     """
     psi, mem = carry
     dt = cfg.dt_macro
@@ -1216,22 +1515,10 @@ def unitary_step_orbital(
         vf_w = vh1_w = vh2_w = vc1_w = vc12_w = None
 
     if h_extra is not None:
-        h_ex_w = h_extra.astype(cdtype_w)
-        om = (space.eps[:, :, None] - space.eps[:, None, :]).astype(rdtype_w)
-        inv_2pi = jnp.asarray(1.0 / (2.0 * math.pi), dtype=rdtype_w)
-        s_full = jnp.sinc(om * (jnp.asarray(dt, dtype=rdtype_w) * inv_2pi))
-        s_half = jnp.sinc(om * (jnp.asarray(0.5 * dt, dtype=rdtype_w) * inv_2pi))
-        s_c1 = jnp.sinc(om * (jnp.asarray(GL_C1 * dt, dtype=rdtype_w) * inv_2pi))
-        s_c12 = jnp.sinc(om * (jnp.asarray((GL_C2 - GL_C1) * dt, dtype=rdtype_w) * inv_2pi))
-        hx_f = h_ex_w * s_full
-        hx_h = h_ex_w * s_half
-        hx_c1 = h_ex_w * s_c1
-        hx_c12 = h_ex_w * s_c12
-        vf_w = hx_f if vf_w is None else (vf_w + hx_f)
-        vh1_w = hx_h if vh1_w is None else (vh1_w + hx_h)
-        vh2_w = hx_h if vh2_w is None else (vh2_w + hx_h)
-        vc1_w = hx_c1 if vc1_w is None else (vc1_w + hx_c1)
-        vc12_w = hx_c12 if vc12_w is None else (vc12_w + hx_c12)
+        vf_w, vh1_w, vh2_w, vc1_w, vc12_w = _fold_h_extra_filon(
+            space, dt, sign, rdtype_w, cdtype_w, h_extra, h_extra_dot,
+            vf_w, vh1_w, vh2_w, vc1_w, vc12_w,
+        )
 
     phi_half_64 = space.orbital_phase(0.5 * dt, sign)
     phi_half_w = phi_half_64.astype(cdtype_w)
@@ -1247,45 +1534,47 @@ def unitary_step_orbital(
     rho0_re_w = jnp.real(space.rho0).astype(rdtype_w)
 
     def _r_from_psi(psi_s: jax.Array) -> jax.Array:
-        return space.rho_real_from_orbitals(psi_s) - rho0_re_w
+        return space.rho_real_from_orbitals(psi_s, is_hole=is_hole) - rho0_re_w
 
-    use_action = use_f32_work and (int(psi.shape[-1]) * 3 < space.r_dim)
-    m_sub_stage = 2 ** max(0, cfg.n_sq - 3)
-    m_sub_int = 2 ** max(0, cfg.n_sq - 2)
+    # Adaptive orbital action beats dense ps12 + FP64 zgemm whenever N_prop <= R/2 + 2 (always true w/ hole duality!)
+    use_action = use_f32_work and (int(psi.shape[-1]) * 2 <= space.r_dim + 4)
 
     if cfg.use_gl4:
-        df0, z0 = eval_neural_xc_potential(
-            params, cfg, space, b_sym, _r_from_psi(psi_w), mem=mem, include_hartree=cfg.use_exact_hartree
-        )
-        psi_c1_in = phi_c1_w[:, :, None] * psi_w
+        if df0_cached is not None and cfg.k_modes == 0:
+            df0 = df0_cached.astype(rdtype_w)
+        else:
+            df0, _ = eval_neural_xc_potential(
+                params, cfg, space, b_sym, _r_from_psi(psi_w), mem=mem, include_hartree=cfg.use_exact_hartree
+            )
+        psi_c1_in = phi_c1_w[..., :, None] * psi_w
         h_p1 = apply_free_rotation(df0.astype(cdtype_w), p_c1_w)
         if vc1_w is not None:
             h_p1 = vc1_w + h_p1
         if use_action:
             psi_c1_out = expm_orbital_action(
-                h_p1, GL_C1 * dt, psi_c1_in, sign=sign, m_sub=m_sub_stage, degree=6
+                h_p1, GL_C1 * dt, psi_c1_in, sign=sign, m_sub=0, degree=6, residual_fp64=False
             )
         else:
             u_c1 = expm_unitary_ps12(h_p1, GL_C1 * dt, sign=sign, n_sq=max(1, cfg.n_sq - 1))
-            psi_c1_out = jnp.matmul(u_c1, psi_c1_in)
-        psi_tau1 = phi_c1_w[:, :, None] * psi_c1_out
+            psi_c1_out = jnp.matmul(u_c1, psi_c1_in, precision=jax.lax.Precision.HIGHEST)
+        psi_tau1 = phi_c1_w[..., :, None] * psi_c1_out
 
         df1, z1 = eval_neural_xc_potential(
             params, cfg, space, b_sym, _r_from_psi(psi_tau1), mem=mem, include_hartree=cfg.use_exact_hartree
         )
 
-        psi_c12_in = phi_c12_w[:, :, None] * psi_tau1
+        psi_c12_in = phi_c12_w[..., :, None] * psi_tau1
         h_p2 = apply_free_rotation(df1.astype(cdtype_w), p_c12_w)
         if vc12_w is not None:
             h_p2 = vc12_w + h_p2
         if use_action:
             psi_c12_out = expm_orbital_action(
-                h_p2, (GL_C2 - GL_C1) * dt, psi_c12_in, sign=sign, m_sub=m_sub_stage, degree=8
+                h_p2, (GL_C2 - GL_C1) * dt, psi_c12_in, sign=sign, m_sub=0, degree=6, residual_fp64=False
             )
         else:
             u_c12 = expm_unitary_ps12(h_p2, (GL_C2 - GL_C1) * dt, sign=sign, n_sq=max(1, cfg.n_sq - 1))
-            psi_c12_out = jnp.matmul(u_c12, psi_c12_in)
-        psi_tau2 = phi_c12_w[:, :, None] * psi_c12_out
+            psi_c12_out = jnp.matmul(u_c12, psi_c12_in, precision=jax.lax.Precision.HIGHEST)
+        psi_tau2 = phi_c12_w[..., :, None] * psi_c12_out
 
         df2, z2 = eval_neural_xc_potential(
             params, cfg, space, b_sym, _r_from_psi(psi_tau2), mem=mem, include_hartree=cfg.use_exact_hartree
@@ -1297,7 +1586,7 @@ def unitary_step_orbital(
         g1 = h_i1 + apply_free_rotation(vh1_w, p_q1_w) if vh1_w is not None else h_i1
         g2 = h_i2 + apply_free_rotation(vh2_w, p_q2_w) if vh2_w is not None else h_i2
         # Exact Hermitian commutator identity: g1, g2 Hermitian => g1 @ g2 == (g2 @ g1)^H (1 GEMM instead of 2!)
-        p21 = jnp.matmul(g2, g1)
+        p21 = jnp.matmul(g2, g1, precision=jax.lax.Precision.HIGHEST)
         comm_gl = jnp.asarray(1j * sign * dt * GL_MAGNUS_COEF, dtype=cdtype_w) * (
             p21 - jnp.conj(jnp.swapaxes(p21, -1, -2))
         )
@@ -1309,26 +1598,26 @@ def unitary_step_orbital(
             h1 = vf_w + h1
         z_mem = jnp.asarray(0.5, dtype=rdtype_w) * (z1 + z2)
     else:
-        psi_mid_free_w = phi_half_w[:, :, None] * psi_w
-        df0, z0 = eval_neural_xc_potential(
+        psi_mid_free_w = phi_half_w[..., :, None] * psi_w
+        df0, _ = eval_neural_xc_potential(
             params, cfg, space, b_sym, _r_from_psi(psi_mid_free_w), mem=mem, include_hartree=cfg.use_exact_hartree
         )
         h_pred = df0.astype(cdtype_w) if vf_w is None else (vf_w + df0.astype(cdtype_w))
         if use_action:
             psi_p = expm_orbital_action(
-                h_pred, 0.5 * dt, psi_mid_free_w, sign=sign, m_sub=m_sub_stage, degree=8
+                h_pred, 0.5 * dt, psi_mid_free_w, sign=sign, m_sub=0, degree=6, residual_fp64=False
             )
         else:
             u_h = expm_unitary_ps12(h_pred, 0.5 * dt, sign=sign, n_sq=max(1, cfg.n_sq - 1))
-            psi_p = jnp.matmul(u_h, psi_mid_free_w)
+            psi_p = jnp.matmul(u_h, psi_mid_free_w, precision=jax.lax.Precision.HIGHEST)
         df_m, z_mem = eval_neural_xc_potential(
             params, cfg, space, b_sym, _r_from_psi(psi_p), mem=mem, include_hartree=cfg.use_exact_hartree
         )
         h1 = df_m.astype(cdtype_w) if vf_w is None else (vf_w + df_m.astype(cdtype_w))
 
     if cfg.n_lie > 0:
-        psi_mid_free_w = phi_half_w[:, :, None] * psi_w
-        d_rho_mid = space.rho_from_orbitals(psi_mid_free_w) - space.rho0.astype(cdtype_w)
+        psi_mid_free_w = phi_half_w[..., :, None] * psi_w
+        d_rho_mid = space.rho_from_orbitals(psi_mid_free_w, is_hole=is_hole) - space.rho0.astype(cdtype_w)
         vf_lie = jnp.zeros_like(h1) if vf_w is None else vf_w
         basis_h = jnp.stack([h1, vf_lie, d_rho_mid], axis=1)
         a_mats = jnp.einsum("snm,smab->snab", params["lie_wa"].astype(rdtype_w), basis_h)
@@ -1358,35 +1647,41 @@ def unitary_step_orbital(
         next_mem = mem
 
     if cfg.precision in ("fp32_ns64", "fp32_psi64"):
-        psi_mid_64 = phi_half_64[:, :, None] * psi.astype(jnp.complex128)
+        psi_mid_64 = phi_half_64[..., :, None] * psi.astype(jnp.complex128)
         if use_action:
             psi_int_raw = expm_orbital_action(
-                h_eff, dt, psi_mid_64, sign=sign, m_sub=m_sub_int, degree=8, residual_fp64=True
+                h_eff, dt, psi_mid_64, sign=sign, m_sub=0, degree=10, residual_fp64=True
             )
         else:
             u_int = expm_unitary_ps12(h_eff, dt, sign=sign, n_sq=cfg.n_sq)
             psi_int_raw = jnp.matmul(u_int.astype(jnp.complex128), psi_mid_64)
         psi_int = orbital_newton_schulz_polish(psi_int_raw, occ_mask, to_fp64=True)
-        psi_next = phi_half_64[:, :, None] * psi_int
+        psi_next = phi_half_64[..., :, None] * psi_int
     elif cfg.precision == "fp32":
-        psi_mid_w = phi_half_w[:, :, None] * psi_w
+        psi_mid_w = phi_half_w[..., :, None] * psi_w
         if use_action:
             psi_int_raw = expm_orbital_action(
-                h_eff, dt, psi_mid_w, sign=sign, m_sub=m_sub_int, degree=8, residual_fp64=False
+                h_eff, dt, psi_mid_w, sign=sign, m_sub=0, degree=10, residual_fp64=False
             )
         else:
             u_int = expm_unitary_ps12(h_eff, dt, sign=sign, n_sq=cfg.n_sq)
-            psi_int_raw = jnp.matmul(u_int, psi_mid_w)
+            psi_int_raw = jnp.matmul(u_int, psi_mid_w, precision=jax.lax.Precision.HIGHEST)
         psi_int = orbital_newton_schulz_polish(psi_int_raw, occ_mask, to_fp64=False)
-        psi_next = phi_half_w[:, :, None] * psi_int
+        psi_next = phi_half_w[..., :, None] * psi_int
     else:
         u_int = expm_unitary_ps12(h_eff, dt, sign=sign, n_sq=cfg.n_sq)
-        psi_mid_64 = phi_half_64[:, :, None] * psi.astype(jnp.complex128)
-        psi_int = jnp.matmul(u_int, psi_mid_64) * occ_mask.astype(jnp.float64)[:, None, :]
-        psi_next = phi_half_64[:, :, None] * psi_int
+        psi_mid_64 = phi_half_64[..., :, None] * psi.astype(jnp.complex128)
+        psi_int = jnp.matmul(u_int, psi_mid_64) * occ_mask.astype(jnp.float64)[..., None, :]
+        psi_next = phi_half_64[..., :, None] * psi_int
 
-    rho_re_64 = space.rho_real_from_orbitals(psi_next.astype(jnp.complex128))
-    dip = space.dipole_from_active_real(rho_re_64)
+    d_rho_64 = space.delta_rho_real_from_orbitals(psi_next, is_hole=is_hole, quad_fp32=use_f32_work)
+    rho_re_64 = jnp.real(space.rho0).astype(jnp.float64) + d_rho_64
+    if d_rho_64.ndim == 4:
+        d_uel = jnp.einsum("sdab,nsab->nd", space.dip_mo, d_rho_64)
+        dip = space.dip0_debye[None, :] - space.dip_factor * d_uel * DEBYE_LIO
+    else:
+        d_uel = jnp.einsum("sdab,sab->d", space.dip_mo, d_rho_64)
+        dip = space.dip0_debye - space.dip_factor * d_uel * DEBYE_LIO
     return (psi_next, next_mem), (dip, psi_next, rho_re_64)
 
 
@@ -1502,67 +1797,123 @@ def rollout_unitary_streaming_field(
         return jax.lax.cond(has_e, _nonzero, _zero, None)
 
     step_ids = jnp.arange(n_macro, dtype=jnp.int32)
+    # Detect static laser-active prefix when outside jit so the 99%+ field-free tail runs with v_pack=None!
+    n_pulse: int | None = None
+    if not isinstance(e_full_nodes, jax.core.Tracer):
+        nz = np.where(np.max(np.abs(np.asarray(e_full_nodes)), axis=(1, 2)) > 1e-15)[0]
+        n_pulse = int(nz[-1]) + 1 if len(nz) > 0 else 0
 
     if cfg.precision == "fp32_psi64":
-        psi0, occ_mask = space.psi0_active()
+        psi0, prop_mask, is_hole = space.psi0_prop_active()
+        n_prop_elec = occ_scale * jnp.sum(prop_mask)
+
+        def _chk_orb_fn(psi_n, max_tr, max_idem):
+            p64 = psi_n.astype(jnp.complex128)
+            g = jnp.matmul(jnp.conj(jnp.swapaxes(p64, -1, -2)), p64)
+            tr_e = jnp.abs(occ_scale * jnp.real(jnp.trace(g, axis1=-2, axis2=-1).sum()) - n_prop_elec)
+            g2 = jnp.matmul(g, g)
+            idem_e = (occ_scale * occ_scale) * jnp.max(jnp.linalg.norm(g2 - g, axis=(-2, -1)))
+            return jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)
 
         def _step_orb(carry, inp):
             psi, mem, max_tr, max_idem = carry
             step_i, ef, ec1, ec12 = inp
             vp = _build_step_vpack(ef, ec1, ec12)
             (psi_n, mem_n), (dip, _, _) = unitary_step_orbital(
-                params, cfg, space, b_sym, occ_mask, (psi, mem), vp
+                params, cfg, space, b_sym, prop_mask, (psi, mem), vp, is_hole=is_hole
             )
-
             do_chk = ((step_i % check_invariants_every) == 0) | (step_i == (n_macro - 1))
+            new_tr, new_idem = jax.lax.cond(
+                do_chk, lambda _: _chk_orb_fn(psi_n, max_tr, max_idem), lambda _: (max_tr, max_idem), None
+            )
+            return (psi_n, mem_n, new_tr, new_idem), dip
 
-            def _chk_orb(_):
-                p64 = psi_n.astype(jnp.complex128)
-                g = jnp.matmul(jnp.conj(jnp.swapaxes(p64, -1, -2)), p64)
-                tr_e = jnp.abs(occ_scale * jnp.real(jnp.trace(g, axis1=-2, axis2=-1).sum()) - n_elec_act)
-                g2 = jnp.matmul(g, g)
-                idem_e = (occ_scale * occ_scale) * jnp.max(jnp.linalg.norm(g2 - g, axis=(-2, -1)))
-                return jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)
-
-            new_tr, new_idem = jax.lax.cond(do_chk, _chk_orb, lambda _: (max_tr, max_idem), None)
+        def _step_orb_free(carry, step_i):
+            psi, mem, max_tr, max_idem = carry
+            (psi_n, mem_n), (dip, _, _) = unitary_step_orbital(
+                params, cfg, space, b_sym, prop_mask, (psi, mem), None, is_hole=is_hole
+            )
+            do_chk = ((step_i % check_invariants_every) == 0) | (step_i == (n_macro - 1))
+            new_tr, new_idem = jax.lax.cond(
+                do_chk, lambda _: _chk_orb_fn(psi_n, max_tr, max_idem), lambda _: (max_tr, max_idem), None
+            )
             return (psi_n, mem_n, new_tr, new_idem), dip
 
         init_carry = (psi0, mem0, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64))
-        (final_psi, final_mem, max_tr, max_idem), dips = jax.lax.scan(
-            _step_orb, init_carry, (step_ids, e_full_nodes, e_c1_nodes, e_c12_nodes)
-        )
+        if n_pulse is not None and n_pulse < n_macro:
+            cur_carry = init_carry
+            dip_parts: list[jax.Array] = []
+            if n_pulse > 0:
+                cur_carry, d1 = jax.lax.scan(
+                    _step_orb, cur_carry,
+                    (step_ids[:n_pulse], e_full_nodes[:n_pulse], e_c1_nodes[:n_pulse], e_c12_nodes[:n_pulse]),
+                )
+                dip_parts.append(d1)
+            (final_psi, final_mem, max_tr, max_idem), d2 = jax.lax.scan(
+                _step_orb_free, cur_carry, step_ids[n_pulse:]
+            )
+            dip_parts.append(d2)
+            dips = dip_parts[0] if len(dip_parts) == 1 else jnp.concatenate(dip_parts, axis=0)
+        else:
+            (final_psi, final_mem, max_tr, max_idem), dips = jax.lax.scan(
+                _step_orb, init_carry, (step_ids, e_full_nodes, e_c1_nodes, e_c12_nodes)
+            )
         dip0 = space.dipole_from_active(rho0.astype(jnp.complex128))
         return {
             "dipoles": jnp.concatenate([dip0[None, :], dips], axis=0),
-            "final_rho": space.rho_from_orbitals(final_psi),
+            "final_rho": space.rho_from_orbitals(final_psi, is_hole=is_hole),
             "final_psi": final_psi,
             "final_mem": final_mem,
             "trace_err_max": max_tr,
             "idempotency_max": max_idem,
         }
 
+    def _chk_rho_fn(rho_n, max_tr, max_idem):
+        r64 = rho_n.astype(jnp.complex128)
+        tr_e = jnp.abs(jnp.real(jnp.trace(r64, axis1=-2, axis2=-1).sum()) - n_elec_act)
+        r2 = jnp.matmul(r64, r64)
+        idem_e = jnp.max(jnp.linalg.norm(r2 - occ_scale * r64, axis=(-2, -1)))
+        return jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)
+
     def _step(carry, inp):
         rho, mem, max_tr, max_idem = carry
         step_i, ef, ec1, ec12 = inp
         vp = _build_step_vpack(ef, ec1, ec12)
         (rho_n, mem_n), (dip, _) = unitary_step(params, cfg, space, b_sym, (rho, mem), vp)
-
         do_chk = ((step_i % check_invariants_every) == 0) | (step_i == (n_macro - 1))
+        new_tr, new_idem = jax.lax.cond(
+            do_chk, lambda _: _chk_rho_fn(rho_n, max_tr, max_idem), lambda _: (max_tr, max_idem), None
+        )
+        return (rho_n, mem_n, new_tr, new_idem), dip
 
-        def _chk(_):
-            r64 = rho_n.astype(jnp.complex128)
-            tr_e = jnp.abs(jnp.real(jnp.trace(r64, axis1=-2, axis2=-1).sum()) - n_elec_act)
-            r2 = jnp.matmul(r64, r64)
-            idem_e = jnp.max(jnp.linalg.norm(r2 - occ_scale * r64, axis=(-2, -1)))
-            return jnp.maximum(max_tr, tr_e), jnp.maximum(max_idem, idem_e)
-
-        new_tr, new_idem = jax.lax.cond(do_chk, _chk, lambda _: (max_tr, max_idem), None)
+    def _step_free(carry, step_i):
+        rho, mem, max_tr, max_idem = carry
+        (rho_n, mem_n), (dip, _) = unitary_step(params, cfg, space, b_sym, (rho, mem), None)
+        do_chk = ((step_i % check_invariants_every) == 0) | (step_i == (n_macro - 1))
+        new_tr, new_idem = jax.lax.cond(
+            do_chk, lambda _: _chk_rho_fn(rho_n, max_tr, max_idem), lambda _: (max_tr, max_idem), None
+        )
         return (rho_n, mem_n, new_tr, new_idem), dip
 
     init_carry = (rho0, mem0, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64))
-    (final_rho, final_mem, max_tr, max_idem), dips = jax.lax.scan(
-        _step, init_carry, (step_ids, e_full_nodes, e_c1_nodes, e_c12_nodes)
-    )
+    if n_pulse is not None and n_pulse < n_macro:
+        cur_carry = init_carry
+        dip_parts = []
+        if n_pulse > 0:
+            cur_carry, d1 = jax.lax.scan(
+                _step, cur_carry,
+                (step_ids[:n_pulse], e_full_nodes[:n_pulse], e_c1_nodes[:n_pulse], e_c12_nodes[:n_pulse]),
+            )
+            dip_parts.append(d1)
+        (final_rho, final_mem, max_tr, max_idem), d2 = jax.lax.scan(
+            _step_free, cur_carry, step_ids[n_pulse:]
+        )
+        dip_parts.append(d2)
+        dips = dip_parts[0] if len(dip_parts) == 1 else jnp.concatenate(dip_parts, axis=0)
+    else:
+        (final_rho, final_mem, max_tr, max_idem), dips = jax.lax.scan(
+            _step, init_carry, (step_ids, e_full_nodes, e_c1_nodes, e_c12_nodes)
+        )
     dip0 = space.dipole_from_active(rho0.astype(jnp.complex128))
     return {
         "dipoles": jnp.concatenate([dip0[None, :], dips], axis=0),

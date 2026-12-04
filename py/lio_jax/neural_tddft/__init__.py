@@ -28,6 +28,7 @@ from .ehrenfest import (
     load_vibronic_model,
     propagate_ehrenfest_exact,
     rollout_vibronic_ehrenfest,
+    rollout_vibronic_ehrenfest_batched,
     rollout_vibronic_thermal_ensemble,
     sample_thermal_velocities,
     sample_vibronic_initial_conditions,
@@ -195,5 +196,6 @@ __all__ = [
     "sample_vibronic_initial_conditions",
     "solve_adiabatic_ground_state_at_q",
     "rollout_vibronic_ehrenfest",
+    "rollout_vibronic_ehrenfest_batched",
     "rollout_vibronic_thermal_ensemble",
 ]

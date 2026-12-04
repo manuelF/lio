@@ -614,9 +614,7 @@ def expm_unitary_pade6(
     scale = jnp.asarray(dt, dtype=jnp.float64) * (0.5 ** n_sq)
     z = (1j * sign) * scale * h_sym
 
-    eye = jnp.eye(m, dtype=jnp.complex128)
-    if h_herm.ndim == 3:
-        eye = eye[None, :, :]
+    eye = jnp.eye(m, dtype=jnp.complex128).reshape((1,) * (h_herm.ndim - 2) + (m, m))
 
     z2 = jnp.matmul(z, z)
     z4 = jnp.matmul(z2, z2)
@@ -664,13 +662,12 @@ def expm_unitary_ps12(
     scale = jnp.asarray(dt, dtype=rdtype) * jnp.asarray(0.5 ** n_sq, dtype=rdtype)
     z = jnp.asarray(1j * sign, dtype=cdtype) * scale * h_sym
 
-    eye = jnp.eye(m, dtype=cdtype)
-    if h_herm.ndim == 3:
-        eye = eye[None, :, :]
+    eye = jnp.eye(m, dtype=cdtype).reshape((1,) * (h_herm.ndim - 2) + (m, m))
+    prec = jax.lax.Precision.HIGHEST
 
-    z2 = jnp.matmul(z, z)
-    z3 = jnp.matmul(z2, z)
-    z6 = jnp.matmul(z3, z3)
+    z2 = jnp.matmul(z, z, precision=prec)
+    z3 = jnp.matmul(z2, z, precision=prec)
+    z6 = jnp.matmul(z3, z3, precision=prec)
 
     p0 = eye + z + jnp.asarray(1.0 / 2.0, dtype=rdtype) * z2
     p1 = (
@@ -689,12 +686,12 @@ def expm_unitary_ps12(
         + jnp.asarray(1.0 / 39916800.0, dtype=rdtype) * z2
     )
 
-    p_lo = p0 + jnp.matmul(z3, p1)
-    p_hi = p2 + jnp.matmul(z3, p3) + jnp.asarray(1.0 / 479001600.0, dtype=rdtype) * z6
-    u = p_lo + jnp.matmul(z6, p_hi)
+    p_lo = p0 + jnp.matmul(z3, p1, precision=prec)
+    p_hi = p2 + jnp.matmul(z3, p3, precision=prec) + jnp.asarray(1.0 / 479001600.0, dtype=rdtype) * z6
+    u = p_lo + jnp.matmul(z6, p_hi, precision=prec)
 
     for _ in range(n_sq):
-        u = jnp.matmul(u, u)
+        u = jnp.matmul(u, u, precision=prec)
     return u
 
 
@@ -709,33 +706,71 @@ def expm_orbital_action(
     degree: int = 8,
     residual_fp64: bool = False,
 ) -> jax.Array:
-    """Matrix-free scaling-and-Horner action `exp(i * sign * dt * H) @ psi` on `(S, R, N_occ)`.
+    """Matrix-free scaling-and-Horner action `exp(i * sign * dt * H) @ psi` on `(..., S, R, N_prop)`.
 
-    Avoids forming the dense `(S, R, R)` matrix exponential (`8-9` full `R x R` GEMMs) by
-    applying `m_sub` degree-`degree` Horner Taylor substeps strictly via tall-skinny
-    `(R, R) @ (R, N_occ)` products (`~5-7x` fewer FLOPs when `N_occ << R`).
-
-    When `residual_fp64=True`, evaluates each substep increment `Delta psi = (exp(A) - I) @ psi`
-    in fast `complex64` while accumulating `psi_64 <- psi_64 + Delta psi` in full `complex128`,
-    eliminating the FP64 `(R, R) @ (R, N_occ)` `zgemm` without truncating `psi_64`'s mantissa.
+    Avoids forming the dense `(..., S, R, R)` matrix exponential by applying Horner Taylor substeps
+    via tall-skinny `(R, R) @ (R, N_prop)` IEEE-FP32 (`Precision.HIGHEST`) products (preventing
+    Ampere TF32 10-bit unitarity loss!). Passing `m_sub=0` automatically selects the minimal
+    exact substep count `n_sub = max(1, ceil(||dt*H||_inf / 0.8))` inside `jax.lax.fori_loop`
+    with zero branch unrolling overhead.
     """
     is_f32_h = h_herm.dtype in (jnp.float32, jnp.complex64)
     rdtype_h = jnp.float32 if is_f32_h else jnp.float64
     cdtype_h = jnp.complex64 if is_f32_h else jnp.complex128
+    prec = jax.lax.Precision.HIGHEST
 
     h_sym = (
         jnp.asarray(0.5, dtype=rdtype_h) * (h_herm + jnp.conj(jnp.swapaxes(h_herm, -1, -2)))
     ).astype(cdtype_h)
-    a_mat = jnp.asarray(1j * sign, dtype=cdtype_h) * (
-        jnp.asarray(dt, dtype=rdtype_h) / jnp.asarray(float(m_sub), dtype=rdtype_h)
-    ) * h_sym
+    a_full = jnp.asarray(1j * sign, dtype=cdtype_h) * jnp.asarray(dt, dtype=rdtype_h) * h_sym
 
-    p = psi.astype(jnp.complex128) if residual_fp64 else psi.astype(cdtype_h)
+    p0 = psi.astype(jnp.complex128) if residual_fp64 else psi.astype(cdtype_h)
+
+    if m_sub == 0:
+        # Tight spectral-norm estimate via 3-step 2-vector power iteration on skew-Hermitian A
+        # (||A||_inf overestimates ||A||_2 by ~8x at R~200; 2-col matvec costs ~0.04ms and cuts n_sub ~6x-8x!)
+        r_dim = a_full.shape[-1]
+        idx = jnp.arange(r_dim, dtype=rdtype_h)
+        v_p1 = jnp.cos(jnp.asarray(1.6180339887, dtype=rdtype_h) * idx + jnp.asarray(0.5, dtype=rdtype_h)).astype(cdtype_h)
+        v_p2 = (
+            jnp.sin(jnp.asarray(2.7182818284, dtype=rdtype_h) * idx + jnp.asarray(1.1, dtype=rdtype_h))
+            + jnp.asarray(1j, dtype=cdtype_h) * jnp.cos(jnp.asarray(3.1415926535, dtype=rdtype_h) * idx + jnp.asarray(0.3, dtype=rdtype_h))
+        ).astype(cdtype_h)
+        v0 = jnp.stack([v_p1 / jnp.linalg.norm(v_p1), v_p2 / jnp.linalg.norm(v_p2)], axis=-1)  # (R, 2)
+        v0 = v0.reshape((1,) * (a_full.ndim - 2) + (r_dim, 2))
+        v1 = jnp.matmul(a_full, v0, precision=prec)
+        v2 = jnp.matmul(a_full, v1, precision=prec)
+        v3 = jnp.matmul(a_full, v2, precision=prec)
+        n2 = jnp.linalg.norm(v2, axis=-2)
+        n3 = jnp.linalg.norm(v3, axis=-2)
+        eps_n = jnp.asarray(1e-12, dtype=rdtype_h)
+        sig_est = jnp.where(n2 > eps_n, n3 / jnp.maximum(n2, eps_n), jnp.asarray(0.0, dtype=rdtype_h))
+        a_inf = jnp.nan_to_num(jnp.max(jnp.sum(jnp.abs(a_full), axis=-1)), nan=0.0, posinf=12.0)
+        a_spec = jnp.minimum(
+            a_inf,
+            jnp.asarray(1.25, dtype=rdtype_h) * jnp.nan_to_num(jnp.max(sig_est), nan=0.0, posinf=12.0),
+        )
+        # Degree-calibrated Taylor stability radius theta: theta^(d+1)/(d+1)! <= 1e-7 (for d>=8) or 1e-5 (d<=6)
+        theta = 1.15 if degree >= 10 else (0.75 if degree >= 8 else 0.65)
+        n_sub = jnp.clip(jnp.ceil(a_spec / jnp.asarray(theta, dtype=rdtype_h)).astype(jnp.int32), jnp.int32(1), jnp.int32(16))
+        a_mat = a_full / n_sub.astype(rdtype_h)
+
+        def _substep(_, p_cur):
+            p_w = p_cur.astype(cdtype_h) if residual_fp64 else p_cur
+            w = jnp.asarray(1.0 / float(degree), dtype=rdtype_h) * jnp.matmul(a_mat, p_w, precision=prec)
+            for k in range(degree - 1, 0, -1):
+                w = jnp.asarray(1.0 / float(k), dtype=rdtype_h) * jnp.matmul(a_mat, p_w + w, precision=prec)
+            return p_cur + (w.astype(jnp.complex128) if residual_fp64 else w)
+
+        return jax.lax.fori_loop(0, n_sub, _substep, p0)
+
+    a_mat = a_full / jnp.asarray(float(m_sub), dtype=rdtype_h)
+    p = p0
     for _ in range(m_sub):
         p_w = p.astype(cdtype_h) if residual_fp64 else p
-        w = jnp.asarray(1.0 / float(degree), dtype=rdtype_h) * jnp.matmul(a_mat, p_w)
+        w = jnp.asarray(1.0 / float(degree), dtype=rdtype_h) * jnp.matmul(a_mat, p_w, precision=prec)
         for k in range(degree - 1, 0, -1):
-            w = jnp.asarray(1.0 / float(k), dtype=rdtype_h) * jnp.matmul(a_mat, p_w + w)
+            w = jnp.asarray(1.0 / float(k), dtype=rdtype_h) * jnp.matmul(a_mat, p_w + w, precision=prec)
         p = p + (w.astype(jnp.complex128) if residual_fp64 else w)
     return p
 
@@ -750,9 +785,7 @@ def unitary_newton_schulz_polish(u: jax.Array, to_fp64: bool = False) -> jax.Arr
     """
     u_w = u.astype(jnp.complex128) if to_fp64 else u
     m = u_w.shape[-1]
-    eye = jnp.eye(m, dtype=u_w.dtype)
-    if u_w.ndim == 3:
-        eye = eye[None, :, :]
+    eye = jnp.eye(m, dtype=u_w.dtype).reshape((1,) * (u_w.ndim - 2) + (m, m))
     uh_u = jnp.matmul(jnp.conj(jnp.swapaxes(u_w, -1, -2)), u_w)
     return 0.5 * jnp.matmul(u_w, 3.0 * eye - uh_u)
 

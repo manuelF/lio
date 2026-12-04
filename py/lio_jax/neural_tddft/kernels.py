@@ -954,8 +954,26 @@ def apply_aux_xc_kernel(
     c_per_spin: jax.Array,
     m_xc_scale: jax.Array | None = None,
 ) -> jax.Array:
-    """Apply `(S, S, Md, Md)` analytical kernel `M_xc` to auxiliary vector `c (S, Md)`."""
+    """Apply `(S, S, Md, Md)` analytical kernel `M_xc` to `c` `(S, Md)` or batched `(B, S, Md)`."""
     wd = c_per_spin.dtype
+    if c_per_spin.ndim == 3:
+        # Pure BLAS-3 GEMM path for batched ensembles (B, S, Md) -> zero M_xc broadcasting!
+        bs, s_dim, md = c_per_spin.shape
+        if m_xc.dtype == jnp.float16:
+            c32 = c_per_spin.astype(jnp.float32)
+            if m_xc_scale is not None:
+                outs = []
+                for t_i in range(s_dim):
+                    acc = jnp.zeros((bs, md), dtype=jnp.float32)
+                    for s_i in range(s_dim):
+                        acc = acc + jnp.matmul(c32[:, s_i, :], m_xc[t_i, s_i].astype(jnp.float32).T) * m_xc_scale[t_i, s_i][None, :].astype(jnp.float32)
+                    outs.append(acc)
+                return jnp.stack(outs, axis=1).astype(wd)
+            m2d = jnp.transpose(m_xc.astype(jnp.float32), (0, 2, 1, 3)).reshape((s_dim * md, s_dim * md))
+            return jnp.matmul(c32.reshape((bs, s_dim * md)), m2d.T).reshape((bs, s_dim, md)).astype(wd)
+        m2d = jnp.transpose(m_xc.astype(wd), (0, 2, 1, 3)).reshape((s_dim * md, s_dim * md))
+        return jnp.matmul(c_per_spin.reshape((bs, s_dim * md)), m2d.T).reshape((bs, s_dim, md))
+
     if m_xc.dtype == jnp.float16:
         c32 = c_per_spin.astype(jnp.float32)
         if m_xc_scale is not None:
@@ -1275,13 +1293,18 @@ def build_crpa_screening(
 
 def apply_crpa_screening_correction(
     u_scr: jax.Array,          # (S * Md, K_rank)
-    c_per_spin: jax.Array,     # (S, Md)
+    c_per_spin: jax.Array,     # (S, Md) or batched (B, S, Md)
 ) -> jax.Array:
-    """Return symmetric screening correction `-U_scr (U_scr^T c)` of shape `(S, Md)`."""
+    """Return symmetric screening correction `-U_scr (U_scr^T c)` of shape `(..., S, Md)`."""
     if u_scr.shape[1] == 0:
         return jnp.zeros_like(c_per_spin)
     wd = c_per_spin.dtype
     u_w = u_scr.astype(wd)
+    if c_per_spin.ndim == 3:
+        bs = c_per_spin.shape[0]
+        c_2d = c_per_spin.reshape((bs, -1))
+        proj = jnp.matmul(c_2d, u_w)
+        return -jnp.matmul(proj, u_w.T).reshape(c_per_spin.shape)
     c_flat = c_per_spin.reshape((-1,))
     proj = jnp.matmul(u_w.T, c_flat)
     return -jnp.matmul(u_w, proj).reshape(c_per_spin.shape)
@@ -1726,12 +1749,20 @@ def build_exact_isdf_xc_kernel(
 def apply_isdf_xc_kernel(
     psi_ip: jax.Array,      # (S, N_ip, R)
     k_ip: jax.Array,        # (S, S, N_ip, N_ip)
-    r_mat: jax.Array,       # (S, R, R) real symmetric Re(rho - rho0)
+    r_mat: jax.Array,       # (S, R, R) or batched (B, S, R, R) real symmetric Re(rho - rho0)
 ) -> jax.Array:
     """Apply exact symmetric ISDF PBE XC kernel `dV_xc = Psi_ip^T diag(K_ip drho_ip) Psi_ip`."""
     wd = r_mat.dtype
     p_w = psi_ip.astype(wd)
     k_w = k_ip.astype(wd)
+    if r_mat.ndim == 4:
+        bs, s_dim, n_ip, _ = r_mat.shape[0], p_w.shape[0], p_w.shape[1], p_w.shape[2]
+        pr = jnp.matmul(p_w[None, :, :, :], r_mat)              # (B, S, N_ip, R)
+        drho_ip = jnp.sum(pr * p_w[None, :, :, :], axis=-1)     # (B, S, N_ip)
+        k2d = jnp.transpose(k_w, (0, 2, 1, 3)).reshape((s_dim * n_ip, s_dim * n_ip))
+        v_ip = jnp.matmul(drho_ip.reshape((bs, s_dim * n_ip)), k2d.T).reshape((bs, s_dim, n_ip))
+        dv = jnp.matmul(jnp.swapaxes(p_w, -1, -2)[None, :, :, :], v_ip[:, :, :, None] * p_w[None, :, :, :])
+        return jnp.asarray(0.5, dtype=wd) * (dv + jnp.swapaxes(dv, -1, -2))
     # drho_ip[s, mu] = sum_{a,b} p_w[s, mu, a] r_mat[s, a, b] p_w[s, mu, b]
     pr = jnp.matmul(p_w, r_mat)                           # (S, N_ip, R)
     drho_ip = jnp.sum(pr * p_w, axis=-1)                  # (S, N_ip)
@@ -1894,10 +1925,20 @@ def build_exact_mo_xc_kernel(
 def apply_exact_mo_xc_kernel(
     k_mo: jax.Array,        # (S, S, P_triu, P_triu)
     space: Any,             # ActiveSpaceSpec
-    r_mat: jax.Array,       # (S, R, R) real symmetric Re(rho - rho0)
+    r_mat: jax.Array,       # (S, R, R) or batched (B, S, R, R) real symmetric Re(rho - rho0)
 ) -> jax.Array:
-    """Apply exact symmetric pair-space PBE XC kernel `K_mo` to `r_mat (S, R, R)`."""
+    """Apply exact symmetric pair-space PBE XC kernel `K_mo` to `r_mat (..., S, R, R)`."""
     wd = r_mat.dtype
+    if r_mat.ndim == 4:
+        bs, s_dim, _, _ = r_mat.shape
+        p_triu = int(space.triu_i.shape[0])
+        r_triu = r_mat[:, :, space.triu_i, space.triu_j] * space.triu_mult[None, None, :].astype(wd)
+        k2d = jnp.transpose(k_mo.astype(wd), (0, 2, 1, 3)).reshape((s_dim * p_triu, s_dim * p_triu))
+        f_triu = jnp.matmul(r_triu.reshape((bs, s_dim * p_triu)), k2d.T).reshape((bs, s_dim, p_triu))
+        out = jnp.zeros_like(r_mat)
+        out = out.at[:, :, space.triu_i, space.triu_j].set(f_triu)
+        out = out.at[:, :, space.triu_j, space.triu_i].set(f_triu)
+        return out
     r_triu = r_mat[:, space.triu_i, space.triu_j] * space.triu_mult[None, :].astype(wd)
     f_triu = jnp.einsum("tspq,sq->tp", k_mo.astype(wd), r_triu)
     out = jnp.zeros_like(r_mat)

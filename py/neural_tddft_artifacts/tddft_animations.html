@@ -1096,44 +1096,44 @@
               <td>Tier-2 vs Tier-1 bond stretch <code>corr = 0.99969</code> (<code>+0.855</code> vs <code>+0.871 pm</code>)</td>
             </tr>
             <tr class="row-ultra">
-              <td><strong><code>07_TDDFTHCL</code> HCl (Tier 2 · Full Hessian)</strong></td>
+              <td><strong><code>07_TDDFTHCL</code> HCl (Tier 2 · Full Hessian + C3/C4/G2)</strong></td>
               <td><code>1</code> mode: <strong><code>3109.8 cm⁻¹</code></strong> (<code>0.386 eV</code>, <code>T=10.7 fs</code>)</td>
-              <td class="num"><code>96.76 fs</code> · <code>16×2</code> Wigner</td>
+              <td class="num"><code>96.76 fs</code> · <code>24×2</code> Wigner</td>
               <td class="num hi-cyan">0.77 s</td>
-              <td class="num hi">8.65 s / 44.7 s</td>
+              <td class="num hi">7.23 s / 26.8 s (1.67×)</td>
               <td class="num hi">2.77e-8 Ha (0K)</td>
-              <td class="num hi">2.4e-10 / 4.5e-11</td>
-              <td>Resolves exact <code>~0.385 eV</code> Franck–Condon comb (<code>12.29–14.28 eV</code>) + <code>10.7 fs</code> revivals</td>
+              <td class="num hi">2.1e-10 / 4.1e-11</td>
+              <td><code>8.0×</code> tighter large-amp Tier-1 RMSE (<code>1.09e-4 Bohr</code>, <code>r=0.999998</code>) + <code>0.385 eV</code> FC comb</td>
             </tr>
             <tr class="row-ultra">
               <td><strong><code>23_Heme_TDDFT</code> (Tier 2 · FC-Lanczos UKS)</strong></td>
-              <td><code>8</code> modes: <strong><code>967–3106 cm⁻¹</code></strong> (ν₃/ν₂/ν₁₀ + Fe–NO)</td>
-              <td class="num"><code>48.38 fs</code> · <code>12×2</code> Wigner</td>
-              <td class="num hi-cyan">61.8 s</td>
-              <td class="num hi">37.3 s / 327.6 s</td>
-              <td class="num hi">2.36e-10 Ha (0K)</td>
-              <td class="num hi">1.1e-10 / 9.6e-12</td>
-              <td>Soret red-shifts <code>3.091 → 3.013 eV</code> (<code>−78 meV</code>); UV FWHM broadens <code>0.65 → 1.51 eV</code> (<code>2.3×</code>)</td>
+              <td><code>8</code> modes: <strong><code>961–3102 cm⁻¹</code></strong> (ν₃/ν₂/ν₁₀ + Fe–NO)</td>
+              <td class="num"><code>48.38 fs</code> · <code>16×2</code> Wigner</td>
+              <td class="num hi-cyan">62.0 s</td>
+              <td class="num hi">27.1 s / 147.5 s (2.22×; 2.97× hole)</td>
+              <td class="num hi">3.06e-10 Ha (0K)</td>
+              <td class="num hi">3.5e-12 / 4.0e-13</td>
+              <td>Soret red-shifts <code>3.091 → 3.013 eV</code> (<code>−78 meV</code>); UV FWHM broadens <code>2.3×</code>; <code>32×</code> tighter 300K ΔTr</td>
             </tr>
             <tr class="row-ultra">
               <td><strong><code>22_GFP77_TDDFT_QMMM</code> (Tier 2 · FC-Lanczos)</strong></td>
               <td><code>8</code> modes: <strong><code>1349–3161 cm⁻¹</code></strong> (C=C/C=O/N–H)</td>
-              <td class="num"><code>48.38 fs</code> · <code>12×2</code> Wigner</td>
+              <td class="num"><code>48.38 fs</code> · <code>16×2</code> Wigner</td>
               <td class="num hi-cyan">211.8 s</td>
-              <td class="num hi">24.1 s / 166.0 s</td>
-              <td class="num hi">6.01e-11 Ha (0K)</td>
-              <td class="num hi">7.2e-11 / 2.4e-11</td>
-              <td>UV FWHM broadens <code>0.76 → 1.29 eV</code> (<code>1.7×</code>); vibronic coherence decays <code>0.554 → 0.409</code></td>
+              <td class="num hi">17.9 s / 69.7 s (2.38×)</td>
+              <td class="num hi">3.30e-10 Ha (0K)</td>
+              <td class="num hi">5.7e-14 / 3.7e-14</td>
+              <td>UV FWHM broadens <code>1.7×</code>; <code>1,140×</code> tighter 300K ΔTr &amp; <code>705×</code> tighter idempotency</td>
             </tr>
             <tr class="row-ultra">
               <td><strong><code>24_Crambin_TDDFT</code> (Tier 2 · 642 Atoms + cRPA)</strong></td>
               <td><code>4</code> modes: <strong><code>2353–3710 cm⁻¹</code></strong> (C–H / N–H / O–H)</td>
               <td class="num"><code>24.19 fs</code> · <code>8×2</code> Wigner</td>
               <td class="num hi-cyan">910.7 s</td>
-              <td class="num hi">68.4 s / 359.5 s</td>
-              <td class="num hi">4.22e-10 Ha (0K)</td>
-              <td class="num hi">8.4e-11 / 3.8e-11</td>
-              <td>Adds <code>5.374 eV</code> vibronic UV shoulder (<code>C235–H559 ΔR_max = 2.49 pm</code>, <code>44,550×</code> vs exact)</td>
+              <td class="num hi">55.9 s / 96.3 s (3.73×!)</td>
+              <td class="num hi">4.20e-11 Ha (0K)</td>
+              <td class="num hi">5.7e-14 / 6.2e-14</td>
+              <td><code>10×</code> better 0K ΔE_tot, <code>1,518×</code> tighter 300K ΔTr, <code>16</code> trajectories in <code>96.3 s</code> (<code>54,500×</code> vs exact)</td>
             </tr>
           </tbody>
         </table>

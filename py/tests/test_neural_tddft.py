@@ -55,6 +55,7 @@ from lio_jax.neural_tddft import (
     rollout_unitary_neural_tddft,
     rollout_unitary_streaming_field,
     rollout_vibronic_ehrenfest,
+    rollout_vibronic_ehrenfest_batched,
     rollout_vibronic_thermal_ensemble,
     save_checkpoint,
     save_vibronic_model,
@@ -848,3 +849,124 @@ def test_vibronic_ehrenfest_matches_exact_and_thermal_broadening(hcl_uks_system,
     coh_cl = float(np.sqrt(np.mean(d_cl[-250:] ** 2)) / np.sqrt(np.mean(d_cl[20:270] ** 2)))
     coh_en = float(np.sqrt(np.mean(d_en[-250:] ** 2)) / np.sqrt(np.mean(d_en[20:270] ** 2)))
     assert coh_en < coh_cl * 0.92, f"Expected 300 K thermal decoherence: coh_en={coh_en:.3f} vs coh_cl={coh_cl:.3f}"
+
+
+def test_particle_hole_duality_and_spectral_norm_expm_parity(hcl_uks_system):
+    # Asymmetric UKS active window [0, 14): nco_a=9, nco_b=9 => N_occ=9 > N_virt=5 -> exact hole duality!
+    dt = 0.2
+    sp_h, cfg_h, p_h, _ = prepare_fast_tddft_propagator(
+        hcl_uks_system, dt_macro=dt, active_window=(0, 14), xc_mode="aux_kernel", precision="fp32_psi64"
+    )
+    assert sp_h.use_hole_orbitals is True
+    psi0_prop, mask_prop, is_hole = sp_h.psi0_prop_active()
+    assert is_hole is True
+    assert psi0_prop.shape == (2, 14, 5)
+    assert float(jnp.max(jnp.abs(sp_h.rho_from_orbitals(psi0_prop, is_hole=True) - sp_h.rho0))) < 1e-14
+
+    # Compare hole-dual fp32_psi64 orbital propagation vs exact fp64 density-matrix on identical active space
+    cfg_64 = dataclasses.replace(cfg_h, precision="fp64")
+    pulse = PulseParams.gaussian_kick(amp_xyz=(0.015, 0.012, 0.01), t0=0.2, sigma=0.01, t_start=0.0, t_end=0.4)
+    ef, ec1, ec12 = build_streaming_field_nodes(pulse, 80, dt, q_sub=16)
+    res_hole = rollout_unitary_streaming_field(p_h, cfg_h, sp_h, ef, ec1, ec12)
+    res_f64 = rollout_unitary_streaming_field(p_h, cfg_64, sp_h, ef, ec1, ec12)
+    dip_diff = float(np.max(np.abs(np.asarray(res_hole["dipoles"]) - np.asarray(res_f64["dipoles"]))))
+    assert dip_diff < 2e-5, f"Hole-dual vs FP64 dipole diff too large: {dip_diff:.3e}"
+    assert float(res_hole["trace_err_max"]) < 1e-12
+    assert float(res_hole["idempotency_max"]) < 1e-12
+
+    # Verify spectral-norm power-iteration adaptive expm_orbital_action (m_sub=0, deg=10) at large norm!
+    rng = np.random.default_rng(42)
+    a_r = rng.normal(size=(2, 2, 32, 32)) + 1j * rng.normal(size=(2, 2, 32, 32))
+    h_test = 0.25 * (a_r + np.conj(np.swapaxes(a_r, -1, -2)))  # ||dt*H||_2 ~ 1.8, ||dt*H||_inf ~ 7+
+    q_rand, _ = np.linalg.qr(rng.normal(size=(32, 10)) + 1j * rng.normal(size=(32, 10)))
+    psi_test = jnp.broadcast_to(jnp.asarray(q_rand, dtype=jnp.complex128)[None, None, :, :], (2, 2, 32, 10))
+    u_ref = expm_unitary_pade6(jnp.asarray(h_test, dtype=jnp.complex128), 0.5, sign=-1.0, n_sq=4)
+    psi_ref = jnp.matmul(u_ref, psi_test)
+    psi_act = expm_orbital_action(
+        jnp.asarray(h_test, dtype=jnp.complex64), 0.5, psi_test, sign=-1.0, m_sub=0, degree=10, residual_fp64=True
+    )
+    assert float(jnp.max(jnp.abs(psi_act - psi_ref))) < 3e-6
+
+
+def test_batched_blas3_ehrenfest_matches_single_and_fused_bg(hcl_uks_system):
+    dt = 0.2
+    pulse = PulseParams.gaussian_kick(amp_xyz=(0.01, 0.008, 0.006), t0=0.2, sigma=0.01, t_start=0.0, t_end=0.4)
+    ef, ec1, ec12 = build_streaming_field_nodes(pulse, 40, dt, q_sub=16)
+
+    for xc_mode, prec, tol_d, tol_q in [
+        ("exact_mo", "fp64", 1e-12, 1e-13),
+        ("aux_kernel", "fp32_psi64", 2e-5, 2e-5),
+    ]:
+        sp, cfg, pr, _ = prepare_fast_tddft_propagator(
+            hcl_uks_system, dt_macro=dt, xc_mode=xc_mode, precision=prec
+        )
+        vib = build_vibronic_model(hcl_uks_system, sp, cfg, pr, xc_float32=False, verbose=False)
+        q_b = np.array([[0.8], [-0.5], [0.8], [-0.5]], dtype=np.float64)
+        p_b = np.array([[0.03], [-0.02], [0.03], [-0.02]], dtype=np.float64)
+        fmask = np.array([1.0, 1.0, 0.0, 0.0], dtype=np.float64)
+
+        res_bat = rollout_vibronic_ehrenfest_batched(
+            pr, cfg, sp, vib, ef, ec1, ec12, q_b, p_b, field_mask=fmask, include_g0=False
+        )
+        z_ef, z_c1, z_c12 = jnp.zeros_like(ef), jnp.zeros_like(ec1), jnp.zeros_like(ec12)
+        for bi in range(4):
+            use_f = fmask[bi] > 0.5
+            res_s = rollout_vibronic_ehrenfest(
+                pr, cfg, sp, vib,
+                ef if use_f else z_ef, ec1 if use_f else z_c1, ec12 if use_f else z_c12,
+                q0=q_b[bi], p0=p_b[bi], include_g0=False,
+            )
+            dd = float(np.max(np.abs(np.asarray(res_bat["dipoles"][bi]) - np.asarray(res_s["dipoles"]))))
+            dq = float(np.max(np.abs(np.asarray(res_bat["q_t"][bi]) - np.asarray(res_s["q_t"]))))
+            assert dd < tol_d, f"[{xc_mode}/{prec}] batched vs single dipole diff={dd:.3e}"
+            assert dq < tol_q, f"[{xc_mode}/{prec}] batched vs single q diff={dq:.3e}"
+
+
+def test_vibronic_anharmonicity_and_full_keff_accuracy_vs_tier1(hcl_uks_system, tmp_path):
+    sp, cfg, pr, _ = prepare_fast_tddft_propagator(
+        hcl_uks_system, dt_macro=0.05, xc_mode="exact_mo", precision="fp64"
+    )
+    vib = build_vibronic_model(hcl_uks_system, sp, cfg, pr, xc_float32=False, include_anharmonic=True, verbose=False)
+    assert vib.k_eff_mat is not None and vib.k_eff_mat.shape == (1, 1)
+    assert vib.c3_au is not None and abs(float(vib.c3_au[0])) > 1e-6
+    assert vib.c4_au is not None and float(vib.c4_au[0]) > 0.0
+    assert vib.g2_mo is not None and vib.g2_mo.shape == vib.g_mo.shape
+
+    # Verify full serialization round-trip of k_eff_mat, c3_au, c4_au, g2_mo
+    cp = tmp_path / "hcl_vib_anharm.npz"
+    save_vibronic_model(cp, vib)
+    vib2 = load_vibronic_model(cp)
+    assert np.allclose(vib.k_eff_mat, vib2.k_eff_mat, atol=1e-14)
+    assert np.allclose(vib.c3_au, vib2.c3_au, atol=1e-14)
+    assert np.allclose(vib.c4_au, vib2.c4_au, atol=1e-14)
+    assert np.allclose(vib.g2_mo, vib2.g2_mo, atol=1e-14)
+
+    # Large-amplitude stretch (max|dr| ~ 0.15 Bohr) vs Tier-1 exact full-geometry Ehrenfest!
+    pulse = PulseParams.gaussian_kick(amp_xyz=(0.04, 0.03, 0.03), t0=1.0, sigma=0.3, t_start=0.0, t_end=3.0)
+    p0_big = np.array([0.22], dtype=np.float64)
+    v0_big = np.einsum("k,kac->ac", p0_big, vib.modes_cart)
+    r_t1 = propagate_ehrenfest_exact(
+        hcl_uks_system, pulse, n_nuc_steps=100, dt_nuc_au=0.5, n_el_sub=5, init_vel_au=v0_big, xc_float32=False
+    )
+    ef, ec1, ec12 = build_streaming_field_nodes(pulse, 1000, 0.05, q_sub=16)
+    r_lin = rollout_vibronic_ehrenfest(
+        pr, cfg, sp, vib, ef, ec1, ec12, p0=p0_big, include_g0=True, include_anharmonic=False, record_coords=True
+    )
+    r_anh = rollout_vibronic_ehrenfest(
+        pr, cfg, sp, vib, ef, ec1, ec12, p0=p0_big, include_g0=True, include_anharmonic=True, record_coords=True
+    )
+    dr1 = np.linalg.norm(r_t1.coords_bohr[:, 1] - r_t1.coords_bohr[:, 0], axis=-1)
+    dr1 -= dr1[0]
+    c_lin = np.asarray(r_lin["coords_bohr"])[::10]
+    c_anh = np.asarray(r_anh["coords_bohr"])[::10]
+    dr_lin = np.linalg.norm(c_lin[:, 1] - c_lin[:, 0], axis=-1)
+    dr_lin -= dr_lin[0]
+    dr_anh = np.linalg.norm(c_anh[:, 1] - c_anh[:, 0], axis=-1)
+    dr_anh -= dr_anh[0]
+    rmse_lin = float(np.sqrt(np.mean((dr1 - dr_lin) ** 2)))
+    rmse_anh = float(np.sqrt(np.mean((dr1 - dr_anh) ** 2)))
+    corr_anh = float(np.corrcoef(dr1, dr_anh)[0, 1])
+    assert rmse_anh < 3e-4, f"Expected anharmonic RMSE < 3e-4 Bohr, got {rmse_anh:.3e}"
+    assert rmse_anh < 0.25 * rmse_lin, f"Expected >=4x anharmonic improvement: anh={rmse_anh:.3e} vs lin={rmse_lin:.3e}"
+    assert corr_anh > 0.9999
+

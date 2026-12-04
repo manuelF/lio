@@ -518,7 +518,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
             p_q1_ip=_ph_c(+0.25 * dt_macro), p_q2_ip=_ph_c(-0.25 * dt_macro),
             sinc_half=sinc_c, q_rij_scale=qs_j,
             m_xc_aux=m_xc_j, m_xc_aux_scale=m_xc_scale_j, u_crpa_scr=u_crpa_j,
-        )
+        ).with_dt(dt_macro, sign_val)
         cfg = ModelConfig(
             n_spin=1, r_dim=r_c, dt_macro=dt_macro, sign=sign_val, md_aux=space.md_aux,
             k_modes=0, d_hidden=0, n_bilinear=0, n_lie=0, d_mem=0,
@@ -732,8 +732,8 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
     def _dr_from_psi_vis(sp_w, psi_n):
         if use_fp64_mull:
-            return (sp_w.rho_real_from_orbitals(psi_n) - rho0_re_64).astype(jnp.float32)
-        return sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64)) - rho0_re_f32
+            return (sp_w.rho_real_from_orbitals(psi_n, is_hole=use_hole) - rho0_re_64).astype(jnp.float32)
+        return sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64), is_hole=use_hole) - rho0_re_f32
 
     def _rehydrate_space(hv):
         q_a, m_a, k_a, u_a = hv
@@ -745,11 +745,12 @@ def run_simulation(args: argparse.Namespace) -> Path:
     )
     dip0_np = np.asarray(space.dipole_from_active(space.rho0), dtype=np.float64)
 
-    psi0_dev, occ_mask_dev = space.psi0_active()
+    psi0_dev, occ_mask_dev, use_hole = space.psi0_prop_active()
+    n_prop_elec = occ_scale * float(jnp.sum(occ_mask_dev))
 
     def _orb_invariants(psi_n):
         g = jnp.matmul(jnp.conj(jnp.swapaxes(psi_n, -1, -2)), psi_n)
-        tr_e = jnp.abs(occ_scale * jnp.real(jnp.trace(g, axis1=-2, axis2=-1).sum()) - n_elec_act)
+        tr_e = jnp.abs(occ_scale * jnp.real(jnp.trace(g, axis1=-2, axis2=-1).sum()) - n_prop_elec)
         idem_e = (occ_scale * occ_scale) * jnp.max(jnp.linalg.norm(jnp.matmul(g, g) - g, axis=(-2, -1)))
         return tr_e, idem_e
 
@@ -782,13 +783,28 @@ def run_simulation(args: argparse.Namespace) -> Path:
         d_mo_64 = jnp.asarray(vib.d_mo, dtype=jnp.float64)
         g_mo_w = g_mo_64.astype(work_rdtype)
         d_mo_w = d_mo_64.astype(work_rdtype)
-        omega2_64 = jnp.asarray(vib.omega_eff_au ** 2, dtype=jnp.float64)
+        k_eff_64 = jnp.asarray(vib.effective_k_matrix, dtype=jnp.float64)
+        has_c34 = (vib.c3_au is not None) and (vib.c4_au is not None)
+        c3_64 = jnp.asarray(vib.c3_au, dtype=jnp.float64) if has_c34 else None
+        c4_64 = jnp.asarray(vib.c4_au, dtype=jnp.float64) if has_c34 else None
+        has_g2 = vib.g2_mo is not None
+        g2_mo_64 = jnp.asarray(vib.g2_mo, dtype=jnp.float64) if has_g2 else None
+        g2_mo_w = g2_mo_64.astype(work_rdtype) if g2_mo_64 is not None else None
         z_eff_64 = jnp.asarray(vib.z_eff_au, dtype=jnp.float64)
         eps_64 = space.eps.astype(jnp.float64)
         b_sym_vis = _build_sym_modes(params, cfg).astype(work_rdtype)
-        rho_init_64, psi_init_64 = solve_adiabatic_ground_state_at_q(params, cfg, space, b_sym_vis, g_mo_64, q0_vis)
+        rho_init_64, psi_init_64 = solve_adiabatic_ground_state_at_q(
+            params, cfg, space, b_sym_vis, g_mo_64, q0_vis, g2_mo_j=g2_mo_64, is_hole=use_hole
+        )
         rho_init_re_64 = jnp.real(rho_init_64).astype(jnp.float64)
         rho_init_re_f32 = rho_init_re_64.astype(jnp.float32)
+
+        def _ehr_nuc_energy(q_v, p_v):
+            e_n = 0.5 * jnp.sum(p_v * p_v) + 0.5 * jnp.dot(q_v, jnp.matmul(k_eff_64, q_v))
+            if has_c34:
+                q2 = q_v * q_v
+                e_n = e_n + jnp.sum((1.0 / 6.0) * c3_64 * (q2 * q_v) + (1.0 / 24.0) * c4_64 * (q2 * q2))
+            return e_n
 
         def _ehr_force_energy(sp_w, b_s, rho_re, q_v, p_v, e_v):
             dr = rho_re - rho0_re_64
@@ -798,16 +814,25 @@ def run_simulation(args: argparse.Namespace) -> Path:
             e_hxc = 0.5 * jnp.sum(dr * df64)
             tr_g = jnp.einsum("ksab,sab->k", g_mo_64, dr)
             e_el = e_free + e_hxc + jnp.dot(q_v, tr_g)
-            e_nuc = 0.5 * jnp.sum(p_v * p_v) + 0.5 * jnp.sum(omega2_64 * q_v * q_v)
-            v_q = jnp.einsum("k,ksab->sab", q_v, g_mo_64)
-            h_el = jax.vmap(jnp.diag)(eps_64) + df64 + v_q + jnp.einsum("d,sdab->sab", e_v, sp_w.dip_mo.astype(jnp.float64))
-            f_nac = 2.0 * jnp.einsum("ksab,sba->k", d_mo_64, jnp.matmul(rho_re, h_el))
-            f_k = -omega2_64 * q_v - tr_g + f_nac + jnp.einsum("kd,d->k", z_eff_64, e_v)
-            return f_k, e_el, e_nuc
+            f_k = -jnp.matmul(k_eff_64, q_v) - tr_g
+            v_pert_w = df_w + jnp.einsum("k,ksab->sab", q_v.astype(work_rdtype), g_mo_w)
+            if has_g2:
+                tr_g2 = jnp.einsum("ksab,sab->k", g2_mo_64, dr)
+                e_el = e_el + 0.5 * jnp.dot(q_v * q_v, tr_g2)
+                f_k = f_k - q_v * tr_g2
+                v_pert_w = v_pert_w + jnp.asarray(0.5, dtype=work_rdtype) * jnp.einsum("k,ksab->sab", (q_v * q_v).astype(work_rdtype), g2_mo_w)
+            if has_c34:
+                q2 = q_v * q_v
+                f_k = f_k - 0.5 * c3_64 * q2 - (1.0 / 6.0) * c4_64 * (q2 * q_v)
+            v_pert_w = v_pert_w + jnp.einsum("d,sdab->sab", e_v.astype(work_rdtype), sp_w.dip_mo.astype(work_rdtype))
+            m_rh = rho_re * eps_64[:, None, :] + jnp.matmul(rho_re.astype(work_rdtype), v_pert_w).astype(jnp.float64)
+            f_nac = 2.0 * jnp.einsum("ksab,sba->k", d_mo_64, m_rh)
+            f_k = f_k + f_nac + jnp.einsum("kd,d->k", z_eff_64, e_v)
+            return f_k, e_el, _ehr_nuc_energy(q_v, p_v), df_w
 
         ef_all, ec1_all, ec12_all = build_streaming_field_nodes(pulse, n_macro_exec, dt_macro, q_sub=max(k_roll, 16))
         q_half_e = (ef_all.shape[1] - 1) // 2
-        f0_vis, e_el0_v, e_nuc0_v = _ehr_force_energy(space, b_sym_vis, rho_init_re_64, q0_vis, p0_vis, ef_all[0, 0, :])
+        f0_vis, e_el0_v, e_nuc0_v, df0_vis = _ehr_force_energy(space, b_sym_vis, rho_init_re_64, q0_vis, p0_vis, ef_all[0, 0, :])
         dip0_vis = np.asarray(space.dipole_from_active(rho_init_64) + jnp.einsum("k,kd->d", q0_vis, z_eff_64) * DEBYE_LIO, dtype=np.float64)
 
         def _rollout_ehrenfest_vis(p_dict, hv, ef_a, ec1_a, ec12_a):
@@ -853,49 +878,55 @@ def run_simulation(args: argparse.Namespace) -> Path:
             ec12_b = ec12_a.reshape((n_saved, n_mull_per_frame, mull_stride) + ec12_a.shape[1:])
 
             def _sub_step(c, inp):
-                psi_c, mem_c, q_c, p_c, f_c = c
+                psi_c, mem_c, q_c, p_c, f_c, df_c = c
                 ef_i, ec1_i, ec12_i = inp
                 p_half = p_c + (0.5 * dt_macro) * f_c
                 q_mid = q_c + (0.5 * dt_macro) * p_half
-                hv_re = jnp.einsum("k,ksab->sab", q_mid.astype(work_rdtype), g_mo_w).astype(cdt_w)
-                hv_im = jnp.einsum("k,ksab->sab", p_half.astype(work_rdtype), d_mo_w).astype(cdt_w)
-                h_vib = hv_re + jnp.asarray(1j * sign_val, dtype=cdt_w) * hv_im
+                qm_w = q_mid.astype(work_rdtype)
+                ph_w = p_half.astype(work_rdtype)
+                hv_re = jnp.einsum("k,ksab->sab", qm_w, g_mo_w)
+                hv_dot = jnp.einsum("k,ksab->sab", ph_w, g_mo_w)
+                if has_g2:
+                    hv_re = hv_re + jnp.asarray(0.5, dtype=work_rdtype) * jnp.einsum("k,ksab->sab", qm_w * qm_w, g2_mo_w)
+                    hv_dot = hv_dot + jnp.einsum("k,ksab->sab", ph_w * qm_w, g2_mo_w)
+                hv_im = jnp.einsum("k,ksab->sab", ph_w, d_mo_w)
+                h_vib = hv_re.astype(cdt_w) + jnp.asarray(1j * sign_val, dtype=cdt_w) * hv_im
                 vp = _vpack(ef_i, ec1_i, ec12_i)
-                (psi_n, mem_n), (dip_el, _, _) = unitary_step_orbital(
-                    p_dict, cfg, sp_w, b_sym, occ_mask_dev, (psi_c, mem_c), vp, h_extra=h_vib
+                (psi_n, mem_n), (dip_el, _, rho_re_n) = unitary_step_orbital(
+                    p_dict, cfg, sp_w, b_sym, occ_mask_dev, (psi_c, mem_c), vp,
+                    h_extra=h_vib, h_extra_dot=hv_dot, df0_cached=df_c, is_hole=use_hole,
                 )
                 q_n = q_c + dt_macro * p_half
-                rho_re_n = sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex128))
-                f_n, e_el_n, _ = _ehr_force_energy(sp_w, b_sym, rho_re_n, q_n, p_half, ef_i[-1, :])
+                f_n, e_el_n, _, df_n = _ehr_force_energy(sp_w, b_sym, rho_re_n, q_n, p_half, ef_i[-1, :])
                 p_n = p_half + (0.5 * dt_macro) * f_n
-                e_nuc_n = 0.5 * jnp.sum(p_n * p_n) + 0.5 * jnp.sum(omega2_64 * q_n * q_n)
+                e_nuc_n = _ehr_nuc_energy(q_n, p_n)
                 dip_n = dip_el + jnp.einsum("k,kd->d", q_n, z_eff_64) * DEBYE_LIO
-                return (psi_n, mem_n, q_n, p_n, f_n), (dip_n, q_n, e_el_n, e_nuc_n)
+                return (psi_n, mem_n, q_n, p_n, f_n, df_n), (dip_n, q_n, e_el_n, e_nuc_n)
 
             def _mull_blk(c, blk):
                 cn, (dips_s, qs_s, eels_s, enucs_s) = jax.lax.scan(_sub_step, c, blk)
-                dr_s = (sp_w.rho_real_from_orbitals(cn[0]) - rho_init_re_64).astype(jnp.float32) if use_fp64_mull else (
-                    sp_w.rho_real_from_orbitals(cn[0].astype(jnp.complex64)) - rho_init_re_f32
+                dr_s = (sp_w.rho_real_from_orbitals(cn[0], is_hole=use_hole) - rho_init_re_64).astype(jnp.float32) if use_fp64_mull else (
+                    sp_w.rho_real_from_orbitals(cn[0].astype(jnp.complex64), is_hole=use_hole) - rho_init_re_f32
                 )
                 dn_s = _mull_from_dr(dr_s)
                 return cn, (dips_s, dn_s, qs_s, eels_s, enucs_s)
 
             def _frame_blk(carry, fblk):
-                psi_c, mem_c, q_c, p_c, f_c, m_tr, m_id = carry
-                (psi_n, mem_n, q_n, p_n, f_n), (dips_f, dn_f, qs_f, eels_f, enucs_f) = jax.lax.scan(
-                    _mull_blk, (psi_c, mem_c, q_c, p_c, f_c), fblk
+                psi_c, mem_c, q_c, p_c, f_c, df_c, m_tr, m_id = carry
+                (psi_n, mem_n, q_n, p_n, f_n, df_n), (dips_f, dn_f, qs_f, eels_f, enucs_f) = jax.lax.scan(
+                    _mull_blk, (psi_c, mem_c, q_c, p_c, f_c, df_c), fblk
                 )
-                dr_f32 = (sp_w.rho_real_from_orbitals(psi_n) - rho_init_re_64).astype(jnp.float32) if use_fp64_mull else (
-                    sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64)) - rho_init_re_f32
+                dr_f32 = (sp_w.rho_real_from_orbitals(psi_n, is_hole=use_hole) - rho_init_re_64).astype(jnp.float32) if use_fp64_mull else (
+                    sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64), is_hole=use_hole) - rho_init_re_f32
                 )
                 tr_e, idem_e = _orb_invariants(psi_n)
-                return (psi_n, mem_n, q_n, p_n, f_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (
+                return (psi_n, mem_n, q_n, p_n, f_n, df_n, jnp.maximum(m_tr, tr_e), jnp.maximum(m_id, idem_e)), (
                     dips_f, dn_f, dr_f32, qs_f, eels_f, enucs_f
                 )
 
-            (_, _, _, _, _, max_tr, max_idem), (dips_all, dn_all, dr_f, qs_all, eels_all, enucs_all) = jax.lax.scan(
+            (_, _, _, _, _, _, max_tr, max_idem), (dips_all, dn_all, dr_f, qs_all, eels_all, enucs_all) = jax.lax.scan(
                 _frame_blk,
-                (psi_init_64, mem0, q0_vis, p0_vis, f0_vis, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
+                (psi_init_64, mem0, q0_vis, p0_vis, f0_vis, df0_vis, jnp.asarray(0.0, dtype=jnp.float64), jnp.asarray(0.0, dtype=jnp.float64)),
                 (ef_b, ec1_b, ec12_b),
             )
             return dips_all, dn_all, dr_f, qs_all, eels_all, enucs_all, max_tr, max_idem
@@ -1056,7 +1087,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
             def _sub_step(c, inp):
                 vp = _vpack(inp[0], inp[1], inp[2])
-                cn, (dip, _, _) = unitary_step_orbital(p_dict, cfg, sp_w, b_sym, occ_mask_dev, c, vp)
+                cn, (dip, _, _) = unitary_step_orbital(p_dict, cfg, sp_w, b_sym, occ_mask_dev, c, vp, is_hole=use_hole)
                 return cn, dip
 
             def _mull_blk(c, blk):
@@ -1085,7 +1116,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
                 b_sym = _build_sym_modes(p_dict, cfg).astype(work_rdtype)
 
                 def _sub_step(c, _):
-                    cn, (dip, _, _) = unitary_step_orbital(p_dict, cfg, sp_w, b_sym, occ_mask_dev, c, None)
+                    cn, (dip, _, _) = unitary_step_orbital(p_dict, cfg, sp_w, b_sym, occ_mask_dev, c, None, is_hole=use_hole)
                     return cn, dip
 
                 def _mull_blk(c, _):
@@ -1232,7 +1263,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
                 ef_i, ec1_i, ec12_i = inp
                 vp = _vpack(ef_i, ec1_i, ec12_i)
                 (psi_n, mem_n), (dip, _, rho_re_64) = unitary_step_orbital(
-                    p_dict, cfg, sp_w, b_sym, occ_mask_dev, (psi_c, mem), vp
+                    p_dict, cfg, sp_w, b_sym, occ_mask_dev, (psi_c, mem), vp, is_hole=use_hole
                 )
                 dr_i = (rho_re_64 - rho0_re_64).astype(jnp.float32) if use_fp64_mull else (rho_re_64.astype(jnp.float32) - rho0_re_f32)
                 dn_i = _mull_from_dr(dr_i)
