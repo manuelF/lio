@@ -1702,18 +1702,254 @@ def run_suite_heme_proof(out_dir: Path) -> dict[str, Any]:
     return res
 
 
+def run_generic_case(
+    case_dir: str | Path,
+    inp_name: str,
+    xyz_name: str,
+    *,
+    basis_file: str | None = None,
+    int_basis: bool | None = None,
+    dt_fine: float | None = None,
+    macro_k: int | None = None,
+    n_exact_validate: int = 1000,
+    n_exact_long: int = 100000,
+    max_active_r: int | None = None,
+    xc_mode: str = "auto",
+    use_crpa: bool = False,
+    crpa_rank: int = 128,
+    q_dtype: str = "auto",
+    precision: str = "auto",
+    out_dir: Path | None = None,
+    skip_scf_with_rho: tuple[np.ndarray, np.ndarray | None] | None = None,
+) -> dict[str, Any]:
+    """100% generic zero-overfitting validation & long-horizon TD-DFT driver for ANY LIO case.
+
+    Auto-derives active window, exact analytical PBE XC kernel (`ExactMOXCKernel` for `R <= 48`,
+    `AuxXCKernel` for `R > 48`), RI-J precision, orbital propagation, and external field directly
+    from the LIO input files and orbital energies — with ZERO molecule-specific hardcoding!
+    """
+    from .model import (
+        build_streaming_field_nodes,
+        prepare_fast_tddft_propagator,
+        rollout_unitary_streaming_field,
+    )
+
+    d = Path(case_dir).resolve()
+    t0_scf = time.perf_counter()
+    sys = prepare_tddft_system(
+        d, inp_name, xyz_name,
+        basis_file=basis_file, int_basis=int_basis,
+        sign=-1.0, xc_float32=True,
+        skip_scf_with_rho=skip_scf_with_rho,
+    )
+    t_scf = time.perf_counter() - t0_scf
+
+    dt_f = float(sys.cfg.tdstep) if dt_fine is None else float(dt_fine)
+    if dt_f <= 0.0:
+        dt_f = 0.004
+    # Target macro-step ~0.10 a.u. (exact integer multiple of dt_fine) unless user overrides
+    k_m = max(1, int(round(0.10 / dt_f))) if macro_k is None else int(macro_k)
+    dt_m = k_m * dt_f
+
+    # Load case's own pulse from LIO input (or synthesize a generic broadband kick if none configured)
+    field_spec = load_td_fields(sys.cfg, d)
+    if field_spec.n_pulses > 0:
+        case_pulse = PulseParams.from_lio_field_spec(field_spec)
+    else:
+        case_pulse = PulseParams.gaussian_kick((0.01, -0.008, 0.012), t0=0.2, sigma=0.015, windowed=False)
+
+    space, cfg, params, prep_info = prepare_fast_tddft_propagator(
+        sys, dt_m,
+        max_active_r=max_active_r,
+        xc_mode=xc_mode,
+        use_crpa=use_crpa,
+        crpa_rank=crpa_rank,
+        q_dtype=q_dtype,
+        precision=precision,
+        free_sys_caches=False,
+    )
+    print(
+        f"\n================ GENERIC FIRST-PRINCIPLES TD-DFT: {sys.name} ================\n"
+        f"  M={sys.m}, Md={sys.md}, open_shell={sys.open_shell}, nco=({sys.nco},{sys.nco_b}), "
+        f"active={prep_info['active_window']} (R={space.r_dim}), xc_mode={prep_info['xc_mode']}, "
+        f"q_dtype={prep_info['q_dtype']}, precision={prep_info['precision']}, params={prep_info['n_params']}\n"
+        f"  Setup: SCF+grid={t_scf:.2f}s, XC_kernel={prep_info['xc_kernel_build_s']:.2f}s, "
+        f"Q_rij={prep_info['q_rij_build_s']:.2f}s",
+        flush=True,
+    )
+
+    def _run_compiled_rollout(
+        p_dict: dict[str, Any],
+        cfg_m: ModelConfig,
+        sp_m: ActiveSpaceSpec,
+        ef: jax.Array,
+        ec1: jax.Array,
+        ec12: jax.Array,
+        chk_every: int,
+    ) -> tuple[dict[str, Any], float, float]:
+        heavy = (sp_m.q_rij, sp_m.m_xc_aux, sp_m.k_xc_mo, sp_m.u_crpa_scr)
+        sp_stub = dataclasses.replace(
+            sp_m,
+            q_rij=jnp.zeros((sp_m.n_spin, 0, 1), dtype=jnp.float32),
+            m_xc_aux=None,
+            k_xc_mo=None,
+            u_crpa_scr=None,
+        )
+
+        def _fn(pp, hv, a, b, c):
+            q_a, m_a, k_a, u_a = hv
+            sp_live = dataclasses.replace(
+                sp_stub, q_rij=q_a, m_xc_aux=m_a, k_xc_mo=k_a, u_crpa_scr=u_a
+            )
+            return rollout_unitary_streaming_field(
+                pp, cfg_m, sp_live, a, b, c, check_invariants_every=chk_every
+            )
+
+        t_c0 = time.perf_counter()
+        compiled = jax.jit(_fn).lower(p_dict, heavy, ef, ec1, ec12).compile()
+        compile_s = time.perf_counter() - t_c0
+        t_r0 = time.perf_counter()
+        out = compiled(p_dict, heavy, ef, ec1, ec12)
+        out["dipoles"].block_until_ready()
+        wall_s = time.perf_counter() - t_r0
+        return out, wall_s, compile_s
+
+    # 1. Exact short-horizon validation against exact fine-step `lio_jax` (when M <= 1024 and n_exact_validate > 0)
+    val_metrics: dict[str, Any] = {}
+    if n_exact_validate > 0 and sys.m <= 1024:
+        n_m_val = max(10, n_exact_validate // k_m)
+        samp = generate_trajectory(
+            sys, space, "case_pulse", case_pulse,
+            n_macro=n_m_val, macro_k=k_m, dt_fine=dt_f,
+            compute_xc_targets=False, compute_vpack=False, return_densities=False,
+        )
+        ef_v, ec1_v, ec12_v = build_streaming_field_nodes(case_pulse, n_m_val, dt_m, q_sub=max(k_m, 16))
+        out_v, wall_v, compile_v = _run_compiled_rollout(
+            params, cfg, space, ef_v, ec1_v, ec12_v, chk_every=max(1, n_m_val // 10)
+        )
+
+        pred_d = np.asarray(out_v["dipoles"], dtype=np.float64)
+        ref_d = np.asarray(samp.dipoles, dtype=np.float64)
+        dp, dr = pred_d[1:] - pred_d[0:1], ref_d[1:] - ref_d[0:1]
+        rmse_d = float(np.sqrt(np.mean((dp - dr) ** 2)))
+        nrmse_d = rmse_d / (float(np.sqrt(np.mean(dr ** 2))) + 1e-12)
+        corr_d = float(np.corrcoef(dp.reshape(-1), dr.reshape(-1))[0, 1])
+        ev_v, s_ref = compute_absorption_spectrum(ref_d, dt_m, zero_pad_factor=8)
+        _, s_pr = compute_absorption_spectrum(pred_d, dt_m, zero_pad_factor=8)
+        sp_r = float(np.corrcoef(s_ref, s_pr)[0, 1]) if (np.std(s_ref) > 1e-14 and np.std(s_pr) > 1e-14) else 1.0
+        pkr = extract_top_spectral_peaks(ev_v, s_ref, n_peaks=3)
+        pkp = extract_top_spectral_peaks(ev_v, s_pr, n_peaks=3)
+        pk_err = float(np.mean([np.min(np.abs(pkp - p)) for p in pkr])) if (pkr.size and pkp.size) else float("nan")
+        val_metrics = {
+            "n_exact_steps": n_m_val * k_m,
+            "exact_wall_s": samp.exact_wall_s,
+            "fast_wall_s": wall_v,
+            "compile_wall_s": compile_v,
+            "speedup_vs_exact_jax": samp.exact_wall_s / wall_v,
+            "dip_rmse_D": rmse_d,
+            "dip_nrmse": nrmse_d,
+            "dip_corr": corr_d,
+            "spec_corr": sp_r,
+            "peak_err_eV": pk_err,
+            "trace_err_max": float(out_v["trace_err_max"]),
+            "idempotency_max": float(out_v["idempotency_max"]),
+        }
+        print(
+            f"  [Exact Validation {n_m_val*k_m} steps] NRMSE={nrmse_d:.4f} corr={corr_d:.5f} "
+            f"spec={sp_r:.5f} pk_err={pk_err:.4f}eV | wall={wall_v:.3f}s ({samp.exact_wall_s/wall_v:.1f}x vs exact JAX) | "
+            f"tr={val_metrics['trace_err_max']:.1e} idem={val_metrics['idempotency_max']:.1e}",
+            flush=True,
+        )
+
+    # Free exact system caches before long rollout
+    del sys
+    jax.clear_caches()
+    gc.collect()
+
+    # 2. Long-horizon streaming TD-DFT rollout & optical spectrum
+    long_metrics: dict[str, Any] = {}
+    if n_exact_long > 0:
+        n_m_l = max(10, n_exact_long // k_m)
+        ef_l, ec1_l, ec12_l = build_streaming_field_nodes(case_pulse, n_m_l, dt_m, q_sub=max(k_m, 16))
+        out_l, wall_l, compile_l = _run_compiled_rollout(
+            params, cfg, space, ef_l, ec1_l, ec12_l, chk_every=max(25, n_m_l // 20)
+        )
+        dips_l = np.asarray(out_l["dipoles"], dtype=np.float64)
+        ev_l, sp_l = compute_absorption_spectrum(dips_l, dt_m, zero_pad_factor=4, max_ev=25.0)
+        pks_l = extract_top_spectral_peaks(ev_l, sp_l, n_peaks=5)
+        long_metrics = {
+            "n_exact_steps": n_m_l * k_m,
+            "n_macro": n_m_l,
+            "macro_k": k_m,
+            "dt_macro": dt_m,
+            "t_au": n_m_l * dt_m,
+            "wall_s": wall_l,
+            "compile_wall_s": compile_l,
+            "ms_per_macro": wall_l / n_m_l * 1000.0,
+            "ms_per_exact_step": wall_l / (n_m_l * k_m) * 1000.0,
+            "trace_err_max": float(out_l["trace_err_max"]),
+            "idempotency_max": float(out_l["idempotency_max"]),
+            "top_peaks_eV": [float(x) for x in pks_l],
+        }
+        print(
+            f"  [Long Rollout {n_m_l*k_m:,} steps (K={k_m}x, T={n_m_l*dt_m:.1f} a.u.)] "
+            f"wall={wall_l:.2f}s ({long_metrics['ms_per_macro']:.2f} ms/macro) | "
+            f"tr={long_metrics['trace_err_max']:.1e} idem={long_metrics['idempotency_max']:.1e} | "
+            f"top_peaks={np.round(pks_l, 3)} eV",
+            flush=True,
+        )
+
+    res = {
+        "case_dir": str(d),
+        "scf_wall_s": t_scf,
+        "prep_info": prep_info,
+        "validation": val_metrics,
+        "long_rollout": long_metrics,
+    }
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / f"generic_tddft_{d.name}.json").write_text(json.dumps(res, indent=2))
+    return res
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Run lio_jax.neural_tddft validation suites.")
     ap.add_argument(
         "--suite",
-        choices=["qoc", "hcl", "agua_ablation", "open_shell", "large_bio", "large_bio_fullvirt", "gfp77_proof", "heme_proof"],
+        choices=["generic", "qoc", "hcl", "agua_ablation", "open_shell", "large_bio", "large_bio_fullvirt", "gfp77_proof", "heme_proof"],
         required=True,
     )
     ap.add_argument("--out-dir", default="py/neural_tddft_artifacts")
     ap.add_argument("--only-system", default=None)
+    ap.add_argument("--case-dir", default=None)
+    ap.add_argument("--inp", default=None)
+    ap.add_argument("--xyz", default=None)
+    ap.add_argument("--basis-file", default=None)
+    ap.add_argument("--macro-k", type=int, default=None)
+    ap.add_argument("--n-exact-validate", type=int, default=1000)
+    ap.add_argument("--n-exact-long", type=int, default=100000)
+    ap.add_argument("--max-active-r", type=int, default=None)
+    ap.add_argument("--xc-mode", default="auto")
+    ap.add_argument("--use-crpa", action="store_true")
     args = ap.parse_args()
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.suite == "generic":
+        if not (args.case_dir and args.inp and args.xyz):
+            ap.error("--suite generic requires --case-dir, --inp, and --xyz")
+        run_generic_case(
+            args.case_dir, args.inp, args.xyz,
+            basis_file=args.basis_file,
+            macro_k=args.macro_k,
+            n_exact_validate=args.n_exact_validate,
+            n_exact_long=args.n_exact_long,
+            max_active_r=args.max_active_r,
+            xc_mode=args.xc_mode,
+            use_crpa=args.use_crpa,
+            out_dir=out_dir,
+        )
+        return
 
     if args.suite == "large_bio_fullvirt":
         run_suite_large_bio_fullvirt(out_dir, only_system=args.only_system)

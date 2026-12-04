@@ -418,3 +418,114 @@ def train_unconstrained_ode(
         stage_losses=stage_losses,
         train_wall_s=time.perf_counter() - t0,
     )
+
+
+def train_equivariant_xc_residual(
+    datasets: list[tuple[ActiveSpaceSpec, list[TrajectorySample]]],
+    *,
+    eq_cfg: Any | None = None,
+    n_steps: int = 300,
+    lr_start: float = 4e-3,
+    lr_end: float = 1e-4,
+    weight_decay: float = 1e-4,
+    seed: int = 0,
+    verbose: bool = True,
+) -> tuple[dict[str, jax.Array], float, float]:
+    """Train ONE universal `O(1)`-param `EquivariantAtomicXC` residual across 1+ molecules.
+
+    Each entry `(space, samples)` in `datasets` must have `space.aux_multipole_spec` attached
+    and `samples` containing exact `dv_xc_targets`. The residual target is automatically
+    `dv_xc_exact - dv_xc_analytic`, so the network learns ONLY the nonlinear / basis-projection
+    residual on top of the exact first-principles kernel!
+
+    Returns `(eq_params, initial_rel_rmse, final_rel_rmse)`.
+    """
+    from .equivariant_xc import (
+        EquivariantXCConfig,
+        eval_equivariant_xc_potential_c,
+        init_equivariant_xc_params,
+    )
+    from .kernels import (
+        apply_aux_xc_kernel,
+        apply_exact_mo_xc_kernel,
+        apply_isdf_xc_kernel,
+    )
+
+    cfg_e = EquivariantXCConfig() if eq_cfg is None else eq_cfg
+    packed_mols: list[tuple[ActiveSpaceSpec, jax.Array, jax.Array, jax.Array]] = []
+    for sp, samples in datasets:
+        if sp.aux_multipole_spec is None:
+            raise ValueError("ActiveSpaceSpec.aux_multipole_spec must be populated for EquivariantAtomicXC training")
+        c_list, res_list, sc_list = [], [], []
+        for s in samples:
+            if s.dv_xc_targets is None:
+                continue
+            r_mat = jnp.real(s.rhos_act[1:] - sp.rho0[None, ...])
+            c_all = jax.vmap(sp.project_rij)(r_mat)
+            dv_base = jnp.zeros_like(s.dv_xc_targets)
+            if sp.m_xc_aux is not None:
+                dv_base = dv_base + jax.vmap(
+                    lambda ci: sp.lift_rij(apply_aux_xc_kernel(sp.m_xc_aux, ci, sp.m_xc_aux_scale))
+                )(c_all)
+            if sp.k_xc_mo is not None:
+                dv_base = dv_base + jax.vmap(lambda ri: apply_exact_mo_xc_kernel(sp.k_xc_mo, sp, ri))(r_mat)
+            elif sp.isdf_k_ip is not None and sp.isdf_psi_ip is not None:
+                dv_base = dv_base + jax.vmap(
+                    lambda ri: apply_isdf_xc_kernel(sp.isdf_psi_ip, sp.isdf_k_ip, ri)
+                )(r_mat)
+            dv_res = s.dv_xc_targets - dv_base
+            rms = jnp.sqrt(jnp.mean(jnp.sum(s.dv_xc_targets ** 2, axis=(-3, -2, -1)))) + 1e-4
+            c_list.append(c_all)
+            res_list.append(dv_res)
+            sc_list.append(jnp.full((r_mat.shape[0],), rms, dtype=r_mat.dtype))
+        if c_list:
+            packed_mols.append((
+                sp,
+                jnp.concatenate(c_list, axis=0),
+                jnp.concatenate(res_list, axis=0),
+                jnp.concatenate(sc_list, axis=0),
+            ))
+
+    if not packed_mols:
+        raise ValueError("No valid `dv_xc_targets` found across datasets")
+
+    params = init_equivariant_xc_params(cfg_e, jax.random.PRNGKey(seed))
+    m_opt, v_opt = _adamw_init(params)
+
+    def _mol_loss(p: dict[str, jax.Array], sp: ActiveSpaceSpec, c_b: jax.Array, res_b: jax.Array, sc_b: jax.Array) -> jax.Array:
+        assert sp.aux_multipole_spec is not None
+        pred_dc = jax.vmap(lambda ci: eval_equivariant_xc_potential_c(p, cfg_e, sp.aux_multipole_spec, ci))(c_b)
+        pred_dv = jax.vmap(sp.lift_rij)(pred_dc)
+        return jnp.mean(jnp.sum((pred_dv - res_b) ** 2, axis=(-3, -2, -1)) / (sc_b ** 2))
+
+    # Compile one value_and_grad kernel per molecule (handles heterogeneous Md, R, N_atom, S!)
+    mol_grad_fns = [
+        jax.jit(lambda p, _sp=sp, _c=c_b, _r=res_b, _s=sc_b: jax.value_and_grad(_mol_loss)(p, _sp, _c, _r, _s))
+        for sp, c_b, res_b, sc_b in packed_mols
+    ]
+    mol_loss_fns = [
+        jax.jit(lambda p, _sp=sp, _c=c_b, _r=res_b, _s=sc_b: _mol_loss(p, _sp, _c, _r, _s))
+        for sp, c_b, res_b, sc_b in packed_mols
+    ]
+    inv_nm = 1.0 / float(len(packed_mols))
+
+    init_l = float(np.mean([float(fn(params)) for fn in mol_loss_fns]))
+    for it in range(1, n_steps + 1):
+        frac = (it - 1) / max(1, n_steps - 1)
+        lr_cur = lr_end + 0.5 * (lr_start - lr_end) * (1.0 + math.cos(math.pi * frac))
+        grad_acc = None
+        for gfn in mol_grad_fns:
+            _, g = gfn(params)
+            grad_acc = g if grad_acc is None else jax.tree.map(lambda a, b: a + b, grad_acc, g)
+        assert grad_acc is not None
+        grad_avg = jax.tree.map(lambda g: g * inv_nm, grad_acc)
+        params, m_opt, v_opt, _ = _adamw_step(params, grad_avg, m_opt, v_opt, it, lr_cur, weight_decay)
+
+    final_l = float(np.mean([float(fn(params)) for fn in mol_loss_fns]))
+    if verbose:
+        print(
+            f"  [EquivariantAtomicXC Multi-Mol N_mol={len(packed_mols)}, {count_params(params):,} params] "
+            f"rel_RMSE {math.sqrt(max(init_l, 0.0)):.4f} -> {math.sqrt(max(final_l, 0.0)):.4f}",
+            flush=True,
+        )
+    return params, math.sqrt(max(init_l, 0.0)), math.sqrt(max(final_l, 0.0))

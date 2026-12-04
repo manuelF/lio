@@ -13,28 +13,43 @@ import pytest
 from lio_jax.integrals import solve_coulomb_ri_j
 from lio_jax.neural_tddft import (
     ActiveSpaceSpec,
+    EquivariantXCConfig,
     ModelConfig,
     PulseParams,
+    apply_aux_xc_kernel,
+    apply_crpa_screening_correction,
+    apply_exact_mo_xc_kernel,
+    build_aux_multipole_spec,
+    build_crpa_screening,
+    build_exact_aux_xc_kernel,
+    build_exact_mo_xc_kernel,
     build_streaming_field_nodes,
     build_training_pulses,
     compute_filon_field_matrix,
     compute_gl4_field_pack,
     compute_quantum_invariants,
+    count_params,
+    eval_equivariant_xc_energy_from_a,
+    eval_equivariant_xc_potential_c,
     eval_pulse_waveform,
     expm_orbital_action,
     expm_unitary_pade6,
     expm_unitary_ps12,
     generate_trajectory,
+    init_equivariant_xc_params,
     init_unitary_params,
     load_checkpoint,
     optimize_laser_pulse,
     orbital_newton_schulz_polish,
+    prepare_fast_tddft_propagator,
     prepare_tddft_system,
     propagate_exact_tddft,
     propagate_hartree_rpa,
     rollout_unitary_neural_tddft,
     rollout_unitary_streaming_field,
     save_checkpoint,
+    select_active_window,
+    train_equivariant_xc_residual,
     train_unitary_neural_tddft,
     unitary_newton_schulz_polish,
     unitary_step_orbital,
@@ -395,3 +410,233 @@ def test_orbital_propagation_expm_action_and_fp16_rij(h2o_system):
         e[0, i, j] = eps_fd
         g_fd = float((fn_p(r64 + e) - fn_p(r64 - e)) / (2.0 * eps_fd))
         assert abs(g_p[0, i, j] - g_fd) < 1e-7
+
+
+@pytest.fixture(scope="module")
+def hcl_uks_system():
+    d = LIO_TEST / "07_TDDFTHCL"
+    return prepare_tddft_system(d, "chloride.in", "chloride.xyz", int_basis=True, xc_float32=False, sign=-1.0)
+
+
+def test_exact_mo_and_aux_xc_kernel_parity_rks_and_uks(h2o_system, hcl_uks_system):
+    # 1. ExactMOXCKernel operator & zero-training OOD trajectory parity on both RKS (H2O) and UKS (HCl)
+    for label, sys_obj, dt_fine, macro_k in [
+        ("rks_h2o", h2o_system, 0.004, 25),
+        ("uks_hcl", hcl_uks_system, 0.004, 25),
+    ]:
+        dt_m = dt_fine * macro_k
+        space, cfg, params, info = prepare_fast_tddft_propagator(sys_obj, dt_m, xc_mode="exact_mo")
+        assert info["xc_mode"] == "exact_mo"
+        assert space.k_xc_mo is not None
+
+        pulse = PulseParams.chirped_pulse((0.015, -0.012, 0.018), t0=1.2, sigma=0.45, omega=0.18, chirp=0.01, phase=0.4)
+        samp = generate_trajectory(
+            sys_obj, space, f"ood_{label}", pulse, n_macro=40, macro_k=macro_k, dt_fine=dt_fine, compute_xc_targets=True
+        )
+        # Operator-level parity against exact nonlinear PBE Delta V_xc
+        r_mat = jnp.real(samp.rhos_act[1:] - space.rho0[None, ...])
+        pred_dv = jax.vmap(lambda ri: apply_exact_mo_xc_kernel(space.k_xc_mo, space, ri))(r_mat)
+        op_rel = float(jnp.linalg.norm(pred_dv - samp.dv_xc_targets) / (jnp.linalg.norm(samp.dv_xc_targets) + 1e-12))
+        assert op_rel < 0.01, f"{label} ExactMOXCKernel op RMSE too high: {op_rel:.4f}"
+
+        # Zero-training OOD dipole rollout parity
+        ef, ec1, ec12 = build_streaming_field_nodes(pulse, 40, dt_m, q_sub=25)
+        out = rollout_unitary_streaming_field(params, cfg, space, ef, ec1, ec12, check_invariants_every=10)
+        dp = np.asarray(out["dipoles"])[1:] - np.asarray(out["dipoles"])[0:1]
+        dr = np.asarray(samp.dipoles)[1:] - np.asarray(samp.dipoles)[0:1]
+        nrmse = float(np.sqrt(np.mean((dp - dr) ** 2)) / (np.sqrt(np.mean(dr ** 2)) + 1e-12))
+        corr = float(np.corrcoef(dp.reshape(-1), dr.reshape(-1))[0, 1])
+        assert nrmse < 0.01, f"{label} zero-training ExactMO OOD NRMSE={nrmse:.4f}"
+        assert corr > 0.9995, f"{label} zero-training ExactMO OOD corr={corr:.6f}"
+        assert float(out["trace_err_max"]) < 1e-11
+        assert float(out["idempotency_max"]) < 1e-11
+
+    # 2. AuxXCKernel symmetry + dense-vs-sparse-tiled parity (fp64)
+    k_dense = build_exact_aux_xc_kernel(h2o_system, m_dtype="fp64", spatial_prune_threshold=10**9)
+    k_sparse = build_exact_aux_xc_kernel(h2o_system, m_dtype="fp64", spatial_prune_threshold=0)
+    m_d = np.asarray(k_dense.m_xc)
+    m_s = np.asarray(k_sparse.m_xc)
+    sym_err = float(np.linalg.norm(m_d[0, 0] - m_d[0, 0].T) / (np.linalg.norm(m_d[0, 0]) + 1e-12))
+    sp_diff = float(np.linalg.norm(m_d - m_s) / (np.linalg.norm(m_d) + 1e-12))
+    assert sym_err < 1e-12, f"AuxXCKernel asymmetry: {sym_err}"
+    assert sp_diff < 1e-5, f"AuxXCKernel dense vs sparse mismatch: {sp_diff}"
+
+    # Verify apply_aux_xc_kernel matches explicit contraction
+    c_test = jnp.asarray(np.random.default_rng(1).normal(size=(1, h2o_system.md)), dtype=jnp.float64)
+    y_ker = apply_aux_xc_kernel(k_dense.m_xc, c_test, k_dense.m_xc_scale)
+    y_ref = jnp.einsum("stij,tj->si", k_dense.m_xc, c_test)
+    assert float(jnp.max(jnp.abs(y_ker - y_ref))) < 1e-13
+
+
+def test_crpa_screening_properties_and_truncated_window(h2o_system):
+    dt_m = 0.10
+    win = (1, 12)  # truncated active window (R=11 < M=19, leaving 1 core + 7 virtuals in rest space)
+    space_t = ActiveSpaceSpec.from_system(h2o_system, dt_m, active_window=win, build_rij=True, q_dtype="fp64")
+    ker_aux = build_exact_aux_xc_kernel(h2o_system, m_dtype="fp64")
+    crpa = build_crpa_screening(
+        h2o_system, space_t, m_xc=np.asarray(ker_aux.m_xc), rank=16, screen_xc=True, u_dtype=jnp.float64
+    )
+
+    # 1. Background static polarizability tensor alpha_rest_0 must be symmetric PSD with positive trace
+    alpha = np.asarray(crpa.alpha_rest_0, dtype=np.float64)
+    assert float(np.linalg.norm(alpha - alpha.T) / (np.linalg.norm(alpha) + 1e-12)) < 1e-5
+    evals = np.linalg.eigvalsh(0.5 * (alpha + alpha.T))
+    assert float(np.min(evals)) > -1e-10
+    assert float(np.trace(alpha)) > 0.0
+
+    # 2. Screening operator -U U^T must be strictly negative semi-definite and symmetric
+    u = np.asarray(crpa.u_scr, dtype=np.float64)
+    assert u.shape[0] == h2o_system.md and u.shape[1] > 0
+    c_rand = jnp.asarray(np.random.default_rng(7).normal(size=(1, h2o_system.md)), dtype=jnp.float64)
+    dc_scr = apply_crpa_screening_correction(crpa.u_scr, c_rand)
+    quad = float(jnp.sum(c_rand * dc_scr))
+    assert quad <= 1e-14, f"cRPA screening quadratic form must be <= 0, got {quad}"
+
+    # 3. Dressed dipole operator must remain symmetric in active MO indices
+    dm = np.asarray(crpa.dip_mo_dressed)
+    assert dm.shape == (1, 3, space_t.r_dim, space_t.r_dim)
+    assert float(np.max(np.abs(dm - np.swapaxes(dm, -1, -2)))) < 1e-12
+
+    # 4. Rollout with cRPA screening preserves quantum invariants to machine precision
+    sp_crpa, cfg_crpa, p_crpa, info = prepare_fast_tddft_propagator(
+        h2o_system, dt_m, active_window=win, xc_mode="aux_kernel", use_crpa=True, crpa_rank=16
+    )
+    assert cfg_crpa.use_crpa_screening and sp_crpa.u_crpa_scr is not None
+    assert "crpa_rank_eff" in info and info["crpa_rank_eff"] > 0
+    pulse = PulseParams.gaussian_kick((0.02, -0.015, 0.02), t0=0.2, sigma=0.02, windowed=False)
+    ef, ec1, ec12 = build_streaming_field_nodes(pulse, 20, dt_m, q_sub=16)
+    out = rollout_unitary_streaming_field(p_crpa, cfg_crpa, sp_crpa, ef, ec1, ec12, check_invariants_every=5)
+    assert float(out["trace_err_max"]) < 1e-11
+    assert float(out["idempotency_max"]) < 1e-11
+
+
+def test_equivariant_atomic_xc_symmetries_and_multimol_train(h2o_system, hcl_uks_system):
+    eq_cfg = EquivariantXCConfig(n_radii=6, d_ctx=16, d_nl=16, use_nonlinear=True)
+    eq_params = init_equivariant_xc_params(eq_cfg, jax.random.PRNGKey(13))
+    n_eq_params = count_params(eq_params)
+    assert 0 < n_eq_params < 20000
+
+    # Populate non-zero output weights so symmetry & Jacobian checks are strictly non-trivial
+    rng = np.random.default_rng(19)
+    eq_params_nz = dict(eq_params)
+    for k in ("quad_w", "quad_b", "nl_w3", "nl_b3"):
+        eq_params_nz[k] = jnp.asarray(rng.normal(0.0, 0.2, size=eq_params[k].shape), dtype=jnp.float64)
+
+    spec_h2o = build_aux_multipole_spec(h2o_system, metric_dtype=jnp.float64)
+    spec_hcl = build_aux_multipole_spec(hcl_uks_system, metric_dtype=jnp.float64)
+
+    # 1. Exact equilibrium fixed point Delta V_xc(0) == 0 on both RKS (S=1) and UKS (S=2) with SAME weights
+    for sp_m, n_spin, md in [(spec_h2o, 1, h2o_system.md), (spec_hcl, 2, hcl_uks_system.md)]:
+        dc0 = eval_equivariant_xc_potential_c(eq_params_nz, eq_cfg, sp_m, jnp.zeros((n_spin, md), dtype=jnp.float64))
+        assert float(jnp.max(jnp.abs(dc0))) < 1e-15
+
+    # 2. Exact variational Jacobian symmetry (d(delta_c)/d(c) == symmetric)
+    c_vec = jnp.asarray(rng.normal(0.0, 0.05, size=(1, h2o_system.md)), dtype=jnp.float64)
+    f_flat = lambda x: eval_equivariant_xc_potential_c(eq_params_nz, eq_cfg, spec_h2o, x.reshape((1, -1))).reshape((-1,))
+    jac = jax.jacfwd(f_flat)(c_vec.reshape((-1,)))
+    assert float(jnp.linalg.norm(jac)) > 1e-4
+    jac_asym = float(jnp.linalg.norm(jac - jac.T) / (jnp.linalg.norm(jac) + 1e-15))
+    assert jac_asym < 1e-13, f"Variational Jacobian asymmetry={jac_asym}"
+
+    # 3. Exact O(3) rotation + improper reflection invariance (det = -1) through public API
+    a_rand = np.asarray(rng.normal(0.0, 0.05, size=(1, h2o_system.md)), dtype=np.float64)
+    e_base = float(eval_equivariant_xc_energy_from_a(eq_params_nz, eq_cfg, spec_h2o, jnp.asarray(a_rand)))
+    assert abs(e_base) > 1e-6
+
+    q_orth, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    if np.linalg.det(q_orth) > 0:
+        q_orth[:, 0] *= -1.0
+    a_rot = a_rand.copy()
+    for p0 in np.asarray(spec_h2o.p_start):
+        a_rot[0, p0 : p0 + 3] = q_orth @ a_rand[0, p0 : p0 + 3]
+    eta = spec_h2o.d_eta
+    for d0 in np.asarray(spec_h2o.d_start):
+        ad = a_rand[0, d0 : d0 + 6]
+        t_mat = np.array(
+            [[eta * ad[0], 0.5 * ad[1], 0.5 * ad[3]],
+             [0.5 * ad[1], eta * ad[2], 0.5 * ad[4]],
+             [0.5 * ad[3], 0.5 * ad[4], eta * ad[5]]],
+            dtype=np.float64,
+        )
+        tp = q_orth @ t_mat @ q_orth.T
+        a_rot[0, d0 : d0 + 6] = [tp[0, 0] / eta, 2.0 * tp[0, 1], tp[1, 1] / eta, 2.0 * tp[0, 2], 2.0 * tp[1, 2], tp[2, 2] / eta]
+
+    r_j = jnp.asarray(q_orth, dtype=jnp.float64)
+    rot_p = lambda x: jnp.einsum("ij,arj->ari", r_j, x)
+    rot_d = lambda x: jnp.einsum("ik,jl,arkl->arij", r_j, r_j, x)
+    spec_rot = dataclasses.replace(
+        spec_h2o,
+        p0_plus=rot_p(spec_h2o.p0_plus),
+        d0_plus=rot_d(spec_h2o.d0_plus),
+        p0_minus=rot_p(spec_h2o.p0_minus),
+        d0_minus=rot_d(spec_h2o.d0_minus),
+    )
+    e_rot = float(eval_equivariant_xc_energy_from_a(eq_params_nz, eq_cfg, spec_rot, jnp.asarray(a_rot)))
+    assert abs(e_rot - e_base) / (abs(e_base) + 1e-12) < 1e-13
+
+    # 4. Exact atom-permutation invariance through public API
+    perm = np.array([2, 0, 1], dtype=np.int32)
+    inv_perm = np.argsort(perm).astype(np.int32)
+    spec_perm = dataclasses.replace(
+        spec_h2o,
+        s_atom=jnp.asarray(inv_perm[np.asarray(spec_h2o.s_atom)], dtype=jnp.int32),
+        p_atom=jnp.asarray(inv_perm[np.asarray(spec_h2o.p_atom)], dtype=jnp.int32),
+        d_atom=jnp.asarray(inv_perm[np.asarray(spec_h2o.d_atom)], dtype=jnp.int32),
+        s0_plus=spec_h2o.s0_plus[perm],
+        p0_plus=spec_h2o.p0_plus[perm],
+        d0_plus=spec_h2o.d0_plus[perm],
+        s0_minus=spec_h2o.s0_minus[perm],
+        p0_minus=spec_h2o.p0_minus[perm],
+        d0_minus=spec_h2o.d0_minus[perm],
+    )
+    e_perm = float(eval_equivariant_xc_energy_from_a(eq_params_nz, eq_cfg, spec_perm, jnp.asarray(a_rand)))
+    assert abs(e_perm - e_base) / (abs(e_base) + 1e-12) < 1e-14
+
+    # 5. Heterogeneous multi-molecule training (H2O RKS 3-atom + HCl UKS 2-atom) reduces residual loss
+    sp_h2o, _, _, _ = prepare_fast_tddft_propagator(h2o_system, 0.10, xc_mode="aux_kernel", use_equivariant_xc=True)
+    sp_hcl, _, _, _ = prepare_fast_tddft_propagator(hcl_uks_system, 0.10, xc_mode="aux_kernel", use_equivariant_xc=True)
+    p_kick = PulseParams.gaussian_kick((0.04, -0.03, 0.035), t0=0.15, sigma=0.02, windowed=False)
+    s_h2o = generate_trajectory(h2o_system, sp_h2o, "h2o_k", p_kick, n_macro=10, macro_k=25, dt_fine=0.004, compute_xc_targets=True)
+    s_hcl = generate_trajectory(hcl_uks_system, sp_hcl, "hcl_k", p_kick, n_macro=10, macro_k=25, dt_fine=0.004, compute_xc_targets=True)
+    tr_params, rmse_i, rmse_f = train_equivariant_xc_residual(
+        [(sp_h2o, [s_h2o]), (sp_hcl, [s_hcl])], eq_cfg=eq_cfg, n_steps=40, lr_start=3e-3, lr_end=5e-4, verbose=False
+    )
+    assert rmse_f < rmse_i, f"Multi-molecule EquivariantAtomicXC did not improve residual: {rmse_i:.4f} -> {rmse_f:.4f}"
+    assert count_params(tr_params) == n_eq_params
+
+
+def test_prepare_fast_tddft_propagator_generic_auto(h2o_system, hcl_uks_system):
+    # Compact systems (M <= 48) retain full space (0, M), auto-pick exact_mo + fp64, and require zero training
+    assert select_active_window(h2o_system) == (0, h2o_system.m)
+    assert select_active_window(hcl_uks_system) == (0, hcl_uks_system.m)
+    assert select_active_window(h2o_system, max_active_r=10) == (0, 10) or (
+        select_active_window(h2o_system, max_active_r=10)[1] - select_active_window(h2o_system, max_active_r=10)[0] == 10
+    )
+
+    dt_m = 0.10
+    sp_auto, cfg_auto, p_auto, info_auto = prepare_fast_tddft_propagator(h2o_system, dt_m, xc_mode="auto")
+    assert info_auto["xc_mode"] == "exact_mo"
+    assert info_auto["q_dtype"] == "fp64"
+    assert info_auto["precision"] == "fp64"
+    assert info_auto["n_params"] == 1  # only c_hartree scalar, zero learned XC weights!
+    assert sp_auto.with_dt(0.20, h2o_system.sign).k_xc_mo is not None
+
+    # Compare auto (exact_mo) and aux_kernel against zero-XC RPA (`xc_mode="none"`) on an OOD pulse
+    pulse = PulseParams.gaussian_kick((0.025, -0.02, 0.02), t0=0.2, sigma=0.02, windowed=False)
+    ref = generate_trajectory(h2o_system, sp_auto, "auto_ood", pulse, n_macro=30, macro_k=25, dt_fine=0.004)
+    ef, ec1, ec12 = build_streaming_field_nodes(pulse, 30, dt_m, q_sub=25)
+    dr = np.asarray(ref.dipoles)[1:] - np.asarray(ref.dipoles)[0:1]
+
+    errs = {}
+    for mode in ("exact_mo", "aux_kernel", "none"):
+        sp_m, cfg_m, p_m, _ = prepare_fast_tddft_propagator(h2o_system, dt_m, xc_mode=mode)
+        out_m = rollout_unitary_streaming_field(p_m, cfg_m, sp_m, ef, ec1, ec12, check_invariants_every=10)
+        assert float(out_m["trace_err_max"]) < 1e-11
+        assert float(out_m["idempotency_max"]) < 1e-11
+        dp = np.asarray(out_m["dipoles"])[1:] - np.asarray(out_m["dipoles"])[0:1]
+        errs[mode] = float(np.sqrt(np.mean((dp - dr) ** 2)) / (np.sqrt(np.mean(dr ** 2)) + 1e-12))
+
+    assert errs["exact_mo"] < 0.01
+    assert errs["aux_kernel"] < 0.05
+    assert errs["exact_mo"] < 0.1 * errs["none"]
+    assert errs["aux_kernel"] < 0.5 * errs["none"]

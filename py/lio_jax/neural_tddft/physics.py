@@ -27,7 +27,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..basis import BasisSetData, load_basis_sets
-from ..grid import build_dft_grid
+from ..grid import GridGroup, build_dft_grid
 from ..input_parser import LioConfig, SystemGeometry, read_namelist_file, read_xyz_coords
 from ..integrals import (
     CoulombFitData,
@@ -235,6 +235,8 @@ class TDDFTSystem:
     ao_basis: BasisSetData
     geom: SystemGeometry
     cfg: LioConfig
+    aux_basis: BasisSetData | None = None
+    grid_groups: list[GridGroup] | None = None
 
 
 def prepare_tddft_system(
@@ -389,6 +391,10 @@ def prepare_tddft_system(
         f_vv = 0.5 * (f_vv + f_vv.T)
         e_virt, w_virt = np.linalg.eigh(f_vv)
         v0 = np.concatenate([u_occ @ w_occ, u_virt @ w_virt], axis=1)
+        # Fix deterministic canonical eigenvector sign gauge (largest-magnitude component > 0)
+        max_idx = np.argmax(np.abs(v0), axis=0)
+        signs = np.where(v0[max_idx, np.arange(m)] < 0.0, -1.0, 1.0)
+        v0 = v0 * signs[None, :]
         eps = np.concatenate([e_occ, e_virt], axis=0)
         return eps, v0
 
@@ -483,6 +489,8 @@ def prepare_tddft_system(
         ao_basis=ao_basis,
         geom=geom,
         cfg=cfg,
+        aux_basis=aux_basis,
+        grid_groups=td_groups,
     )
 
 

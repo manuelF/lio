@@ -25,11 +25,13 @@ Also includes:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace as dc_replace
 from functools import partial
+import gc
 import json
 import math
 from pathlib import Path
+import time
 from typing import Any
 
 import jax
@@ -39,7 +41,25 @@ from scipy.linalg import solve_triangular as sp_solve_triangular
 
 from ..constants import CARTESIAN_POWERS, PI5
 from ..integrals import _TUV_LIST_BY_L, _comp_axial_scales, hermite_r_3d
+from ..properties import DEBYE_LIO
 
+from .equivariant_xc import (
+    AuxMultipoleSpec,
+    EquivariantXCConfig,
+    build_aux_multipole_spec,
+    eval_equivariant_xc_potential_c,
+    init_equivariant_xc_params,
+)
+from .kernels import (
+    apply_aux_xc_kernel,
+    apply_crpa_screening_correction,
+    apply_exact_mo_xc_kernel,
+    apply_isdf_xc_kernel,
+    build_crpa_screening,
+    build_exact_aux_xc_kernel,
+    build_exact_isdf_xc_kernel,
+    build_exact_mo_xc_kernel,
+)
 from .physics import (
     PulseParams,
     TDDFTSystem,
@@ -79,6 +99,13 @@ class ModelConfig:
     n_sq: int = 3                   # Paterson-Stockmeyer deg-12 scaling-and-squaring count
     factored_rank: int = 0          # > 0 factors MO mode basis as U U^T for huge r > 160
     precision: str = "fp64"         # "fp64" | "fp32" | "fp32_ns64" | "fp32_psi64" (rank-N_occ FP64 orbitals)
+    # First-principles zero-overfitting physics XC kernel, cRPA screening & universal E(3) residual
+    use_analytic_xc: bool = False        # apply exact physics XC kernel attached on ActiveSpaceSpec
+    use_crpa_screening: bool = False     # apply cRPA static dielectric screening (-U_scr U_scr^T)
+    use_equivariant_xc: bool = False     # add universal O(1)-param variational EquivariantAtomicXC residual
+    equivariant_n_radii: int = 6
+    equivariant_d_ctx: int = 32
+    equivariant_d_nl: int = 32
 
 
 @partial(
@@ -423,6 +450,15 @@ class ActiveSpaceSpec:
     p_q2_ip: jax.Array        # exp(-i*s*w * 0.25*dT) (half-2 field -> midpoint IP)
     sinc_half: jax.Array      # sinc(w * dT / 2)
     q_rij_scale: jax.Array | None = None  # optional (S, Md) float32 per-row scale when q_rij is float16
+    # First-principles zero-parameter XC kernels, cRPA screening & universal E(3) multipole spec
+    m_xc_aux: jax.Array | None = None            # (S, S, Md, Md) exact auxiliary-space PBE kernel M_xc
+    m_xc_aux_scale: jax.Array | None = None      # optional (S, S, Md) float32 per-row scale for fp16 m_xc_aux
+    k_xc_mo: jax.Array | None = None             # (S, S, P_triu, P_triu) exact pair-space PBE kernel (R <= 48)
+    isdf_psi_ip: jax.Array | None = None         # (S, N_ip, R) optional ISDF active MO basis
+    isdf_k_ip: jax.Array | None = None           # (S, S, N_ip, N_ip) optional ISDF PBE kernel
+    isdf_rho0_ip: jax.Array | None = None        # (S, N_ip) optional ISDF ground-state density
+    u_crpa_scr: jax.Array | None = None          # (S*Md, K_scr) symmetric cRPA Woodbury screening factor
+    aux_multipole_spec: AuxMultipoleSpec | None = None  # precomputed atomic radial multipoles for E(3) XC
 
     @property
     def r_dim(self) -> int:
@@ -538,13 +574,8 @@ class ActiveSpaceSpec:
         small = jnp.abs(hx) < 1e-4
         hx_safe = jnp.where(small, 1.0, hx)
         sinc_half = jnp.where(small, 1.0 - hx * hx / 6.0, jnp.sin(hx_safe) / hx_safe)
-        return ActiveSpaceSpec(
-            m_full=self.m_full, lo=self.lo, hi=self.hi, open_shell=self.open_shell,
-            occ_scale=self.occ_scale, nco_a=self.nco_a, nco_b=self.nco_b,
-            eps=self.eps, rho0=self.rho0, dip_mo=self.dip_mo,
-            dip0_debye=self.dip0_debye, dip_factor=self.dip_factor,
-            omega_mat=self.omega_mat, q_rij=self.q_rij,
-            triu_i=self.triu_i, triu_j=self.triu_j, triu_mult=self.triu_mult,
+        return dc_replace(
+            self,
             half_phase=_ph(0.5 * dt_macro),
             p_c1_half=_ph(0.5 * GL_C1 * dt_macro),
             p_c12_half=_ph(0.5 * (GL_C2 - GL_C1) * dt_macro),
@@ -553,7 +584,6 @@ class ActiveSpaceSpec:
             p_q1_ip=_ph(+0.25 * dt_macro),
             p_q2_ip=_ph(-0.25 * dt_macro),
             sinc_half=sinc_half,
-            q_rij_scale=self.q_rij_scale,
         )
 
     def slice_rho(self, rho_full: jax.Array) -> jax.Array:
@@ -579,12 +609,12 @@ class ActiveSpaceSpec:
     def dipole_from_active(self, rho_act: jax.Array) -> jax.Array:
         d_rho = jnp.real(rho_act - self.rho0)
         d_uel = jnp.einsum("sdab,sab->d", self.dip_mo, d_rho)
-        return self.dip0_debye - self.dip_factor * d_uel * 2.54
+        return self.dip0_debye - self.dip_factor * d_uel * DEBYE_LIO
 
     def dipole_from_active_real(self, rho_re: jax.Array) -> jax.Array:
         d_rho = rho_re - jnp.real(self.rho0)
         d_uel = jnp.einsum("sdab,sab->d", self.dip_mo, d_rho)
-        return self.dip0_debye - self.dip_factor * d_uel * 2.54
+        return self.dip0_debye - self.dip_factor * d_uel * DEBYE_LIO
 
     def psi0_active(self) -> tuple[jax.Array, jax.Array]:
         """Exact canonical ground-state active orbitals `(psi0, occ_mask)`.
@@ -813,6 +843,17 @@ def init_unitary_params(cfg: ModelConfig, key: jax.Array) -> dict[str, Any]:
         params["mem_bg"] = jnp.full((dm,), -1.0, dtype=jnp.float64)
         params["mem_out"] = jnp.zeros((dm, y_out), dtype=jnp.float64)
 
+    # 6. Universal O(1)-parameter variational E(3)-equivariant atomic XC residual (optional)
+    if cfg.use_equivariant_xc:
+        eq_cfg = EquivariantXCConfig(
+            n_radii=cfg.equivariant_n_radii,
+            d_ctx=cfg.equivariant_d_ctx,
+            d_nl=cfg.equivariant_d_nl,
+            use_nonlinear=cfg.use_nonlinear,
+        )
+        for ek, ev in init_equivariant_xc_params(eq_cfg, keys[18]).items():
+            params[f"eq_{ek}"] = ev
+
     return params
 
 
@@ -868,12 +909,39 @@ def eval_neural_xc_potential(
         z_vec = jnp.zeros((0,), dtype=wd)
         dv_xc = jnp.zeros((s, r, r), dtype=wd)
 
-    # 2. Fused single-pass auxiliary-density Hartree + Neural XC operator (2x fewer q_rij sweeps!)
-    if (cfg.use_aux_xc or include_hartree) and cfg.md_aux > 0:
+    # 2. Fused single-pass auxiliary-density Hartree + Analytical M_xc + cRPA + Equivariant/Legacy XC
+    has_aux_mxc = cfg.use_analytic_xc and (space.m_xc_aux is not None)
+    has_crpa = cfg.use_crpa_screening and (space.u_crpa_scr is not None)
+    has_eq_xc = cfg.use_equivariant_xc and (space.aux_multipole_spec is not None)
+    need_aux_pass = (
+        include_hartree or cfg.use_aux_xc or has_aux_mxc or has_crpa or has_eq_xc
+    ) and (cfg.md_aux > 0)
+
+    if need_aux_pass:
         c_per_spin = space.project_rij(r_mat)  # (S, Md)
         dc_total = jnp.zeros_like(c_per_spin)
         if include_hartree:
             dc_total = dc_total + jnp.sum(c_per_spin, axis=0, keepdims=True)
+        if has_aux_mxc:
+            assert space.m_xc_aux is not None
+            dc_total = dc_total + apply_aux_xc_kernel(
+                space.m_xc_aux, c_per_spin, space.m_xc_aux_scale
+            )
+        if has_crpa:
+            assert space.u_crpa_scr is not None
+            dc_total = dc_total + apply_crpa_screening_correction(space.u_crpa_scr, c_per_spin)
+        if has_eq_xc:
+            assert space.aux_multipole_spec is not None
+            eq_cfg = EquivariantXCConfig(
+                n_radii=cfg.equivariant_n_radii,
+                d_ctx=cfg.equivariant_d_ctx,
+                d_nl=cfg.equivariant_d_nl,
+                use_nonlinear=cfg.use_nonlinear,
+            )
+            eq_params = {pk[3:]: pv for pk, pv in params.items() if pk.startswith("eq_")}
+            dc_total = dc_total + eval_equivariant_xc_potential_c(
+                eq_params, eq_cfg, space.aux_multipole_spec, c_per_spin
+            )
         if cfg.use_aux_xc:
             dc = jnp.einsum("tsm,sm->tm", params["aux_xc_diag"].astype(wd), c_per_spin)
             c_flat = c_per_spin.reshape((-1,))
@@ -888,6 +956,13 @@ def eval_neural_xc_potential(
                 dc = dc + jnp.matmul(h2a, params["aux_nl_w3"].astype(wd)).reshape((s, cfg.md_aux))
             dc_total = dc_total + dc
         dv_xc = dv_xc + space.lift_rij(dc_total)
+
+    # 2b. Exact MO pair-space (`R <= 48`) or ISDF analytical PBE XC kernel (zero training!)
+    if cfg.use_analytic_xc:
+        if space.k_xc_mo is not None:
+            dv_xc = dv_xc + apply_exact_mo_xc_kernel(space.k_xc_mo, space, r_mat)
+        elif space.isdf_k_ip is not None and space.isdf_psi_ip is not None:
+            dv_xc = dv_xc + apply_isdf_xc_kernel(space.isdf_psi_ip, space.isdf_k_ip, r_mat)
 
     # 3. Full-rank symmetric bilinear channel
     if cfg.n_bilinear > 0:
@@ -1635,3 +1710,233 @@ def load_checkpoint(path: str | Path) -> tuple[ModelConfig, dict[str, Any], dict
         if k.startswith("param__")
     }
     return cfg, params, meta
+
+
+# ---------------------------------------------------------------------------
+# Generic First-Principles Propagator Factory (Zero Molecule-Specific Logic!)
+# ---------------------------------------------------------------------------
+
+def select_active_window(
+    sys: TDDFTSystem,
+    *,
+    core_cutoff_ha: float = -5.0,
+    max_active_r: int | None = None,
+) -> tuple[int, int]:
+    """Select an orthonormal active MO window `[lo, hi)` purely from orbital energies.
+
+    1. For compact systems (`M <= 48` and `max_active_r is None`), retains the full
+       orbital space `(0, M)` so core-valence polarization and broadband excitations
+       have zero truncation error.
+    2. For larger systems (`M > 48`), freezes deep core shells (`eps < core_cutoff_ha`,
+       default `-5.0 Ha = -136 eV`) and keeps 100% of valence + virtual orbitals whenever
+       they fit within `max_active_r` (or `max_active_r is None`).
+    3. Otherwise centers a balanced frontier window of width `max_active_r` around the
+       HOMO-LUMO gap (`nco` / `nco_b`).
+    """
+    m = sys.m
+    if max_active_r is None and m <= 48:
+        return (0, m)
+    n_core = int(np.sum(np.asarray(sys.eps_a) < core_cutoff_ha))
+    if sys.open_shell:
+        n_core = min(n_core, int(np.sum(np.asarray(sys.eps_b) < core_cutoff_ha)))
+    n_occ_min = min(sys.nco, sys.nco_b) if sys.open_shell else sys.nco
+    lo_val = min(n_core, max(0, n_occ_min - 1))
+
+    if max_active_r is None or (m - lo_val) <= max_active_r:
+        return (lo_val, m)
+
+    r_cap = max(2, min(int(max_active_r), m))
+    n_occ_max = max(sys.nco, sys.nco_b) if sys.open_shell else sys.nco
+    n_occ_win = min(n_occ_max - lo_val, r_cap // 2)
+    lo = max(lo_val, n_occ_max - n_occ_win)
+    hi = min(m, lo + r_cap)
+    lo = max(0, hi - r_cap)
+    return (lo, hi)
+
+
+def prepare_fast_tddft_propagator(
+    sys: TDDFTSystem,
+    dt_macro: float,
+    *,
+    active_window: tuple[int, int] | None = None,
+    max_active_r: int | None = None,
+    core_cutoff_ha: float = -5.0,
+    xc_mode: str = "auto",              # "auto" | "exact_mo" | "aux_kernel" | "isdf" | "none"
+    isdf_n_ip: int | None = None,
+    use_crpa: bool = False,
+    crpa_rank: int = 128,
+    crpa_dress_dipole: bool = True,
+    use_equivariant_xc: bool = False,
+    equivariant_params: dict[str, jax.Array] | None = None,
+    q_dtype: str = "auto",              # "auto" | "fp64" | "fp32" | "fp16"
+    precision: str = "auto",            # "auto" | "fp64" | "fp32_psi64" | "fp32_ns64" | "fp32"
+    n_sq: int = 3,
+    free_sys_caches: bool = False,
+    seed: int = 0,
+) -> tuple[ActiveSpaceSpec, ModelConfig, dict[str, Any], dict[str, Any]]:
+    """Build a generalized, zero-overfitting GL4-IP propagator for ANY `TDDFTSystem`.
+
+    Automatically chooses exact pair-space PBE kernel (`R <= 48`) or auxiliary-space PBE
+    kernel (`R > 48`), RI-J precision, and orbital/density propagation purely from system
+    dimensions `(M, Md, R, S)` — with ZERO molecule-specific branching and ZERO training!
+
+    Returns `(space, cfg, params, info)`.
+    """
+    t0 = time.perf_counter()
+    lo, hi = (
+        select_active_window(sys, core_cutoff_ha=core_cutoff_ha, max_active_r=max_active_r)
+        if active_window is None
+        else active_window
+    )
+    r_dim = hi - lo
+    s_dim = 2 if sys.open_shell else 1
+    p_triu = r_dim * (r_dim + 1) // 2
+
+    if xc_mode == "auto":
+        xc_eff = "exact_mo" if p_triu <= 1200 else "aux_kernel"
+    else:
+        xc_eff = xc_mode
+
+    if q_dtype == "auto":
+        q_f32_bytes = s_dim * sys.md * p_triu * 4
+        if q_f32_bytes < 32 * 1024 * 1024:
+            q_eff = "fp64"
+        elif q_f32_bytes < 512 * 1024 * 1024:
+            q_eff = "fp32"
+        else:
+            q_eff = "fp16"
+    else:
+        q_eff = q_dtype
+
+    if precision == "auto":
+        prec_eff = "fp64" if r_dim <= 64 else "fp32_psi64"
+    else:
+        prec_eff = precision
+
+    info: dict[str, Any] = {
+        "active_window": (lo, hi),
+        "r_dim": r_dim,
+        "p_triu": p_triu,
+        "xc_mode": xc_eff,
+        "q_dtype": q_eff,
+        "precision": prec_eff,
+    }
+
+    # Build lightweight active-space metadata first (before large q_rij VRAM allocation!)
+    space_stub = ActiveSpaceSpec.from_system(sys, dt_macro, active_window=(lo, hi), build_rij=False)
+
+    # 1. Build first-principles zero-parameter PBE XC kernel on LIO's exact Becke grid
+    m_xc_aux: jax.Array | None = None
+    m_xc_aux_scale: jax.Array | None = None
+    k_xc_mo: jax.Array | None = None
+    isdf_psi_ip: jax.Array | None = None
+    isdf_k_ip: jax.Array | None = None
+    isdf_rho0_ip: jax.Array | None = None
+    m_xc_for_crpa: np.ndarray | None = None
+
+    k_store_dt = "fp64" if prec_eff == "fp64" else "fp32"
+    if xc_eff == "exact_mo":
+        ker_mo = build_exact_mo_xc_kernel(sys, space_stub, k_dtype=k_store_dt)
+        k_xc_mo = ker_mo.k_mo
+        info["xc_kernel_build_s"] = ker_mo.build_wall_s
+        info["n_grid_pts"] = ker_mo.n_grid_pts
+    elif xc_eff == "aux_kernel":
+        ker_aux = build_exact_aux_xc_kernel(sys, m_dtype=k_store_dt)
+        m_xc_aux = ker_aux.m_xc
+        m_xc_aux_scale = ker_aux.m_xc_scale
+        if use_crpa:
+            m_xc_for_crpa = np.asarray(ker_aux.m_xc, dtype=np.float32)
+        info["xc_kernel_build_s"] = ker_aux.build_wall_s
+        info["n_grid_pts"] = ker_aux.n_grid_pts
+    elif xc_eff == "isdf":
+        ker_isdf = build_exact_isdf_xc_kernel(sys, space_stub, n_ip=isdf_n_ip, k_dtype=k_store_dt)
+        isdf_psi_ip = ker_isdf.psi_ip
+        isdf_k_ip = ker_isdf.k_ip
+        isdf_rho0_ip = ker_isdf.rho0_ip
+        info["xc_kernel_build_s"] = ker_isdf.build_wall_s
+        info["isdf_n_ip"] = ker_isdf.n_ip
+        info["isdf_eff_rank"] = ker_isdf.eff_rank
+        info["n_grid_pts"] = ker_isdf.n_grid_pts
+    elif xc_eff == "none":
+        info["xc_kernel_build_s"] = 0.0
+    else:
+        raise ValueError(f"Unsupported xc_mode={xc_mode!r}; expected 'auto', 'exact_mo', 'aux_kernel', 'isdf', or 'none'")
+
+    # Optional universal E(3) multipole spec (built from aux_basis + equilibrium SCF density)
+    aux_mp_spec: AuxMultipoleSpec | None = None
+    if use_equivariant_xc:
+        aux_mp_spec = build_aux_multipole_spec(
+            sys, metric_dtype=(jnp.float64 if prec_eff == "fp64" else jnp.float32)
+        )
+
+    # Free heavy SCF/TD grid caches BEFORE allocating large packed q_rij on GPU if requested
+    if free_sys_caches:
+        sys.xc_cache = None  # type: ignore[assignment]
+        sys.grid_groups = None
+        jax.clear_caches()
+        gc.collect()
+
+    # 2. Build exact compressed active-space RI-J tensor `q_rij`
+    t_q0 = time.perf_counter()
+    space = ActiveSpaceSpec.from_system(sys, dt_macro, active_window=(lo, hi), build_rij=True, q_dtype=q_eff)
+    info["q_rij_build_s"] = time.perf_counter() - t_q0
+
+    # 3. Optional Constrained-RPA static background screening for truncated active windows (`R < M`)
+    u_crpa_scr: jax.Array | None = None
+    dip_mo_use = space.dip_mo
+    if use_crpa and (lo > 0 or hi < sys.m):
+        crpa = build_crpa_screening(
+            sys, space, m_xc=m_xc_for_crpa, rank=crpa_rank, screen_xc=(m_xc_for_crpa is not None),
+            u_dtype=(jnp.float64 if prec_eff == "fp64" else jnp.float32),
+        )
+        u_crpa_scr = crpa.u_scr
+        if crpa_dress_dipole:
+            dip_mo_use = crpa.dip_mo_dressed
+        info["crpa_build_s"] = crpa.build_wall_s
+        info["crpa_rank_eff"] = crpa.rank_eff
+        info["crpa_alpha_rest_diag"] = [float(x) for x in np.diag(crpa.alpha_rest_0)]
+
+    space = dc_replace(
+        space,
+        dip_mo=dip_mo_use,
+        m_xc_aux=m_xc_aux,
+        m_xc_aux_scale=m_xc_aux_scale,
+        k_xc_mo=k_xc_mo,
+        isdf_psi_ip=isdf_psi_ip,
+        isdf_k_ip=isdf_k_ip,
+        isdf_rho0_ip=isdf_rho0_ip,
+        u_crpa_scr=u_crpa_scr,
+        aux_multipole_spec=aux_mp_spec,
+    )
+
+    cfg = ModelConfig(
+        n_spin=space.n_spin,
+        r_dim=space.r_dim,
+        dt_macro=dt_macro,
+        sign=sys.sign,
+        md_aux=space.md_aux,
+        k_modes=0,
+        d_hidden=0,
+        n_bilinear=0,
+        n_lie=0,
+        d_mem=0,
+        use_exact_hartree=True,
+        use_gl4=True,
+        use_nonlinear=use_equivariant_xc,
+        use_aux_xc=False,
+        n_sq=n_sq,
+        precision=prec_eff,
+        use_analytic_xc=(xc_eff != "none"),
+        use_crpa_screening=(u_crpa_scr is not None and int(u_crpa_scr.shape[1]) > 0),
+        use_equivariant_xc=use_equivariant_xc,
+    )
+    params = init_unitary_params(cfg, jax.random.PRNGKey(seed))
+    if use_equivariant_xc and equivariant_params is not None:
+        for ek, ev in equivariant_params.items():
+            k_full = ek if ek.startswith("eq_") else f"eq_{ek}"
+            if k_full in params:
+                params[k_full] = ev
+
+    info["total_prepare_s"] = time.perf_counter() - t0
+    info["n_params"] = count_params(params)
+    return space, cfg, params, info
