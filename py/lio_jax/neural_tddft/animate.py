@@ -30,23 +30,24 @@ BOHR_TO_ANG = 0.529177210903
 FS_PER_AU = 0.024188843265857
 
 COV_RADII_ANG: dict[int, float] = {
-    1: 0.35, 6: 0.77, 7: 0.75, 8: 0.73, 15: 1.07, 16: 1.02, 17: 0.99, 26: 1.32,
+    1: 0.35, 6: 0.77, 7: 0.75, 8: 0.73, 12: 1.41, 15: 1.07, 16: 1.02, 17: 0.99, 26: 1.32,
 }
 Z_TO_SYM: dict[int, str] = {
-    1: "H", 6: "C", 7: "N", 8: "O", 15: "P", 16: "S", 17: "Cl", 26: "Fe",
+    1: "H", 6: "C", 7: "N", 8: "O", 12: "Mg", 15: "P", 16: "S", 17: "Cl", 26: "Fe",
 }
 CPK_COLOR: dict[int, str] = {
     1: "#E5E7EB",
     6: "#94A3B8",
     7: "#38BDF8",
     8: "#F87171",
+    12: "#22C55E",
     15: "#FB923C",
     16: "#FACC15",
     17: "#4ADE80",
     26: "#F59E0B",
 }
 ATOM_SIZE_BASE: dict[int, float] = {
-    1: 28.0, 6: 72.0, 7: 82.0, 8: 84.0, 15: 110.0, 16: 105.0, 17: 165.0, 26: 210.0,
+    1: 28.0, 6: 72.0, 7: 82.0, 8: 84.0, 12: 195.0, 15: 110.0, 16: 105.0, 17: 165.0, 26: 210.0,
 }
 
 
@@ -60,13 +61,14 @@ def detect_bonds_and_fragments(coords_ang: np.ndarray, iz: np.ndarray, case_name
     d = np.linalg.norm(coords_ang[:, None, :] - coords_ang[None, :, :], axis=-1)
     cov_bonds: list[tuple[int, int]] = []
     coord_bonds: list[tuple[int, int]] = []
-    fe_indices = np.where(iz == 26)[0]
+    fe_indices = np.where((iz == 26) | (iz == 12))[0]
     fe_idx = int(fe_indices[0]) if len(fe_indices) > 0 else -1
+    metal_cut = 2.38 if (fe_idx >= 0 and int(iz[fe_idx]) == 12) else 2.45
 
     for i in range(n):
         for j in range(i + 1, n):
             if i == fe_idx or j == fe_idx:
-                if d[i, j] < 2.45:
+                if d[i, j] < metal_cut:
                     coord_bonds.append((i, j))
                 continue
             if case_name == "crambin" and int(iz[i]) == 16 and int(iz[j]) == 16 and d[i, j] < 2.50:
@@ -115,6 +117,35 @@ def detect_bonds_and_fragments(coords_ang: np.ndarray, iz: np.ndarray, case_name
                 fragments.append(("Axial His", cp, "#A78BFA"))
             else:
                 fragments.append(("Porphyrin Ring", cp, "#34D399"))
+    elif case_name == "chlorophyll" and fe_idx >= 0:
+        fragments.append(("Mg²⁺ Center", [fe_idx], "#22C55E"))
+        # Partition chlorin macrocycle (N4 + 2-hop core), oxygens/carbonyl/ester groups, and peripheral sidechains
+        n4_set = {j if i == fe_idx else i for (i, j) in coord_bonds}
+        core_set: set[int] = set(n4_set)
+        front = set(n4_set)
+        for _ in range(2):
+            nxt: set[int] = set()
+            for u in front:
+                for nb in adj[u]:
+                    if nb != fe_idx and int(iz[nb]) in (6, 7) and nb not in core_set:
+                        nxt.add(nb)
+            core_set |= nxt
+            front = nxt
+        oxy_set: set[int] = {int(i) for i in range(n) if int(iz[i]) == 8}
+        for oi in list(oxy_set):
+            for nb in adj[oi]:
+                if nb not in core_set and nb != fe_idx:
+                    oxy_set.add(nb)
+        for ci in list(oxy_set):
+            for nb in adj[ci]:
+                if int(iz[nb]) == 1 and nb not in core_set:
+                    oxy_set.add(nb)
+        rest_set = [i for i in range(n) if i != fe_idx and i not in core_set and i not in oxy_set]
+        fragments.append(("Chlorin Macrocycle", sorted(core_set), "#34D399"))
+        if oxy_set:
+            fragments.append(("E-Ring & Ester O", sorted(oxy_set), "#F59E0B"))
+        if rest_set:
+            fragments.append(("Vinyl & Sidechains", sorted(rest_set), "#38BDF8"))
     elif case_name == "crambin":
         # Partition 642-atom globular protein into 3x S-S Disulfide Bridges + 3 spatial domains along principal axis u
         heavy_idx = np.where(iz > 1)[0]
@@ -199,6 +230,12 @@ def compute_view_frame(
         v = np.array([0.0, 1.0, 0.0], dtype=np.float64)
         w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         return origin, u, v, w
+    elif case_name == "chlorophyll" and meta["fe_idx"] >= 0:
+        # Chlorophyll a is pre-aligned with Mg at origin, Q_y along +X, Q_x along +Y, and macrocycle in XY
+        origin = coords_bohr[meta["fe_idx"]].copy()
+        u = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        v = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        w = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     elif case_name == "heme" and meta["fe_idx"] >= 0:
         porph_atoms = [a for name, idx, _ in meta["fragments"] if "Porphyrin" in name for a in idx]
         ring_heavy = [a for a in porph_atoms if iz[a] > 1]
@@ -371,6 +408,14 @@ def run_simulation(args: argparse.Namespace) -> Path:
         n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 1000000
         fort_ms_per_step = 0.12106
         title = "2-Atom Open-Shell HCl (07_TDDFTHCL · UKS M=21, Full R=21)"
+    elif case == "chlorophyll":
+        case_dir = Path("test/LIO_test/25_Chlorophyll_TDDFT").resolve()
+        inp_name, xyz_name, basis_file, int_basis = "chlorophyll_td.in", "chlorophyll.xyz", None, True
+        dt_fine = 0.004
+        k_roll = args.macro_k if args.macro_k > 0 else 50
+        n_exact_steps = args.n_exact_steps if args.n_exact_steps > 0 else 500000
+        fort_ms_per_step = 254.88  # Measured exact full-space M=766 lio_jax ms/step on RTX 3080 Ti
+        title = "82-Atom Photosynthesis Chlorophyll a (Mg-Chlorin · Qy||X, Qx||Y · RKS M=766)"
     elif case == "crambin":
         case_dir = Path("test/LIO_test/24_Crambin_TDDFT").resolve()
         inp_name, xyz_name, basis_file, int_basis = "crambin_td.in", "crambin.xyz", None, True
@@ -574,6 +619,10 @@ def run_simulation(args: argparse.Namespace) -> Path:
             from .ehrenfest import load_vibronic_model
             vib_loaded = load_vibronic_model(vib_cache_arg)
             vib_active_win = vib_loaded.active_window
+        aw_arg = str(getattr(args, "active_window", "")).strip()
+        if vib_active_win is None and aw_arg:
+            lo_s, hi_s = aw_arg.split(",")
+            vib_active_win = (int(lo_s), int(hi_s))
         need_build_vib = ehrenfest_flag and (vib_loaded is None)
         space, cfg, params, prep_info = prepare_fast_tddft_propagator(
             sys, dt_macro,
@@ -636,6 +685,15 @@ def run_simulation(args: argparse.Namespace) -> Path:
             # Exact same broadband diagonal kick used in the 1M-step Fortran & Exact JAX ground-truth run!
             pulse = PulseParams.gaussian_kick((0.02, 0.015, 0.01), t0=0.20, sigma=0.012, t_start=0.0, t_end=0.40, windowed=True)
             pulse_desc = f"Diagonal Kick (Σ+Π) + {t_total_au * FS_PER_AU:.2f} fs Free Evolution"
+        elif case == "chlorophyll":
+            amp_mag_k = 0.005 if bool(getattr(args, "ehrenfest", False)) else 0.012
+            amp_vec = tuple((amp_mag_k * pol).tolist())
+            pulse = PulseParams.gaussian_kick(amp_vec, t0=0.20, sigma=0.012, t_start=0.0, t_end=0.40, windowed=True)
+            pulse_desc = (
+                f"In-Plane Qy+Qx Kick + {t_total_au * FS_PER_AU:.1f} fs 300K Ehrenfest"
+                if bool(getattr(args, "ehrenfest", False))
+                else f"In-Plane Qy+Qx Kick + {t_total_au * FS_PER_AU:.1f} fs Free"
+            )
         elif case == "crambin":
             from ..input_parser import LioConfig, read_namelist_file
             from ..tddft import load_td_fields
@@ -741,7 +799,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
     use_two_phase = (
         (args.pulse == "long_pump" and n_macro_exec > 8000)
-        or (case in ("hcl", "crambin") and args.pulse == "kick" and n_macro_exec > 1500)
+        or (case in ("hcl", "crambin", "chlorophyll") and args.pulse == "kick" and n_macro_exec > 1500)
     )
     dip0_np = np.asarray(space.dipole_from_active(space.rho0), dtype=np.float64)
 
@@ -1709,7 +1767,7 @@ def _render_single_frame(frame_idx: int) -> bytes:
         ax_m.add_collection(
             LineCollection(
                 segs_c,
-                colors="#FACC15" if case == "crambin" else "#FBBF24",
+                colors="#FACC15" if case == "crambin" else ("#34D399" if case == "chlorophyll" else "#FBBF24"),
                 linewidths=2.1 if case == "crambin" else 1.6,
                 linestyles="solid" if case == "crambin" else "dashed",
                 alpha=0.92 if case == "crambin" else 0.72,
@@ -1727,7 +1785,7 @@ def _render_single_frame(frame_idx: int) -> bytes:
         q_mag = min(1.0, abs(dq_a) / vmax_q)
         if q_mag > 0.04:
             halo_col = "#38BDF8" if dq_a > 0 else "#FB923C"
-            h_scale = 0.36 if case == "crambin" else (1.25 if z == 26 else 1.0)
+            h_scale = 0.36 if case == "crambin" else (1.25 if z in (12, 26) else 1.0)
             halo_sz = (120.0 + 950.0 * (q_mag ** 1.15)) * h_scale
             ax_m.scatter(
                 [ua], [va], s=halo_sz, color=halo_col,
@@ -1761,6 +1819,14 @@ def _render_single_frame(frame_idx: int) -> bytes:
                 u_at[idx_a], v_at[idx_a] + (0.34 if z == 17 else 0.28), lbl,
                 color=col_l, fontsize=11.0, fontweight="bold", ha="center", path_effects=halo_pe, zorder=7,
             )
+    elif case == "chlorophyll" and st["fe_idx"] >= 0:
+        import matplotlib.patheffects as pe
+        halo_pe = [pe.withStroke(linewidth=2.6, foreground="#090D16", alpha=0.92)]
+        mi = st["fe_idx"]
+        ax_m.text(
+            u_at[mi] + 0.50, v_at[mi] - 0.56, "Mg²⁺",
+            color="#86EFAC", fontsize=9.8, fontweight="bold", path_effects=halo_pe, zorder=7,
+        )
     elif case == "heme" and st["fe_idx"] >= 0:
         import matplotlib.patheffects as pe
         halo_pe = [pe.withStroke(linewidth=2.6, foreground="#090D16", alpha=0.9)]
@@ -2360,7 +2426,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Simulate & render real-time neural TD-DFT charge animations.")
     ap.add_argument("--mode", choices=["simulate", "render"], required=True)
     # Simulate options
-    ap.add_argument("--case", choices=["heme", "gfp77", "hcl", "crambin"], default="heme")
+    ap.add_argument("--case", choices=["heme", "gfp77", "hcl", "crambin", "chlorophyll"], default="heme")
     ap.add_argument("--pulse", choices=["soret_laser", "long_pump", "kick"], default="soret_laser")
     ap.add_argument("--n-exact-steps", type=int, default=0)
     ap.add_argument("--macro-k", type=int, default=0)
@@ -2375,6 +2441,7 @@ def main() -> None:
     ap.add_argument("--use-crpa", action="store_true")
     ap.add_argument("--no-crpa-dress-dipole", action="store_true")
     ap.add_argument("--q-dtype", choices=["auto", "fp64", "fp32", "fp16"], default="auto")
+    ap.add_argument("--active-window", default="", help="Optional 'lo,hi' active MO window")
     # Ehrenfest moving-nuclei & thermal ensemble options
     ap.add_argument("--ehrenfest", action="store_true")
     ap.add_argument("--vib-cache", default="")

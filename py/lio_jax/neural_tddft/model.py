@@ -266,7 +266,8 @@ def _build_active_q_rij(
     chunk_md: int = 64,
     q_dtype: Any = np.float64,
     direct_pair_batch: int = 1024,
-) -> jax.Array:
+    return_numpy: bool = False,
+) -> jax.Array | np.ndarray:
     """Build exact orthonormalized active-space RI-J packed upper-triangle tensor `(S, Md, R*(R+1)//2)`."""
     m = sys.m
     md = sys.md
@@ -377,7 +378,8 @@ def _build_active_q_rij(
                     assert l_mat_t is not None
                     q_triu_np[:, p0:p1] = l_mat_t @ b_cur
             q_spins_d.append(q_triu_np)
-        return jnp.asarray(np.stack(q_spins_d, axis=0), dtype=jnp.float32 if q_dtype == np.float32 else jnp.float64)
+        q_arr_d = np.stack(q_spins_d, axis=0).astype(np.float32 if q_dtype == np.float32 else np.float64, copy=False)
+        return q_arr_d if return_numpy else jnp.asarray(q_arr_d)
 
     if sys.c_full is not None:
         c3_full = np.asarray(sys.c_full, dtype=np.float64).T
@@ -416,7 +418,8 @@ def _build_active_q_rij(
             q_triu = np.matmul(l_mat_t, b_triu)
         q_spins.append(q_triu)
 
-    return jnp.asarray(np.stack(q_spins, axis=0), dtype=jnp.float32 if q_dtype == np.float32 else jnp.float64)
+    q_arr = np.stack(q_spins, axis=0).astype(np.float32 if q_dtype == np.float32 else np.float64, copy=False)
+    return q_arr if return_numpy else jnp.asarray(q_arr)
 
 
 @dataclass
@@ -540,9 +543,10 @@ class ActiveSpaceSpec:
         q_rij_scale: jax.Array | None = None
         if build_rij:
             if q_mode == "fp16":
-                q_f32 = np.asarray(_build_active_q_rij(sys, lo, hi, q_dtype=np.float32), dtype=np.float32)
+                q_f32 = np.asarray(_build_active_q_rij(sys, lo, hi, q_dtype=np.float32, return_numpy=True), dtype=np.float32)
                 row_scale = np.maximum(np.max(np.abs(q_f32), axis=-1), 1e-12) / np.float32(32768.0)
                 q_f16 = np.clip(q_f32 / row_scale[:, :, None], -65504.0, 65504.0).astype(np.float16)
+                del q_f32
                 q_rij = jnp.asarray(q_f16, dtype=jnp.float16)
                 q_rij_scale = jnp.asarray(row_scale, dtype=jnp.float32)
             elif q_mode == "fp32":

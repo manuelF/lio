@@ -851,6 +851,59 @@
           <div class="kf-row" id="kf-crambin"></div>
         </div>
       </article>
+
+      <!-- ==================== CARD 5: CHLOROPHYLL a (PHOTOSYNTHESIS) ==================== -->
+      <article class="card" id="card-chlorophyll">
+        <div class="card-head">
+          <div>
+            <div class="card-title">5. 82-Atom Photosynthesis Chlorophyll <em>a</em> (<code>25_Chlorophyll_TDDFT</code> · Mg-Chlorin)</div>
+            <div class="card-sub" id="sub-chlorophyll"></div>
+          </div>
+          <div class="card-head-right">
+            <div class="seg-group" role="group" aria-label="Chlorophyll a horizon toggle">
+              <button id="seg-chlorophyll-ehrenfest" class="seg-ehr seg-on" onclick="setHorizon('chlorophyll', 'ehrenfest')">✨ 300K Ehrenfest (48 fs)</button>
+              <button id="seg-chlorophyll-100x" onclick="setHorizon('chlorophyll', '100x')">100× (1.0M · 97 fs)</button>
+            </div>
+            <span class="pill emerald" id="badge-chlorophyll">7,463× · Photosynthesis Chl a (8 modes)</span>
+          </div>
+        </div>
+
+        <div class="media-wrap">
+          <video id="vid-chlorophyll" autoplay loop muted playsinline controls poster="anim_chlorophyll_ehrenfest_tddft_coherent_ringing.png">
+            <source id="src-chlorophyll" src="anim_chlorophyll_ehrenfest_tddft.mp4" type="video/mp4" />
+          </video>
+          <img id="gif-chlorophyll" class="gif-view hidden" src="anim_chlorophyll_ehrenfest_tddft.gif" alt="Chlorophyll a Ehrenfest TDDFT GIF animation" />
+        </div>
+
+        <div class="controls">
+          <div class="ctrl-group">
+            <button onclick="togglePlay('chlorophyll')" id="play-chlorophyll">⏸ Pause</button>
+            <button onclick="stepFrame('chlorophyll', -1)" title="Step back 1 frame">◀ −1f</button>
+            <button onclick="stepFrame('chlorophyll', 1)" title="Step forward 1 frame">+1f ▶</button>
+            <button onclick="restartOne('chlorophyll')">↺</button>
+          </div>
+          <div class="ctrl-group">
+            <span class="ctrl-label">SPEED:</span>
+            <button class="speed-btn" onclick="setSpeed('chlorophyll', 0.25, this)">0.25×</button>
+            <button class="speed-btn" onclick="setSpeed('chlorophyll', 0.5, this)">0.5×</button>
+            <button class="speed-btn active" onclick="setSpeed('chlorophyll', 1.0, this)">1×</button>
+            <button class="speed-btn" onclick="setSpeed('chlorophyll', 1.5, this)">1.5×</button>
+            <button class="speed-btn" onclick="setSpeed('chlorophyll', 2.0, this)">2×</button>
+          </div>
+          <div class="ctrl-group">
+            <button onclick="toggleFormat('chlorophyll')" id="fmt-chlorophyll">Switch to GIF</button>
+            <a class="btn-link" id="dl-chlorophyll" href="anim_chlorophyll_ehrenfest_tddft.mp4" download>↓ MP4 (1.39 MB)</a>
+          </div>
+        </div>
+
+        <div class="stats" id="stats-chlorophyll"></div>
+        <div class="peaks-bar" id="peaks-chlorophyll"></div>
+
+        <div class="keyframes">
+          <div class="kf-title">Keyframe Snapshots (Click to Zoom)</div>
+          <div class="kf-row" id="kf-chlorophyll"></div>
+        </div>
+      </article>
     </div>
 
     <!-- ==================== QUANTITATIVE PROOF SUMMARY ==================== -->
@@ -1135,6 +1188,16 @@
               <td class="num hi">5.7e-14 / 6.2e-14</td>
               <td><code>10×</code> better 0K ΔE_tot, <code>1,518×</code> tighter 300K ΔTr, <code>16</code> trajectories in <code>96.3 s</code> (<code>54,500×</code> vs exact)</td>
             </tr>
+            <tr class="row-ultra">
+              <td><strong><code>25_Chlorophyll_TDDFT</code> Chl <em>a</em> (Tier 2 · +cRPA)</strong></td>
+              <td><code>8</code> modes: <strong><code>1122–4050 cm⁻¹</code></strong> (C=C/C=N + C13=O)</td>
+              <td class="num"><code>48.38 fs</code> · <code>16×2</code> Wigner</td>
+              <td class="num hi-cyan">203.7 s</td>
+              <td class="num hi">17.0 s / 69.8 s (7,463×!)</td>
+              <td class="num hi">9.04e-11 Ha (0K)</td>
+              <td class="num hi">5.7e-14 / 3.7e-14</td>
+              <td>Gas-phase Gouterman bands: <code>Q_y 1.944 eV</code> (X), <code>Q_x 1.983 eV</code> (Y), split Soret <code>2.75 / 2.82 eV</code></td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -1216,7 +1279,7 @@
   </div>
 
   <script>
-    const IDS = ["heme", "gfp77", "hcl", "crambin"];
+    const IDS = ["heme", "gfp77", "hcl", "crambin", "chlorophyll"];
     const FPS = 30.0;
 
     const DATA = {
@@ -1584,17 +1647,62 @@
             { src: "anim_crambin_tddft_coherent_ringing.png", label: "Attosecond Ringing (0.97 fs)", cap: "Crambin 1× cRPA (10k steps) — Sub-fs Coherent Protein Ringing & Broad 4.3 eV Spectral Envelope (t = 0.97 fs)" }
           ]
         }
+      },
+      chlorophyll: {
+        "ehrenfest": {
+          sub: "Closed-shell RKS 82-atom Photosynthesis <strong>Chlorophyll <em>a</em> 300 K Ehrenfest</strong> (<code>C₃₆H₃₆MgN₄O₅, M = 766, R = 192 · Exact M_xc + cRPA</code>) · <strong>500,000 exact steps (48.38 fs)</strong> · <code>8</code> DFT BO modes + <code>16×2</code> Wigner ensemble",
+          badge: "7,463× · 300 K Chl a (8 modes)",
+          mp4: "anim_chlorophyll_ehrenfest_tddft.mp4",
+          mp4Size: "1.39 MB",
+          gif: "anim_chlorophyll_ehrenfest_tddft.gif",
+          poster: "anim_chlorophyll_ehrenfest_tddft_coherent_ringing.png",
+          stats: [
+            { k: "Ehrenfest Horizon", v: "500k steps (48.38 fs · 300K)", cls: "cyan" },
+            { k: "Live vs Exact (500k)", v: "17.0 s vs 35.3 hr (7,463×)", cls: "emerald" },
+            { k: "Polarized Q / Soret", v: "Qy 1.94 · Qx 1.98 · B 2.75/2.82 eV", cls: "violet" },
+            { k: "Nuclear Motion (Live)", v: "C24–H63 4.74 pm · RMS 1.04 pm", cls: "orange" },
+            { k: "Symplectic Invariants", v: "ΔE 9.0e-11 Ha · ΔTr 5.7e-14", cls: "emerald" }
+          ],
+          peaks: "<strong>First-Principles Photosynthesis Light Capture (Chl <em>a</em>, 48.4 fs):</strong> Official wwPDB <code>CLA_ideal</code> Mg-chlorin aligned to <code>Q_y || X, Q_x || Y</code> reproduces textbook gas-phase Gouterman bands (<code>Q_y = 1.944 eV</code>, <code>Q_x = 1.983 eV</code>, split Soret <code>B_x/B_y = 2.752 / 2.818 eV</code>) with live <code>300 K</code> chlorin breathing (<code>×14</code> visual) and <code>32</code> trajectories in <code>69.8 s</code>.",
+          keyframes: [
+            { src: "anim_chlorophyll_ehrenfest_tddft_peak_laser.png", label: "Kick Launch (0.00 fs)", cap: "Chlorophyll a 300 K Ehrenfest — Broadband In-Plane Kick Across Mg-Chlorin Macrocycle" },
+            { src: "anim_chlorophyll_ehrenfest_tddft_peak_dipole.png", label: "Peak Dipole", cap: "Chlorophyll a 300 K Ehrenfest — Peak Qy+Qx Macrocycle π-Polarization Around Mg²⁺" },
+            { src: "anim_chlorophyll_ehrenfest_tddft_coherent_ringing.png", label: "300K Vibronic (48.2 fs)", cap: "Chlorophyll a 300 K Ehrenfest — Live Chlorin Breathing & Vibronic Broadening (t = 48.20 fs)" }
+          ]
+        },
+        "100x": {
+          sub: "Closed-shell RKS 82-atom Photosynthesis <strong>Chlorophyll <em>a</em></strong> (<code>M = 766, Md = 1,713, R = 192 · Exact M_xc + cRPA</code>) · <strong>1,000,000 exact steps (96.76 fs)</strong> · <code>43 meV</code> resolved Gouterman lines",
+          badge: "9,640× vs Exact (70.8 hr → 26.4 s)",
+          mp4: "anim_chlorophyll_100x_tddft.mp4",
+          mp4Size: "3.95 MB",
+          gif: "anim_chlorophyll_100x_tddft.gif",
+          poster: "anim_chlorophyll_100x_tddft_coherent_ringing.png",
+          stats: [
+            { k: "Exact Horizon", v: "1,000,000 steps (96.76 fs)", cls: "cyan" },
+            { k: "Fast vs Exact M=766", v: "26.4 s vs 70.8 hr (9,640×)", cls: "emerald" },
+            { k: "Gouterman Bands (PBE)", v: "Q 1.97 · Soret 2.77 / 3.50 eV", cls: "violet" },
+            { k: "UV-Vis Resolution", v: "ΔE ≈ 43 meV (line-resolved)", cls: "orange" },
+            { k: "Quantum Invariants", v: "ΔTr 2.8e-14 · Idem 2.8e-14", cls: "emerald" }
+          ],
+          peaks: "<strong>Resolved 43 meV Chlorophyll <em>a</em> Gouterman Lines (96.8 fs · Exact M_xc + cRPA):</strong> <code>Q_y/Q_x</code> red band <strong><code>1.97 eV</code></strong> · Blue Soret doublet <strong><code>2.77 eV</code> / <code>3.50 eV</code></strong> · Alternating π-electron density surging coherently around <code>Mg²⁺</code> and the isocyclic E-ring across <code>1,000,000</code> exact steps in <code>26.4 s</code>!",
+          keyframes: [
+            { src: "anim_chlorophyll_100x_tddft_peak_laser.png", label: "Kick Launch (0.00 fs)", cap: "Chlorophyll a 100× (1M steps) — In-Plane Optical Kick Launch" },
+            { src: "anim_chlorophyll_100x_tddft_peak_dipole.png", label: "Peak Dipole", cap: "Chlorophyll a 100× (1M steps) — Peak Delocalized Chlorin Macrocycle Polarization" },
+            { src: "anim_chlorophyll_100x_tddft_coherent_ringing.png", label: "43 meV Lines (96.8 fs)", cap: "Chlorophyll a 100× (1M steps) — 43 meV Resolved Qy/Qx & Soret Bands + Alternating π-Lobes (t = 96.76 fs)" }
+          ]
+        }
       }
     };
 
-    const currentHorizon = { heme: "ehrenfest", gfp77: "ehrenfest", hcl: "ehrenfest", crambin: "ehrenfest" };
-    const currentSpeed = { heme: 1.0, gfp77: 1.0, hcl: 1.0, crambin: 1.0 };
+    const currentHorizon = { heme: "ehrenfest", gfp77: "ehrenfest", hcl: "ehrenfest", crambin: "ehrenfest", chlorophyll: "ehrenfest" };
+    const currentSpeed = { heme: 1.0, gfp77: 1.0, hcl: 1.0, crambin: 1.0, chlorophyll: 1.0 };
 
     function getVid(id) { return document.getElementById("vid-" + id); }
 
     function renderCard(id, horizon, autoPlay = true) {
-      currentHorizon[id] = horizon;
-      const cfg = DATA[id][horizon];
+      const effHorizon = DATA[id][horizon] ? horizon : (DATA[id]["100x"] ? "100x" : "ehrenfest");
+      currentHorizon[id] = effHorizon;
+      const cfg = DATA[id][effHorizon];
 
       document.getElementById("sub-" + id).innerHTML = cfg.sub;
       document.getElementById("badge-" + id).textContent = cfg.badge;
@@ -1747,11 +1855,12 @@
       if (e.key === "Escape") closeLightbox();
     });
 
-    // Initialize all 4 cards in 300 K Ehrenfest mode
+    // Initialize all 5 cards in 300 K Ehrenfest mode
     renderCard("heme", "ehrenfest", true);
     renderCard("gfp77", "ehrenfest", true);
     renderCard("hcl", "ehrenfest", true);
     renderCard("crambin", "ehrenfest", true);
+    renderCard("chlorophyll", "ehrenfest", true);
   </script>
 </body>
 </html>

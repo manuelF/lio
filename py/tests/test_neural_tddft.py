@@ -970,3 +970,37 @@ def test_vibronic_anharmonicity_and_full_keff_accuracy_vs_tier1(hcl_uks_system, 
     assert rmse_anh < 0.25 * rmse_lin, f"Expected >=4x anharmonic improvement: anh={rmse_anh:.3e} vs lin={rmse_lin:.3e}"
     assert corr_anh > 0.9999
 
+
+def test_chlorophyll_sdf_parser_and_mg_basis_load():
+    from lio_jax.basis import load_basis_sets
+    from lio_jax.constants import SYMBOL_TO_Z
+    from lio_jax.neural_tddft.animate import detect_bonds_and_fragments
+    from lio_jax.neural_tddft.fetch_chlorophyll import (
+        align_chlorin_frame,
+        parse_v2000_sdf,
+        truncate_phytol_tail,
+        validate_chlorophyll_geometry,
+    )
+
+    sdf_p = Path(__file__).resolve().parents[2] / "test/LIO_test/25_Chlorophyll_TDDFT/CLA_ideal.sdf"
+    if not sdf_p.is_file():
+        pytest.skip("CLA_ideal.sdf not present locally")
+    syms, coords, bonds = parse_v2000_sdf(sdf_p.read_text())
+    assert len(syms) == 137
+    syms_t, coords_t, bonds_t = truncate_phytol_tail(syms, coords, bonds)
+    assert len(syms_t) == 82
+    aligned = align_chlorin_frame(syms_t, coords_t, bonds_t)
+    info = validate_chlorophyll_geometry(syms_t, aligned)
+    assert info["formula"] == "C36 H36 Mg1 N4 O5"
+    assert info["n_elec"] == 332 and info["nco"] == 166
+    assert float(np.linalg.norm(aligned[syms_t.index("Mg")])) < 1e-12
+
+    iz = np.array([SYMBOL_TO_Z[s.upper()] for s in syms_t], dtype=np.int32)
+    ao, aux = load_basis_sets(iz, basis_set="DZVP", fitting_set="DZVP Coulomb Fitting", int_basis=True)
+    assert ao.num_functions == 766 and aux.num_functions == 1713
+    meta = detect_bonds_and_fragments(aligned, iz, "chlorophyll")
+    assert meta["fe_idx"] == syms_t.index("Mg")
+    assert len(meta["coord_bonds"]) == 4
+    assert any("Mg" in nm for nm, _, _ in meta["fragments"])
+
+

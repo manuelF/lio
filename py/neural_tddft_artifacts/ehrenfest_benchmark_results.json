@@ -198,5 +198,59 @@
       8.14,
       8.609
     ]
+  },
+  "chlorophyll_a": {
+    "formula": "C36 H36 Mg N4 O5",
+    "n_atom": 82,
+    "m_ao": 766,
+    "md_aux": 1713,
+    "active_window": [
+      70,
+      262
+    ],
+    "horizon_fs": 48.38,
+    "n_modes": 8,
+    "method": "fc_lanczos",
+    "bo_freqs_cm1": [
+      1121.7,
+      1245.5,
+      1544.1,
+      1941.4,
+      2340.6,
+      3015.4,
+      3331.0,
+      4049.8
+    ],
+    "scf_wall_s": 13.83,
+    "homo_lumo_ev": 1.521,
+    "dip0_debye": 5.801,
+    "exact_ao_ms_per_step": 254.88,
+    "build_wall_s": 203.65,
+    "clamped_wall_s": 14.59,
+    "clamped_1m_wall_s": 26.44,
+    "ehr0_wall_s": 19.22,
+    "ens300_wall_s": 69.81,
+    "ehr0_de_tot_ha": 9.04e-11,
+    "ehr0_tr_max": 5.7e-14,
+    "ens300_tr_max": 5.7e-14,
+    "ens300_idem_max": 3.7e-14,
+    "qy_xpol_ev": 1.944,
+    "qx_ypol_ev": 1.983,
+    "soret_bx_ypol_ev": 2.752,
+    "soret_by_xpol_ev": 2.818,
+    "peaks_clamped_ev": [
+      1.97,
+      2.765,
+      3.496,
+      3.979,
+      4.839
+    ],
+    "peaks_300k_ev": [
+      1.97,
+      2.765,
+      3.483,
+      3.979,
+      4.839
+    ]
   }
 }

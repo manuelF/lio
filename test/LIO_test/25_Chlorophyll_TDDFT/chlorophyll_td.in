@@ -1,0 +1,28 @@
+&lio
+ nsol          = 0
+ natom         = 82
+ charge        = 0
+ open          = f
+ int_basis     = t
+ basis_set     = "DZVP"
+ fitting_set   = "DZVP Coulomb Fitting"
+
+ dipole        = t
+ mulliken      = f
+ writeforces   = f
+ energy_all_iterations = f
+
+ nmax          = 250
+ told          = 1.0e-6
+
+ timedep        = 1
+ propagator     = 2
+ ntdstep        = 10000
+ tdstep         = 0.004
+ nbch           = 10
+ nfields_iso    = 1
+ field_iso_file = 'inputfield.fld'
+
+ free_global_memory = -1
+ timers = 2
+&end
