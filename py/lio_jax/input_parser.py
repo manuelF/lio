@@ -26,6 +26,10 @@ class LioConfig:
     omega_rs: float = 0.0   # Range-separation parameter omega (Bohr^-1); e.g. 0.40 for LC-wPBE, 0.33 for CAM-PBE
     hf_alpha: float = 0.0   # Global exact HF exchange fraction (e.g. 0.25 for PBE0, 0.19 for CAM-PBE)
     hf_beta: float = 0.0    # Long-range erf(omega*r)/r exact HF exchange fraction (e.g. 1.0 for LC-wPBE)
+    hubbard_u_ev: dict[int, float] | None = None   # Dudarev DFT+U_eff (eV) keyed by atomic number Z (e.g. {25: 3.5})
+    hubbard_l: int = 2                             # Angular momentum shell for Hubbard U (default 2 = d-orbitals)
+    bs_spin_atoms: dict[int, float] | None = None  # Broken-symmetry UKS spin seeds {atom_idx: +up / -down}
+    bs_seed_strength_ha: float = 0.30              # Local Lowdin Zeeman seed strength (Ha) on iter 0
     use_libxc: bool = False
     ex_functional_id: int = 0
     ec_functional_id: int = 0

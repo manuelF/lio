@@ -415,6 +415,7 @@ def main(argv: list[str] | None = None) -> int:
             ecp_full_range=cfg.ecp_full_range_int,
             dftd3=cfg.dftd3,
             iz_orig=geom.iz_orig,
+            hubbard_u_spec=result.hubbard_u_spec,
             timer=timer,
         )
         write_forces_file(workdir / "forces", dxyzqm, dxyzcl if cfg.nsol > 0 else None)

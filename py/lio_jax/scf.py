@@ -33,6 +33,16 @@ from scipy.linalg import lapack as sp_lapack
 
 from .basis import BasisSetData
 from .cubegen import MovieWriter
+from .dftu import (
+    HubbardUSpec,
+    build_broken_symmetry_zeeman_bias,
+    build_hubbard_u_spec,
+    compute_lowdin_spin_and_s2,
+    eval_dftu_closed,
+    eval_dftu_closed_gpu,
+    eval_dftu_open,
+    eval_dftu_open_gpu,
+)
 from .grid import build_dft_grid
 from .input_parser import LioConfig, SystemGeometry
 from .integrals import (
@@ -126,6 +136,12 @@ class SCFResult:
     e_ecp: float = 0.0
     e_dftd3: float = 0.0
     e_hf_exchange: float = 0.0
+    e_dftu: float = 0.0
+    s_squared: float = 0.0
+    s_squared_ideal: float = 0.0
+    lowdin_charges: np.ndarray | None = None
+    lowdin_spins: np.ndarray | None = None
+    hubbard_u_spec: HubbardUSpec | None = None
     dft_groups_scf: Any = None
     dft_groups_final: Any = None
     tbdft_state: Any = None
@@ -151,6 +167,7 @@ class SCFSharedInit:
     xc_cache_scf: XCCache
     exch_lr_fit: ExchangeLRFitData | None = None
     exch_full_fit: ExchangeLRFitData | None = None
+    hubbard_u_spec: HubbardUSpec | None = None
 
 
 def _eval_hf_exchange_closed_gpu(
@@ -990,6 +1007,35 @@ def _build_initial_density(
 
     h_mat = unpack_lower_operator(h_tot_packed, m)
 
+    # Broken-Symmetry UKS local Lowdin Zeeman seeding (iter 0 only -> unconstrained SCF thereafter)
+    if cfg.open_shell and cfg.bs_spin_atoms:
+        bs_seed = build_broken_symmetry_zeeman_bias(
+            ao_basis,
+            s_mat,
+            cfg.bs_spin_atoms,
+            strength_ha=cfg.bs_seed_strength_ha,
+            prefer_l=cfg.hubbard_l,
+        )
+        if bs_seed is not None:
+            va_seed, vb_seed = bs_seed
+            # Extended-Huckel (Wolffberg-Helmholtz) base Hamiltonian gives proper valence d-shell ordering
+            h_diag = np.diag(h_mat)
+            f_base = 0.5 * 1.75 * s_mat * (h_diag[:, None] + h_diag[None, :])
+            f_base[np.diag_indices(m)] = h_diag
+            fa_on = x_mat_np.T @ ((f_base + va_seed) @ x_mat_np)
+            fb_on = x_mat_np.T @ ((f_base + vb_seed) @ x_mat_np)
+            _, ca_on = _diag_fock_on_cpu(fa_on)
+            _, cb_on = _diag_fock_on_cpu(fb_on)
+            ca_ao = x_mat_np @ ca_on
+            cb_ao = x_mat_np @ cb_on
+            ca_ao *= np.where(ca_ao[0, :] < 0.0, -1.0, 1.0)[None, :]
+            cb_ao *= np.where(cb_ao[0, :] < 0.0, -1.0, 1.0)[None, :]
+            ca_raw = ca_ao[:, :nco]
+            cb_raw = cb_ao[:, :nco_b]
+            p_a = (ca_raw @ ca_raw.T) if nco > 0 else np.zeros((m, m), dtype=np.float64)
+            p_b = (cb_raw @ cb_raw.T) if nco_b > 0 else np.zeros((m, m), dtype=np.float64)
+            return p_a, p_b, (ca_raw if nco > 0 else None), (cb_raw if nco_b > 0 else None)
+
     if cfg.initial_guess == 1:
         natom = len(geom.iz)
         rem_s = np.array([_ATOMIC_EEC_SPD.get(int(z), (float(z), 0.0, 0.0))[0] for z in geom.iz], dtype=np.float64)
@@ -1141,6 +1187,7 @@ def _run_scf_cpu_linalg_loop(
     ls_switch_callback: Callable[[int], None] | None,
     exch_full_fit: ExchangeLRFitData | None = None,
     exch_lr_fit: ExchangeLRFitData | None = None,
+    hubbard_u_spec: HubbardUSpec | None = None,
 ) -> tuple[bool, int, float, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray | None, list[SCFStepLog]]:
     """L1/L2-cache-resident C/OpenBLAS/LAPACK SCF loop for small `M <= 96` (with GPU Tier-1 XC)."""
     iu_np, ju_np = np.triu_indices(m)
@@ -1254,11 +1301,21 @@ def _run_scf_cpu_linalg_loop(
                 vxc_b_np = vxc_b_np - np.asarray(k_b_j, dtype=np.float64)
         exc_iter = float(exc_j) if need_exc_iter else 0.0
         e_hfx_iter = float(e_hfx_j)
+        e_dftu_iter = 0.0
+        if hubbard_u_spec is not None:
+            if not cfg.open_shell:
+                e_dftu_iter, vu_a = eval_dftu_closed(hubbard_u_spec, rho_a_np)
+                vxc_a_np = vxc_a_np + vu_a
+            else:
+                assert rho_b_np is not None and vxc_b_np is not None
+                e_dftu_iter, vu_a, vu_b = eval_dftu_open(hubbard_u_spec, rho_a_np, rho_b_np)
+                vxc_a_np = vxc_a_np + vu_a
+                vxc_b_np = vxc_b_np + vu_b
         tmr.pause("Exchange-correlation Fock")
         rec.xc_s = time.perf_counter() - t_xc0
 
         e1_iter = float(np.dot(p_tot_np, h_tot_packed))
-        e_iter = e1_iter + e2_val + enuc + ens + exc_iter + e_hfx_iter
+        e_iter = e1_iter + e2_val + enuc + ens + exc_iter + e_hfx_iter + e_dftu_iter
         tmr.pause("Fock integrals")
         rec.fock_s = time.perf_counter() - t_fock0
 
@@ -1495,13 +1552,15 @@ def _run_scf_cpu_linalg_loop(
                     ra_l = (1.0 - lam) * rho_a_np + lam * rho_a_new
                     exc_l, _ = evaluate_xc_closed(xc_cache_scf, ra_l, need_fock=False, need_energy=True)
                     ehfx_l, _ = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, None)
+                    edftu_l = eval_dftu_closed(hubbard_u_spec, ra_l)[0] if hubbard_u_spec is not None else 0.0
                 else:
                     assert rho_b_np is not None and rho_b_new is not None
                     ra_l = (1.0 - lam) * rho_a_np + lam * rho_a_new
                     rb_l = (1.0 - lam) * rho_b_np + lam * rho_b_new
                     exc_l, _, _ = evaluate_xc_open(xc_cache_scf, ra_l, rb_l, need_fock=False, need_energy=True)
                     ehfx_l, _, _ = _eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, rb_l, None, None)
-                return e1_l + e2_l + enuc + ens + float(exc_l) + float(ehfx_l)
+                    edftu_l = eval_dftu_open(hubbard_u_spec, ra_l, rb_l)[0] if hubbard_u_spec is not None else 0.0
+                return e1_l + e2_l + enuc + ens + float(exc_l) + float(ehfx_l) + float(edftu_l)
 
             if ls_first_call:
                 ls_pstepsize = 1.0
@@ -1716,6 +1775,10 @@ def build_scf_shared_init(
         )
         tmr.pause("Exchange-correlation grid setup", sync_after=xc_cache_scf.sync_tensors())
 
+    hubbard_u_spec = build_hubbard_u_spec(
+        ao_basis, geom.iz, s_mat, cfg.hubbard_u_ev, hubbard_l=cfg.hubbard_l
+    )
+
     return SCFSharedInit(
         enuc=enuc,
         ens=ens,
@@ -1731,6 +1794,7 @@ def build_scf_shared_init(
         xc_cache_scf=xc_cache_scf,
         exch_lr_fit=exch_lr_fit,
         exch_full_fit=exch_full_fit,
+        hubbard_u_spec=hubbard_u_spec,
     )
 
 
@@ -1789,6 +1853,12 @@ def run_scf(
     exch_full_fit = shared.exch_full_fit
     exch_lr_fit = shared.exch_lr_fit
     has_hf_exch = (exch_full_fit is not None) or (exch_lr_fit is not None)
+    hubbard_u_spec = shared.hubbard_u_spec
+    if hubbard_u_spec is None and cfg.hubbard_u_ev:
+        hubbard_u_spec = build_hubbard_u_spec(
+            ao_basis, geom.iz, s_mat, cfg.hubbard_u_ev, hubbard_l=cfg.hubbard_l
+        )
+    has_dftu = hubbard_u_spec is not None
 
     # 6. Initial Density (`initial guess` / `restart.in`)
     tmr.start("initial guess")
@@ -1829,6 +1899,7 @@ def run_scf(
             x_mat_np, y_mat_np, rho_a_init_np, rho_b_init_np, ca_init_np, cb_init_np,
             v_bias_a_np, v_bias_b_np, tmr, step_callback, ls_switch_callback,
             exch_full_fit=exch_full_fit, exch_lr_fit=exch_lr_fit,
+            hubbard_u_spec=hubbard_u_spec,
         )
         p_tot_j = jnp.asarray(p_tot_np, dtype=jnp.float64)
         h_tot_j = jnp.asarray(h_tot_packed, dtype=jnp.float64)
@@ -1969,6 +2040,18 @@ def run_scf(
                     v_xc_b = v_xc_b - k_b_j
             if has_hf_exch:
                 e2_j = e2_j + e_hfx_j
+            if hubbard_u_spec is not None:
+                if not cfg.open_shell:
+                    e_dftu_j, vu_a_j = eval_dftu_closed_gpu(hubbard_u_spec, rho_a_j)
+                    if v_xc_a is not None:
+                        v_xc_a = v_xc_a + vu_a_j
+                else:
+                    assert rho_b_j is not None
+                    e_dftu_j, vu_a_j, vu_b_j = eval_dftu_open_gpu(hubbard_u_spec, rho_a_j, rho_b_j)
+                    if v_xc_a is not None and v_xc_b is not None:
+                        v_xc_a = v_xc_a + vu_a_j
+                        v_xc_b = v_xc_b + vu_b_j
+                e2_j = e2_j + e_dftu_j
             if sync_sub:
                 sync_jax((exc_iter_j, v_xc_a, v_xc_b))
             tmr.pause("Exchange-correlation Fock")
@@ -2348,20 +2431,22 @@ def run_scf(
                         ra_l = (1.0 - lam) * rho_a_j + lam * rho_a_new_j
                         exc_l, _ = evaluate_xc_closed(xc_cache_scf, ra_l, need_fock=False, need_energy=True)
                         ehfx_l, _ = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, None)
+                        edftu_l = float(eval_dftu_closed_gpu(hubbard_u_spec, ra_l)[0]) if hubbard_u_spec is not None else 0.0
                     else:
                         assert rho_b_j is not None and rho_b_new_j is not None
                         ra_l = (1.0 - lam) * rho_a_j + lam * rho_a_new_j
                         rb_l = (1.0 - lam) * rho_b_j + lam * rho_b_new_j
                         exc_l, _, _ = evaluate_xc_open(xc_cache_scf, ra_l, rb_l, need_fock=False, need_energy=True)
                         ehfx_l, _, _ = _eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, rb_l, None, None)
-                    return float(_e12_nuc_at_lambda(lam)) + float(exc_l) + float(ehfx_l)
+                        edftu_l = float(eval_dftu_open_gpu(hubbard_u_spec, ra_l, rb_l)[0]) if hubbard_u_spec is not None else 0.0
+                    return float(_e12_nuc_at_lambda(lam)) + float(exc_l) + float(ehfx_l) + edftu_l
 
                 just_latched_ls_f64 = (not ls_f64_latched) and (rho_diff < 1.0e-4)
                 if just_latched_ls_f64:
                     ls_f64_latched = True
 
                 def _full_energies_at_lambdas(lams_np: np.ndarray) -> np.ndarray:
-                    if xc_ls_prep is not None and not has_hf_exch:
+                    if xc_ls_prep is not None and (not has_hf_exch) and (not has_dftu):
                         lams_j = jnp.asarray(lams_np, dtype=jnp.float64)
                         exc_vec = eval_xc_line_search_prepared(xc_ls_prep, lams_j, use_f64=ls_f64_latched)
                         return _e12_nuc_at_lambda(lams_np) + np.asarray(exc_vec, dtype=np.float64)
@@ -2553,13 +2638,30 @@ def run_scf(
         e_dftd3, _ = compute_dftd3(iz_d3, geom.rqm, need_grad=False)
         tmr.pause("DFTD3 Energy")
 
+    e_dftu_final = 0.0
+    if hubbard_u_spec is not None:
+        if not cfg.open_shell:
+            e_dftu_final, _ = eval_dftu_closed(hubbard_u_spec, rho_a_np)
+        else:
+            assert rho_b_np is not None
+            e_dftu_final, _, _ = eval_dftu_open(hubbard_u_spec, rho_a_np, rho_b_np)
+
     e2_final_j, _ = solve_coulomb_ri_j(coulomb, p_tot_j, h_tot_j, energy_only=True)
     e2_final = float(e2_final_j)
     e1_tot = float(np.dot(p_tot_np, h_tot_packed))
     e1_gas = float(np.dot(p_tot_np, h_gas_packed))
     e_ecp = float(np.dot(p_tot_np, v_ecp_packed)) if v_ecp_packed is not None else 0.0
     e_qmmm_elec = e1_tot - e1_gas
-    total_energy = e1_tot + e2_final + enuc + ens + e_xc_final + e_hfx_final + e_dftd3
+    total_energy = e1_tot + e2_final + enuc + ens + e_xc_final + e_hfx_final + e_dftu_final + e_dftd3
+
+    lowdin_charges = None
+    lowdin_spins = None
+    s2_val = 0.0
+    s2_ideal = 0.0
+    if cfg.open_shell or hubbard_u_spec is not None:
+        lowdin_charges, lowdin_spins, s2_val, s2_ideal = compute_lowdin_spin_and_s2(
+            ao_basis, geom.iz, s_mat, rho_a_np, rho_b_np
+        )
 
     tmr.pause("Finalize SCF")
     tmr.pause("SCF")
@@ -2612,6 +2714,12 @@ def run_scf(
         e_ecp=e_ecp,
         e_dftd3=e_dftd3,
         e_hf_exchange=e_hfx_final,
+        e_dftu=e_dftu_final,
+        s_squared=s2_val,
+        s_squared_ideal=s2_ideal,
+        lowdin_charges=lowdin_charges,
+        lowdin_spins=lowdin_spins,
+        hubbard_u_spec=hubbard_u_spec,
         dft_groups_scf=scf_groups,
         dft_groups_final=final_groups,
         exch_lr_fit=exch_lr_fit,

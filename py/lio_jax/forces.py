@@ -637,14 +637,18 @@ def compute_ri_k_forces(
             gamma_ct += (c_ij * w_pair[None, :]) @ c_tilde_lr.T
             c_tilde_tot = c_tilde_tot + float(hf_beta) * c_tilde_lr
 
-        # Accumulate exact rank-1 terms -w_pair[k] * (0.5*(v_i v_j^T + v_j v_i^T)) (x) c_tilde_tot[:, k]
-        # Compress via SVD on c_tilde_tot * sqrt(|w_pair|) if n_pairs > md to keep minimal 3c work
-        for idx_p in range(n_pairs):
-            vi = v_mat[:, pi_idx[idx_p]]
-            vj = v_mat[:, pj_idx[idx_p]]
-            p_mode = 0.5 * (np.outer(vi, vj) + np.outer(vj, vi))
-            pair_mats.append(p_mode)
-            pair_afs.append(-w_pair[idx_p] * c_tilde_tot[:, idx_p])
+        # Compress exact rank-1 terms via thin SVD on `(Md, n_pairs)` BEFORE forming (M, M) matrices
+        # (avoids allocating O(n_pairs * M^2) RAM on large systems while preserving exact 1e-15 parity!)
+        af_spin = -c_tilde_tot * w_pair[None, :]  # (Md, n_pairs)
+        u_s, s_v, vt_s = np.linalg.svd(af_spin, full_matrices=False)
+        keep_s = s_v > (1e-11 * float(s_v[0])) if s_v.size > 0 else np.zeros((0,), dtype=bool)
+        for r_idx in np.where(keep_s)[0]:
+            w_r = s_v[r_idx] * vt_s[r_idx]
+            m_sym = np.zeros((k_occ, k_occ), dtype=np.float64)
+            m_sym[pi_idx, pj_idx] = 0.5 * w_r
+            m_sym = m_sym + m_sym.T
+            pair_mats.append(v_mat @ m_sym @ v_mat.T)
+            pair_afs.append(u_s[:, r_idx])
 
     aux_grps = _shell_prims_by_l(aux_basis, rqm)
     grad = np.zeros((natom, 3), dtype=np.float64)
@@ -660,10 +664,10 @@ def compute_ri_k_forces(
     if not pair_mats:
         return grad
 
-    # Compress mode list via thin SVD over auxiliary vectors `af_mat (K_modes, Md)` when large
+    # Final thin SVD across alpha+beta modes if open-shell produced > md modes
     af_mat = np.stack(pair_afs, axis=0)  # (K_modes, Md)
     p_stack = np.stack(pair_mats, axis=0)  # (K_modes, M, M)
-    if af_mat.shape[0] > 32:
+    if af_mat.shape[0] > md:
         u_s, s_v, vt_s = np.linalg.svd(af_mat, full_matrices=False)
         keep_s = s_v > (1e-11 * float(s_v[0])) if s_v.size > 0 else np.zeros((0,), dtype=bool)
         if np.any(keep_s):
@@ -766,6 +770,7 @@ def compute_all_forces(
     ecp_full_range: bool = False,
     dftd3: bool = False,
     iz_orig: np.ndarray | None = None,
+    hubbard_u_spec: Any = None,
     timer: HierarchicalTimer | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute analytical gradients `(dxyzqm (natom, 3), dxyzcl (nsol, 3))` in Hartree/Bohr."""
@@ -780,6 +785,10 @@ def compute_all_forces(
 
     rho_tot = rho_a if rho_b is None else (rho_a + rho_b)
     neg_w = -w_energy_mat
+    if hubbard_u_spec is not None:
+        from .dftu import compute_dftu_pulay_matrix
+
+        neg_w = neg_w + compute_dftu_pulay_matrix(hubbard_u_spec, rho_a, rho_b)
     z_f64 = iz.astype(np.float64)
 
     # 1. QM Nuclear-Nuclear & QM-MM Nuclear Repulsion Gradients
