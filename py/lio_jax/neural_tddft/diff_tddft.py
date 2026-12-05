@@ -14,7 +14,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..integrals import solve_coulomb_ri_j
+from ..integrals import compute_exchange_ri_k, solve_coulomb_ri_j
 from ..tddft import (
     _pack_real_density_jnp,
     _solve_j_fast_td,
@@ -59,14 +59,16 @@ def _make_exact_xc_evaluator(
         weights = xc_cache.eager_weights
         assert hess1 is not None and hess2 is not None and weights is not None
 
+        rs_kw = dict(omega_rs=xc_cache.omega_rs, hf_alpha=xc_cache.hf_alpha, hf_beta=xc_cache.hf_beta)
+
         def _safe_eval_single(ra: jax.Array, rb: jax.Array) -> tuple[jax.Array, jax.Array]:
             ra_d = ra.astype(phi4.dtype)
             if not open_shell:
-                _, v_raw = _eval_block_closed(True, False, False, ra_d, phi4, hess1, hess2, weights)
+                _, v_raw = _eval_block_closed(True, False, False, ra_d, phi4, hess1, hess2, weights, **rs_kw)
                 v = 0.5 * (v_raw + v_raw.T)
                 return v, jnp.zeros_like(v)
             rb_d = rb.astype(phi4.dtype)
-            _, vab = _eval_block_open(True, False, False, ra_d, rb_d, phi4, hess1, hess2, weights)
+            _, vab = _eval_block_open(True, False, False, ra_d, rb_d, phi4, hess1, hess2, weights, **rs_kw)
             va = 0.5 * (vab[:, :m] + vab[:, :m].T)
             vb = 0.5 * (vab[:, m:] + vab[:, m:].T)
             return va, vb
@@ -81,16 +83,17 @@ def _make_exact_xc_evaluator(
         weights = xc_cache.eager_weights
         xc_dtype = xc_cache.dtype
         assert hess1 is not None and hess2 is not None and weights is not None
+        rs_kw = dict(omega_rs=xc_cache.omega_rs, hf_alpha=xc_cache.hf_alpha, hf_beta=xc_cache.hf_beta)
 
         def _eager_single(ra: jax.Array, rb: jax.Array) -> tuple[jax.Array, jax.Array]:
             if not open_shell:
                 _, v_raw = _eval_block_closed(
-                    True, False, False, ra.astype(xc_dtype), phi4, hess1, hess2, weights
+                    True, False, False, ra.astype(xc_dtype), phi4, hess1, hess2, weights, **rs_kw
                 )
                 v = 0.5 * (v_raw + v_raw.T)
                 return v, jnp.zeros_like(v)
             _, vab = _eval_block_open(
-                True, False, False, ra.astype(xc_dtype), rb.astype(xc_dtype), phi4, hess1, hess2, weights
+                True, False, False, ra.astype(xc_dtype), rb.astype(xc_dtype), phi4, hess1, hess2, weights, **rs_kw
             )
             va = 0.5 * (vab[:, :m] + vab[:, :m].T)
             vb = 0.5 * (vab[:, m:] + vab[:, m:].T)
@@ -136,7 +139,44 @@ def build_fock_mo_exact(
 
     # External dipole coupling `+E(t) . D` (exact LIO convention in tddft.py:540)
     v_ext_ao = jnp.einsum("d,dij->ij", e_vec, sys.dip_dense_ao)
-    f_ao_a = f_base_ao + vxc_a + v_ext_ao
+    f_ao_a: jax.Array = f_base_ao + vxc_a + v_ext_ao
+
+    # Exact complex Hermitian hybrid / range-separated RI-K exchange (acts on BOTH Re & Im of rho!)
+    has_full = (sys.cfg.hf_alpha > 0.0) and (sys.exch_full_fit is not None)
+    has_lr = (sys.cfg.hf_beta > 0.0) and (sys.exch_lr_fit is not None)
+    if has_full or has_lr:
+        spin_sc = 1.0 / float(sys.occ_scale)  # 0.5 for RKS (rho_a = 2 P_a), 1.0 for UKS
+        rho_ao_a_c = sys.c_mo_a @ rho_mo_a @ sys.c_mo_a.T
+        if has_full:
+            assert sys.exch_full_fit is not None
+            f_ao_a = f_ao_a - (spin_sc * float(sys.cfg.hf_alpha)) * compute_exchange_ri_k(
+                sys.exch_full_fit, rho_s=rho_ao_a_c
+            )
+        if has_lr:
+            assert sys.exch_lr_fit is not None
+            f_ao_a = f_ao_a - (spin_sc * float(sys.cfg.hf_beta)) * compute_exchange_ri_k(
+                sys.exch_lr_fit, rho_s=rho_ao_a_c
+            )
+        f_mo_a = sys.c_mo_a.T @ f_ao_a @ sys.c_mo_a
+        f_mo_a = 0.5 * (f_mo_a + jnp.conj(f_mo_a.T))
+        if not sys.open_shell:
+            return f_mo_a, jnp.zeros_like(f_mo_a)
+        f_ao_b: jax.Array = f_base_ao + vxc_b + v_ext_ao
+        rho_ao_b_c = sys.c_mo_b @ rho_mo_b @ sys.c_mo_b.T
+        if has_full:
+            assert sys.exch_full_fit is not None
+            f_ao_b = f_ao_b - (spin_sc * float(sys.cfg.hf_alpha)) * compute_exchange_ri_k(
+                sys.exch_full_fit, rho_s=rho_ao_b_c
+            )
+        if has_lr:
+            assert sys.exch_lr_fit is not None
+            f_ao_b = f_ao_b - (spin_sc * float(sys.cfg.hf_beta)) * compute_exchange_ri_k(
+                sys.exch_lr_fit, rho_s=rho_ao_b_c
+            )
+        f_mo_b = sys.c_mo_b.T @ f_ao_b @ sys.c_mo_b
+        f_mo_b = 0.5 * (f_mo_b + jnp.conj(f_mo_b.T))
+        return f_mo_a, f_mo_b
+
     f_mo_a = sys.c_mo_a.T @ f_ao_a @ sys.c_mo_a
     f_mo_a = 0.5 * (f_mo_a + f_mo_a.T)
 
@@ -238,13 +278,20 @@ def propagate_exact_tddft(
         new_carry = (next_rho_a, next_rho_b, f_cur_a, f_cur_b, f_mid_a, f_mid_b, jnp.asarray(False))
         return new_carry, None
 
+    has_hyb_exch = (
+        (sys.cfg.hf_alpha > 0.0 and sys.exch_full_fit is not None)
+        or (sys.cfg.hf_beta > 0.0 and sys.exch_lr_fit is not None)
+    )
+    f0_init_a = sys.f0_mo_a.astype(jnp.complex128) if has_hyb_exch else sys.f0_mo_a
+    f0_init_b = sys.f0_mo_b.astype(jnp.complex128) if has_hyb_exch else sys.f0_mo_b
+
     init_carry = (
         sys.rho0_mo_a,
         sys.rho0_mo_b,
-        sys.f0_mo_a,
-        sys.f0_mo_b,
-        sys.f0_mo_a,
-        sys.f0_mo_b,
+        f0_init_a,
+        f0_init_b,
+        f0_init_a,
+        f0_init_b,
         jnp.asarray(True),
     )
 

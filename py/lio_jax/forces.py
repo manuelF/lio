@@ -25,6 +25,7 @@ from .constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
 from .integrals import (
     CoulombFitData,
     compute_coulomb_rc,
+    compute_two_center_metric_np,
     solve_g_metric,
     TUV_INDEX_L4,
     TUV_LIST_L4,
@@ -459,6 +460,288 @@ def _grad_3c_unified_hermite_gpu(
     grb = -(gra + grc_per_b)
     grc = jnp.stack([grc_x, grc_y, grc_z], axis=-1)
     return gra.astype(jnp.float64), grb.astype(jnp.float64), grc.astype(jnp.float64)
+
+
+def _grad_2c_metric_np(
+    aux_grps: dict[int, dict[str, Any]],
+    m2c_sym: np.ndarray,
+    natom: int,
+    *,
+    normalize: bool = True,
+    omega: float = 0.0,
+) -> np.ndarray:
+    """Analytical 2-center auxiliary metric gradient `sum_{P,Q} M_{PQ} d(P|w|Q)/dR` `(natom, 3)`."""
+    grad = np.zeros((natom, 3), dtype=np.float64)
+    for l_a in (0, 1, 2):
+        for l_b in range(l_a + 1):
+            ga, gb = aux_grps[l_a], aux_grps[l_b]
+            if ga["num_shells"] == 0 or gb["num_shells"] == 0:
+                continue
+            same_l = l_a == l_b
+            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
+            if len(pa_idx) == 0:
+                continue
+            deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
+            fa_starts = ga["shell_func_start"][sh_a]
+            fb_starts = gb["shell_func_start"][sh_b]
+            m2c_sp = _extract_shell_pair_weights(m2c_sym, sh_a, sh_b, fa_starts, fb_starts, deg_a, deg_b, same_l)
+            m2c_prim = m2c_sp[sp_id]
+
+            ra = ga["prim_pos"][pa_idx]
+            rb = gb["prim_pos"][pb_idx]
+            al = ga["prim_exp"][pa_idx]
+            be = gb["prim_exp"][pb_idx]
+            ca = ga["prim_coef"][pa_idx]
+            cb = gb["prim_coef"][pb_idx]
+            at_a = ga["shell_atom"][sh_a][sp_id]
+            at_b = gb["shell_atom"][sh_b][sp_id]
+
+            ea = hermite_e_single_center_1d_np(l_a, 0.5 / al)
+            eb = hermite_e_single_center_1d_np(l_b, 0.5 / be)
+            apb = al + be
+            eta = (al * be) / apb
+            rab = ra - rb
+            r_tab = hermite_r_3d_np(l_a + l_b + 1, eta, rab[:, 0], rab[:, 1], rab[:, 2], omega=omega)
+            pref = ca * cb * (PI5 / (al * be * np.sqrt(apb)))
+            scales_a = _comp_axial_scales(l_a, normalize)
+            scales_b = _comp_axial_scales(l_b, normalize)
+
+            gra_2c = np.zeros((len(pa_idx), 3), dtype=np.float64)
+            for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
+                sa = scales_a[idx_a]
+                for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
+                    w_ab = m2c_prim[:, idx_a, idx_b] * pref * (sa * scales_b[idx_b])
+                    for t in range(ix + 1):
+                        eat = ea.get((ix, t))
+                        if eat is None:
+                            continue
+                        for u in range(iy + 1):
+                            eau = ea.get((iy, u))
+                            if eau is None:
+                                continue
+                            for v in range(iz_p + 1):
+                                eav = ea.get((iz_p, v))
+                                if eav is None:
+                                    continue
+                                ea_tuv = eat * eau * eav
+                                for tp in range(jx + 1):
+                                    ebtp = eb.get((jx, tp))
+                                    if ebtp is None:
+                                        continue
+                                    for up in range(jy + 1):
+                                        ebup = eb.get((jy, up))
+                                        if ebup is None:
+                                            continue
+                                        for vp in range(jz + 1):
+                                            ebvp = eb.get((jz, vp))
+                                            if ebvp is None:
+                                                continue
+                                            sign = -1.0 if ((tp + up + vp) & 1) else 1.0
+                                            w_term = w_ab * sign * ea_tuv * ebtp * ebup * ebvp
+                                            tt, uu, vv = t + tp, u + up, v + vp
+                                            gra_2c[:, 0] += w_term * r_tab[(tt + 1, uu, vv)]
+                                            gra_2c[:, 1] += w_term * r_tab[(tt, uu + 1, vv)]
+                                            gra_2c[:, 2] += w_term * r_tab[(tt, uu, vv + 1)]
+
+            np.add.at(grad, at_a, gra_2c)
+            np.add.at(grad, at_b, -gra_2c)
+    return grad
+
+
+def compute_ri_k_forces(
+    ao_basis: BasisSetData,
+    aux_basis: BasisSetData,
+    coulomb: CoulombFitData,
+    rqm: np.ndarray,
+    rho_a: np.ndarray,
+    rho_b: np.ndarray | None,
+    *,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+    rmax: float = 16.0,
+    normalize: bool = True,
+) -> np.ndarray:
+    """Exact analytical nuclear gradient `dE_x^{RI-K}/dR` `(natom, 3)` for Coulomb-metric RI-K (`PBE0/CAM-PBE/LC-wPBE`)."""
+    natom = rqm.shape[0]
+    if hf_alpha == 0.0 and hf_beta == 0.0:
+        return np.zeros((natom, 3), dtype=np.float64)
+    if coulomb.direct is not None:
+        raise NotImplementedError("Analytical RI-K nuclear gradients for direct 3c (Md > 4000) not enabled.")
+
+    m = ao_basis.num_functions
+    md = aux_basis.num_functions
+    mm = (m * (m + 1)) // 2
+    iu, ju = np.triu_indices(m)
+
+    # Assemble 3c Coulomb matrix J_3c (Md, MM)
+    j3c = np.zeros((md, mm), dtype=np.float64)
+    if coulomb.kkind_d.shape[0] > 0:
+        j3c[:, np.asarray(coulomb.kkind_d)] += np.asarray(coulomb.cool_d, dtype=np.float64)
+    if coulomb.kkind_s.shape[0] > 0:
+        j3c[:, np.asarray(coulomb.kkind_s)] += np.asarray(coulomb.cool_s, dtype=np.float64)
+
+    # Build 2c metric W_lr if range-separated
+    w_lr = (
+        compute_two_center_metric_np(aux_basis, rqm, normalize=normalize, omega=omega_rs)
+        if (hf_beta > 0.0 and omega_rs > 0.0)
+        else None
+    )
+
+    def _solve_gj(rhs_md_k: np.ndarray) -> np.ndarray:
+        return np.asarray(solve_g_metric(coulomb, jnp.asarray(rhs_md_k, dtype=jnp.float64)), dtype=np.float64)
+
+    # Decompose spin densities P_sigma = sum_i n_i v_i v_i^T (exact for ground & excited densities!)
+    spins = [(0.5 * rho_a, 2.0)] if rho_b is None else [(rho_a, 1.0), (rho_b, 1.0)]
+    gamma_cc = np.zeros((md, md), dtype=np.float64)
+    gamma_ct = np.zeros((md, md), dtype=np.float64)
+    pair_mats: list[np.ndarray] = []
+    pair_afs: list[np.ndarray] = []
+
+    for p_sig, spin_mult in spins:
+        p_sym = 0.5 * (p_sig + p_sig.T)
+        evals, evecs = np.linalg.eigh(p_sym)
+        keep = np.abs(evals) > 1e-12
+        if not np.any(keep):
+            continue
+        n_v = evals[keep]
+        v_mat = evecs[:, keep]  # (M, K)
+        k_occ = v_mat.shape[1]
+
+        # Build b_ij[P] = v_i^T J_3c[P] v_j for all symmetric pairs i <= j
+        pi_idx, pj_idx = np.triu_indices(k_occ)
+        n_pairs = len(pi_idx)
+        mult_pair = np.where(pi_idx == pj_idx, 1.0, 2.0)
+        w_pair = spin_mult * mult_pair * n_v[pi_idx] * n_v[pj_idx]
+
+        # Project J_3c -> (Md, n_pairs) in aux chunks
+        b_ij = np.zeros((md, n_pairs), dtype=np.float64)
+        blk_p = 64
+        for p0 in range(0, md, blk_p):
+            p1 = min(md, p0 + blk_p)
+            ck = p1 - p0
+            mat_ao = np.zeros((ck, m, m), dtype=np.float64)
+            blk = j3c[p0:p1]
+            mat_ao[:, ju, iu] = blk
+            mat_ao[:, iu, ju] = blk
+            bv = np.matmul(mat_ao, v_mat)                 # (ck, M, K)
+            vbv = np.matmul(v_mat.T[None, :, :], bv)      # (ck, K, K)
+            b_ij[p0:p1] = vbv[:, pi_idx, pj_idx]
+
+        c_ij = _solve_gj(b_ij)  # (Md, n_pairs)
+        gamma_cc += (c_ij * w_pair[None, :]) @ c_ij.T
+
+        c_tilde_tot = float(hf_alpha) * c_ij
+        if w_lr is not None and hf_beta > 0.0:
+            c_tilde_lr = _solve_gj(w_lr @ c_ij)
+            gamma_ct += (c_ij * w_pair[None, :]) @ c_tilde_lr.T
+            c_tilde_tot = c_tilde_tot + float(hf_beta) * c_tilde_lr
+
+        # Accumulate exact rank-1 terms -w_pair[k] * (0.5*(v_i v_j^T + v_j v_i^T)) (x) c_tilde_tot[:, k]
+        # Compress via SVD on c_tilde_tot * sqrt(|w_pair|) if n_pairs > md to keep minimal 3c work
+        for idx_p in range(n_pairs):
+            vi = v_mat[:, pi_idx[idx_p]]
+            vj = v_mat[:, pj_idx[idx_p]]
+            p_mode = 0.5 * (np.outer(vi, vj) + np.outer(vj, vi))
+            pair_mats.append(p_mode)
+            pair_afs.append(-w_pair[idx_p] * c_tilde_tot[:, idx_p])
+
+    aux_grps = _shell_prims_by_l(aux_basis, rqm)
+    grad = np.zeros((natom, 3), dtype=np.float64)
+
+    # 1. Exact 2-center metric gradients (G_J and W_lr)
+    m2c_g = 0.5 * float(hf_alpha) * gamma_cc + 0.5 * float(hf_beta) * (gamma_ct + gamma_ct.T)
+    grad += _grad_2c_metric_np(aux_grps, m2c_g, natom, normalize=normalize, omega=0.0)
+    if w_lr is not None and hf_beta > 0.0:
+        m2c_w = -0.5 * float(hf_beta) * gamma_cc
+        grad += _grad_2c_metric_np(aux_grps, m2c_w, natom, normalize=normalize, omega=omega_rs)
+
+    # 2. Exact 3-center gradient sum_k sum_{mu,nu,P} P_k[mu,nu] af_k[P] d(mu nu | 1/r | P)/dR
+    if not pair_mats:
+        return grad
+
+    # Compress mode list via thin SVD over auxiliary vectors `af_mat (K_modes, Md)` when large
+    af_mat = np.stack(pair_afs, axis=0)  # (K_modes, Md)
+    p_stack = np.stack(pair_mats, axis=0)  # (K_modes, M, M)
+    if af_mat.shape[0] > 32:
+        u_s, s_v, vt_s = np.linalg.svd(af_mat, full_matrices=False)
+        keep_s = s_v > (1e-11 * float(s_v[0])) if s_v.size > 0 else np.zeros((0,), dtype=bool)
+        if np.any(keep_s):
+            w_u = u_s[:, keep_s] * s_v[None, keep_s]  # (K_modes, R_svd)
+            p_stack = np.tensordot(w_u.T, p_stack, axes=([1], [0]))  # (R_svd, M, M)
+            af_mat = vt_s[keep_s]  # (R_svd, Md)
+        else:
+            return grad
+
+    ao_grps = _shell_prims_by_l(ao_basis, rqm)
+    diff_at = rqm[:, None, :] - rqm[None, :, :]
+    d2_at = np.sum(diff_at * diff_at, axis=-1)
+    atmin = ao_basis.atmin
+    mu_at = (atmin[:, None] * atmin[None, :]) / (atmin[:, None] + atmin[None, :])
+    neighbor_atoms = (mu_at * d2_at) < rmax
+
+    n_modes = af_mat.shape[0]
+    for k_m in range(n_modes):
+        p_k = p_stack[k_m]
+        af_k = af_mat[k_m]
+        aux_c_np = {}
+        for l_c in (0, 1, 2):
+            gc = aux_grps[l_c]
+            if gc["num_shells"] > 0:
+                deg_c = ANG_DEG[l_c]
+                c0 = int(gc["shell_func_start"][0])
+                af_sh = af_k[c0 : c0 + gc["num_shells"] * deg_c].reshape(gc["num_shells"], deg_c)
+                aux_c_np[l_c] = (
+                    gc["shell_atom"][gc["prim_local_sh"]],
+                    gc["prim_pos"],
+                    gc["prim_exp"],
+                    gc["prim_coef"],
+                    af_sh[gc["prim_local_sh"]],
+                )
+        for l_a in (0, 1, 2):
+            for l_b in range(l_a + 1):
+                ga, gb = ao_grps[l_a], ao_grps[l_b]
+                if ga["num_shells"] == 0 or gb["num_shells"] == 0:
+                    continue
+                same_l = l_a == l_b
+                na, nb = ga["num_shells"], gb["num_shells"]
+                ia, ib = (
+                    np.tril_indices(na)
+                    if same_l
+                    else tuple(x.ravel() for x in np.meshgrid(np.arange(na), np.arange(nb), indexing="ij"))
+                )
+                keep_sp = neighbor_atoms[ga["shell_atom"][ia], gb["shell_atom"][ib]]
+                allowed_sp = np.stack([ia[keep_sp], ib[keep_sp]], axis=-1).astype(np.int32)
+                if len(allowed_sp) == 0:
+                    continue
+                pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(
+                    ga, gb, same_l, allowed_shell_pairs=allowed_sp
+                )
+                ra_all, rb_all = ga["prim_pos"][pa_idx], gb["prim_pos"][pb_idx]
+                al_all, be_all = ga["prim_exp"][pa_idx], gb["prim_exp"][pb_idx]
+                ca_all, cb_all = ga["prim_coef"][pa_idx], gb["prim_coef"][pb_idx]
+                rab = ra_all - rb_all
+                rexp = (al_all * be_all / (al_all + be_all)) * np.sum(rab * rab, axis=-1)
+                sel = np.where(rexp < rmax)[0]
+                if len(sel) == 0:
+                    continue
+                deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
+                p_sp = _extract_shell_pair_weights(
+                    p_k, sh_a, sh_b, ga["shell_func_start"][sh_a], gb["shell_func_start"][sh_b], deg_a, deg_b, same_l
+                )
+                at_a_s = ga["shell_atom"][sh_a][sp_id[sel]]
+                at_b_s = gb["shell_atom"][sh_b][sp_id[sel]]
+                p_s = p_sp[sp_id[sel]]
+                for l_c, (at_c, rc_c, gam_c, cc_c, af_c) in aux_c_np.items():
+                    gra_3, grb_3, grc_3 = _grad_3c_analytic_np(
+                        l_a, l_b, l_c, normalize,
+                        ra_all[sel], rb_all[sel], al_all[sel], be_all[sel], ca_all[sel], cb_all[sel],
+                        p_s, rc_c, gam_c, cc_c, af_c,
+                    )
+                    np.add.at(grad, at_a_s, gra_3)
+                    np.add.at(grad, at_b_s, grb_3)
+                    np.add.at(grad, at_c, grc_3)
+    return grad
 
 
 def compute_all_forces(
@@ -1190,10 +1473,26 @@ def compute_all_forces(
         timer.pause("Coulomb gradients")
         timer.start("Exchange-correlation gradients")
 
-    # 4. Fixed-Grid White-Bird PBE XC Gradient (`g2g` mode 2 on `IGrid`)
+    # 4. Fixed-Grid White-Bird PBE / sr-wPBE XC Gradient (`g2g` mode 2 on `IGrid`)
     rho_a_j = jnp.asarray(rho_a, dtype=jnp.float64)
     rho_b_j = jnp.asarray(rho_b, dtype=jnp.float64) if rho_b is not None else None
     dxyzqm += evaluate_xc_forces(xc_cache_final, ao_basis.func_atom, natom, rho_a_j, rho_b_j)
+
+    # 4b. Optional Exact Hybrid / Range-Separated RI-K Exchange Gradient (`PBE0` / `CAM-PBE` / `LC-wPBE`)
+    if xc_cache_final.hf_alpha > 0.0 or xc_cache_final.hf_beta > 0.0:
+        dxyzqm += compute_ri_k_forces(
+            ao_basis,
+            aux_basis,
+            coulomb,
+            rqm,
+            rho_a,
+            rho_b,
+            omega_rs=xc_cache_final.omega_rs,
+            hf_alpha=xc_cache_final.hf_alpha,
+            hf_beta=xc_cache_final.hf_beta,
+            rmax=rmax,
+            normalize=normalize,
+        )
 
     if timer is not None:
         timer.pause("Exchange-correlation gradients")

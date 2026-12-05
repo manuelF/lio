@@ -37,8 +37,11 @@ from .grid import build_dft_grid
 from .input_parser import LioConfig, SystemGeometry
 from .integrals import (
     CoulombFitData,
+    ExchangeLRFitData,
     build_coulomb_fit_data,
+    build_lr_exchange_fit_data,
     compute_coulomb_rc,
+    compute_exchange_ri_k,
     compute_nuclear_repulsion,
     compute_one_electron_integrals,
     solve_coulomb_ri_j,
@@ -122,9 +125,12 @@ class SCFResult:
     xc_cache_final: XCCache | None = None
     e_ecp: float = 0.0
     e_dftd3: float = 0.0
+    e_hf_exchange: float = 0.0
     dft_groups_scf: Any = None
     dft_groups_final: Any = None
     tbdft_state: Any = None
+    exch_lr_fit: ExchangeLRFitData | None = None
+    exch_full_fit: ExchangeLRFitData | None = None
 
 
 @dataclass
@@ -143,6 +149,77 @@ class SCFSharedInit:
     coulomb: CoulombFitData
     dft_groups_scf: Any
     xc_cache_scf: XCCache
+    exch_lr_fit: ExchangeLRFitData | None = None
+    exch_full_fit: ExchangeLRFitData | None = None
+
+
+def _eval_hf_exchange_closed_gpu(
+    cfg: LioConfig,
+    exch_full_fit: ExchangeLRFitData | None,
+    exch_lr_fit: ExchangeLRFitData | None,
+    rho_a: jax.Array | np.ndarray,
+    cur_mo_a: jax.Array | np.ndarray | None = None,
+) -> tuple[jax.Array, jax.Array | None]:
+    """Evaluate closed-shell hybrid / range-separated RI-K exchange `(e_hf_x, K_a)` in FP64.
+
+    Note: `rho_a = 2 P_alpha = cur_mo_a @ cur_mo_a.T`, so `K_a = K[P_alpha] = 0.5 * K[rho_a]`
+    and `E_hf_x = -0.5 * Tr(rho_a @ K_a)`.
+    """
+    has_full = (cfg.hf_alpha > 0.0) and (exch_full_fit is not None)
+    has_lr = (cfg.hf_beta > 0.0) and (exch_lr_fit is not None)
+    if not (has_full or has_lr):
+        return jnp.asarray(0.0, dtype=jnp.float64), None
+    k_tot: jax.Array | None = None
+    if has_full:
+        assert exch_full_fit is not None
+        k_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
+        k_tot = (0.5 * float(cfg.hf_alpha)) * k_f
+    if has_lr:
+        assert exch_lr_fit is not None
+        k_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
+        term = (0.5 * float(cfg.hf_beta)) * k_l
+        k_tot = term if k_tot is None else (k_tot + term)
+    assert k_tot is not None
+    ra_j = jnp.asarray(rho_a, dtype=jnp.float64)
+    e_hf_x = -0.5 * jnp.sum(ra_j * k_tot)
+    return e_hf_x, k_tot
+
+
+def _eval_hf_exchange_open_gpu(
+    cfg: LioConfig,
+    exch_full_fit: ExchangeLRFitData | None,
+    exch_lr_fit: ExchangeLRFitData | None,
+    rho_a: jax.Array | np.ndarray,
+    rho_b: jax.Array | np.ndarray,
+    cur_mo_a: jax.Array | np.ndarray | None = None,
+    cur_mo_b: jax.Array | np.ndarray | None = None,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    """Evaluate open-shell hybrid / range-separated RI-K exchange `(e_hf_x, K_a, K_b)` in FP64."""
+    has_full = (cfg.hf_alpha > 0.0) and (exch_full_fit is not None)
+    has_lr = (cfg.hf_beta > 0.0) and (exch_lr_fit is not None)
+    if not (has_full or has_lr):
+        return jnp.asarray(0.0, dtype=jnp.float64), None, None
+    ka_tot: jax.Array | None = None
+    kb_tot: jax.Array | None = None
+    if has_full:
+        assert exch_full_fit is not None
+        ka_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
+        kb_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_b, rho_s=None if cur_mo_b is not None else rho_b)
+        ka_tot = float(cfg.hf_alpha) * ka_f
+        kb_tot = float(cfg.hf_alpha) * kb_f
+    if has_lr:
+        assert exch_lr_fit is not None
+        ka_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
+        kb_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_b, rho_s=None if cur_mo_b is not None else rho_b)
+        ta = float(cfg.hf_beta) * ka_l
+        tb = float(cfg.hf_beta) * kb_l
+        ka_tot = ta if ka_tot is None else (ka_tot + ta)
+        kb_tot = tb if kb_tot is None else (kb_tot + tb)
+    assert ka_tot is not None and kb_tot is not None
+    ra_j = jnp.asarray(rho_a, dtype=jnp.float64)
+    rb_j = jnp.asarray(rho_b, dtype=jnp.float64)
+    e_hf_x = -0.5 * (jnp.sum(ra_j * ka_tot) + jnp.sum(rb_j * kb_tot))
+    return e_hf_x, ka_tot, kb_tot
 
 
 def get_electron_counts(iz: np.ndarray, charge: int, nunp: int, open_shell: bool) -> tuple[int, int]:
@@ -1062,6 +1139,8 @@ def _run_scf_cpu_linalg_loop(
     tmr: HierarchicalTimer,
     step_callback: Callable[[SCFStepLog], None] | None,
     ls_switch_callback: Callable[[int], None] | None,
+    exch_full_fit: ExchangeLRFitData | None = None,
+    exch_lr_fit: ExchangeLRFitData | None = None,
 ) -> tuple[bool, int, float, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray | None, list[SCFStepLog]]:
     """L1/L2-cache-resident C/OpenBLAS/LAPACK SCF loop for small `M <= 96` (with GPU Tier-1 XC)."""
     iu_np, ju_np = np.triu_indices(m)
@@ -1154,7 +1233,10 @@ def _run_scf_cpu_linalg_loop(
             exc_j, vxc_a_j = evaluate_xc_closed(
                 xc_cache_scf, rho_a_np, need_fock=True, need_energy=need_exc_iter, mo_occ=cur_mo_a
             )
+            e_hfx_j, k_a_j = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, rho_a_np, cur_mo_a)
             vxc_a_np = np.asarray(vxc_a_j, dtype=np.float64)
+            if k_a_j is not None:
+                vxc_a_np = vxc_a_np - np.asarray(k_a_j, dtype=np.float64)
             vxc_b_np = None
         else:
             assert rho_b_np is not None
@@ -1162,14 +1244,21 @@ def _run_scf_cpu_linalg_loop(
                 xc_cache_scf, rho_a_np, rho_b_np, need_fock=True, need_energy=need_exc_iter,
                 mo_occ_a=cur_mo_a, mo_occ_b=cur_mo_b,
             )
+            e_hfx_j, k_a_j, k_b_j = _eval_hf_exchange_open_gpu(
+                cfg, exch_full_fit, exch_lr_fit, rho_a_np, rho_b_np, cur_mo_a, cur_mo_b
+            )
             vxc_a_np = np.asarray(vxc_a_j, dtype=np.float64)
             vxc_b_np = np.asarray(vxc_b_j, dtype=np.float64)
+            if k_a_j is not None and k_b_j is not None:
+                vxc_a_np = vxc_a_np - np.asarray(k_a_j, dtype=np.float64)
+                vxc_b_np = vxc_b_np - np.asarray(k_b_j, dtype=np.float64)
         exc_iter = float(exc_j) if need_exc_iter else 0.0
+        e_hfx_iter = float(e_hfx_j)
         tmr.pause("Exchange-correlation Fock")
         rec.xc_s = time.perf_counter() - t_xc0
 
         e1_iter = float(np.dot(p_tot_np, h_tot_packed))
-        e_iter = e1_iter + e2_val + enuc + ens + exc_iter
+        e_iter = e1_iter + e2_val + enuc + ens + exc_iter + e_hfx_iter
         tmr.pause("Fock integrals")
         rec.fock_s = time.perf_counter() - t_fock0
 
@@ -1405,12 +1494,14 @@ def _run_scf_cpu_linalg_loop(
                 if not cfg.open_shell:
                     ra_l = (1.0 - lam) * rho_a_np + lam * rho_a_new
                     exc_l, _ = evaluate_xc_closed(xc_cache_scf, ra_l, need_fock=False, need_energy=True)
+                    ehfx_l, _ = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, None)
                 else:
                     assert rho_b_np is not None and rho_b_new is not None
                     ra_l = (1.0 - lam) * rho_a_np + lam * rho_a_new
                     rb_l = (1.0 - lam) * rho_b_np + lam * rho_b_new
                     exc_l, _, _ = evaluate_xc_open(xc_cache_scf, ra_l, rb_l, need_fock=False, need_energy=True)
-                return e1_l + e2_l + enuc + ens + float(exc_l)
+                    ehfx_l, _, _ = _eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, rb_l, None, None)
+                return e1_l + e2_l + enuc + ens + float(exc_l) + float(ehfx_l)
 
             if ls_first_call:
                 ls_pstepsize = 1.0
@@ -1585,10 +1676,43 @@ def build_scf_shared_init(
             timer=tmr,
         )
 
+        exch_full_fit: ExchangeLRFitData | None = None
+        exch_lr_fit: ExchangeLRFitData | None = None
+        if cfg.hf_alpha > 0.0:
+            exch_full_fit = build_lr_exchange_fit_data(
+                ao_basis,
+                aux_basis,
+                geom.rqm,
+                omega=0.0,
+                coulomb_reuse=coulomb,
+                rmax=cfg.rmax,
+                rmaxs=cfg.rmaxs,
+                normalize=cfg.norm,
+            )
+        if cfg.hf_beta > 0.0 and cfg.omega_rs > 0.0:
+            exch_lr_fit = build_lr_exchange_fit_data(
+                ao_basis,
+                aux_basis,
+                geom.rqm,
+                omega=cfg.omega_rs,
+                coulomb_reuse=coulomb,
+                rmax=cfg.rmax,
+                rmaxs=cfg.rmaxs,
+                normalize=cfg.norm,
+            )
+
         tmr.start("Exchange-correlation grid setup")
         scf_groups = grid_future.result()
         xc_cache_scf = build_xc_cache(
-            scf_groups, ao_basis, geom.rqm, iexch=cfg.iexch, normalize=cfg.norm, use_float32=True
+            scf_groups,
+            ao_basis,
+            geom.rqm,
+            iexch=cfg.iexch,
+            normalize=cfg.norm,
+            use_float32=True,
+            omega_rs=cfg.omega_rs,
+            hf_alpha=cfg.hf_alpha,
+            hf_beta=cfg.hf_beta,
         )
         tmr.pause("Exchange-correlation grid setup", sync_after=xc_cache_scf.sync_tensors())
 
@@ -1605,6 +1729,8 @@ def build_scf_shared_init(
         coulomb=coulomb,
         dft_groups_scf=scf_groups,
         xc_cache_scf=xc_cache_scf,
+        exch_lr_fit=exch_lr_fit,
+        exch_full_fit=exch_full_fit,
     )
 
 
@@ -1660,6 +1786,9 @@ def run_scf(
     coulomb = shared.coulomb
     scf_groups = shared.dft_groups_scf
     xc_cache_scf = shared.xc_cache_scf
+    exch_full_fit = shared.exch_full_fit
+    exch_lr_fit = shared.exch_lr_fit
+    has_hf_exch = (exch_full_fit is not None) or (exch_lr_fit is not None)
 
     # 6. Initial Density (`initial guess` / `restart.in`)
     tmr.start("initial guess")
@@ -1699,6 +1828,7 @@ def run_scf(
             cfg, m, nco, nco_b, enuc, ens, h_tot_packed, coulomb, xc_cache_scf,
             x_mat_np, y_mat_np, rho_a_init_np, rho_b_init_np, ca_init_np, cb_init_np,
             v_bias_a_np, v_bias_b_np, tmr, step_callback, ls_switch_callback,
+            exch_full_fit=exch_full_fit, exch_lr_fit=exch_lr_fit,
         )
         p_tot_j = jnp.asarray(p_tot_np, dtype=jnp.float64)
         h_tot_j = jnp.asarray(h_tot_packed, dtype=jnp.float64)
@@ -1815,6 +1945,9 @@ def run_scf(
                     xc_cache_scf, rho_a_j, need_fock=True, need_energy=need_exc_iter, mo_occ=cur_mo_occ_a,
                     dot_prec=xc_dot_prec,
                 )
+                e_hfx_j, k_a_j = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, rho_a_j, cur_mo_occ_a)
+                if k_a_j is not None and v_xc_a is not None:
+                    v_xc_a = v_xc_a - k_a_j
                 v_xc_b = None
             else:
                 assert rho_b_j is not None
@@ -1828,6 +1961,14 @@ def run_scf(
                     mo_occ_b=cur_mo_occ_b,
                     dot_prec=xc_dot_prec,
                 )
+                e_hfx_j, k_a_j, k_b_j = _eval_hf_exchange_open_gpu(
+                    cfg, exch_full_fit, exch_lr_fit, rho_a_j, rho_b_j, cur_mo_occ_a, cur_mo_occ_b
+                )
+                if k_a_j is not None and k_b_j is not None and v_xc_a is not None and v_xc_b is not None:
+                    v_xc_a = v_xc_a - k_a_j
+                    v_xc_b = v_xc_b - k_b_j
+            if has_hf_exch:
+                e2_j = e2_j + e_hfx_j
             if sync_sub:
                 sync_jax((exc_iter_j, v_xc_a, v_xc_b))
             tmr.pause("Exchange-correlation Fock")
@@ -2206,19 +2347,21 @@ def run_scf(
                     if not cfg.open_shell:
                         ra_l = (1.0 - lam) * rho_a_j + lam * rho_a_new_j
                         exc_l, _ = evaluate_xc_closed(xc_cache_scf, ra_l, need_fock=False, need_energy=True)
+                        ehfx_l, _ = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, None)
                     else:
                         assert rho_b_j is not None and rho_b_new_j is not None
                         ra_l = (1.0 - lam) * rho_a_j + lam * rho_a_new_j
                         rb_l = (1.0 - lam) * rho_b_j + lam * rho_b_new_j
                         exc_l, _, _ = evaluate_xc_open(xc_cache_scf, ra_l, rb_l, need_fock=False, need_energy=True)
-                    return float(_e12_nuc_at_lambda(lam)) + float(exc_l)
+                        ehfx_l, _, _ = _eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, rb_l, None, None)
+                    return float(_e12_nuc_at_lambda(lam)) + float(exc_l) + float(ehfx_l)
 
                 just_latched_ls_f64 = (not ls_f64_latched) and (rho_diff < 1.0e-4)
                 if just_latched_ls_f64:
                     ls_f64_latched = True
 
                 def _full_energies_at_lambdas(lams_np: np.ndarray) -> np.ndarray:
-                    if xc_ls_prep is not None:
+                    if xc_ls_prep is not None and not has_hf_exch:
                         lams_j = jnp.asarray(lams_np, dtype=jnp.float64)
                         exc_vec = eval_xc_line_search_prepared(xc_ls_prep, lams_j, use_f64=ls_f64_latched)
                         return _e12_nuc_at_lambda(lams_np) + np.asarray(exc_vec, dtype=np.float64)
@@ -2367,13 +2510,22 @@ def run_scf(
             gpu_float32_becke=True,
         )
         xc_cache_final = build_xc_cache(
-            final_groups, ao_basis, geom.rqm, iexch=cfg.iexch, normalize=cfg.norm, use_float32=True
+            final_groups,
+            ao_basis,
+            geom.rqm,
+            iexch=cfg.iexch,
+            normalize=cfg.norm,
+            use_float32=True,
+            omega_rs=cfg.omega_rs,
+            hf_alpha=cfg.hf_alpha,
+            hf_beta=cfg.hf_beta,
         )
 
     if not cfg.open_shell:
         exc_final_j, _ = evaluate_xc_closed(
             xc_cache_final, rho_a_j, need_fock=False, need_energy=True, mo_occ=cur_mo_occ_a
         )
+        ehfx_final_j, _ = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, rho_a_j, cur_mo_occ_a)
     else:
         assert rho_b_j is not None
         exc_final_j, _, _ = evaluate_xc_open(
@@ -2385,7 +2537,11 @@ def run_scf(
             mo_occ_a=cur_mo_occ_a,
             mo_occ_b=cur_mo_occ_b,
         )
+        ehfx_final_j, _, _ = _eval_hf_exchange_open_gpu(
+            cfg, exch_full_fit, exch_lr_fit, rho_a_j, rho_b_j, cur_mo_occ_a, cur_mo_occ_b
+        )
     e_xc_final = float(exc_final_j)
+    e_hfx_final = float(ehfx_final_j)
     tmr.pause("Exchange-correlation energy")
 
     e_dftd3 = 0.0
@@ -2403,7 +2559,7 @@ def run_scf(
     e1_gas = float(np.dot(p_tot_np, h_gas_packed))
     e_ecp = float(np.dot(p_tot_np, v_ecp_packed)) if v_ecp_packed is not None else 0.0
     e_qmmm_elec = e1_tot - e1_gas
-    total_energy = e1_tot + e2_final + enuc + ens + e_xc_final + e_dftd3
+    total_energy = e1_tot + e2_final + enuc + ens + e_xc_final + e_hfx_final + e_dftd3
 
     tmr.pause("Finalize SCF")
     tmr.pause("SCF")
@@ -2455,6 +2611,9 @@ def run_scf(
         xc_cache_final=xc_cache_final,
         e_ecp=e_ecp,
         e_dftd3=e_dftd3,
+        e_hf_exchange=e_hfx_final,
         dft_groups_scf=scf_groups,
         dft_groups_final=final_groups,
+        exch_lr_fit=exch_lr_fit,
+        exch_full_fit=exch_full_fit,
     )

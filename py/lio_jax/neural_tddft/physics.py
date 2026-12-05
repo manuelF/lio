@@ -31,14 +31,22 @@ from ..grid import GridGroup, build_dft_grid
 from ..input_parser import LioConfig, SystemGeometry, read_namelist_file, read_xyz_coords
 from ..integrals import (
     CoulombFitData,
+    ExchangeLRFitData,
     build_coulomb_fit_data,
+    build_lr_exchange_fit_data,
     compute_dipole_integrals,
     compute_nuclear_repulsion,
     compute_one_electron_integrals,
     solve_coulomb_ri_j,
 )
 from ..properties import DEBYE_LIO
-from ..scf import SCFResult, get_electron_counts, run_scf
+from ..scf import (
+    SCFResult,
+    _eval_hf_exchange_closed_gpu,
+    _eval_hf_exchange_open_gpu,
+    get_electron_counts,
+    run_scf,
+)
 from ..tddft import (
     FS_PER_AU,
     TDFieldSpec,
@@ -237,6 +245,8 @@ class TDDFTSystem:
     cfg: LioConfig
     aux_basis: BasisSetData | None = None
     grid_groups: list[GridGroup] | None = None
+    exch_lr_fit: ExchangeLRFitData | None = None
+    exch_full_fit: ExchangeLRFitData | None = None
 
 
 def prepare_tddft_system(
@@ -251,6 +261,9 @@ def prepare_tddft_system(
     name: str | None = None,
     init_rho_override: tuple[np.ndarray, np.ndarray | None] | None = None,
     skip_scf_with_rho: tuple[np.ndarray, np.ndarray | None] | None = None,
+    omega_rs: float | None = None,
+    hf_alpha: float | None = None,
+    hf_beta: float | None = None,
 ) -> TDDFTSystem:
     """Run converged SCF in `lio_jax` (or load a converged density) and build exact MO-basis `TDDFTSystem`."""
     d = Path(case_dir)
@@ -261,6 +274,12 @@ def prepare_tddft_system(
     elif int_basis is not None:
         cfg.int_basis = int_basis
     cfg = read_namelist_file(d / inp_name, cfg)
+    if omega_rs is not None:
+        cfg.omega_rs = float(omega_rs)
+    if hf_alpha is not None:
+        cfg.hf_alpha = float(hf_alpha)
+    if hf_beta is not None:
+        cfg.hf_beta = float(hf_beta)
     geom = read_xyz_coords(d / xyz_name, natom=cfg.natom, nsol=cfg.nsol)
     ao_basis, aux_basis = load_basis_sets(
         geom.iz,
@@ -317,6 +336,18 @@ def prepare_tddft_system(
             ao_basis, aux_basis, geom.rqm, rmax=cfg.rmax, rmaxs=cfg.rmaxs, normalize=cfg.norm
         )
     )
+    exch_full_fit = scf.exch_full_fit if scf is not None else None
+    exch_lr_fit = scf.exch_lr_fit if scf is not None else None
+    if cfg.hf_alpha > 0.0 and exch_full_fit is None:
+        exch_full_fit = build_lr_exchange_fit_data(
+            ao_basis, aux_basis, geom.rqm, omega=0.0, coulomb_reuse=coulomb,
+            rmax=cfg.rmax, rmaxs=cfg.rmaxs, normalize=cfg.norm,
+        )
+    if cfg.hf_beta > 0.0 and cfg.omega_rs > 0.0 and exch_lr_fit is None:
+        exch_lr_fit = build_lr_exchange_fit_data(
+            ao_basis, aux_basis, geom.rqm, omega=cfg.omega_rs, coulomb_reuse=coulomb,
+            rmax=cfg.rmax, rmaxs=cfg.rmaxs, normalize=cfg.norm,
+        )
 
     # Free SCF's internal XC cache before building TD grid cache to avoid peak VRAM duplication
     del scf
@@ -341,6 +372,9 @@ def prepare_tddft_system(
         iexch=cfg.iexch,
         normalize=cfg.norm,
         use_float32=xc_float32,
+        omega_rs=cfg.omega_rs,
+        hf_alpha=cfg.hf_alpha,
+        hf_beta=cfg.hf_beta,
     )
 
     x_mat_j, y_mat_j = _build_td_canonical_on(s_mat_np)
@@ -361,11 +395,18 @@ def prepare_tddft_system(
     if cfg.open_shell:
         _, vxc_a, vxc_b = evaluate_xc_open(xc_cache, ra_j, rb_j, need_fock=True, need_energy=False)
         assert vxc_a is not None and vxc_b is not None
+        _, ka_j, kb_j = _eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_j, rb_j)
+        if ka_j is not None and kb_j is not None:
+            vxc_a = vxc_a - ka_j
+            vxc_b = vxc_b - kb_j
         f0_ao_a = 0.5 * ((f_hj_ao + vxc_a) + (f_hj_ao + vxc_a).T)
         f0_ao_b = 0.5 * ((f_hj_ao + vxc_b) + (f_hj_ao + vxc_b).T)
     else:
         _, vxc_a = evaluate_xc_closed(xc_cache, ra_j, need_fock=True, need_energy=False)
         assert vxc_a is not None
+        _, ka_j = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, ra_j)
+        if ka_j is not None:
+            vxc_a = vxc_a - ka_j
         f0_ao_a = 0.5 * ((f_hj_ao + vxc_a) + (f_hj_ao + vxc_a).T)
         f0_ao_b = f0_ao_a
 
@@ -491,6 +532,8 @@ def prepare_tddft_system(
         cfg=cfg,
         aux_basis=aux_basis,
         grid_groups=td_groups,
+        exch_lr_fit=exch_lr_fit,
+        exch_full_fit=exch_full_fit,
     )
 
 

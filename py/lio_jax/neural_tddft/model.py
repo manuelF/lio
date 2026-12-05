@@ -51,10 +51,13 @@ from .equivariant_xc import (
     init_equivariant_xc_params,
 )
 from .kernels import (
+    apply_active_lr_exchange_kernel,
     apply_aux_xc_kernel,
     apply_crpa_screening_correction,
+    apply_direct_lr_exchange_kernel,
     apply_exact_mo_xc_kernel,
     apply_isdf_xc_kernel,
+    build_active_lr_exchange_kernel,
     build_crpa_screening,
     build_exact_aux_xc_kernel,
     build_exact_isdf_xc_kernel,
@@ -102,6 +105,7 @@ class ModelConfig:
     # First-principles zero-overfitting physics XC kernel, cRPA screening & universal E(3) residual
     use_analytic_xc: bool = False        # apply exact physics XC kernel attached on ActiveSpaceSpec
     use_crpa_screening: bool = False     # apply cRPA static dielectric screening (-U_scr U_scr^T)
+    use_lr_exchange: bool = False        # apply complex-Hermitian ISDF active-space hybrid/LR exchange
     use_equivariant_xc: bool = False     # add universal O(1)-param variational EquivariantAtomicXC residual
     equivariant_n_radii: int = 6
     equivariant_d_ctx: int = 32
@@ -468,6 +472,9 @@ class ActiveSpaceSpec:
     isdf_k_ip: jax.Array | None = None           # (S, S, N_ip, N_ip) optional ISDF PBE kernel
     isdf_rho0_ip: jax.Array | None = None        # (S, N_ip) optional ISDF ground-state density
     u_crpa_scr: jax.Array | None = None          # (S*Md, K_scr) symmetric cRPA Woodbury screening factor
+    lr_exch_b: jax.Array | None = None           # (S, N_ex, R, R) exact low-rank direct LR exchange tensor
+    lr_exch_psi: jax.Array | None = None         # (S, N_ip, R) ISDF active MO basis for complex LR exchange
+    lr_exch_m: jax.Array | None = None           # (S, N_ip, N_ip) symmetric PSD ISDF LR exchange kernel
     aux_multipole_spec: AuxMultipoleSpec | None = None  # precomputed atomic radial multipoles for E(3) XC
 
     @property
@@ -1191,6 +1198,22 @@ def eval_neural_xc_potential(
     return dv_xc, z_vec
 
 
+def space_has_lr_exchange(space: ActiveSpaceSpec) -> bool:
+    """Return True if an active-space LR/hybrid exchange kernel (direct or ISDF) is attached."""
+    return (space.lr_exch_b is not None) or (
+        (space.lr_exch_psi is not None) and (space.lr_exch_m is not None)
+    )
+
+
+def apply_lr_exchange_from_space(space: ActiveSpaceSpec, d_rho: jax.Array) -> jax.Array:
+    """Apply attached direct low-rank or ISDF hybrid/LR exchange kernel to `d_rho` (real or complex)."""
+    if space.lr_exch_b is not None:
+        return apply_direct_lr_exchange_kernel(space.lr_exch_b, d_rho, space.occ_scale)
+    if space.lr_exch_psi is not None and space.lr_exch_m is not None:
+        return apply_active_lr_exchange_kernel(space.lr_exch_psi, space.lr_exch_m, d_rho, space.occ_scale)
+    return jnp.zeros_like(d_rho)
+
+
 def eval_total_dhxc(
     params: dict[str, Any],
     cfg: ModelConfig,
@@ -1199,15 +1222,21 @@ def eval_total_dhxc(
     rho: jax.Array,
     mem: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Evaluate total real-symmetric `Delta F_Hxc(rho) = [Delta F_J] + Delta V_xc^theta(Re Delta rho)`."""
+    """Evaluate total Hermitian `Delta F_Hxc(rho) = [Delta F_J] + Delta V_xc(Re Delta rho) + [Delta K_lr(Delta rho)]`."""
     work_rdtype = jnp.float32 if cfg.precision in ("fp32", "fp32_ns64", "fp32_psi64") else jnp.float64
+    work_cdtype = jnp.complex64 if work_rdtype == jnp.float32 else jnp.complex128
     rho0_ref = space.rho0.astype(rho.dtype)
     if rho.ndim == 4:
         rho0_ref = rho0_ref[None, ...]
-    r_mat = jnp.real(rho - rho0_ref).astype(work_rdtype)
-    return eval_neural_xc_potential(
+    d_rho = rho - rho0_ref
+    r_mat = jnp.real(d_rho).astype(work_rdtype)
+    dv_hxc, z_vec = eval_neural_xc_potential(
         params, cfg, space, b_sym, r_mat, mem=mem, include_hartree=cfg.use_exact_hartree
     )
+    if cfg.use_lr_exchange and space_has_lr_exchange(space):
+        dv_ex = apply_lr_exchange_from_space(space, d_rho.astype(work_cdtype))
+        return dv_hxc.astype(work_cdtype) + dv_ex, z_vec
+    return dv_hxc, z_vec
 
 
 def _fold_h_extra_filon(
@@ -1344,7 +1373,7 @@ def unitary_step(
 
     if cfg.use_gl4:
         if df0_cached is not None and cfg.k_modes == 0:
-            df0 = df0_cached.astype(rdtype_w)
+            df0 = df0_cached.astype(cdtype_w if cfg.use_lr_exchange else rdtype_w)
         else:
             df0, _ = eval_total_dhxc(params, cfg, space, b_sym, rho_w, mem=mem)
         rho_c1_in = apply_free_rotation(rho_w, p_c1_w)
@@ -1536,20 +1565,33 @@ def unitary_step_orbital(
     p_q1_w = space.p_q1_ip.astype(cdtype_w)
     p_q2_w = space.p_q2_ip.astype(cdtype_w)
     rho0_re_w = jnp.real(space.rho0).astype(rdtype_w)
+    rho0_c_w = space.rho0.astype(cdtype_w)
+    has_lr_exch = cfg.use_lr_exchange and space_has_lr_exchange(space)
 
-    def _r_from_psi(psi_s: jax.Array) -> jax.Array:
-        return space.rho_real_from_orbitals(psi_s, is_hole=is_hole) - rho0_re_w
+    def _eval_df_from_psi(psi_s: jax.Array) -> tuple[jax.Array, jax.Array]:
+        if has_lr_exch:
+            r0_ref = rho0_c_w[None, ...] if psi_s.ndim == 4 else rho0_c_w
+            d_rho_c = space.rho_from_orbitals(psi_s, is_hole=is_hole) - r0_ref
+            dv_hxc, z_v = eval_neural_xc_potential(
+                params, cfg, space, b_sym, jnp.real(d_rho_c).astype(rdtype_w),
+                mem=mem, include_hartree=cfg.use_exact_hartree,
+            )
+            dv_ex = apply_lr_exchange_from_space(space, d_rho_c.astype(cdtype_w))
+            return dv_hxc.astype(cdtype_w) + dv_ex, z_v
+        r0_ref = rho0_re_w[None, ...] if psi_s.ndim == 4 else rho0_re_w
+        r_mat = space.rho_real_from_orbitals(psi_s, is_hole=is_hole) - r0_ref
+        return eval_neural_xc_potential(
+            params, cfg, space, b_sym, r_mat, mem=mem, include_hartree=cfg.use_exact_hartree
+        )
 
     # Adaptive orbital action beats dense ps12 + FP64 zgemm whenever N_prop <= R/2 + 2 (always true w/ hole duality!)
     use_action = use_f32_work and (int(psi.shape[-1]) * 2 <= space.r_dim + 4)
 
     if cfg.use_gl4:
         if df0_cached is not None and cfg.k_modes == 0:
-            df0 = df0_cached.astype(rdtype_w)
+            df0 = df0_cached.astype(cdtype_w if has_lr_exch else rdtype_w)
         else:
-            df0, _ = eval_neural_xc_potential(
-                params, cfg, space, b_sym, _r_from_psi(psi_w), mem=mem, include_hartree=cfg.use_exact_hartree
-            )
+            df0, _ = _eval_df_from_psi(psi_w)
         psi_c1_in = phi_c1_w[..., :, None] * psi_w
         h_p1 = apply_free_rotation(df0.astype(cdtype_w), p_c1_w)
         if vc1_w is not None:
@@ -1563,9 +1605,7 @@ def unitary_step_orbital(
             psi_c1_out = jnp.matmul(u_c1, psi_c1_in, precision=jax.lax.Precision.HIGHEST)
         psi_tau1 = phi_c1_w[..., :, None] * psi_c1_out
 
-        df1, z1 = eval_neural_xc_potential(
-            params, cfg, space, b_sym, _r_from_psi(psi_tau1), mem=mem, include_hartree=cfg.use_exact_hartree
-        )
+        df1, z1 = _eval_df_from_psi(psi_tau1)
 
         psi_c12_in = phi_c12_w[..., :, None] * psi_tau1
         h_p2 = apply_free_rotation(df1.astype(cdtype_w), p_c12_w)
@@ -1580,9 +1620,7 @@ def unitary_step_orbital(
             psi_c12_out = jnp.matmul(u_c12, psi_c12_in, precision=jax.lax.Precision.HIGHEST)
         psi_tau2 = phi_c12_w[..., :, None] * psi_c12_out
 
-        df2, z2 = eval_neural_xc_potential(
-            params, cfg, space, b_sym, _r_from_psi(psi_tau2), mem=mem, include_hartree=cfg.use_exact_hartree
-        )
+        df2, z2 = _eval_df_from_psi(psi_tau2)
 
         h_i1 = apply_free_rotation(df1.astype(cdtype_w), p_mt1_w)
         h_i2 = apply_free_rotation(df2.astype(cdtype_w), p_mt2_w)
@@ -1603,9 +1641,7 @@ def unitary_step_orbital(
         z_mem = jnp.asarray(0.5, dtype=rdtype_w) * (z1 + z2)
     else:
         psi_mid_free_w = phi_half_w[..., :, None] * psi_w
-        df0, _ = eval_neural_xc_potential(
-            params, cfg, space, b_sym, _r_from_psi(psi_mid_free_w), mem=mem, include_hartree=cfg.use_exact_hartree
-        )
+        df0, _ = _eval_df_from_psi(psi_mid_free_w)
         h_pred = df0.astype(cdtype_w) if vf_w is None else (vf_w + df0.astype(cdtype_w))
         if use_action:
             psi_p = expm_orbital_action(
@@ -1614,9 +1650,7 @@ def unitary_step_orbital(
         else:
             u_h = expm_unitary_ps12(h_pred, 0.5 * dt, sign=sign, n_sq=max(1, cfg.n_sq - 1))
             psi_p = jnp.matmul(u_h, psi_mid_free_w, precision=jax.lax.Precision.HIGHEST)
-        df_m, z_mem = eval_neural_xc_potential(
-            params, cfg, space, b_sym, _r_from_psi(psi_p), mem=mem, include_hartree=cfg.use_exact_hartree
-        )
+        df_m, z_mem = _eval_df_from_psi(psi_p)
         h1 = df_m.astype(cdtype_w) if vf_w is None else (vf_w + df_m.astype(cdtype_w))
 
     if cfg.n_lie > 0:
@@ -2166,6 +2200,8 @@ def prepare_fast_tddft_propagator(
     use_crpa: bool = False,
     crpa_rank: int = 128,
     crpa_dress_dipole: bool = True,
+    lr_exch_mode: str = "auto",         # "auto" | "direct" | "isdf"
+    lr_exch_n_ip: int | None = None,
     use_equivariant_xc: bool = False,
     equivariant_params: dict[str, jax.Array] | None = None,
     q_dtype: str = "auto",              # "auto" | "fp64" | "fp32" | "fp16"
@@ -2269,10 +2305,13 @@ def prepare_fast_tddft_propagator(
             sys, metric_dtype=(jnp.float64 if prec_eff == "fp64" else jnp.float32)
         )
 
+    has_hyb_exch = (sys.cfg.hf_alpha > 0.0) or (sys.cfg.hf_beta > 0.0 and sys.cfg.omega_rs > 0.0)
+
     # Free heavy SCF/TD grid caches BEFORE allocating large packed q_rij on GPU if requested
     if free_sys_caches:
         sys.xc_cache = None  # type: ignore[assignment]
-        sys.grid_groups = None
+        if not has_hyb_exch:
+            sys.grid_groups = None
         jax.clear_caches()
         gc.collect()
 
@@ -2280,6 +2319,27 @@ def prepare_fast_tddft_propagator(
     t_q0 = time.perf_counter()
     space = ActiveSpaceSpec.from_system(sys, dt_macro, active_window=(lo, hi), build_rij=True, q_dtype=q_eff)
     info["q_rij_build_s"] = time.perf_counter() - t_q0
+
+    # 2b. Optional Active-Space Complex-Hermitian Direct/ISDF Hybrid / Long-Range Exchange Kernel
+    lr_exch_b: jax.Array | None = None
+    lr_exch_psi: jax.Array | None = None
+    lr_exch_m: jax.Array | None = None
+    if has_hyb_exch:
+        ker_ex = build_active_lr_exchange_kernel(
+            sys, space, mode=lr_exch_mode, n_ip=lr_exch_n_ip, k_dtype=k_store_dt
+        )
+        lr_exch_b = ker_ex.b_ex_direct
+        lr_exch_psi = ker_ex.psi_ex
+        lr_exch_m = ker_ex.m_ex
+        info["lr_exch_mode"] = ker_ex.mode
+        info["lr_exch_build_s"] = ker_ex.build_wall_s
+        info["lr_exch_n_ip"] = ker_ex.n_ip
+        info["lr_exch_n_eff_aux"] = ker_ex.n_eff_aux
+        info["lr_exch_eff_rank"] = ker_ex.eff_rank
+        info["lr_exch_tail_frac"] = ker_ex.tail_frac
+        if free_sys_caches:
+            sys.grid_groups = None
+            gc.collect()
 
     # 3. Optional Constrained-RPA static background screening for truncated active windows (`R < M`)
     u_crpa_scr: jax.Array | None = None
@@ -2306,6 +2366,9 @@ def prepare_fast_tddft_propagator(
         isdf_k_ip=isdf_k_ip,
         isdf_rho0_ip=isdf_rho0_ip,
         u_crpa_scr=u_crpa_scr,
+        lr_exch_b=lr_exch_b,
+        lr_exch_psi=lr_exch_psi,
+        lr_exch_m=lr_exch_m,
         aux_multipole_spec=aux_mp_spec,
     )
 
@@ -2328,6 +2391,7 @@ def prepare_fast_tddft_propagator(
         precision=prec_eff,
         use_analytic_xc=(xc_eff != "none"),
         use_crpa_screening=(u_crpa_scr is not None and int(u_crpa_scr.shape[1]) > 0),
+        use_lr_exchange=((lr_exch_b is not None) or (lr_exch_psi is not None and lr_exch_m is not None)),
         use_equivariant_xc=use_equivariant_xc,
     )
     params = init_unitary_params(cfg, jax.random.PRNGKey(seed))

@@ -20,7 +20,7 @@ import math
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg import cho_factor, cho_solve, solve_triangular as sp_solve_triangular
 
 from .basis import BasisSetData
 from .boys import boys_all, boys_all_np
@@ -196,13 +196,22 @@ def hermite_r_3d_np(
     rx: np.ndarray,
     ry: np.ndarray,
     rz: np.ndarray,
+    omega: float = 0.0,
 ) -> dict[tuple[int, int, int], np.ndarray]:
-    t_arg = p * (rx * rx + ry * ry + rz * rz)
+    if omega > 0.0:
+        w2 = omega * omega
+        theta = w2 / (w2 + p)
+        p_eff = p * theta
+        pref0 = np.sqrt(theta)
+    else:
+        p_eff = p
+        pref0 = np.ones_like(p)
+    t_arg = p_eff * (rx * rx + ry * ry + rz * rz)
     f_vals = boys_all_np(t_arg, l_max)
 
     r_table: dict[tuple[int, int, int, int], np.ndarray] = {}
-    neg_2p = -2.0 * p
-    pow_n = np.ones_like(p)
+    neg_2p = -2.0 * p_eff
+    pow_n = pref0.copy()
     for n in range(l_max + 1):
         r_table[(n, 0, 0, 0)] = pow_n * f_vals[..., n]
         pow_n = pow_n * neg_2p
@@ -301,13 +310,22 @@ def hermite_r_3d(
     rx: jax.Array,
     ry: jax.Array,
     rz: jax.Array,
+    omega: float = 0.0,
 ) -> dict[tuple[int, int, int], jax.Array]:
-    t_arg = p * (rx * rx + ry * ry + rz * rz)
+    if omega > 0.0:
+        w2 = jnp.asarray(omega * omega, dtype=p.dtype)
+        theta = w2 / (w2 + p)
+        p_eff = p * theta
+        pref0 = jnp.sqrt(theta)
+    else:
+        p_eff = p
+        pref0 = jnp.ones_like(p)
+    t_arg = p_eff * (rx * rx + ry * ry + rz * rz)
     f_vals = boys_all(t_arg, l_max)
 
     r_table: dict[tuple[int, int, int, int], jax.Array] = {}
-    neg_2p = -2.0 * p
-    pow_n = jnp.ones_like(p)
+    neg_2p = jnp.asarray(-2.0, dtype=p.dtype) * p_eff
+    pow_n = pref0
     for n in range(l_max + 1):
         r_table[(n, 0, 0, 0)] = pow_n * f_vals[..., n]
         pow_n = pow_n * neg_2p
@@ -893,6 +911,7 @@ def _eval_3c_prim_chunk_np(
     rc: np.ndarray,
     gamma: np.ndarray,
     cc: np.ndarray,
+    omega: float = 0.0,
 ) -> np.ndarray:
     """Fast vectorized CPU C/NumPy 3-center ERIs for small systems (`< 25 ms`, zero XLA load!)."""
     p = alpha + beta
@@ -913,7 +932,7 @@ def _eval_3c_prim_chunk_np(
     rx = p_pos[:, None, 0] - rc[None, :, 0]
     ry = p_pos[:, None, 1] - rc[None, :, 1]
     rz = p_pos[:, None, 2] - rc[None, :, 2]
-    r_tab = hermite_r_3d_np(l_a + l_b + l_c, eta, rx, ry, rz)
+    r_tab = hermite_r_3d_np(l_a + l_b + l_c, eta, rx, ry, rz, omega=omega)
 
     pref = (ca * cb * kab)[:, None] * cc[None, :] * (PI5 / ((p[:, None] * gamma[None, :]) * np.sqrt(p_plus_g)))
     scales_a = _comp_axial_scales(l_a, normalize)
@@ -1012,6 +1031,7 @@ def _eval_dc_all_aux_gpu(
     g_d: jax.Array,
     cc_d: jax.Array,
     psh_d: jax.Array,
+    omega: float = 0.0,
 ) -> jax.Array:
     """Evaluate contracted auxiliary Hermite moments `D_c` `(B, N_tuv, Md)` across all `(s,p,d)` shells."""
     tuv_list = _TUV_LIST_BY_L[l_ab_max]
@@ -1033,6 +1053,7 @@ def _eval_dc_all_aux_gpu(
         r_tab = hermite_r_3d(
             l_ab_max, eta, p_pos[:, None, 0] - rc_s[None, :, 0],
             p_pos[:, None, 1] - rc_s[None, :, 1], p_pos[:, None, 2] - rc_s[None, :, 2],
+            omega=omega,
         )
         pref_c = cc_s[None, :] * (PI5 / ((p_exp[:, None] * g_s[None, :]) * jnp.sqrt(p_plus_g)))
         raw_s = jnp.stack([r_tab[tuv] * pref_c for tuv in tuv_list], axis=1)[..., None]
@@ -1044,6 +1065,7 @@ def _eval_dc_all_aux_gpu(
         r_tab = hermite_r_3d(
             l_ab_max + 1, eta, p_pos[:, None, 0] - rc_p[None, :, 0],
             p_pos[:, None, 1] - rc_p[None, :, 1], p_pos[:, None, 2] - rc_p[None, :, 2],
+            omega=omega,
         )
         pref_c = cc_p[None, :] * (PI5 / ((p_exp[:, None] * g_p[None, :]) * jnp.sqrt(p_plus_g)))
         w1 = -(0.5 / g_p)[None, :] * pref_c
@@ -1065,6 +1087,7 @@ def _eval_dc_all_aux_gpu(
         r_tab = hermite_r_3d(
             l_ab_max + 2, eta, p_pos[:, None, 0] - rc_d[None, :, 0],
             p_pos[:, None, 1] - rc_d[None, :, 1], p_pos[:, None, 2] - rc_d[None, :, 2],
+            omega=omega,
         )
         pref_c = cc_d[None, :] * (PI5 / ((p_exp[:, None] * g_d[None, :]) * jnp.sqrt(p_plus_g)))
         inv_2g = (0.5 / g_d)[None, :]
@@ -1102,6 +1125,7 @@ def _eval_dc_all_aux_gpu(
         "has_s", "has_p", "has_d",
         "sp_s", "sp_p", "sp_d",
         "n_sh_s", "n_sh_p", "n_sh_d",
+        "omega",
     ),
     donate_argnames=("cool_acc",),
 )
@@ -1135,6 +1159,7 @@ def _accum_3c_bucket_gpu(
     g_d: jax.Array,
     cc_d: jax.Array,
     psh_d: jax.Array,
+    omega: float = 0.0,
 ) -> jax.Array:
     """Unified 3c GPU kernel evaluating all `(s,p,d)` aux centers once per bucket and accumulating into `cool_acc`."""
     md_tot = cool_acc.shape[1]
@@ -1147,6 +1172,7 @@ def _accum_3c_bucket_gpu(
             rc_s, g_s, cc_s, psh_s,
             rc_p, g_p, cc_p, psh_p,
             rc_d, g_d, cc_d, psh_d,
+            omega=omega,
         )
         vals = jnp.einsum("bqm,bmk->bqk", e_ab_ch[idx], dc).reshape(-1, md_tot).astype(out_dtype)
         rows = dst_col_ch[idx].reshape(-1)
@@ -1161,22 +1187,15 @@ def _strip_and_transpose_3c(cool_acc: jax.Array, n_rows: int) -> jax.Array:
     return jnp.asarray(cool_acc[:n_rows].T, copy=True)
 
 
-def build_coulomb_fit_data(
-    ao_basis: BasisSetData,
+def compute_two_center_metric_np(
     aux_basis: BasisSetData,
     rqm: np.ndarray,
-    rmax: float = 16.0,
-    rmaxs: float = 5.0,
+    *,
     normalize: bool = True,
-    timer: HierarchicalTimer | None = None,
-) -> CoulombFitData:
-    """Precompute 2-center metric G, Cholesky G^-1, and mixed-precision 3c-2e tensors (hybrid CPU/GPU)."""
-    m = ao_basis.num_functions
+    omega: float = 0.0,
+) -> np.ndarray:
+    """Compute exact FP64 2-center auxiliary metric `(P | w | Q)` for `1/r` (`omega=0`) or `erf(omega*r)/r`."""
     md = aux_basis.num_functions
-
-    # --- 1. 2-Center Auxiliary Metric G_{kl} (Fast Vectorized C/NumPy + LAPACK dpotrf/dpotri!) ---
-    if timer is not None:
-        timer.start("Coulomb G matrix")
     g_mat_np = np.zeros((md, md), dtype=np.float64)
     aux_grps = _shell_prims_by_l(aux_basis, rqm)
 
@@ -1205,7 +1224,7 @@ def build_coulomb_fit_data(
             apb = al + be
             eta = (al * be) / apb
             rab = ra - rb
-            r_tab = hermite_r_3d_np(l_a + l_b, eta, rab[:, 0], rab[:, 1], rab[:, 2])
+            r_tab = hermite_r_3d_np(l_a + l_b, eta, rab[:, 0], rab[:, 1], rab[:, 2], omega=omega)
             pref = ca * cb * (PI5 / (al * be * np.sqrt(apb)))
             scales_a = _comp_axial_scales(l_a, normalize)
             scales_b = _comp_axial_scales(l_b, normalize)
@@ -1255,11 +1274,39 @@ def build_coulomb_fit_data(
                 deg_a, deg_b, same_l,
             )
 
+    return 0.5 * (g_mat_np + g_mat_np.T)
+
+
+def build_coulomb_fit_data(
+    ao_basis: BasisSetData,
+    aux_basis: BasisSetData,
+    rqm: np.ndarray,
+    rmax: float = 16.0,
+    rmaxs: float = 5.0,
+    normalize: bool = True,
+    timer: HierarchicalTimer | None = None,
+    omega: float = 0.0,
+) -> CoulombFitData:
+    """Precompute 2-center metric G, Cholesky G^-1, and mixed-precision 3c-2e tensors (hybrid CPU/GPU)."""
+    m = ao_basis.num_functions
+    md = aux_basis.num_functions
+
+    # --- 1. 2-Center Auxiliary Metric G_{kl} (Fast Vectorized C/NumPy + LAPACK dpotrf/dpotri!) ---
+    if timer is not None:
+        timer.start("Coulomb G matrix")
+    aux_grps = _shell_prims_by_l(aux_basis, rqm)
+    g_mat_np = compute_two_center_metric_np(aux_basis, rqm, normalize=normalize, omega=omega)
+
     if timer is not None:
         timer.start("G invert")
     use_cholesky_g = md >= 2000
     g_cho_cpu: tuple[np.ndarray, bool] | None = None
-    if use_cholesky_g:
+    if omega > 0.0:
+        # Attenuated erf(omega*r)/r 2c metric can have near-zero tight eigenvalues; skip Cholesky and return G_mat directly
+        g_mat_j = jnp.asarray(0.5 * (g_mat_np + g_mat_np.T), dtype=jnp.float64)
+        g_inv_j = jnp.zeros((0, 0), dtype=jnp.float64)
+        sync_g = g_mat_j
+    elif use_cholesky_g:
         # Large Md: CPU cho_factor avoids cuSOLVER VRAM workspace & skips O(Md^3) explicit inverse!
         c_fac = cho_factor(g_mat_np, lower=True, check_finite=False)
         if md >= 8000:
@@ -1392,6 +1439,7 @@ def build_coulomb_fit_data(
                                 l_a, l_b, l_c, normalize, np_dtype,
                                 ra_all[sel_b], rb_all[sel_b], al_all[sel_b], be_all[sel_b], ca_all[sel_b], cb_all[sel_b],
                                 adev["rc_np"], adev["gamma_np"], adev["cc_np"],
+                                omega=omega,
                             )
                             if adev["all_single_prim"]:
                                 flat_c = blk_np.reshape(nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c)
@@ -1591,6 +1639,7 @@ def build_coulomb_fit_data(
                     rc_s, g_s, cc_s, psh_s,
                     rc_p, g_p, cc_p, psh_p,
                     rc_d, g_d, cc_d, psh_d,
+                    omega=omega,
                 )
 
             cool_t = _strip_and_transpose_3c(cool_acc, n_unique)
@@ -2104,3 +2153,219 @@ def solve_coulomb_ri_j(
                 d.rc_d, d.g_d, d.cc_d, d.psh_d,
             )
     return e2, f_acc[:-1]
+
+
+# ---------------------------------------------------------------------------
+# GPU Range-Separated / Global Exact Exchange via Attenuated RI-K
+# ---------------------------------------------------------------------------
+
+@dataclass(eq=False)
+class ExchangeLRFitData:
+    """Variationally-bounded Coulomb-metric RI-K tensor `B_p[mu, nu]` for `erf(omega*r)/r` or `1/r`.
+
+    Factorizes the long-range operator using the strictly SPD Coulomb metric `G_J = (P | 1/r | Q)`:
+      `(mu nu | w | lam sig) ~= (mu nu | 1/r | P) G_J^{-1}_{PQ} (Q | w | R) G_J^{-1}_{RS} (S | 1/r | lam sig)`
+      `= sum_{p=0}^{n_eff-1} B[p, mu, nu] B[p, lam, sig]`
+    where `W_tilde = L_J^{-1} W L_J^{-T} = U Lambda U^T` has ALL eigenvalues strictly in `[0, 1]`,
+    guaranteeing zero singular-value amplification, zero variational collapse, and zero extra 3c integrals!
+    """
+
+    m: int
+    n_eff: int
+    omega: float
+    b_packed: np.ndarray | jax.Array  # (n_eff, MM) float64 or float32 (CPU or GPU)
+    on_gpu: bool
+    iu_j: jax.Array                   # (MM,) int32 row indices (iu <= ju)
+    ju_j: jax.Array                   # (MM,) int32 col indices (ju >= iu)
+    work_dtype: jnp.dtype
+    w_mat_2c: np.ndarray | None = None  # (Md, Md) FP64 2-center operator matrix (P | w | Q)
+
+
+def build_lr_exchange_fit_data(
+    ao_basis: BasisSetData,
+    aux_basis: BasisSetData,
+    rqm: np.ndarray,
+    *,
+    omega: float = 0.40,
+    coulomb_reuse: CoulombFitData | None = None,
+    rmax: float = 16.0,
+    rmaxs: float = 5.0,
+    normalize: bool = True,
+    eig_tol: float = 1e-8,
+    gpu_budget_bytes: int = 512 * 1024 * 1024,
+) -> ExchangeLRFitData:
+    """Build variationally-safe Coulomb-metric RI-K tensor `B = Lambda^{1/2} U^T L_J^{-1} J_3c`."""
+    m = ao_basis.num_functions
+    mm = (m * (m + 1)) // 2
+    if coulomb_reuse is not None:
+        coul_j = coulomb_reuse
+    else:
+        coul_j = build_coulomb_fit_data(
+            ao_basis, aux_basis, rqm, rmax=rmax, rmaxs=rmaxs, normalize=normalize, omega=0.0
+        )
+
+    # Extract exact Cholesky factor L_J (L_J L_J^T = G_J) of the strictly SPD 1/r Coulomb metric
+    if coul_j.use_cholesky_g:
+        l_j = np.asarray(coul_j.g_cho_cpu[0] if coul_j.g_cho_cpu is not None else coul_j.g_mat, dtype=np.float64)
+        l_j = np.tril(l_j)
+    else:
+        g_j = np.asarray(coul_j.g_mat, dtype=np.float64)
+        g_j = 0.5 * (g_j + g_j.T)
+        l_j, _ = cho_factor(g_j, lower=True, check_finite=False)
+        l_j = np.tril(l_j)
+
+    if omega > 0.0:
+        # Only 2-center (Md, Md) attenuated metric needed! All eigenvalues of W_tilde lie in [0, 1]!
+        w_mat = compute_two_center_metric_np(aux_basis, rqm, normalize=normalize, omega=omega)
+        tmp = sp_solve_triangular(l_j, w_mat, lower=True, check_finite=False)
+        w_tilde = sp_solve_triangular(l_j, tmp.T, lower=True, check_finite=False).T
+        w_tilde = 0.5 * (w_tilde + w_tilde.T)
+        evals, evecs = np.linalg.eigh(w_tilde)
+        tol_eff = max(float(eig_tol), 1e-4) if (coul_j.direct is not None and m > 1024) else float(eig_tol)
+        keep = evals > tol_eff
+        if not np.any(keep):
+            keep[int(np.argmax(evals))] = True
+        u_scaled = evecs[:, keep] * np.sqrt(np.maximum(evals[keep], 0.0))[None, :]
+        # M_fac = (U_scaled^T) L_J^{-1} -> shape (n_eff, Md)
+        m_fac = sp_solve_triangular(l_j, u_scaled, lower=True, trans="T", check_finite=False).T
+    else:
+        w_mat = l_j @ l_j.T
+        eye_md = np.eye(l_j.shape[0], dtype=np.float64)
+        m_fac = sp_solve_triangular(l_j, eye_md, lower=True, check_finite=False)
+
+    n_eff = int(m_fac.shape[0])
+    use_f32 = m > 128
+    np_dt = np.float32 if use_f32 else np.float64
+    j_dt = jnp.float32 if use_f32 else jnp.float64
+
+    # Transform B = M_fac @ J_3c in FP64 column blocks before optional FP32 storage
+    kk_d = np.asarray(coul_j.kkind_d, dtype=np.int32)
+    kk_s = np.asarray(coul_j.kkind_s, dtype=np.int32)
+    b_packed = np.zeros((n_eff, mm), dtype=np_dt)
+    blk_cols = 65536
+    if kk_d.size > 0:
+        cd_np = np.asarray(coul_j.cool_d, dtype=np.float64)
+        for c0 in range(0, kk_d.size, blk_cols):
+            c1 = min(kk_d.size, c0 + blk_cols)
+            b_packed[:, kk_d[c0:c1]] += (m_fac @ cd_np[:, c0:c1]).astype(np_dt, copy=False)
+        del cd_np
+    if kk_s.size > 0:
+        cs_np = np.asarray(coul_j.cool_s, dtype=np.float64)
+        for c0 in range(0, kk_s.size, blk_cols):
+            c1 = min(kk_s.size, c0 + blk_cols)
+            b_packed[:, kk_s[c0:c1]] += (m_fac @ cs_np[:, c0:c1]).astype(np_dt, copy=False)
+        del cs_np
+    if coul_j.direct is not None:
+        # Matrix-free GPU direct 3c contraction for each low-rank exchange mode `m_fac[p]`
+        d = coul_j.direct
+        for p_i in range(n_eff):
+            af_p = jnp.asarray(m_fac[p_i], dtype=jnp.float64)
+            f_acc = jnp.zeros((mm + 1,), dtype=jnp.float64)
+            for l_ab_max, work_dt, on_gpu, super_chunks in d.buckets:
+                for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
+                    if not on_gpu:
+                        p_pos_sc = jnp.asarray(p_pos_sc, dtype=work_dt)
+                        p_exp_sc = jnp.asarray(p_exp_sc, dtype=work_dt)
+                        e_ab_sc = jnp.asarray(e_ab_sc, dtype=work_dt)
+                        kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
+                    f_acc = _direct_3c_fock_scan_gpu(
+                        l_ab_max, work_dt, d.normalize,
+                        d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
+                        f_acc, af_p, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
+                        d.rc_s, d.g_s, d.cc_s, d.psh_s,
+                        d.rc_p, d.g_p, d.cc_p, d.psh_p,
+                        d.rc_d, d.g_d, d.cc_d, d.psh_d,
+                    )
+            b_packed[p_i] += np.asarray(f_acc[:-1], dtype=np_dt)
+
+    iu_np, ju_np = np.triu_indices(m)
+    on_gpu = b_packed.nbytes <= gpu_budget_bytes
+    b_store: np.ndarray | jax.Array = jnp.asarray(b_packed, dtype=j_dt) if on_gpu else b_packed
+    return ExchangeLRFitData(
+        m=m,
+        n_eff=n_eff,
+        omega=float(omega),
+        b_packed=b_store,
+        on_gpu=on_gpu,
+        iu_j=jnp.asarray(iu_np, dtype=jnp.int32),
+        ju_j=jnp.asarray(ju_np, dtype=jnp.int32),
+        work_dtype=j_dt,
+        w_mat_2c=w_mat,
+    )
+
+
+@partial(jax.jit, static_argnames=("m",))
+def _ri_k_chunk_mo_gpu(
+    b_pk_blk: jax.Array,  # (C, MM)
+    c_occ: jax.Array,     # (M, N_occ)
+    iu: jax.Array,
+    ju: jax.Array,
+    m: int,
+) -> jax.Array:
+    """Compute exact symmetric RI-K contribution `sum_c (B_c C_occ) (B_c C_occ)^T` for one aux chunk."""
+    c_len = b_pk_blk.shape[0]
+    b_mat = jnp.zeros((c_len, m, m), dtype=b_pk_blk.dtype)
+    b_mat = b_mat.at[:, ju, iu].set(b_pk_blk)
+    b_mat = b_mat.at[:, iu, ju].set(b_pk_blk)
+    x = jnp.matmul(b_mat, c_occ.astype(b_pk_blk.dtype), precision=jax.lax.Precision.HIGHEST)  # (C, M, N_occ)
+    x_2d = jnp.transpose(x, (1, 0, 2)).reshape(m, -1)  # (M, C * N_occ)
+    k_blk = jnp.matmul(x_2d, x_2d.T, precision=jax.lax.Precision.HIGHEST)
+    return k_blk.astype(jnp.float64)
+
+
+@partial(jax.jit, static_argnames=("m",))
+def _ri_k_chunk_rho_gpu(
+    b_pk_blk: jax.Array,  # (C, MM)
+    rho_s: jax.Array,     # (M, M) real or complex spin density P_sigma
+    iu: jax.Array,
+    ju: jax.Array,
+    m: int,
+) -> jax.Array:
+    """Compute exact RI-K contribution `sum_c B_c rho_s B_c` for arbitrary density matrix `rho_s`."""
+    c_len = b_pk_blk.shape[0]
+    b_mat = jnp.zeros((c_len, m, m), dtype=b_pk_blk.dtype)
+    b_mat = b_mat.at[:, ju, iu].set(b_pk_blk)
+    b_mat = b_mat.at[:, iu, ju].set(b_pk_blk)
+    bp = jnp.matmul(b_mat, rho_s.astype(b_pk_blk.dtype if jnp.isrealobj(rho_s) else (jnp.complex64 if b_pk_blk.dtype == jnp.float32 else jnp.complex128)), precision=jax.lax.Precision.HIGHEST)
+    k_blk = jnp.einsum("cmk,ckn->mn", bp, b_mat, precision=jax.lax.Precision.HIGHEST)
+    return k_blk.astype(jnp.float64 if jnp.isrealobj(rho_s) else jnp.complex128)
+
+
+def compute_exchange_ri_k(
+    exch_fit: ExchangeLRFitData,
+    *,
+    c_occ: jax.Array | np.ndarray | None = None,
+    rho_s: jax.Array | np.ndarray | None = None,
+    chunk_p: int = 64,
+) -> jax.Array:
+    """Evaluate exact positive-semidefinite RI-K AO exchange matrix `K_sigma (M, M)` in FP64.
+
+    Pass unscaled orthonormal occupied MOs `c_occ (M, N_occ)` (`P_sigma = c_occ @ c_occ.T`) for
+    the fast `O(N_eff M^2 N_occ)` GPU GEMM path, or arbitrary `rho_s (M, M)` (real or complex)
+    for general density contraction `sum_p B_p rho_s B_p`.
+    """
+    m = exch_fit.m
+    n_eff = exch_fit.n_eff
+    if c_occ is None and rho_s is None:
+        raise ValueError("Provide either `c_occ` or `rho_s` to compute_exchange_ri_k.")
+
+    use_mo = (c_occ is not None) and (c_occ.shape[1] > 0)
+    if use_mo:
+        assert c_occ is not None
+        c_j = jnp.asarray(c_occ, dtype=exch_fit.work_dtype)
+        k_acc = jnp.zeros((m, m), dtype=jnp.float64)
+        for p0 in range(0, n_eff, chunk_p):
+            p1 = min(n_eff, p0 + chunk_p)
+            blk = exch_fit.b_packed[p0:p1] if exch_fit.on_gpu else jnp.asarray(exch_fit.b_packed[p0:p1], dtype=exch_fit.work_dtype)
+            k_acc = k_acc + _ri_k_chunk_mo_gpu(blk, c_j, exch_fit.iu_j, exch_fit.ju_j, m)
+        return 0.5 * (k_acc + k_acc.T)
+
+    assert rho_s is not None
+    r_j = jnp.asarray(rho_s)
+    is_real = jnp.isrealobj(r_j)
+    k_acc = jnp.zeros((m, m), dtype=jnp.float64 if is_real else jnp.complex128)
+    for p0 in range(0, n_eff, chunk_p):
+        p1 = min(n_eff, p0 + chunk_p)
+        blk = exch_fit.b_packed[p0:p1] if exch_fit.on_gpu else jnp.asarray(exch_fit.b_packed[p0:p1], dtype=exch_fit.work_dtype)
+        k_acc = k_acc + _ri_k_chunk_rho_gpu(blk, r_j, exch_fit.iu_j, exch_fit.ju_j, m)
+    return 0.5 * (k_acc + jnp.conj(k_acc.T)) if not is_real else 0.5 * (k_acc + k_acc.T)

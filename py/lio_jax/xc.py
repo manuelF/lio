@@ -19,7 +19,7 @@ Three-tier hardware-aware execution architecture:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 import math
 from typing import Any
 
@@ -104,6 +104,11 @@ class XCCache:
 
     # Tier-2 Unified Pallas Triton Block-Sparse Cache
     pallas_data: PallasSparseXCData | None = None
+
+    # Range-separated / global hybrid exchange parameters (0.0 = pure PBE fast path)
+    omega_rs: float = 0.0
+    hf_alpha: float = 0.0
+    hf_beta: float = 0.0
 
     def sync_tensors(self) -> tuple[Any, ...]:
         base = (
@@ -587,8 +592,12 @@ def build_xc_cache(
     iexch: int = 9,
     normalize: bool = True,
     use_float32: bool = True,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> XCCache:
     """Build hardware-optimal Tier-1 (Eager L2/VRAM) or Tier-2 (Sparse+Core) `XCCache`."""
+    rs_kw = dict(omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta))
     m = ao_basis.num_functions
     dtype = jnp.float32 if use_float32 else jnp.float64
     np_dtype = np.float32 if use_float32 else np.float64
@@ -618,6 +627,7 @@ def build_xc_cache(
             s_centers=s_ctr, s_exps=s_exp, s_coefs=s_cof,
             p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
             d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
+            **rs_kw,
         )
 
     # Check Tier-1 Eager Basis Cache (`<= 400 MiB`): zero per-step basis reconstruction!
@@ -656,6 +666,7 @@ def build_xc_cache(
                 eager_hess1=e_h1[0],
                 eager_hess2=e_h2[0],
                 eager_weights=w_blocks[0],
+                **rs_kw,
             )
         return XCCache(
             m=m, iexch=iexch, normalize=normalize, dtype=dtype, mode="eager_scan",
@@ -667,6 +678,7 @@ def build_xc_cache(
             eager_hess1=e_h1,
             eager_hess2=e_h2,
             eager_weights=w_blocks,
+            **rs_kw,
         )
 
     if can_use_pallas_sparse(groups, use_float32):
@@ -680,6 +692,7 @@ def build_xc_cache(
             p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
             d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
             pallas_data=p_data,
+            **rs_kw,
         )
 
     # Tier-2 Hybrid `PointGroup`-Pruned Multi-Tier Sparse (`M_cap=256`, `768`, `1280`) + Core Dense (`M`) Cache!
@@ -777,7 +790,112 @@ def build_xc_cache(
         d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
         rad_s=rad_s, rad_p=rad_p, rad_d=rad_d,
         sparse_tiers=tuple(sparse_tiers_list),
+        **rs_kw,
     )
+
+
+# ---------------------------------------------------------------------------
+# Exact Smooth Short-Range ITYH-wPBE Exchange & White-Bird Autodiff Potential
+# ---------------------------------------------------------------------------
+
+def ityh_sr_factor(a: jax.Array) -> jax.Array:
+    """Exact Gill-Adamson-Pople / Iikura-Tsuneda-Yanai-Hirao short-range exchange factor `B(a)` (FP64).
+
+    Smooth and accurate to `<1e-11` for all `a >= 0` using exact asymptotic series for `a < 1e-6`
+    and `a > 3.5` (eliminating `4 a^3` cancellation in low-density tails).
+    """
+    a64 = jnp.asarray(a, dtype=jnp.float64)
+    small = a64 < 1e-6
+    large = a64 > 3.5
+    a_mid = jnp.where(small | large, 1.0, a64)
+    u_mid = 0.25 / (a_mid * a_mid)
+    b_mid = 1.0 - (8.0 / 3.0) * a_mid * (
+        math.sqrt(math.pi) * jax.scipy.special.erf(0.5 / a_mid)
+        + (2.0 * a_mid - 4.0 * a_mid * a_mid * a_mid) * jnp.exp(-u_mid)
+        - 3.0 * a_mid
+        + 4.0 * a_mid * a_mid * a_mid
+    )
+    a_hi = jnp.where(large, a64, 4.0)
+    u_hi = 0.25 / (a_hi * a_hi)
+    # Exact Taylor series in u = 1/(4 a^2): c_k = (-1)^k * (-8/(3 k!(2k+1)) + 4/(3 (k+1)!) + 2/(3 (k+2)!))
+    b_hi = u_hi * (
+        (1.0 / 9.0)
+        + u_hi * (
+            (-1.0 / 60.0)
+            + u_hi * (
+                (1.0 / 420.0)
+                + u_hi * (
+                    (-1.0 / 3240.0)
+                    + u_hi * ((1.0 / 27720.0) + u_hi * (-1.0 / 262080.0))
+                )
+            )
+        )
+    )
+    b_lo = 1.0 - (8.0 * math.sqrt(math.pi) / 3.0) * a64 + 8.0 * a64 * a64
+    return jnp.where(small, b_lo, jnp.where(large, b_hi, b_mid))
+
+
+def sr_wpbe_x_density_closed_fp64(rho: jax.Array, gamma: jax.Array, omega: float) -> jax.Array:
+    """Exact closed-shell short-range ITYH-wPBE exchange energy density `f_x^{sr}(rho, gamma; omega)` (FP64)."""
+    pi32_pbe = 29.608813203268075856503472999628
+    ax = -0.738558766382022405884230032680836
+    uk = 0.804
+    ul = 0.273028573090195
+
+    rho13 = jnp.cbrt(rho)
+    fk = math.cbrt(pi32_pbe) * rho13
+    s2 = gamma / (4.0 * fk * fk * rho * rho)
+    fx_pbe = 1.0 + uk - uk / (1.0 + ul * s2)
+    a_gga = (0.5 * float(omega)) * jnp.sqrt(fx_pbe) / fk
+    return (ax * rho * rho13) * fx_pbe * ityh_sr_factor(a_gga)
+
+
+def _sr_wpbe_wb_closed_exchange(
+    rho: jax.Array,
+    gx: jax.Array,
+    gy: jax.Array,
+    gz: jax.Array,
+    hxx: jax.Array,
+    hyy: jax.Array,
+    hzz: jax.Array,
+    hxy: jax.Array,
+    hxz: jax.Array,
+    hyz: jax.Array,
+    omega: float,
+    ex_mask: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Exact White-Bird `(ex_per_part, v_x)` for closed-shell short-range ITYH-wPBE in FP64."""
+    out_dt = rho.dtype
+    rho64 = jnp.where(ex_mask, rho.astype(jnp.float64), jnp.ones_like(rho, dtype=jnp.float64))
+    gx64, gy64, gz64 = gx.astype(jnp.float64), gy.astype(jnp.float64), gz.astype(jnp.float64)
+    hxx64, hyy64, hzz64 = hxx.astype(jnp.float64), hyy.astype(jnp.float64), hzz.astype(jnp.float64)
+    hxy64, hxz64, hyz64 = hxy.astype(jnp.float64), hxz.astype(jnp.float64), hyz.astype(jnp.float64)
+    gam64 = jnp.where(ex_mask, gx64 * gx64 + gy64 * gy64 + gz64 * gz64, jnp.zeros_like(rho64))
+    rlap64 = jnp.where(ex_mask, hxx64 + hyy64 + hzz64, jnp.zeros_like(rho64))
+    ghg64 = jnp.where(
+        ex_mask,
+        gx64 * gx64 * hxx64 + gy64 * gy64 * hyy64 + gz64 * gz64 * hzz64
+        + 2.0 * (gx64 * gy64 * hxy64 + gx64 * gz64 * hxz64 + gy64 * gz64 * hyz64),
+        jnp.zeros_like(rho64),
+    )
+
+    def _fx(r_s, g_s):
+        return sr_wpbe_x_density_closed_fp64(r_s, g_s, omega)
+
+    f_r = jax.grad(_fx, argnums=0)
+    f_g = jax.grad(_fx, argnums=1)
+    f_gr = jax.grad(f_g, argnums=0)
+    f_gg = jax.grad(f_g, argnums=1)
+
+    def _pt(r_s, g_s, lap_s, gg_s):
+        ex_pp = _fx(r_s, g_s) / r_s
+        vx = f_r(r_s, g_s) - 2.0 * f_g(r_s, g_s) * lap_s - 2.0 * f_gr(r_s, g_s) * g_s - 4.0 * f_gg(r_s, g_s) * gg_s
+        return ex_pp, vx
+
+    ex_sr, vx_sr = jax.vmap(_pt)(rho64, gam64, rlap64, ghg64)
+    ex_sr = jnp.where(ex_mask & jnp.isfinite(ex_sr), ex_sr, 0.0).astype(out_dt)
+    vx_sr = jnp.where(ex_mask & jnp.isfinite(vx_sr), vx_sr, 0.0).astype(out_dt)
+    return ex_sr, vx_sr
 
 
 # ---------------------------------------------------------------------------
@@ -817,6 +935,9 @@ def _pbe_closed_scalars(
     hxy: jax.Array,
     hxz: jax.Array,
     hyz: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
     """Zero-stack `pbeCS.h` + `calc_ggaCS.h` returning `(exc_per_part, v_xc)`."""
     dtype = rho.dtype
@@ -869,6 +990,17 @@ def _pbe_closed_scalars(
     ex_mask = active & ((rho * rho) > rho_min)
     expbe = jnp.where(ex_mask, expbe_raw, jnp.zeros_like(rho))
     vxpbe = jnp.where(ex_mask, vxpbe_raw, jnp.zeros_like(rho))
+    if hf_alpha > 0.0 or hf_beta > 0.0:
+        c_full = jnp.asarray(1.0 - hf_alpha - hf_beta, dtype=dtype)
+        expbe = c_full * expbe
+        vxpbe = c_full * vxpbe
+        if hf_beta > 0.0 and omega_rs > 0.0:
+            ex_sr, vx_sr = _sr_wpbe_wb_closed_exchange(
+                rho, gx, gy, gz, hxx, hyy, hzz, hxy, hxz, hyz, omega_rs, ex_mask
+            )
+            cb = jnp.asarray(hf_beta, dtype=dtype)
+            expbe = expbe + cb * ex_sr
+            vxpbe = vxpbe + cb * vx_sr
 
     ec_mask = active & (rho >= (rho_min * jnp.asarray(1e6, dtype=dtype)))
     rho_c = jnp.where(ec_mask, rho, jnp.ones_like(rho))
@@ -927,13 +1059,17 @@ def _pbe_closed_pointwise(
     grad: jax.Array,
     hess1: jax.Array,
     hess2: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
-    """Exact `pbeCS.h` + `calc_ggaCS.h` returning `(exc_per_part, v_xc)`."""
+    """Exact `pbeCS.h` + `calc_ggaCS.h` (plus optional range-separated ITYH-wPBE) returning `(exc_per_part, v_xc)`."""
     return _pbe_closed_scalars(
         rho,
         grad[..., 0], grad[..., 1], grad[..., 2],
         hess1[..., 0], hess1[..., 1], hess1[..., 2],
         hess2[..., 0], hess2[..., 1], hess2[..., 2],
+        omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
     )
 
 
@@ -1018,6 +1154,9 @@ def _pbe_open_scalars(
     hxyb: jax.Array,
     hxzb: jax.Array,
     hyzb: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Zero-stack `calc_ggaOS.h` + `pbeOS_main.h` + `pbeOS_exch.h` + `pbeOS_corr.h`."""
     dtype = dens_a.dtype
@@ -1044,6 +1183,24 @@ def _pbe_open_scalars(
 
     expbe_a, vxpbe_a = _pbe_exch_spin_channel(2.0 * da, dgrad_a, delgrad_a, rlap_a, rho_min)
     expbe_b, vxpbe_b = _pbe_exch_spin_channel(2.0 * db, dgrad_b, delgrad_b, rlap_b, rho_min)
+    if hf_alpha > 0.0 or hf_beta > 0.0:
+        c_full = jnp.asarray(1.0 - hf_alpha - hf_beta, dtype=dtype)
+        expbe_a, vxpbe_a = c_full * expbe_a, c_full * vxpbe_a
+        expbe_b, vxpbe_b = c_full * expbe_b, c_full * vxpbe_b
+        if hf_beta > 0.0 and omega_rs > 0.0:
+            cb = jnp.asarray(hf_beta, dtype=dtype)
+            ex_sra, vx_sra = _sr_wpbe_wb_closed_exchange(
+                2.0 * da, 2.0 * gxa, 2.0 * gya, 2.0 * gza,
+                2.0 * hxxa, 2.0 * hyya, 2.0 * hzza, 2.0 * hxya, 2.0 * hxza, 2.0 * hyza,
+                omega_rs, (2.0 * da) > rho_min,
+            )
+            ex_srb, vx_srb = _sr_wpbe_wb_closed_exchange(
+                2.0 * db, 2.0 * gxb, 2.0 * gyb, 2.0 * gzb,
+                2.0 * hxxb, 2.0 * hyyb, 2.0 * hzzb, 2.0 * hxyb, 2.0 * hxzb, 2.0 * hyzb,
+                omega_rs, (2.0 * db) > rho_min,
+            )
+            expbe_a, vxpbe_a = expbe_a + cb * ex_sra, vxpbe_a + cb * vx_sra
+            expbe_b, vxpbe_b = expbe_b + cb * ex_srb, vxpbe_b + cb * vx_srb
 
     rho = da + db
     rho_safe = jnp.where(active, jnp.maximum(rho, rho_min * 0.5), jnp.ones_like(rho))
@@ -1165,8 +1322,11 @@ def _pbe_open_pointwise(
     grad_b: jax.Array,
     hess1_b: jax.Array,
     hess2_b: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Exact `calc_ggaOS.h` + `pbeOS_main.h` + `pbeOS_exch.h` + `pbeOS_corr.h`."""
+    """Exact `calc_ggaOS.h` + `pbeOS_main.h` + `pbeOS_exch.h` + `pbeOS_corr.h` (plus optional range-separated ITYH-wPBE)."""
     return _pbe_open_scalars(
         dens_a,
         grad_a[..., 0], grad_a[..., 1], grad_a[..., 2],
@@ -1176,7 +1336,16 @@ def _pbe_open_pointwise(
         grad_b[..., 0], grad_b[..., 1], grad_b[..., 2],
         hess1_b[..., 0], hess1_b[..., 1], hess1_b[..., 2],
         hess2_b[..., 0], hess2_b[..., 1], hess2_b[..., 2],
+        omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
     )
+
+
+@lru_cache(maxsize=32)
+def _get_pbe_pointwise_fn(is_open: bool, omega_rs: float, hf_alpha: float, hf_beta: float):
+    base_fn = _pbe_open_pointwise if is_open else _pbe_closed_pointwise
+    if omega_rs == 0.0 and hf_alpha == 0.0 and hf_beta == 0.0:
+        return base_fn
+    return partial(base_fn, omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta))
 
 
 # ---------------------------------------------------------------------------
@@ -1396,6 +1565,9 @@ def _eval_block_closed(
     hess2: jax.Array,
     w_c: jax.Array,
     dot_prec: str = "highest",
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
     p_len, m_len = phi4.shape[1], phi4.shape[2]
     if use_mo:
@@ -1412,7 +1584,7 @@ def _eval_block_closed(
             dot_prec,
         ).reshape(4, p_len, m_len)
         chans = _spin_scalars_from_u4(u4, phi4, hess1, hess2)
-    exc_pp, v_xc = _pbe_closed_scalars(*chans)
+    exc_pp, v_xc = _pbe_closed_scalars(*chans, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta)
 
     e_blk = jnp.sum((w_c * chans[0] * exc_pp).astype(jnp.float64)) if need_energy else jnp.asarray(0.0, dtype=jnp.float64)
     if need_fock:
@@ -1435,6 +1607,9 @@ def _eval_block_open(
     hess2: jax.Array,
     w_c: jax.Array,
     dot_prec: str = "highest",
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
     p_len, m_len = phi4.shape[1], phi4.shape[2]
     if use_mo:
@@ -1456,7 +1631,7 @@ def _eval_block_open(
         ).reshape(4, p_len, 2 * m_len)
         chans_a = _spin_scalars_from_u4(u4_ab[:, :, :m_len], phi4, hess1, hess2)
         chans_b = _spin_scalars_from_u4(u4_ab[:, :, m_len:], phi4, hess1, hess2)
-    exc_pp, vx_a, vx_b = _pbe_open_scalars(*chans_a, *chans_b)
+    exc_pp, vx_a, vx_b = _pbe_open_scalars(*chans_a, *chans_b, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta)
 
     e_blk = (
         jnp.sum((w_c * (chans_a[0] + chans_b[0]) * exc_pp).astype(jnp.float64))
@@ -1478,7 +1653,7 @@ def _eval_block_open(
 # Tier-1: Eager L2/VRAM Basis Kernels (Single-Block Non-Scan & Multi-Block Scan)
 # ---------------------------------------------------------------------------
 
-@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo"))
+@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo", "omega_rs", "hf_alpha", "hf_beta"))
 def _eval_xc_closed_eager_single(
     need_fock: bool,
     need_energy: bool,
@@ -1488,11 +1663,17 @@ def _eval_xc_closed_eager_single(
     hess1: jax.Array,
     hess2: jax.Array,
     weights: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
-    return _eval_block_closed(need_fock, need_energy, use_mo, factor_or_p, phi4, hess1, hess2, weights)
+    return _eval_block_closed(
+        need_fock, need_energy, use_mo, factor_or_p, phi4, hess1, hess2, weights,
+        omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+    )
 
 
-@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo"))
+@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo", "omega_rs", "hf_alpha", "hf_beta"))
 def _eval_xc_open_eager_single(
     need_fock: bool,
     need_energy: bool,
@@ -1503,13 +1684,19 @@ def _eval_xc_open_eager_single(
     hess1: jax.Array,
     hess2: jax.Array,
     weights: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     m = fa_in.shape[0]
-    e_out, vab = _eval_block_open(need_fock, need_energy, use_mo, fa_in, fb_in, phi4, hess1, hess2, weights)
+    e_out, vab = _eval_block_open(
+        need_fock, need_energy, use_mo, fa_in, fb_in, phi4, hess1, hess2, weights,
+        omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+    )
     return e_out, vab[:, :m], vab[:, m:]
 
 
-@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo"))
+@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_xc_closed_eager(
     need_fock: bool,
     need_energy: bool,
@@ -1519,6 +1706,9 @@ def _scan_xc_closed_eager(
     hess1_blks: jax.Array,
     hess2_blks: jax.Array,
     w_blks: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
     m = factor_or_p.shape[0]
     e0 = jnp.asarray(0.0, dtype=jnp.float64)
@@ -1527,14 +1717,17 @@ def _scan_xc_closed_eager(
     def step_fn(carry, xs):
         e_acc, v_acc = carry
         p4, h1, h2, wc = xs
-        de, dv = _eval_block_closed(need_fock, need_energy, use_mo, factor_or_p, p4, h1, h2, wc)
+        de, dv = _eval_block_closed(
+            need_fock, need_energy, use_mo, factor_or_p, p4, h1, h2, wc,
+            omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+        )
         return (e_acc + de, v_acc + dv), None
 
     (e_out, v_out), _ = jax.lax.scan(step_fn, (e0, v0), (phi4_blks, hess1_blks, hess2_blks, w_blks))
     return e_out, v_out
 
 
-@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo"))
+@partial(jax.jit, static_argnames=("need_fock", "need_energy", "use_mo", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_xc_open_eager(
     need_fock: bool,
     need_energy: bool,
@@ -1545,6 +1738,9 @@ def _scan_xc_open_eager(
     hess1_blks: jax.Array,
     hess2_blks: jax.Array,
     w_blks: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     m = fa_in.shape[0]
     e0 = jnp.asarray(0.0, dtype=jnp.float64)
@@ -1553,7 +1749,10 @@ def _scan_xc_open_eager(
     def step_fn(carry, xs):
         e_acc, vab_acc = carry
         p4, h1, h2, wc = xs
-        de, dvab = _eval_block_open(need_fock, need_energy, use_mo, fa_in, fb_in, p4, h1, h2, wc)
+        de, dvab = _eval_block_open(
+            need_fock, need_energy, use_mo, fa_in, fb_in, p4, h1, h2, wc,
+            omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+        )
         return (e_acc + de, vab_acc + dvab), None
 
     (e_out, vab_out), _ = jax.lax.scan(step_fn, (e0, vab0), (phi4_blks, hess1_blks, hess2_blks, w_blks))
@@ -1564,7 +1763,7 @@ def _scan_xc_open_eager(
 # Tier-2: `PointGroup`-Pruned Sparse (`M_SPARSE=256`) + Core Dense Kernels
 # ---------------------------------------------------------------------------
 
-@partial(jax.jit, static_argnames=("dtype", "need_fock", "need_energy", "use_mo", "dot_prec"))
+@partial(jax.jit, static_argnames=("dtype", "need_fock", "need_energy", "use_mo", "dot_prec", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_xc_closed_sparse(
     dtype: jnp.dtype,
     need_fock: bool,
@@ -1582,6 +1781,9 @@ def _scan_xc_closed_sparse(
     sp_scales: jax.Array,
     sp_gidx: jax.Array,
     dot_prec: str = "highest",
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
     m = factor_or_p.shape[0]
     m_cap = sp_gidx.shape[1]
@@ -1598,7 +1800,10 @@ def _scan_xc_closed_sparse(
         e_acc, v_acc = carry
         phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
         loc_in = in_pad[gidx_c] if use_mo else in_pad[gidx_c[:, None], gidx_c[None, :]]
-        de, dv_loc = _eval_block_closed(need_fock, need_energy, use_mo, loc_in, phi4, hess1, hess2, w_c, dot_prec)
+        de, dv_loc = _eval_block_closed(
+            need_fock, need_energy, use_mo, loc_in, phi4, hess1, hess2, w_c, dot_prec,
+            omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+        )
         if need_energy:
             e_acc = e_acc + de
         if need_fock:
@@ -1625,7 +1830,7 @@ def _scan_xc_closed_sparse(
     return e_out, v_ext[:m, :m]
 
 
-@partial(jax.jit, static_argnames=("dtype", "need_fock", "need_energy", "use_mo", "dot_prec"))
+@partial(jax.jit, static_argnames=("dtype", "need_fock", "need_energy", "use_mo", "dot_prec", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_xc_open_sparse(
     dtype: jnp.dtype,
     need_fock: bool,
@@ -1644,6 +1849,9 @@ def _scan_xc_open_sparse(
     sp_scales: jax.Array,
     sp_gidx: jax.Array,
     dot_prec: str = "highest",
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     m = fa_in.shape[0]
     m_cap = sp_gidx.shape[1]
@@ -1668,7 +1876,10 @@ def _scan_xc_open_sparse(
         else:
             fa_loc = fa_pad[gidx_c[:, None], gidx_c[None, :]]
             fb_loc = fb_pad[gidx_c[:, None], gidx_c[None, :]]
-        de, dvab_loc = _eval_block_open(need_fock, need_energy, use_mo, fa_loc, fb_loc, phi4, hess1, hess2, w_c, dot_prec)
+        de, dvab_loc = _eval_block_open(
+            need_fock, need_energy, use_mo, fa_loc, fb_loc, phi4, hess1, hess2, w_c, dot_prec,
+            omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+        )
         if need_energy:
             e_acc = e_acc + de
         if need_fock:
@@ -1698,7 +1909,7 @@ def _scan_xc_open_sparse(
     return e_out, va_ext[:m, :m], vb_ext[:m, :m]
 
 
-@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo", "dot_prec"))
+@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo", "dot_prec", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_xc_closed_cached(
     normalize: bool,
     dtype: jnp.dtype,
@@ -1712,6 +1923,9 @@ def _scan_xc_closed_cached(
     p_ctr: jax.Array, rad_p: jax.Array,
     d_ctr: jax.Array, rad_d: jax.Array,
     dot_prec: str = "highest",
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
     m = factor_or_p.shape[0]
     e0 = jnp.asarray(0.0, dtype=jnp.float64)
@@ -1723,7 +1937,10 @@ def _scan_xc_closed_cached(
         phi4, hess1, hess2 = _reconstruct_all_basis_block(
             normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
         )
-        de, dv = _eval_block_closed(need_fock, need_energy, use_mo, factor_or_p, phi4, hess1, hess2, w_c, dot_prec)
+        de, dv = _eval_block_closed(
+            need_fock, need_energy, use_mo, factor_or_p, phi4, hess1, hess2, w_c, dot_prec,
+            omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+        )
         return (e_acc + de, v_acc + dv), None
 
     (e_out, v_out), _ = jax.lax.scan(
@@ -1732,7 +1949,7 @@ def _scan_xc_closed_cached(
     return e_out, v_out
 
 
-@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo", "dot_prec"))
+@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo", "dot_prec", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_xc_open_cached(
     normalize: bool,
     dtype: jnp.dtype,
@@ -1747,6 +1964,9 @@ def _scan_xc_open_cached(
     p_ctr: jax.Array, rad_p: jax.Array,
     d_ctr: jax.Array, rad_d: jax.Array,
     dot_prec: str = "highest",
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     m = fa_in.shape[0]
     e0 = jnp.asarray(0.0, dtype=jnp.float64)
@@ -1758,7 +1978,10 @@ def _scan_xc_open_cached(
         phi4, hess1, hess2 = _reconstruct_all_basis_block(
             normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
         )
-        de, dvab = _eval_block_open(need_fock, need_energy, use_mo, fa_in, fb_in, phi4, hess1, hess2, w_c, dot_prec)
+        de, dvab = _eval_block_open(
+            need_fock, need_energy, use_mo, fa_in, fb_in, phi4, hess1, hess2, w_c, dot_prec,
+            omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+        )
         return (e_acc + de, vab_acc + dvab), None
 
     (e_out, vab_out), _ = jax.lax.scan(
@@ -1767,7 +1990,7 @@ def _scan_xc_open_cached(
     return e_out, vab_out[:, :m], vab_out[:, m:]
 
 
-@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo", "dot_prec"))
+@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo", "dot_prec", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_xc_closed_streaming(
     normalize: bool,
     dtype: jnp.dtype,
@@ -1781,6 +2004,9 @@ def _scan_xc_closed_streaming(
     p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array,
     d_ctr: jax.Array, d_exp: jax.Array, d_cof: jax.Array,
     dot_prec: str = "highest",
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array]:
     m = factor_or_p.shape[0]
     e0 = jnp.asarray(0.0, dtype=jnp.float64)
@@ -1795,14 +2021,17 @@ def _scan_xc_closed_streaming(
         phi4, hess1, hess2 = _reconstruct_all_basis_block(
             normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
         )
-        de, dv = _eval_block_closed(need_fock, need_energy, use_mo, factor_or_p, phi4, hess1, hess2, w_c, dot_prec)
+        de, dv = _eval_block_closed(
+            need_fock, need_energy, use_mo, factor_or_p, phi4, hess1, hess2, w_c, dot_prec,
+            omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+        )
         return (e_acc + de, v_acc + dv), None
 
     (e_out, v_out), _ = jax.lax.scan(step_fn, (e0, v0_mat), (points, weights))
     return e_out, v_out
 
 
-@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo", "dot_prec"))
+@partial(jax.jit, static_argnames=("normalize", "dtype", "need_fock", "need_energy", "use_mo", "dot_prec", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_xc_open_streaming(
     normalize: bool,
     dtype: jnp.dtype,
@@ -1817,6 +2046,9 @@ def _scan_xc_open_streaming(
     p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array,
     d_ctr: jax.Array, d_exp: jax.Array, d_cof: jax.Array,
     dot_prec: str = "highest",
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     m = fa_in.shape[0]
     e0 = jnp.asarray(0.0, dtype=jnp.float64)
@@ -1831,7 +2063,10 @@ def _scan_xc_open_streaming(
         phi4, hess1, hess2 = _reconstruct_all_basis_block(
             normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
         )
-        de, dvab = _eval_block_open(need_fock, need_energy, use_mo, fa_in, fb_in, phi4, hess1, hess2, w_c, dot_prec)
+        de, dvab = _eval_block_open(
+            need_fock, need_energy, use_mo, fa_in, fb_in, phi4, hess1, hess2, w_c, dot_prec,
+            omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+        )
         return (e_acc + de, vab_acc + dvab), None
 
     (e_out, vab_out), _ = jax.lax.scan(step_fn, (e0, vab0), (points, weights))
@@ -1854,11 +2089,14 @@ def evaluate_xc_closed(
         z0 = jnp.asarray(0.0, dtype=jnp.float64)
         return z0, (jnp.zeros((cache.m, cache.m), dtype=jnp.float64) if need_fock else None)
 
+    rs_kw = dict(omega_rs=cache.omega_rs, hf_alpha=cache.hf_alpha, hf_beta=cache.hf_beta)
+
     if cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
+        pbe_fn = _get_pbe_pointwise_fn(False, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
         return evaluate_pallas_xc_closed(
             cache.pallas_data,
-            _pbe_closed_pointwise,
+            pbe_fn,
             rho_ao,
             need_fock=need_fock,
             need_energy=need_energy,
@@ -1874,12 +2112,14 @@ def evaluate_xc_closed(
         e_tot, v_xc = _eval_xc_closed_eager_single(
             need_fock, need_energy, use_mo, in_arg,
             cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
+            **rs_kw,
         )
     elif cache.mode == "eager_scan":
         assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
         e_tot, v_xc = _scan_xc_closed_eager(
             need_fock, need_energy, use_mo, in_arg,
             cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
+            **rs_kw,
         )
     else:
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)
@@ -1889,7 +2129,7 @@ def evaluate_xc_closed(
                 cache.dtype, need_fock, need_energy, use_mo, in_arg,
                 tier.points, tier.weights, tier.sh_centers, tier.rad, tier.sh_exps, tier.sh_coefs,
                 tier.func_loc_sh, tier.func_powers, tier.func_scales, tier.func_gidx,
-                dot_prec=dot_prec,
+                dot_prec=dot_prec, **rs_kw,
             )
             e_tot = e_tot + e_sp
             if need_fock:
@@ -1903,7 +2143,7 @@ def evaluate_xc_closed(
                     cache.s_centers, cache.rad_s,
                     cache.p_centers, cache.rad_p,
                     cache.d_centers, cache.rad_d,
-                    dot_prec=dot_prec,
+                    dot_prec=dot_prec, **rs_kw,
                 )
             else:
                 e_c, v_c = _scan_xc_closed_streaming(
@@ -1912,7 +2152,7 @@ def evaluate_xc_closed(
                     cache.s_centers, cache.s_exps, cache.s_coefs,
                     cache.p_centers, cache.p_exps, cache.p_coefs,
                     cache.d_centers, cache.d_exps, cache.d_coefs,
-                    dot_prec=dot_prec,
+                    dot_prec=dot_prec, **rs_kw,
                 )
             e_tot = e_tot + e_c
             if need_fock:
@@ -1938,11 +2178,14 @@ def evaluate_xc_open(
         zm = jnp.zeros((cache.m, cache.m), dtype=jnp.float64) if need_fock else None
         return z0, zm, zm
 
+    rs_kw = dict(omega_rs=cache.omega_rs, hf_alpha=cache.hf_alpha, hf_beta=cache.hf_beta)
+
     if cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
+        pbe_fn = _get_pbe_pointwise_fn(True, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
         return evaluate_pallas_xc_open(
             cache.pallas_data,
-            _pbe_open_pointwise,
+            pbe_fn,
             rho_a,
             rho_b,
             need_fock=need_fock,
@@ -1966,12 +2209,14 @@ def evaluate_xc_open(
         e_tot, va, vb = _eval_xc_open_eager_single(
             need_fock, need_energy, use_mo, fa_in, fb_in,
             cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
+            **rs_kw,
         )
     elif cache.mode == "eager_scan":
         assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
         e_tot, va, vb = _scan_xc_open_eager(
             need_fock, need_energy, use_mo, fa_in, fb_in,
             cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights,
+            **rs_kw,
         )
     else:
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)
@@ -1982,7 +2227,7 @@ def evaluate_xc_open(
                 cache.dtype, need_fock, need_energy, use_mo, fa_in, fb_in,
                 tier.points, tier.weights, tier.sh_centers, tier.rad, tier.sh_exps, tier.sh_coefs,
                 tier.func_loc_sh, tier.func_powers, tier.func_scales, tier.func_gidx,
-                dot_prec=dot_prec,
+                dot_prec=dot_prec, **rs_kw,
             )
             e_tot = e_tot + e_sp
             if need_fock:
@@ -1997,7 +2242,7 @@ def evaluate_xc_open(
                     cache.s_centers, cache.rad_s,
                     cache.p_centers, cache.rad_p,
                     cache.d_centers, cache.rad_d,
-                    dot_prec=dot_prec,
+                    dot_prec=dot_prec, **rs_kw,
                 )
             else:
                 e_c, va_c, vb_c = _scan_xc_open_streaming(
@@ -2006,7 +2251,7 @@ def evaluate_xc_open(
                     cache.s_centers, cache.s_exps, cache.s_coefs,
                     cache.p_centers, cache.p_exps, cache.p_coefs,
                     cache.d_centers, cache.d_exps, cache.d_coefs,
-                    dot_prec=dot_prec,
+                    dot_prec=dot_prec, **rs_kw,
                 )
             e_tot = e_tot + e_c
             if need_fock:
@@ -2059,26 +2304,46 @@ def _prep_ls_block_open(
 
 
 def _eval_ls_scalars_closed(
-    c0: jax.Array, dc: jax.Array, w_c: jax.Array, lambdas: jax.Array, use_f64: bool = False
+    c0: jax.Array,
+    dc: jax.Array,
+    w_c: jax.Array,
+    lambdas: jax.Array,
+    use_f64: bool = False,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> jax.Array:
     dt = jnp.float64 if use_f64 else c0.dtype
     lam_b = lambdas[:, None].astype(dt)
     c_lam = tuple(c0[i][None, :].astype(dt) + lam_b * dc[i][None, :].astype(dt) for i in range(4))
     z = jnp.zeros_like(c_lam[0])
-    exc_pp, _ = _pbe_closed_scalars(*c_lam, z, z, z, z, z, z)
+    exc_pp, _ = _pbe_closed_scalars(
+        *c_lam, z, z, z, z, z, z, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
     return jnp.sum((w_c[None, :].astype(jnp.float64) * c_lam[0].astype(jnp.float64) * exc_pp.astype(jnp.float64)), axis=1)
 
 
 def _eval_ls_scalars_open(
-    ca0: jax.Array, cb0: jax.Array, dca: jax.Array, dcb: jax.Array, w_c: jax.Array, lambdas: jax.Array,
+    ca0: jax.Array,
+    cb0: jax.Array,
+    dca: jax.Array,
+    dcb: jax.Array,
+    w_c: jax.Array,
+    lambdas: jax.Array,
     use_f64: bool = False,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> jax.Array:
     dt = jnp.float64 if use_f64 else ca0.dtype
     lam_b = lambdas[:, None].astype(dt)
     ca_lam = tuple(ca0[i][None, :].astype(dt) + lam_b * dca[i][None, :].astype(dt) for i in range(4))
     cb_lam = tuple(cb0[i][None, :].astype(dt) + lam_b * dcb[i][None, :].astype(dt) for i in range(4))
     z = jnp.zeros_like(ca_lam[0])
-    exc_pp, _, _ = _pbe_open_scalars(*ca_lam, z, z, z, z, z, z, *cb_lam, z, z, z, z, z, z)
+    exc_pp, _, _ = _pbe_open_scalars(
+        *ca_lam, z, z, z, z, z, z, *cb_lam, z, z, z, z, z, z,
+        omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+    )
     return jnp.sum(
         w_c[None, :].astype(jnp.float64) * (ca_lam[0].astype(jnp.float64) + cb_lam[0].astype(jnp.float64)) * exc_pp.astype(jnp.float64),
         axis=1,
@@ -2117,45 +2382,92 @@ def _prep_xc_ls_open_scan(
     return ca0_blks, cb0_blks, dca_blks, dcb_blks
 
 
-@partial(jax.jit, static_argnames=("use_f64",))
+@partial(jax.jit, static_argnames=("use_f64", "omega_rs", "hf_alpha", "hf_beta"))
 def _eval_xc_ls_closed_prepared_single(
-    c0: jax.Array, dc: jax.Array, w_c: jax.Array, lambdas: jax.Array, use_f64: bool = False
-) -> jax.Array:
-    return _eval_ls_scalars_closed(c0, dc, w_c, lambdas, use_f64=use_f64)
-
-
-@partial(jax.jit, static_argnames=("use_f64",))
-def _eval_xc_ls_open_prepared_single(
-    ca0: jax.Array, cb0: jax.Array, dca: jax.Array, dcb: jax.Array, w_c: jax.Array, lambdas: jax.Array,
+    c0: jax.Array,
+    dc: jax.Array,
+    w_c: jax.Array,
+    lambdas: jax.Array,
     use_f64: bool = False,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> jax.Array:
-    return _eval_ls_scalars_open(ca0, cb0, dca, dcb, w_c, lambdas, use_f64=use_f64)
+    return _eval_ls_scalars_closed(
+        c0, dc, w_c, lambdas, use_f64=use_f64, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
 
 
-@partial(jax.jit, static_argnames=("use_f64",))
+@partial(jax.jit, static_argnames=("use_f64", "omega_rs", "hf_alpha", "hf_beta"))
+def _eval_xc_ls_open_prepared_single(
+    ca0: jax.Array,
+    cb0: jax.Array,
+    dca: jax.Array,
+    dcb: jax.Array,
+    w_c: jax.Array,
+    lambdas: jax.Array,
+    use_f64: bool = False,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    return _eval_ls_scalars_open(
+        ca0, cb0, dca, dcb, w_c, lambdas, use_f64=use_f64, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
+
+
+@partial(jax.jit, static_argnames=("use_f64", "omega_rs", "hf_alpha", "hf_beta"))
 def _eval_xc_ls_closed_prepared_scan(
-    c0_blks: jax.Array, dc_blks: jax.Array, w_blks: jax.Array, lambdas: jax.Array, use_f64: bool = False
+    c0_blks: jax.Array,
+    dc_blks: jax.Array,
+    w_blks: jax.Array,
+    lambdas: jax.Array,
+    use_f64: bool = False,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> jax.Array:
     e0 = jnp.zeros((lambdas.shape[0],), dtype=jnp.float64)
 
     def step_fn(e_acc, xs):
         c0, dc, wc = xs
-        return e_acc + _eval_ls_scalars_closed(c0, dc, wc, lambdas, use_f64=use_f64), None
+        return (
+            e_acc
+            + _eval_ls_scalars_closed(
+                c0, dc, wc, lambdas, use_f64=use_f64, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+            ),
+            None,
+        )
 
     e_out, _ = jax.lax.scan(step_fn, e0, (c0_blks, dc_blks, w_blks))
     return e_out
 
 
-@partial(jax.jit, static_argnames=("use_f64",))
+@partial(jax.jit, static_argnames=("use_f64", "omega_rs", "hf_alpha", "hf_beta"))
 def _eval_xc_ls_open_prepared_scan(
-    ca0_blks: jax.Array, cb0_blks: jax.Array, dca_blks: jax.Array, dcb_blks: jax.Array,
-    w_blks: jax.Array, lambdas: jax.Array, use_f64: bool = False,
+    ca0_blks: jax.Array,
+    cb0_blks: jax.Array,
+    dca_blks: jax.Array,
+    dcb_blks: jax.Array,
+    w_blks: jax.Array,
+    lambdas: jax.Array,
+    use_f64: bool = False,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> jax.Array:
     e0 = jnp.zeros((lambdas.shape[0],), dtype=jnp.float64)
 
     def step_fn(e_acc, xs):
         ca0, cb0, dca, dcb, wc = xs
-        return e_acc + _eval_ls_scalars_open(ca0, cb0, dca, dcb, wc, lambdas, use_f64=use_f64), None
+        return (
+            e_acc
+            + _eval_ls_scalars_open(
+                ca0, cb0, dca, dcb, wc, lambdas, use_f64=use_f64,
+                omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+            ),
+            None,
+        )
 
     e_out, _ = jax.lax.scan(step_fn, e0, (ca0_blks, cb0_blks, dca_blks, dcb_blks, w_blks))
     return e_out
@@ -2165,18 +2477,19 @@ def prepare_xc_line_search_closed(
     cache: XCCache,
     rho0: jax.Array,
     rho1: jax.Array,
-) -> tuple[str, tuple[jax.Array, ...]] | None:
+) -> tuple[str, tuple[Any, ...]] | None:
     """Precompute `(c0, dc)` density/gradient scalars once per SCF step for fast multi-lambda XC line search."""
     if cache.mode not in ("eager_single", "eager_scan"):
         return None
     assert cache.eager_phi4 is not None and cache.eager_weights is not None
     p0 = jnp.asarray(rho0, dtype=cache.dtype)
     dp = jnp.asarray(rho1 - rho0, dtype=cache.dtype)
+    rs_tup = (cache.omega_rs, cache.hf_alpha, cache.hf_beta)
     if cache.mode == "eager_single":
         c0, dc = _prep_xc_ls_closed_single(p0, dp, cache.eager_phi4)
-        return ("single", (c0, dc, cache.eager_weights))
+        return ("single", (c0, dc, cache.eager_weights, rs_tup))
     c0, dc = _prep_xc_ls_closed_scan(p0, dp, cache.eager_phi4)
-    return ("scan", (c0, dc, cache.eager_weights))
+    return ("scan", (c0, dc, cache.eager_weights, rs_tup))
 
 
 def prepare_xc_line_search_open(
@@ -2185,7 +2498,7 @@ def prepare_xc_line_search_open(
     rho_b0: jax.Array,
     rho_a1: jax.Array,
     rho_b1: jax.Array,
-) -> tuple[str, tuple[jax.Array, ...]] | None:
+) -> tuple[str, tuple[Any, ...]] | None:
     """Precompute open-shell `(ca0, cb0, dca, dcb)` scalars once per SCF step for fast multi-lambda XC line search."""
     if cache.mode not in ("eager_single", "eager_scan"):
         return None
@@ -2194,36 +2507,54 @@ def prepare_xc_line_search_open(
     pb0 = jnp.asarray(rho_b0, dtype=cache.dtype)
     dpa = jnp.asarray(rho_a1 - rho_a0, dtype=cache.dtype)
     dpb = jnp.asarray(rho_b1 - rho_b0, dtype=cache.dtype)
+    rs_tup = (cache.omega_rs, cache.hf_alpha, cache.hf_beta)
     if cache.mode == "eager_single":
         ca0, cb0, dca, dcb = _prep_xc_ls_open_single(pa0, pb0, dpa, dpb, cache.eager_phi4)
-        return ("single", (ca0, cb0, dca, dcb, cache.eager_weights))
+        return ("single", (ca0, cb0, dca, dcb, cache.eager_weights, rs_tup))
     ca0, cb0, dca, dcb = _prep_xc_ls_open_scan(pa0, pb0, dpa, dpb, cache.eager_phi4)
-    return ("scan", (ca0, cb0, dca, dcb, cache.eager_weights))
+    return ("scan", (ca0, cb0, dca, dcb, cache.eager_weights, rs_tup))
 
 
 def eval_xc_line_search_prepared(
-    prepared: tuple[str, tuple[jax.Array, ...]],
+    prepared: tuple[str, tuple[Any, ...]],
     lambdas: jax.Array,
     use_f64: bool = False,
 ) -> jax.Array:
     """Evaluate `Exc(rho0 + lam*(rho1 - rho0))` from precomputed line-search scalars (zero GEMMs)."""
     kind, arrays = prepared
-    if len(arrays) == 3:
-        c0, dc, w = arrays
+    if len(arrays) == 4:
+        c0, dc, w, (omega_rs, hf_alpha, hf_beta) = arrays
         if kind == "single":
-            return _eval_xc_ls_closed_prepared_single(c0, dc, w, lambdas, use_f64=use_f64)
-        return _eval_xc_ls_closed_prepared_scan(c0, dc, w, lambdas, use_f64=use_f64)
-    ca0, cb0, dca, dcb, w = arrays
+            return _eval_xc_ls_closed_prepared_single(
+                c0, dc, w, lambdas, use_f64=use_f64, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+            )
+        return _eval_xc_ls_closed_prepared_scan(
+            c0, dc, w, lambdas, use_f64=use_f64, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+        )
+    ca0, cb0, dca, dcb, w, (omega_rs, hf_alpha, hf_beta) = arrays
     if kind == "single":
-        return _eval_xc_ls_open_prepared_single(ca0, cb0, dca, dcb, w, lambdas, use_f64=use_f64)
-    return _eval_xc_ls_open_prepared_scan(ca0, cb0, dca, dcb, w, lambdas, use_f64=use_f64)
+        return _eval_xc_ls_open_prepared_single(
+            ca0, cb0, dca, dcb, w, lambdas, use_f64=use_f64, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+        )
+    return _eval_xc_ls_open_prepared_scan(
+        ca0, cb0, dca, dcb, w, lambdas, use_f64=use_f64, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
 
 
 # ---------------------------------------------------------------------------
 # Fixed-Grid White-Bird PBE XC Forces (`g2g` Mode 2 — Eager, Sparse & Core)
 # ---------------------------------------------------------------------------
 
-def _forces_block_closed(p_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hess2: jax.Array, w_c: jax.Array) -> jax.Array:
+def _forces_block_closed(
+    p_ao: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    w_c: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
     p_len, m_len = phi4.shape[1], phi4.shape[2]
     u4 = jnp.matmul(phi4.reshape(4 * p_len, m_len), p_ao, precision=jax.lax.Precision.HIGHEST).reshape(4, p_len, m_len)
     v0 = u4[0]
@@ -2241,12 +2572,24 @@ def _forces_block_closed(p_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hes
         jnp.sum(gx * big_gz + hess2[1] * v0, axis=-1),
         jnp.sum(gy * big_gz + hess2[2] * v0, axis=-1),
     ], axis=-1)
-    _, v_xc = _pbe_closed_pointwise(rho, grad, dd1, dd2)
+    _, v_xc = _pbe_closed_pointwise(
+        rho, grad, dd1, dd2, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
     wv = jnp.asarray(-2.0, dtype=phi4.dtype) * ((w_c * v_xc)[:, None] * v0)
     return jnp.einsum("pm,cpm->mc", wv, phi4[1:4], precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
 
 
-def _forces_block_open(pa_ao: jax.Array, pb_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hess2: jax.Array, w_c: jax.Array) -> jax.Array:
+def _forces_block_open(
+    pa_ao: jax.Array,
+    pb_ao: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    w_c: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
     p_len, m_len = phi4.shape[1], phi4.shape[2]
     p_ab = jnp.concatenate([pa_ao, pb_ao], axis=1)
     u4_ab = jnp.matmul(phi4.reshape(4 * p_len, m_len), p_ab, precision=jax.lax.Precision.HIGHEST).reshape(4, p_len, 2 * m_len)
@@ -2272,42 +2615,99 @@ def _forces_block_open(pa_ao: jax.Array, pb_ao: jax.Array, phi4: jax.Array, hess
 
     v0_a, ra, ga, d1a, d2a = _mom(u4_a)
     v0_b, rb, gb, d1b, d2b = _mom(u4_b)
-    _, vx_a, vx_b = _pbe_open_pointwise(ra, ga, d1a, d2a, rb, gb, d1b, d2b)
+    _, vx_a, vx_b = _pbe_open_pointwise(
+        ra, ga, d1a, d2a, rb, gb, d1b, d2b, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
     wv = jnp.asarray(-2.0, dtype=phi4.dtype) * ((w_c * vx_a)[:, None] * v0_a + (w_c * vx_b)[:, None] * v0_b)
     return jnp.einsum("pm,cpm->mc", wv, phi4[1:4], precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
 
 
-@jax.jit
-def _forces_closed_eager_single(p_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hess2: jax.Array, w_c: jax.Array) -> jax.Array:
-    return _forces_block_closed(p_ao, phi4, hess1, hess2, w_c)
+@partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
+def _forces_closed_eager_single(
+    p_ao: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    w_c: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    return _forces_block_closed(
+        p_ao, phi4, hess1, hess2, w_c, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
 
 
-@jax.jit
-def _forces_open_eager_single(pa_ao: jax.Array, pb_ao: jax.Array, phi4: jax.Array, hess1: jax.Array, hess2: jax.Array, w_c: jax.Array) -> jax.Array:
-    return _forces_block_open(pa_ao, pb_ao, phi4, hess1, hess2, w_c)
+@partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
+def _forces_open_eager_single(
+    pa_ao: jax.Array,
+    pb_ao: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    w_c: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    return _forces_block_open(
+        pa_ao, pb_ao, phi4, hess1, hess2, w_c, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
 
 
-@jax.jit
-def _scan_forces_closed_eager(p_ao: jax.Array, p4_b: jax.Array, h1_b: jax.Array, h2_b: jax.Array, w_b: jax.Array) -> jax.Array:
+@partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
+def _scan_forces_closed_eager(
+    p_ao: jax.Array,
+    p4_b: jax.Array,
+    h1_b: jax.Array,
+    h2_b: jax.Array,
+    w_b: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
     f0 = jnp.zeros((p_ao.shape[0], 3), dtype=jnp.float64)
     f_out, _ = jax.lax.scan(
-        lambda acc, xs: (acc + _forces_block_closed(p_ao, xs[0], xs[1], xs[2], xs[3]), None),
+        lambda acc, xs: (
+            acc
+            + _forces_block_closed(
+                p_ao, xs[0], xs[1], xs[2], xs[3], omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+            ),
+            None,
+        ),
         f0, (p4_b, h1_b, h2_b, w_b),
     )
     return f_out
 
 
-@jax.jit
-def _scan_forces_open_eager(pa_ao: jax.Array, pb_ao: jax.Array, p4_b: jax.Array, h1_b: jax.Array, h2_b: jax.Array, w_b: jax.Array) -> jax.Array:
+@partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
+def _scan_forces_open_eager(
+    pa_ao: jax.Array,
+    pb_ao: jax.Array,
+    p4_b: jax.Array,
+    h1_b: jax.Array,
+    h2_b: jax.Array,
+    w_b: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
     f0 = jnp.zeros((pa_ao.shape[0], 3), dtype=jnp.float64)
     f_out, _ = jax.lax.scan(
-        lambda acc, xs: (acc + _forces_block_open(pa_ao, pb_ao, xs[0], xs[1], xs[2], xs[3]), None),
+        lambda acc, xs: (
+            acc
+            + _forces_block_open(
+                pa_ao, pb_ao, xs[0], xs[1], xs[2], xs[3],
+                omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+            ),
+            None,
+        ),
         f0, (p4_b, h1_b, h2_b, w_b),
     )
     return f_out
 
 
-@partial(jax.jit, static_argnames=("dtype",))
+@partial(jax.jit, static_argnames=("dtype", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_forces_closed_sparse(
     dtype: jnp.dtype,
     p_ao: jax.Array,
@@ -2321,6 +2721,9 @@ def _scan_forces_closed_sparse(
     sp_powers: jax.Array,
     sp_scales: jax.Array,
     sp_gidx: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> jax.Array:
     m = p_ao.shape[0]
     m_cap = sp_gidx.shape[1]
@@ -2330,7 +2733,9 @@ def _scan_forces_closed_sparse(
     def _eval_tile(f_acc, pts_c, w_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c, gidx_c):
         phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
         p_loc = p_pad[gidx_c[:, None], gidx_c[None, :]]
-        df_loc = _forces_block_closed(p_loc, phi4, hess1, hess2, w_c)
+        df_loc = _forces_block_closed(
+            p_loc, phi4, hess1, hess2, w_c, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+        )
         return f_acc.at[gidx_c].add(df_loc), None
 
     if sp_rad is not None:
@@ -2351,7 +2756,7 @@ def _scan_forces_closed_sparse(
     return f_ext[:m]
 
 
-@partial(jax.jit, static_argnames=("dtype",))
+@partial(jax.jit, static_argnames=("dtype", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_forces_open_sparse(
     dtype: jnp.dtype,
     pa_ao: jax.Array,
@@ -2366,6 +2771,9 @@ def _scan_forces_open_sparse(
     sp_powers: jax.Array,
     sp_scales: jax.Array,
     sp_gidx: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> jax.Array:
     m = pa_ao.shape[0]
     m_cap = sp_gidx.shape[1]
@@ -2377,7 +2785,9 @@ def _scan_forces_open_sparse(
         phi4, hess1, hess2 = _reconstruct_sparse_tile(dtype, pts_c, ctr_c, rad_c, lsh_c, pwr_c, scl_c)
         pa_loc = pa_pad[gidx_c[:, None], gidx_c[None, :]]
         pb_loc = pb_pad[gidx_c[:, None], gidx_c[None, :]]
-        df_loc = _forces_block_open(pa_loc, pb_loc, phi4, hess1, hess2, w_c)
+        df_loc = _forces_block_open(
+            pa_loc, pb_loc, phi4, hess1, hess2, w_c, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+        )
         return f_acc.at[gidx_c].add(df_loc), None
 
     if sp_rad is not None:
@@ -2398,7 +2808,7 @@ def _scan_forces_open_sparse(
     return f_ext[:m]
 
 
-@partial(jax.jit, static_argnames=("normalize", "dtype"))
+@partial(jax.jit, static_argnames=("normalize", "dtype", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_xc_forces_closed(
     normalize: bool,
     dtype: jnp.dtype,
@@ -2408,6 +2818,9 @@ def _scan_xc_forces_closed(
     s_ctr: jax.Array, s_exp: jax.Array, s_cof: jax.Array, rad_s: jax.Array | None,
     p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array, rad_p: jax.Array | None,
     d_ctr: jax.Array, d_exp: jax.Array, d_cof: jax.Array, rad_d: jax.Array | None,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> jax.Array:
     f0 = jnp.zeros((p_ao.shape[0], 3), dtype=jnp.float64)
     has_rad = rad_s is not None and rad_p is not None and rad_d is not None
@@ -2416,7 +2829,13 @@ def _scan_xc_forces_closed(
         phi4, hess1, hess2 = _reconstruct_all_basis_block(
             normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
         )
-        return f_acc + _forces_block_closed(p_ao, phi4, hess1, hess2, w_c), None
+        return (
+            f_acc
+            + _forces_block_closed(
+                p_ao, phi4, hess1, hess2, w_c, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+            ),
+            None,
+        )
 
     if has_rad:
         f_out, _ = jax.lax.scan(
@@ -2435,7 +2854,7 @@ def _scan_xc_forces_closed(
     return f_out
 
 
-@partial(jax.jit, static_argnames=("normalize", "dtype"))
+@partial(jax.jit, static_argnames=("normalize", "dtype", "omega_rs", "hf_alpha", "hf_beta"))
 def _scan_xc_forces_open(
     normalize: bool,
     dtype: jnp.dtype,
@@ -2446,6 +2865,9 @@ def _scan_xc_forces_open(
     s_ctr: jax.Array, s_exp: jax.Array, s_cof: jax.Array, rad_s: jax.Array | None,
     p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array, rad_p: jax.Array | None,
     d_ctr: jax.Array, d_exp: jax.Array, d_cof: jax.Array, rad_d: jax.Array | None,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
 ) -> jax.Array:
     f0 = jnp.zeros((pa_ao.shape[0], 3), dtype=jnp.float64)
     has_rad = rad_s is not None and rad_p is not None and rad_d is not None
@@ -2454,7 +2876,13 @@ def _scan_xc_forces_open(
         phi4, hess1, hess2 = _reconstruct_all_basis_block(
             normalize, dtype, pts_c, s_ctr, rs_c, p_ctr, rp_c, d_ctr, rd_c
         )
-        return f_acc + _forces_block_open(pa_ao, pb_ao, phi4, hess1, hess2, w_c), None
+        return (
+            f_acc
+            + _forces_block_open(
+                pa_ao, pb_ao, phi4, hess1, hess2, w_c, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+            ),
+            None,
+        )
 
     if has_rad:
         f_out, _ = jax.lax.scan(
@@ -2486,24 +2914,34 @@ def evaluate_xc_forces(
 
     ra_j = jnp.asarray(rho_a, dtype=cache.dtype)
     rb_j = jnp.asarray(rho_b, dtype=cache.dtype) if rho_b is not None else None
+    rs_kw = dict(omega_rs=cache.omega_rs, hf_alpha=cache.hf_alpha, hf_beta=cache.hf_beta)
 
     if cache.mode == "eager_single":
         assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
         if rb_j is None:
-            f_mu_j = _forces_closed_eager_single(ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights)
+            f_mu_j = _forces_closed_eager_single(
+                ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
+            )
         else:
-            f_mu_j = _forces_open_eager_single(ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights)
+            f_mu_j = _forces_open_eager_single(
+                ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
+            )
     elif cache.mode == "eager_scan":
         assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
         if rb_j is None:
-            f_mu_j = _scan_forces_closed_eager(ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights)
+            f_mu_j = _scan_forces_closed_eager(
+                ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
+            )
         else:
-            f_mu_j = _scan_forces_open_eager(ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights)
+            f_mu_j = _scan_forces_open_eager(
+                ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
+            )
     elif cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
+        pbe_fn = _get_pbe_pointwise_fn(rb_j is not None, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
         f_mu_j = evaluate_pallas_xc_forces(
             cache.pallas_data,
-            _pbe_closed_pointwise if rb_j is None else _pbe_open_pointwise,
+            pbe_fn,
             ra_j,
             rb_j,
         )
@@ -2515,12 +2953,14 @@ def evaluate_xc_forces(
                     cache.dtype, ra_j,
                     tier.points, tier.weights, tier.sh_centers, tier.rad, tier.sh_exps, tier.sh_coefs,
                     tier.func_loc_sh, tier.func_powers, tier.func_scales, tier.func_gidx,
+                    **rs_kw,
                 )
             else:
                 f_mu_j = f_mu_j + _scan_forces_open_sparse(
                     cache.dtype, ra_j, rb_j,
                     tier.points, tier.weights, tier.sh_centers, tier.rad, tier.sh_exps, tier.sh_coefs,
                     tier.func_loc_sh, tier.func_powers, tier.func_scales, tier.func_gidx,
+                    **rs_kw,
                 )
         if cache.points.shape[0] > 0:
             if rb_j is None:
@@ -2529,6 +2969,7 @@ def evaluate_xc_forces(
                     cache.s_centers, cache.s_exps, cache.s_coefs, cache.rad_s,
                     cache.p_centers, cache.p_exps, cache.p_coefs, cache.rad_p,
                     cache.d_centers, cache.d_exps, cache.d_coefs, cache.rad_d,
+                    **rs_kw,
                 )
             else:
                 f_mu_j = f_mu_j + _scan_xc_forces_open(
@@ -2536,6 +2977,7 @@ def evaluate_xc_forces(
                     cache.s_centers, cache.s_exps, cache.s_coefs, cache.rad_s,
                     cache.p_centers, cache.p_exps, cache.p_coefs, cache.rad_p,
                     cache.d_centers, cache.d_exps, cache.d_coefs, cache.rad_d,
+                    **rs_kw,
                 )
 
     f_mu = np.asarray(f_mu_j)

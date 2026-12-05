@@ -23,6 +23,9 @@ class LioConfig:
     open_shell: bool = False  # namelist keyword: 'open'
     nunp: int = 0
     iexch: int = 9
+    omega_rs: float = 0.0   # Range-separation parameter omega (Bohr^-1); e.g. 0.40 for LC-wPBE, 0.33 for CAM-PBE
+    hf_alpha: float = 0.0   # Global exact HF exchange fraction (e.g. 0.25 for PBE0, 0.19 for CAM-PBE)
+    hf_beta: float = 0.0    # Long-range erf(omega*r)/r exact HF exchange fraction (e.g. 1.0 for LC-wPBE)
     use_libxc: bool = False
     ex_functional_id: int = 0
     ec_functional_id: int = 0

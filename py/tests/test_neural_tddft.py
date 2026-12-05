@@ -1004,3 +1004,291 @@ def test_chlorophyll_sdf_parser_and_mg_basis_load():
     assert any("Mg" in nm for nm, _, _ in meta["fragments"])
 
 
+# ---------------------------------------------------------------------------
+# Milestone 2: Range-Separated Hybrids, Live MM Bath/BAOAB, Casida/MASH/FSSH, Fragments
+# ---------------------------------------------------------------------------
+
+def test_range_separated_hybrid_scf_forces_and_rt_tddft_parity():
+    from lio_jax.forces import compute_all_forces
+    from lio_jax.integrals import compute_exchange_ri_k
+    from lio_jax.neural_tddft import (
+        apply_lr_exchange_from_space,
+        build_streaming_field_nodes,
+        prepare_fast_tddft_propagator,
+        prepare_tddft_system,
+        propagate_exact_tddft,
+        rollout_unitary_streaming_field,
+    )
+    from lio_jax.scf import run_scf
+
+    agua_dir = Path(__file__).resolve().parents[2] / "test/LIO_test/00_agua"
+    hcl_dir = Path(__file__).resolve().parents[2] / "test/LIO_test/07_TDDFTHCL"
+
+    # 1. RKS LC-wPBE (omega=0.40) widens HOMO-LUMO gap & converges cleanly
+    sys_pbe = prepare_tddft_system(agua_dir, "agua.in", "agua.xyz")
+    sys_lc = prepare_tddft_system(agua_dir, "agua.in", "agua.xyz", omega_rs=0.40, hf_alpha=0.0, hf_beta=1.0)
+    gap_pbe = float(sys_pbe.eps_a[sys_pbe.nco] - sys_pbe.eps_a[sys_pbe.nco - 1])
+    gap_lc = float(sys_lc.eps_a[sys_lc.nco] - sys_lc.eps_a[sys_lc.nco - 1])
+    assert gap_lc > gap_pbe + 0.15
+
+    # 2. UKS LC-wPBE converges cleanly on open-shell HCl
+    sys_hcl_lc = prepare_tddft_system(hcl_dir, "chloride.in", "chloride.xyz", omega_rs=0.40, hf_alpha=0.0, hf_beta=1.0)
+    assert sys_hcl_lc.open_shell and float(sys_hcl_lc.eps_a[sys_hcl_lc.nco - 1]) < -0.40
+
+    # 3. Exact analytical CAM-PBE (alpha=0.15, beta=0.85, omega=0.40) forces vs finite differences
+    sys_cam = prepare_tddft_system(agua_dir, "agua.in", "agua.xyz", omega_rs=0.40, hf_alpha=0.15, hf_beta=0.85)
+    c_a = np.asarray(sys_cam.c_mo_a, dtype=np.float64)
+    p0_ao = c_a @ np.asarray(jnp.real(sys_cam.rho0_mo_a), dtype=np.float64) @ c_a.T
+    w_eq = 2.0 * (c_a[:, : sys_cam.nco] * np.asarray(sys_cam.eps_a)[: sys_cam.nco][None, :]) @ c_a[:, : sys_cam.nco].T
+    g_an, _ = compute_all_forces(
+        sys_cam.ao_basis, sys_cam.aux_basis, sys_cam.coulomb, sys_cam.xc_cache,
+        sys_cam.geom.iz, sys_cam.geom.rqm, p0_ao, None, w_eq,
+        rmax=sys_cam.cfg.rmax, rmaxs=sys_cam.cfg.rmaxs, normalize=bool(sys_cam.cfg.norm),
+    )
+    eps_fd = 1e-3
+    g_fd_0 = np.zeros(3, dtype=np.float64)
+    for c_i in range(3):
+        geom_p = dataclasses.replace(sys_cam.geom, rqm=sys_cam.geom.rqm.copy())
+        geom_m = dataclasses.replace(sys_cam.geom, rqm=sys_cam.geom.rqm.copy())
+        geom_p.rqm[0, c_i] += eps_fd
+        geom_m.rqm[0, c_i] -= eps_fd
+        ep = run_scf(sys_cam.cfg, geom_p, sys_cam.ao_basis, sys_cam.aux_basis).total_energy
+        em = run_scf(sys_cam.cfg, geom_m, sys_cam.ao_basis, sys_cam.aux_basis).total_energy
+        g_fd_0[c_i] = (ep - em) / (2.0 * eps_fd)
+    assert float(np.max(np.abs(g_an[0] - g_fd_0))) < 2e-3
+
+    # 4. Direct low-rank B_ex operator & 5x GL4-IP RT-TDDFT parity vs exact full-AO RI-K oracle
+    sp, cfg, par, info = prepare_fast_tddft_propagator(sys_lc, dt_macro=0.10)
+    assert info["lr_exch_mode"] == "direct"
+    rng = np.random.default_rng(7)
+    dr_re = rng.normal(size=(1, sp.r_dim, sp.r_dim))
+    dr_re = 0.5 * (dr_re + np.swapaxes(dr_re, -1, -2))
+    dr_im = rng.normal(size=(1, sp.r_dim, sp.r_dim))
+    dr_im = 0.5 * (dr_im - np.swapaxes(dr_im, -1, -2))
+    dr_c = jnp.asarray(dr_re + 1j * dr_im, dtype=jnp.complex128)
+    k_fast = apply_lr_exchange_from_space(sp, dr_c)
+    c_act = sys_lc.c_mo_a[:, sp.lo:sp.hi]
+    k_ex_ao = -(1.0 / sys_lc.occ_scale) * compute_exchange_ri_k(sys_lc.exch_lr_fit, rho_s=(c_act @ dr_c[0] @ c_act.T))
+    k_exact = (c_act.T @ k_ex_ao @ c_act)[None]
+    assert float(jnp.linalg.norm(k_fast - k_exact) / jnp.linalg.norm(k_exact)) < 1e-8
+    assert float(jnp.max(jnp.abs(k_fast - jnp.conj(jnp.swapaxes(k_fast, -1, -2))))) < 1e-14
+
+    pulse = PulseParams.gaussian_kick((0.0, 0.0, 0.005), t0=0.5, sigma=0.1, t_start=0.0, t_end=1.2)
+    t_grid = jnp.arange(500, dtype=jnp.float64) * 0.02
+    ex = propagate_exact_tddft(
+        sys_lc, eval_pulse_waveform(pulse, t_grid), dt_au=0.02,
+        e_mid_series=eval_pulse_waveform(pulse, t_grid + 0.01), return_densities=False,
+    )
+    ef, ec1, ec12 = build_streaming_field_nodes(pulse, 100, 0.10)
+    fast = rollout_unitary_streaming_field(par, cfg, sp, ef, ec1, ec12)
+    d_ex = np.asarray(ex["dipoles"][::5, 2])
+    d_fa = np.asarray(fast["dipoles"][:, 2])
+    rel_rmse = float(np.linalg.norm(d_fa - d_ex) / np.linalg.norm(d_ex - d_ex[0]))
+    assert rel_rmse < 0.01
+    assert float(fast["trace_err_max"]) < 1e-12
+    assert float(fast["idempotency_max"]) < 1e-12
+
+
+def test_live_mm_bath_forces_nve_and_baoab_thermostat(h2o_system):
+    from lio_jax.neural_tddft import (
+        HarmonicMMBath,
+        KB_HARTREE_PER_K,
+        build_mm_coupling_cache,
+        build_streaming_field_nodes,
+        build_vibronic_model,
+        compute_mm_potential_and_forces,
+        prepare_fast_tddft_propagator,
+        rollout_coupled_qm_mm_tddft,
+        rollout_vibronic_ehrenfest_batched,
+    )
+
+    sp, cfg, par, _ = prepare_fast_tddft_propagator(h2o_system, dt_macro=0.10)
+    rmm0 = np.array([[5.0, 0.2, 0.0], [6.1, 1.4, 0.2], [5.9, -1.1, -0.3]], dtype=np.float64)
+    qmm = np.array([-0.834, 0.417, 0.417], dtype=np.float64)
+    masses_mm = np.array([15.9994, 1.00794, 1.00794], dtype=np.float64) * 1822.888486209
+
+    mm_cache = build_mm_coupling_cache(h2o_system, sp)
+    rng = np.random.default_rng(19)
+    dr = rng.normal(scale=0.05, size=(1, sp.r_dim, sp.r_dim))
+    dr = 0.5 * (dr + np.swapaxes(dr, -1, -2))
+    rho_t = np.asarray(sp.rho0, dtype=np.complex128) + dr
+    _, f_an, _ = compute_mm_potential_and_forces(mm_cache, sp, rho_t, rmm0, qmm)
+    eps = 1e-5
+    f_fd = np.zeros_like(f_an)
+    for a in range(len(qmm)):
+        for c in range(3):
+            rp = rmm0.copy(); rp[a, c] += eps
+            rm = rmm0.copy(); rm[a, c] -= eps
+            _, _, ep = compute_mm_potential_and_forces(mm_cache, sp, rho_t, rp, qmm)
+            _, _, em = compute_mm_potential_and_forces(mm_cache, sp, rho_t, rm, qmm)
+            f_fd[a, c] = -(ep - em) / (2.0 * eps)
+    assert float(np.max(np.abs(f_an - f_fd))) < 1e-8
+
+    # Bidirectional coupled NVE energy conservation (gamma=0)
+    bath = HarmonicMMBath(
+        r0_bohr=rmm0, charges=qmm, masses_au=masses_mm,
+        k_cage_au=np.array([0.05, 0.05, 0.05]), gamma_au=0.0, temp_k=0.0,
+    )
+    v_mm0 = np.array([[0.0, 0.0005, 0.0], [0.0, -0.002, 0.001], [0.0, 0.002, -0.001]], dtype=np.float64)
+    zero_p = PulseParams.gaussian_kick((0.0, 0.0, 0.0), t0=0.1, sigma=0.01, t_start=0.0, t_end=0.2)
+    res_mm = rollout_coupled_qm_mm_tddft(
+        h2o_system, sp, cfg, par, bath, zero_p,
+        n_mm_steps=80, n_el_substeps=5, r_mm_init=rmm0, v_mm_init=v_mm0, cache=mm_cache,
+    )
+    et = res_mm["e_tot_t"]
+    assert float(np.max(np.abs(et - et[0]))) < 2e-5
+
+    # Symplectic BAOAB Langevin thermostat reaches 300 K equipartition
+    vib = build_vibronic_model(h2o_system, sp, cfg, par, n_modes=3, verbose=False)
+    n_b, n_st = 48, 6000
+    ef, ec1, ec12 = build_streaming_field_nodes(zero_p, n_st, 0.10, q_sub=8)
+    res_th = rollout_vibronic_ehrenfest_batched(
+        par, cfg, sp, vib, ef, ec1, ec12,
+        np.zeros((n_b, vib.n_modes)), np.zeros((n_b, vib.n_modes)),
+        include_g0=False, include_nac=False, include_anharmonic=False, adiabatic_init=False,
+        gamma_bath_au=0.02, bath_temp_k=300.0, rng_seed=77,
+    )
+    p_tail = np.asarray(res_th["p_t"][:, n_st // 2 :, :])
+    t_meas = float(np.mean(p_tail ** 2)) / KB_HARTREE_PER_K
+    assert 255.0 < t_meas < 345.0, f"BAOAB equipartition out of range: {t_meas:.1f} K"
+    assert float(res_th["trace_err_max"]) < 1e-9
+    assert float(res_th["idempotency_max"]) < 1e-9
+
+
+def test_active_casida_tda_and_mash_fssh_detailed_balance(h2o_system):
+    from lio_jax.neural_tddft import (
+        HARTREE_TO_EV,
+        KB_HARTREE_PER_K,
+        LVCHamiltonian,
+        build_excited_vibronic_hamiltonian,
+        build_streaming_field_nodes,
+        build_vibronic_model,
+        compute_absorption_spectrum,
+        make_debye_bath_modes,
+        prepare_fast_tddft_propagator,
+        rollout_fssh_batched,
+        rollout_lvc_ehrenfest_batched,
+        rollout_mash_batched,
+        rollout_unitary_streaming_field,
+        solve_active_tda_states,
+    )
+
+    # 1. Exact active-space Casida matches RT-TDDFT bright optical peaks on H2O
+    sp, cfg, par, _ = prepare_fast_tddft_propagator(h2o_system, dt_macro=0.10)
+    cas = solve_active_tda_states(sp, cfg, par, n_states=6, full_casida=True)
+    tda = solve_active_tda_states(sp, cfg, par, n_states=6, full_casida=False)
+    assert len(cas.energies_ev) == 6 and len(tda.energies_ev) == 6
+    pk = PulseParams.gaussian_kick((0.001, 0.001, 0.001), t0=0.2, sigma=0.02, t_start=0.0, t_end=0.5)
+    ef, ec1, ec12 = build_streaming_field_nodes(pk, 4000, 0.10)
+    r_rt = rollout_unitary_streaming_field(par, cfg, sp, ef, ec1, ec12)
+    ev_rt, sp_rt = compute_absorption_spectrum(np.asarray(r_rt["dipoles"]), dt_au=0.10, gamma_au=0.003, max_ev=14.0)
+    rt_pks = [
+        float(ev_rt[i])
+        for i in range(1, len(sp_rt) - 1)
+        if sp_rt[i] > sp_rt[i - 1] and sp_rt[i] > sp_rt[i + 1] and sp_rt[i] > 0.05 * np.max(sp_rt)
+    ]
+    bright = [i for i in range(len(cas.energies_ev)) if cas.osc_strength[i] > 0.05]
+    assert len(bright) >= 2
+    for idx in bright[:2]:
+        assert min(abs(float(cas.energies_ev[idx]) - rp) for rp in rt_pks) < 0.06
+
+    # 2. Slater-Condon projection of VibronicModel onto excited states
+    vib = build_vibronic_model(h2o_system, sp, cfg, par, n_modes=3, verbose=False)
+    lvc_h2o = build_excited_vibronic_hamiltonian(cas, vib, sp, state_indices=[0, 1, 2], include_ground=True)
+    assert lvc_h2o.n_states == 4 and lvc_h2o.n_modes == 3
+    assert np.allclose(lvc_h2o.g_vib_ha, np.swapaxes(lvc_h2o.g_vib_ha, -1, -2), atol=1e-13)
+    assert np.all(lvc_h2o.reorganization_energies_ha() >= 0.0)
+
+    # 3. Spin-boson NVE energy conservation + 300 K Boltzmann detailed balance (MASH & EDC-FSSH vs Ehrenfest)
+    de_ha = 0.06 / HARTREE_TO_EV
+    v_ha = 0.015 / HARTREE_TO_EV
+    reorg_ha = 0.08 / HARTREE_TO_EV
+    wc_au = 200.0 / 219474.63136320
+    om_b, g_b = make_debye_bath_modes(12, reorg_ha, wc_au, np.array([+0.5, -0.5]))
+    h0_sb = np.array([[0.5 * de_ha, v_ha], [v_ha, -0.5 * de_ha]], dtype=np.float64)
+    lvc_sb = LVCHamiltonian(h0_ha=h0_sb, g_vib_ha=g_b, omega_au=om_b, state_labels=["Donor", "Acceptor"])
+
+    r_nve = rollout_mash_batched(
+        lvc_sb, init_state=0, n_steps=1500, dt_au=5.0, n_traj=24, temp_k=300.0, gamma_bath_au=0.0, record_stride=10
+    )
+    assert float(np.max(np.abs(r_nve["e_tot_mean_ha"] - r_nve["e_tot_mean_ha"][0]))) < 5e-4
+
+    kt_300 = KB_HARTREE_PER_K * 300.0
+    rng = np.random.default_rng(0)
+    q_mc = rng.normal(0.0, 1.0, size=(40000, len(om_b))) * (np.sqrt(kt_300) / om_b)[None, :]
+    ev_mc = np.linalg.eigvalsh(h0_sb[None, :, :] + np.einsum("bk,kmn->bmn", q_mc, g_b))
+    w_n = np.exp(-(ev_mc - np.min(ev_mc)) / kt_300)
+    p_boltz_ad = np.sum(w_n, axis=0) / np.sum(w_n)
+
+    r_mash = rollout_mash_batched(
+        lvc_sb, init_state=0, n_steps=8000, dt_au=10.0, n_traj=192, temp_k=300.0, gamma_bath_au=0.002, record_stride=40
+    )
+    r_fssh = rollout_fssh_batched(
+        lvc_sb, init_state=0, n_steps=8000, dt_au=10.0, n_traj=192, temp_k=300.0, gamma_bath_au=0.002, record_stride=40
+    )
+    r_ehr = rollout_lvc_ehrenfest_batched(
+        lvc_sb, init_state=0, n_steps=8000, dt_au=10.0, n_traj=192, temp_k=300.0, gamma_bath_au=0.002, record_stride=40
+    )
+    p_m = np.mean(r_mash["pop_adiab_act"][-60:], axis=0)
+    p_f = np.mean(r_fssh["pop_adiab_act"][-60:], axis=0)
+    p_e = np.mean(r_ehr["pop_adiab_wf"][-60:], axis=0)
+    assert float(np.max(np.abs(p_m - p_boltz_ad))) < 0.04
+    assert float(np.max(np.abs(p_f - p_boltz_ad))) < 0.04
+    assert float(np.max(np.abs(p_e - p_boltz_ad))) > 0.12  # Ehrenfest violates detailed balance!
+
+
+def test_fragment_localization_plasser_lischka_and_diabatization(h2o_system):
+    import json
+    from lio_jax.neural_tddft import (
+        analyze_rt_fragment_populations,
+        analyze_tda_fragments,
+        build_fragment_spec,
+        diabatize_fragment_states,
+        pipek_mezey_localize_active,
+        prepare_fast_tddft_propagator,
+        solve_active_tda_states,
+    )
+
+    sp, cfg, par, _ = prepare_fast_tddft_propagator(h2o_system, dt_macro=0.10)
+    # Partition H2O into O (atom 0) vs H2 (atoms 1, 2)
+    frag = build_fragment_spec(h2o_system, sp, {"O": [0], "H2": [1, 2]})
+    # Exact Lowdin partition of unity: sum_F Q^{(F)} == I_R
+    q_sum = np.sum(frag.q_proj[:, 0], axis=0)
+    assert float(np.max(np.abs(q_sum - np.eye(sp.r_dim)))) < 1e-12
+
+    # Pipek-Mezey localization strictly increases or preserves locality & stays orthogonal
+    pm = pipek_mezey_localize_active(frag)
+    u = pm["u_loc"][0]
+    assert float(np.max(np.abs(u.T @ u - np.eye(sp.r_dim)))) < 1e-12
+    assert 0.5 < pm["mean_purity"] <= 1.0 + 1e-12
+
+    # Plasser-Lischka 1-TDM charge-transfer numbers sum strictly to 1.0 per state
+    cas = solve_active_tda_states(sp, cfg, par, n_states=6, full_casida=True)
+    fa = analyze_tda_fragments(cas, frag)
+    assert np.allclose(np.sum(fa["omega"], axis=(1, 2)), 1.0, atol=1e-12)
+    assert np.all(fa["omega"] >= -1e-14)
+    assert np.allclose(fa["le_tot"] + fa["ct_tot"], 1.0, atol=1e-12)
+
+    # Fragment diabatization preserves exact Hamiltonian trace & orthogonality
+    diab = diabatize_fragment_states(cas, frag, [0, 1, 2])
+    w = diab["w_rot"]
+    assert float(np.max(np.abs(w.T @ w - np.eye(3)))) < 1e-12
+    assert abs(float(np.trace(diab["h_diab_ha"])) - float(np.sum(cas.energies_ha[:3]))) < 1e-12
+
+    # Real-time fragment electron transfer sums strictly to 0.0 on any trace-conserving density
+    rng = np.random.default_rng(5)
+    a_r = rng.normal(scale=0.05, size=(sp.r_dim, sp.r_dim))
+    u_r = np.linalg.qr(np.eye(sp.r_dim) + 0.1 * (a_r - a_r.T))[0]
+    rho_rot = (u_r @ np.asarray(sp.rho0[0]) @ u_r.T)[None, :, :]
+    dn = analyze_rt_fragment_populations(frag, sp, rho_rot)
+    assert abs(float(np.sum(dn))) < 1e-12
+
+    # Verify PSII P680 dimer test case metadata if present locally
+    psii_meta = Path(__file__).resolve().parents[2] / "test/LIO_test/26_PSII_Dimer_TDDFT/fragments.json"
+    if psii_meta.is_file():
+        m = json.loads(psii_meta.read_text())
+        assert m["n_atom"] == 164 and m["n_elec"] == 664
+        assert len(m["fragments"]["P_D1"]) == 82 and len(m["fragments"]["P_D2"]) == 82
+
+
+

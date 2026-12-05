@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import json
 from pathlib import Path
 import urllib.request
 
@@ -22,6 +23,17 @@ import numpy as np
 from ..constants import SYMBOL_TO_Z
 
 RCSB_CLA_IDEAL_SDF_URL = "https://files.rcsb.org/ligands/download/CLA_ideal.sdf"
+RCSB_3WU2_PDB_URL = "https://files.rcsb.org/download/3WU2.pdb"
+
+_CLA_MACRO_ATOMS = (
+    "MG", "NA", "NB", "NC", "ND",
+    "CHA", "CHB", "CHC", "CHD",
+    "C1A", "C2A", "C3A", "C4A",
+    "C1B", "C2B", "C3B", "C4B",
+    "C1C", "C2C", "C3C", "C4C",
+    "C1D", "C2D", "C3D", "C4D",
+    "CAB", "CAC", "CAD", "CBD", "OBD",
+)
 
 
 def parse_v2000_sdf(sdf_text: str) -> tuple[list[str], np.ndarray, list[tuple[int, int, int]]]:
@@ -388,23 +400,256 @@ def fetch_and_prepare_chlorophyll(
     return info
 
 
+def _parse_pdb_cla_residues(pdb_lines: list[str]) -> dict[tuple[str, int], dict[str, np.ndarray]]:
+    """Extract `HETATM ... CLA` heavy-atom coordinates keyed by `(chain_id, resseq)`."""
+    res: dict[tuple[str, int], dict[str, np.ndarray]] = {}
+    for ln in pdb_lines:
+        if not ln.startswith("HETATM"):
+            continue
+        if ln[17:20].strip() != "CLA":
+            continue
+        ch = ln[21].strip()
+        rs = int(ln[22:26])
+        aname = ln[12:16].strip()
+        xyz = np.array([float(ln[30:38]), float(ln[38:46]), float(ln[46:54])], dtype=np.float64)
+        res.setdefault((ch, rs), {})[aname] = xyz
+    return res
+
+
+def _kabsch_fit_chlorin_to_pdb(
+    syms: list[str],
+    c_mon_aligned: np.ndarray,
+    pdb_atoms: dict[str, np.ndarray],
+) -> tuple[float, np.ndarray]:
+    """Fit protonated `CLA_ideal` monomer onto a crystallographic PDB `CLA` via exact ICP Kabsch SVD."""
+    mg = pdb_atoms["MG"]
+    x_p = pdb_atoms["NB"] - pdb_atoms["ND"]
+    x_p /= np.linalg.norm(x_p)
+    y_raw = pdb_atoms["NA"] - pdb_atoms["NC"]
+    y_p = y_raw - np.dot(y_raw, x_p) * x_p
+    y_p /= np.linalg.norm(y_p)
+
+    pdb_macro = np.array([pdb_atoms[k] for k in _CLA_MACRO_ATOMS if k in pdb_atoms], dtype=np.float64)
+    heavy_idx = [i for i, s in enumerate(syms) if s != "H"]
+
+    best: tuple[float, np.ndarray] | None = None
+    for ax1, ax2 in (
+        (x_p, y_p), (x_p, -y_p), (-x_p, y_p), (-x_p, -y_p),
+        (y_p, x_p), (y_p, -x_p), (-y_p, x_p), (-y_p, -x_p),
+    ):
+        ax3 = np.cross(ax1, ax2)
+        rot = np.stack([ax1, ax2, ax3], axis=1)
+        c_cur = c_mon_aligned @ rot.T + mg[None, :]
+        match_local = np.zeros((len(pdb_macro),), dtype=np.int64)
+        for _ in range(5):
+            ch = c_cur[heavy_idx]
+            d = np.linalg.norm(pdb_macro[:, None, :] - ch[None, :, :], axis=-1)
+            match_local = np.argmin(d, axis=1)
+            src = c_mon_aligned[[heavy_idx[int(m)] for m in match_local]]
+            dst = pdb_macro
+            src_c = src - src.mean(axis=0)
+            dst_c = dst - dst.mean(axis=0)
+            u, _, vt = np.linalg.svd(src_c.T @ dst_c)
+            r = vt.T @ u.T
+            if np.linalg.det(r) < 0.0:
+                vt[-1] *= -1.0
+                r = vt.T @ u.T
+            t = dst.mean(axis=0) - src.mean(axis=0) @ r.T
+            c_cur = c_mon_aligned @ r.T + t[None, :]
+        src_fit = c_cur[[heavy_idx[int(m)] for m in match_local]]
+        rms = float(np.sqrt(np.mean(np.sum((src_fit - pdb_macro) ** 2, axis=-1))))
+        if best is None or rms < best[0]:
+            best = (rms, c_cur)
+    assert best is not None
+    return best
+
+
+def fetch_and_prepare_psii_dimer(
+    out_dir: str | Path = "test/LIO_test/26_PSII_Dimer_TDDFT",
+    *,
+    sdf_path: str | Path | None = None,
+    pdb_path: str | Path | None = None,
+    cla_url: str = RCSB_CLA_IDEAL_SDF_URL,
+    pdb_url: str = RCSB_3WU2_PDB_URL,
+) -> dict[str, object]:
+    """Download RCSB PDB `3WU2` (1.9 A PSII, Umena et al. Nature 2011) & prepare the `P_D1/P_D2` special-pair dimer.
+
+    Identifies the reaction-center special pair (`CLA A:405` = `P_D1` and `CLA D:402` = `P_D2`)
+    by shortest inter-Mg distance (~8.16 A) in chains A/D, fits protonated 82-atom methyl-chlorophyllide a
+    monomers via 30-atom macrocycle Kabsch SVD (~0.14 A RMSD), centers & aligns the dimer frame, and
+    writes `psii_dimer.xyz`, `psii_dimer_td.in`, `inputfield.fld`, and `fragments.json`.
+    """
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+
+    # 1. Load or download protonated CLA_ideal.sdf
+    default_sdf = Path("test/LIO_test/25_Chlorophyll_TDDFT/CLA_ideal.sdf")
+    raw_sdf_p = Path(sdf_path) if sdf_path is not None else (default_sdf if default_sdf.exists() else (out_p / "CLA_ideal.sdf"))
+    if not raw_sdf_p.exists():
+        req = urllib.request.Request(cla_url, headers={"User-Agent": "lio-jax/1.0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            sdf_text = resp.read().decode("utf-8")
+        raw_sdf_p.write_text(sdf_text)
+    else:
+        sdf_text = raw_sdf_p.read_text()
+
+    syms_m, c_raw, bonds_m = parse_v2000_sdf(sdf_text)
+    syms_m, c_tr, bonds_m = truncate_phytol_tail(syms_m, c_raw, bonds_m)
+    c_al = align_chlorin_frame(syms_m, c_tr, bonds_m)
+
+    # 2. Load or stream-extract CLA lines from 3WU2.pdb (only saves tiny CLA subset if downloading!)
+    raw_pdb_p = Path(pdb_path) if pdb_path is not None else (out_p / "3WU2_cla.pdb")
+    if not raw_pdb_p.exists():
+        req = urllib.request.Request(pdb_url, headers={"User-Agent": "lio-jax/1.0"})
+        cla_lines: list[str] = []
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            for raw in resp:
+                ln = raw.decode("utf-8", errors="ignore")
+                if ln.startswith("HETATM") and ln[17:20].strip() == "CLA":
+                    cla_lines.append(ln)
+        raw_pdb_p.write_text("".join(cla_lines))
+    else:
+        cla_lines = raw_pdb_p.read_text().splitlines(keepends=True)
+
+    res = _parse_pdb_cla_residues(cla_lines)
+    ad_keys = sorted(k for k in res if k[0] in ("A", "D") and "MG" in res[k] and "NB" in res[k])
+    if len(ad_keys) < 2:
+        raise ValueError(f"Expected >= 2 CLA residues in chains A/D of 3WU2, found {ad_keys}")
+
+    # Select reaction-center P_D1 / P_D2 special pair (shortest Mg-Mg distance across chains A & D)
+    best_pair: tuple[float, tuple[str, int], tuple[str, int]] | None = None
+    for k1 in [k for k in ad_keys if k[0] == "A"]:
+        for k2 in [k for k in ad_keys if k[0] == "D"]:
+            d_mg = float(np.linalg.norm(res[k1]["MG"] - res[k2]["MG"]))
+            if best_pair is None or d_mg < best_pair[0]:
+                best_pair = (d_mg, k1, k2)
+    assert best_pair is not None
+    d_mg_pdb, key_pd1, key_pd2 = best_pair
+
+    rms1, c1 = _kabsch_fit_chlorin_to_pdb(syms_m, c_al, res[key_pd1])
+    rms2, c2 = _kabsch_fit_chlorin_to_pdb(syms_m, c_al, res[key_pd2])
+
+    # Align dimer frame: origin at Mg-Mg midpoint, X along Mg(P_D1) -> Mg(P_D2), Z normal to mean ring plane
+    n_mon = len(syms_m)
+    mg_i = syms_m.index("Mg")
+    coords_dim = np.concatenate([c1, c2], axis=0)
+    syms_dim = syms_m + syms_m
+    mid = 0.5 * (c1[mg_i] + c2[mg_i])
+    coords_dim = coords_dim - mid[None, :]
+    x_ax = coords_dim[n_mon + mg_i] - coords_dim[mg_i]
+    x_ax /= np.linalg.norm(x_ax)
+    _, _, vt = np.linalg.svd(coords_dim[[i for i, s in enumerate(syms_dim) if s != "H"]], full_matrices=False)
+    z_ax = vt[2] - np.dot(vt[2], x_ax) * x_ax
+    z_ax /= np.linalg.norm(z_ax)
+    y_ax = np.cross(z_ax, x_ax)
+    y_ax /= np.linalg.norm(y_ax)
+    rot_dim = np.stack([x_ax, y_ax, z_ax], axis=1)
+    coords_dim = coords_dim @ rot_dim
+
+    # Validate dimer geometry
+    iz = np.array([SYMBOL_TO_Z[s.upper()] for s in syms_dim], dtype=np.int32)
+    n_elec = int(np.sum(iz))
+    assert n_elec % 2 == 0, f"Expected closed-shell dimer, got {n_elec} e-"
+    d12 = np.linalg.norm(coords_dim[:n_mon, None, :] - coords_dim[None, n_mon:, :], axis=-1)
+    min_inter = float(np.min(d12))
+    d_mg_fit = float(np.linalg.norm(coords_dim[n_mon + mg_i] - coords_dim[mg_i]))
+    if min_inter < 1.3:
+        raise ValueError(f"Severe inter-monomer steric clash detected: {min_inter:.3f} A")
+
+    n_tot = len(syms_dim)
+    xyz_lines = [
+        f"{n_tot}",
+        f"PSII P680 Special Pair P_D1 ({key_pd1[0]}:{key_pd1[1]}) + P_D2 ({key_pd2[0]}:{key_pd2[1]}) from 3WU2.pdb (1.9 A)",
+    ]
+    for sym, (x, y, z) in zip(syms_dim, coords_dim):
+        xyz_lines.append(f" {sym:<2s}  {x:14.8f}  {y:14.8f}  {z:14.8f}")
+    (out_p / "psii_dimer.xyz").write_text("\n".join(xyz_lines) + "\n")
+
+    inp_text = f"""&lio
+ nsol          = 0
+ natom         = {n_tot}
+ charge        = 0
+ open          = f
+ int_basis     = t
+ basis_set     = "DZVP"
+ fitting_set   = "DZVP Coulomb Fitting"
+
+ dipole        = t
+ mulliken      = f
+ writeforces   = f
+ energy_all_iterations = f
+
+ nmax          = 250
+ told          = 1.0e-6
+
+ timedep        = 1
+ propagator     = 2
+ ntdstep        = 10000
+ tdstep         = 0.004
+ nbch           = 10
+ nfields_iso    = 1
+ field_iso_file = 'inputfield.fld'
+
+ free_global_memory = -1
+ timers = 2
+&end
+"""
+    (out_p / "psii_dimer_td.in").write_text(inp_text)
+    (out_p / "inputfield.fld").write_text("0.002 0.002 0.001\n0.0 0.0 0.0\n1\n0.10 0.004 0.0 0.0 0.0 0.0 0.20\n")
+
+    frag_meta = {
+        "source_pdb": "3WU2",
+        "pd1_residue": f"{key_pd1[0]}:{key_pd1[1]}",
+        "pd2_residue": f"{key_pd2[0]}:{key_pd2[1]}",
+        "kabsch_rmsd_ang": {"P_D1": round(rms1, 4), "P_D2": round(rms2, 4)},
+        "mg_mg_pdb_ang": round(d_mg_pdb, 4),
+        "mg_mg_fit_ang": round(d_mg_fit, 4),
+        "min_inter_dist_ang": round(min_inter, 4),
+        "n_atom": n_tot,
+        "n_elec": n_elec,
+        "fragments": {
+            "P_D1": list(range(0, n_mon)),
+            "P_D2": list(range(n_mon, n_tot)),
+        },
+    }
+    (out_p / "fragments.json").write_text(json.dumps(frag_meta, indent=2) + "\n")
+    frag_meta["out_dir"] = str(out_p)
+    return frag_meta
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Download and prepare wwPDB Chlorophyll a for LIO-JAX.")
-    ap.add_argument("--out-dir", default="test/LIO_test/25_Chlorophyll_TDDFT")
+    ap = argparse.ArgumentParser(description="Download and prepare wwPDB Chlorophyll a or PSII P680 dimer for LIO-JAX.")
+    ap.add_argument("--out-dir", default="")
     ap.add_argument("--sdf-path", default="")
+    ap.add_argument("--pdb-path", default="")
+    ap.add_argument("--psii-dimer", action="store_true", help="Download 3WU2.pdb and prepare PSII P_D1/P_D2 dimer")
     ap.add_argument("--full-phytol", action="store_true", help="Keep all 137 atoms including C20 phytol tail")
     args = ap.parse_args()
-    info = fetch_and_prepare_chlorophyll(
-        out_dir=args.out_dir,
-        sdf_path=args.sdf_path or None,
-        truncate_phytol=not args.full_phytol,
-    )
-    print(
-        f"[Chlorophyll a] Prepared {info['formula']} ({info['n_atom']} atoms, "
-        f"{info['n_elec']} e-, nco={info['nco']}) in {info['out_dir']} | "
-        f"Mg-N={info['mg_n_dists_ang']} A | min_d={info['min_dist_ang']:.3f} A",
-        flush=True,
-    )
+    if args.psii_dimer:
+        info = fetch_and_prepare_psii_dimer(
+            out_dir=args.out_dir or "test/LIO_test/26_PSII_Dimer_TDDFT",
+            sdf_path=args.sdf_path or None,
+            pdb_path=args.pdb_path or None,
+        )
+        print(
+            f"[PSII P680 Dimer] Prepared {info['n_atom']} atoms ({info['n_elec']} e-) from 3WU2 "
+            f"({info['pd1_residue']} + {info['pd2_residue']}) in {info['out_dir']} | "
+            f"Mg-Mg={info['mg_mg_fit_ang']} A (PDB {info['mg_mg_pdb_ang']} A) | "
+            f"Kabsch RMSD={info['kabsch_rmsd_ang']} A | min_inter={info['min_inter_dist_ang']} A",
+            flush=True,
+        )
+    else:
+        info = fetch_and_prepare_chlorophyll(
+            out_dir=args.out_dir or "test/LIO_test/25_Chlorophyll_TDDFT",
+            sdf_path=args.sdf_path or None,
+            truncate_phytol=not args.full_phytol,
+        )
+        print(
+            f"[Chlorophyll a] Prepared {info['formula']} ({info['n_atom']} atoms, "
+            f"{info['n_elec']} e-, nco={info['nco']}) in {info['out_dir']} | "
+            f"Mg-N={info['mg_n_dists_ang']} A | min_d={info['min_dist_ang']:.3f} A",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

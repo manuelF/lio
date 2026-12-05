@@ -49,7 +49,9 @@ from ..integrals import (
     _expand_shell_pair_primitives,
     _shell_prims_by_l,
     build_coulomb_fit_data,
+    build_lr_exchange_fit_data,
     compute_dipole_integrals,
+    compute_exchange_ri_k,
     compute_nuclear_repulsion,
     compute_one_electron_integrals,
     hermite_e_1d_np,
@@ -63,8 +65,10 @@ from .model import (
     GL_C2,
     ModelConfig,
     _build_sym_modes,
+    apply_lr_exchange_from_space,
     build_streaming_field_nodes,
     eval_neural_xc_potential,
+    space_has_lr_exchange,
     unitary_step,
     unitary_step_orbital,
 )
@@ -599,7 +603,20 @@ def _build_geometry_state(
     xc_cache = build_xc_cache(
         groups, sys.ao_basis, rqm,
         iexch=sys.cfg.iexch, normalize=norm, use_float32=xc_float32,
+        omega_rs=sys.cfg.omega_rs, hf_alpha=sys.cfg.hf_alpha, hf_beta=sys.cfg.hf_beta,
     )
+    exch_full_fit = None
+    exch_lr_fit = None
+    if sys.cfg.hf_alpha > 0.0:
+        exch_full_fit = build_lr_exchange_fit_data(
+            sys.ao_basis, sys.aux_basis, rqm, omega=0.0,
+            rmax=sys.cfg.rmax, rmaxs=sys.cfg.rmaxs, normalize=norm, coulomb_reuse=coulomb,
+        )
+    if sys.cfg.hf_beta > 0.0 and sys.cfg.omega_rs > 0.0:
+        exch_lr_fit = build_lr_exchange_fit_data(
+            sys.ao_basis, sys.aux_basis, rqm, omega=sys.cfg.omega_rs,
+            rmax=sys.cfg.rmax, rmaxs=sys.cfg.rmaxs, normalize=norm, coulomb_reuse=coulomb,
+        )
     if sys.m >= 1024:
         ev_j, ec_j, xl_j = _lowdin_factors_gpu(jnp.asarray(s_mat, dtype=jnp.float64))
         evals_s = np.asarray(ev_j, dtype=np.float64)
@@ -640,6 +657,8 @@ def _build_geometry_state(
         "dip_ao": dip_ao,
         "coulomb": coulomb,
         "xc_cache": xc_cache,
+        "exch_full_fit": exch_full_fit,
+        "exch_lr_fit": exch_lr_fit,
     }
 
 
@@ -678,6 +697,28 @@ def _eval_fock_and_energy_at_geom(
             axis=0,
         )
 
+    # Exact complex-Hermitian hybrid / range-separated RI-K exchange
+    e_hfx = 0.0
+    has_full = (sys.cfg.hf_alpha > 0.0) and (gst.get("exch_full_fit") is not None)
+    has_lr = (sys.cfg.hf_beta > 0.0) and (gst.get("exch_lr_fit") is not None)
+    if has_full or has_lr:
+        f_ao_c = f_ao.astype(np.complex128)
+        spin_sc = 1.0 / float(sys.occ_scale)
+        for s_i in range(p_ao_spin.shape[0]):
+            p_s = jnp.asarray(p_ao_spin[s_i], dtype=jnp.complex128)
+            k_tot_s = np.zeros((m, m), dtype=np.complex128)
+            if has_full:
+                k_tot_s += float(sys.cfg.hf_alpha) * np.asarray(
+                    compute_exchange_ri_k(gst["exch_full_fit"], rho_s=p_s), dtype=np.complex128
+                )
+            if has_lr:
+                k_tot_s += float(sys.cfg.hf_beta) * np.asarray(
+                    compute_exchange_ri_k(gst["exch_lr_fit"], rho_s=p_s), dtype=np.complex128
+                )
+            f_ao_c[s_i] = f_ao_c[s_i] - spin_sc * k_tot_s
+            e_hfx += -0.5 * spin_sc * float(np.real(np.sum(np.conj(p_ao_spin[s_i]) * k_tot_s)))
+        f_ao = f_ao_c
+
     # External electric field contribution to Fock (`V_ext = +E . r` in atomic units, matching LIO)
     # Wait: check sign! Dipole mu = sum_A Z_A R_A - Tr[P r], interaction energy = -mu . E = -sum_A Z_A R_A . E + Tr[P (E . r)]
     if float(np.max(np.abs(e_field))) > 1e-16:
@@ -691,7 +732,7 @@ def _eval_fock_and_energy_at_geom(
     dip_debye = dip_au * DEBYE_LIO
 
     # Internal KS energy (excluding -mu.E so field-free E_el + E_kin is exact conserved energy!)
-    e_el = gst["e_nuc"] + e_1e + e_coul + e_xc
+    e_el = gst["e_nuc"] + e_1e + e_coul + e_xc + e_hfx
     return f_ao, e_el, dip_debye
 
 
@@ -1164,6 +1205,8 @@ def _eval_diabatic_geometry_point(
             "dip_ao": np.asarray(sys.dip_dense_ao, dtype=np.float64),
             "coulomb": sys.coulomb,
             "xc_cache": sys.xc_cache,
+            "exch_full_fit": sys.exch_full_fit,
+            "exch_lr_fit": sys.exch_lr_fit,
         }
         own_gst = False
     else:
@@ -1182,6 +1225,7 @@ def _eval_diabatic_geometry_point(
         f_ao, e_el, dip_debye = _eval_fock_and_energy_at_geom(
             sys, gst, p_ao.astype(np.complex128), np.zeros(3, dtype=np.float64)
         )
+        f_ao = np.real(f_ao)
 
         # Compute F_MO on GPU for large M (if active_window + nco_list given, avoid computing unused full M x M blocks!)
         if use_gpu:
@@ -1453,11 +1497,15 @@ def _solve_cpks_cg_jax(
     sw = sqrt_w[None, ...] if is_b else sqrt_w
     sum_axes = (-3, -2, -1)
 
+    has_lr_ex = cfg.use_lr_exchange and space_has_lr_exchange(space)
+
     def _matvec(y: jax.Array) -> jax.Array:
         dr = sw * y
         df_hxc, _ = eval_neural_xc_potential(
             params, cfg, space, b_sym, dr.astype(work_rdt), mem=None, include_hartree=cfg.use_exact_hartree
         )
+        if has_lr_ex:
+            df_hxc = df_hxc + apply_lr_exchange_from_space(space, dr.astype(work_rdt))
         return y + sw * df_hxc.astype(jnp.float64)
 
     rhs = -sw * v_pert
@@ -1999,11 +2047,14 @@ def solve_adiabatic_ground_state_at_q(
     def _run_scf(_):
         # 1. Unconditionally convergent SPD-CG linear-response CPKS solution
         dr = _solve_cpks_cg_jax(params, cfg, space, b_sym, sqrt_w, v_q, n_iter=max(16, n_scf * 2))
+        has_lr_ex = cfg.use_lr_exchange and space_has_lr_exchange(space)
         # 2. Exact damped nonlinear SCF polish (converges finite-q0 nonlinear eigenstates to ~1e-11!)
         def _polish(dr_cur, _):
             df_c, _ = eval_neural_xc_potential(
                 params, cfg, space, b_sym, dr_cur.astype(work_rdt), mem=None, include_hartree=cfg.use_exact_hartree
             )
+            if has_lr_ex:
+                df_c = df_c + apply_lr_exchange_from_space(space, dr_cur.astype(work_rdt))
             rho_p, _ = _occ_from_h(f0_diag + df_c.astype(jnp.float64) + v_q)
             dr_next = 0.5 * (rho_p - rho0_ref) + 0.5 * dr_cur
             return dr_next, None
@@ -2012,6 +2063,8 @@ def solve_adiabatic_ground_state_at_q(
         df_fin, _ = eval_neural_xc_potential(
             params, cfg, space, b_sym, dr_pol.astype(work_rdt), mem=None, include_hartree=cfg.use_exact_hartree
         )
+        if has_lr_ex:
+            df_fin = df_fin + apply_lr_exchange_from_space(space, dr_pol.astype(work_rdt))
         rho_fin, psi_fin = _occ_from_h(f0_diag + df_fin.astype(jnp.float64) + v_q)
         return rho_fin.astype(jnp.complex128), psi_fin.astype(jnp.complex128)
 
@@ -2046,8 +2099,12 @@ def _rollout_vibronic_core(
     adiabatic_init: bool = True,
     check_invariants_every: int = 50,
     record_coords: bool = False,
+    gamma_bath_au: float = 0.0,
+    bath_temp_k: float = 300.0,
+    rng_seed: int = 0,
+    pair_bath_noise: bool = False,
 ) -> dict[str, Any]:
-    """Unified single- and BLAS-3 batched symplectic Velocity-Verlet + `GL4-IP` Vibronic-Ehrenfest core.
+    """Unified single- and BLAS-3 batched symplectic Velocity-Verlet / BAOAB Langevin + `GL4-IP` Vibronic-Ehrenfest core.
 
     Key precision & speed features:
       - FSAL (`df0_cached`) eliminates the 4th redundant `eval_neural_xc_potential` call per step!
@@ -2061,9 +2118,15 @@ def _rollout_vibronic_core(
     work_rdt = jnp.float32 if cfg.precision in ("fp32", "fp32_ns64", "fp32_psi64") else jnp.float64
     work_cdt = jnp.complex64 if work_rdt == jnp.float32 else jnp.complex128
     state_cdt = jnp.complex64 if cfg.precision == "fp32" else jnp.complex128
+    has_lr_exch = cfg.use_lr_exchange and space_has_lr_exchange(space)
     b_sym = _build_sym_modes(params, cfg).astype(work_rdt)
     dt = float(cfg.dt_macro)
     sign = float(cfg.sign)
+    use_bath = float(gamma_bath_au) > 0.0
+    c1_ou = math.exp(-float(gamma_bath_au) * dt) if use_bath else 1.0
+    c2_ou = math.sqrt(max(0.0, KB_HARTREE_PER_K * float(bath_temp_k) * (1.0 - c1_ou * c1_ou))) if use_bath else 0.0
+    bath_key = jax.random.PRNGKey(int(rng_seed))
+    n_k = int(vib.n_modes)
     q_half = (int(e_full_nodes.shape[1]) - 1) // 2
     n_macro = int(e_full_nodes.shape[0])
     occ_scale = float(space.occ_scale)
@@ -2160,6 +2223,8 @@ def _rollout_vibronic_core(
         df_hxc_w, _ = eval_neural_xc_potential(
             params, cfg, space, b_sym, dr.astype(work_rdt), mem=None, include_hartree=cfg.use_exact_hartree
         )
+        if has_lr_exch:
+            df_hxc_w = df_hxc_w + apply_lr_exchange_from_space(space, dr.astype(work_rdt))
         df_hxc = df_hxc_w.astype(jnp.float64)
 
         sum_el_axes = (-3, -2, -1)
@@ -2296,16 +2361,31 @@ def _rollout_vibronic_core(
 
                 p_half = p_c + (0.5 * dt) * f_c
                 q_mid = q_c + (0.5 * dt) * p_half
-                h_vib, h_vib_dot = _make_h_vib_and_dot(q_mid, p_half)
+                if use_bath:
+                    k_step = jax.random.fold_in(bath_key, step_i)
+                    if is_batched and pair_bath_noise:
+                        eta_h = jax.random.normal(k_step, (bs // 2, n_k), dtype=jnp.float64)
+                        eta = jnp.concatenate([eta_h, eta_h], axis=0)
+                    elif is_batched:
+                        eta = jax.random.normal(k_step, (bs, n_k), dtype=jnp.float64)
+                    else:
+                        eta = jax.random.normal(k_step, (n_k,), dtype=jnp.float64)
+                    p_after = c1_ou * p_half + c2_ou * eta
+                    p_el = 0.5 * (p_half + p_after)
+                else:
+                    p_after = p_half
+                    p_el = p_half
+                h_vib, h_vib_dot = _make_h_vib_and_dot(q_mid, p_el)
 
                 (psi_n, mem_n), (dip_el, _, rho_re_n) = unitary_step_orbital(
                     params, cfg, space, b_sym, prop_mask, (psi, mem), vp,
-                    h_extra=h_vib, h_extra_dot=h_vib_dot, df0_cached=df_c, is_hole=is_hole,
+                    h_extra=h_vib, h_extra_dot=h_vib_dot,
+                    df0_cached=(None if has_lr_exch else df_c), is_hole=is_hole,
                 )
 
-                q_n = q_c + dt * p_half
+                q_n = q_mid + (0.5 * dt) * p_after
                 f_n, e_el_n, df_n = _eval_force_energy_and_df(rho_re_n, q_n, e_end)
-                p_n = p_half + (0.5 * dt) * f_n
+                p_n = p_after + (0.5 * dt) * f_n
                 e_nuc_n = _nuc_energy(q_n, p_n)
                 if is_batched:
                     dip_n = dip_el + jnp.einsum("bk,kd->bd", q_n, z_eff_64) * DEBYE_LIO
@@ -2365,17 +2445,32 @@ def _rollout_vibronic_core(
 
                 p_half = p_c + (0.5 * dt) * f_c
                 q_mid = q_c + (0.5 * dt) * p_half
-                h_vib, h_vib_dot = _make_h_vib_and_dot(q_mid, p_half)
+                if use_bath:
+                    k_step = jax.random.fold_in(bath_key, step_i)
+                    if is_batched and pair_bath_noise:
+                        eta_h = jax.random.normal(k_step, (bs // 2, n_k), dtype=jnp.float64)
+                        eta = jnp.concatenate([eta_h, eta_h], axis=0)
+                    elif is_batched:
+                        eta = jax.random.normal(k_step, (bs, n_k), dtype=jnp.float64)
+                    else:
+                        eta = jax.random.normal(k_step, (n_k,), dtype=jnp.float64)
+                    p_after = c1_ou * p_half + c2_ou * eta
+                    p_el = 0.5 * (p_half + p_after)
+                else:
+                    p_after = p_half
+                    p_el = p_half
+                h_vib, h_vib_dot = _make_h_vib_and_dot(q_mid, p_el)
 
                 (rho_n, mem_n), (dip_el, _) = unitary_step(
                     params, cfg, space, b_sym, (rho, mem), vp,
-                    h_extra=h_vib, h_extra_dot=h_vib_dot, df0_cached=df_c,
+                    h_extra=h_vib, h_extra_dot=h_vib_dot,
+                    df0_cached=(None if has_lr_exch else df_c),
                 )
 
-                q_n = q_c + dt * p_half
+                q_n = q_mid + (0.5 * dt) * p_after
                 rho_re_n = jnp.real(rho_n.astype(jnp.complex128))
                 f_n, e_el_n, df_n = _eval_force_energy_and_df(rho_re_n, q_n, e_end)
-                p_n = p_half + (0.5 * dt) * f_n
+                p_n = p_after + (0.5 * dt) * f_n
                 e_nuc_n = _nuc_energy(q_n, p_n)
                 if is_batched:
                     dip_n = dip_el + jnp.einsum("bk,kd->bd", q_n, z_eff_64) * DEBYE_LIO
@@ -2468,8 +2563,11 @@ def rollout_vibronic_ehrenfest(
     adiabatic_init: bool = True,
     check_invariants_every: int = 50,
     record_coords: bool = False,
+    gamma_bath_au: float = 0.0,
+    bath_temp_k: float = 300.0,
+    rng_seed: int = 0,
 ) -> dict[str, Any]:
-    """Tier-2 Fused GPU Symplectic Velocity-Verlet + `GL4-IP` Vibronic-Ehrenfest Rollout."""
+    """Tier-2 Fused GPU Symplectic Velocity-Verlet / BAOAB Langevin + `GL4-IP` Vibronic-Ehrenfest Rollout."""
     q_init = jnp.zeros((vib.n_modes,), dtype=jnp.float64) if q0 is None else jnp.asarray(q0, dtype=jnp.float64)
     p_init = jnp.zeros((vib.n_modes,), dtype=jnp.float64) if p0 is None else jnp.asarray(p0, dtype=jnp.float64)
     return _rollout_vibronic_core(
@@ -2481,6 +2579,9 @@ def rollout_vibronic_ehrenfest(
         adiabatic_init=adiabatic_init,
         check_invariants_every=check_invariants_every,
         record_coords=record_coords,
+        gamma_bath_au=gamma_bath_au,
+        bath_temp_k=bath_temp_k,
+        rng_seed=rng_seed,
     )
 
 
@@ -2504,6 +2605,10 @@ def rollout_vibronic_ehrenfest_batched(
     adiabatic_init: bool = True,
     check_invariants_every: int = 50,
     record_coords: bool = False,
+    gamma_bath_au: float = 0.0,
+    bath_temp_k: float = 300.0,
+    rng_seed: int = 0,
+    pair_bath_noise: bool = False,
 ) -> dict[str, Any]:
     """Native BLAS-3 GPU Batched Vibronic-Ehrenfest Rollout (`8x-18x` faster than `jax.vmap`!).
 
@@ -2525,6 +2630,10 @@ def rollout_vibronic_ehrenfest_batched(
         adiabatic_init=adiabatic_init,
         check_invariants_every=check_invariants_every,
         record_coords=record_coords,
+        gamma_bath_au=gamma_bath_au,
+        bath_temp_k=bath_temp_k,
+        rng_seed=rng_seed,
+        pair_bath_noise=pair_bath_noise,
     )
 
 
@@ -2546,6 +2655,7 @@ def rollout_vibronic_thermal_ensemble(
     subtract_thermal_bg: bool = True,
     batch_size: int = 16,
     q_sub: int = 16,
+    gamma_bath_au: float = 0.0,
 ) -> dict[str, Any]:
     """Run a native BLAS-3 batched `T`-Kelvin vibronic Ehrenfest ensemble on GPU.
 
@@ -2594,6 +2704,10 @@ def rollout_vibronic_thermal_ensemble(
                 adiabatic_init=False,
                 check_invariants_every=chk_ev,
                 record_coords=False,
+                gamma_bath_au=gamma_bath_au,
+                bath_temp_k=temp_k,
+                rng_seed=seed + 1009,
+                pair_bath_noise=True,
             )
             dips_f = res["dipoles"][:n_cur]
             dips_bg = res["dipoles"][n_cur:]
@@ -2617,6 +2731,9 @@ def rollout_vibronic_thermal_ensemble(
                 adiabatic_init=True,
                 check_invariants_every=chk_ev,
                 record_coords=False,
+                gamma_bath_au=gamma_bath_au,
+                bath_temp_k=temp_k,
+                rng_seed=seed + 1009,
             )
             dips_f = res["dipoles"]
             return (
