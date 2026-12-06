@@ -132,9 +132,10 @@ def evaluate_lio_energy_and_forces(
         )
         init_rho = project_density_lowdin(prev_scf.s_mat, s_new, prev_scf.rho_a, prev_scf.rho_b)
 
+    cfg_base = replace(cfg, exact_xc_grid_grad=True)
     if init_rho is None and flip_atoms is not None and nunp_hs is not None and cfg.open_shell:
         res_hs, res, _ = run_broken_symmetry_scf(
-            cfg, geom, ao_basis, aux_basis, flip_atoms=flip_atoms, nunp_hs=nunp_hs, workdir=workdir
+            cfg_base, geom, ao_basis, aux_basis, flip_atoms=flip_atoms, nunp_hs=nunp_hs, workdir=workdir
         )
         res_hs.coulomb = None
         res_hs.xc_cache_final = None
@@ -146,7 +147,7 @@ def evaluate_lio_energy_and_forces(
             res_hs.hubbard_u_spec.s_half_sub_j = None
         del res_hs
     else:
-        cfg_run = replace(cfg, bs_spin_atoms=None) if init_rho is not None else cfg
+        cfg_run = replace(cfg_base, bs_spin_atoms=None) if init_rho is not None else cfg_base
         res = run_scf(
             cfg_run, geom, ao_basis, aux_basis, workdir=workdir, init_rho_override=init_rho
         )
@@ -178,6 +179,10 @@ def evaluate_lio_energy_and_forces(
         normalize=cfg.norm,
         dftd3=cfg.dftd3,
         hubbard_u_spec=res.hubbard_u_spec,
+        pcm_cavity=res.pcm_cavity,
+        pcm_charges=res.pcm_charges,
+        dft_groups_final=res.dft_groups_final,
+        exact_xc_grid_grad=True,
     )
     forces = -grad_qm  # Forces = -dE/dR (Ha/Bohr)
     # Release heavy GPU integral/grid buffers so multi-step optimization & NEB stay strictly within VRAM
@@ -187,6 +192,7 @@ def evaluate_lio_energy_and_forces(
     res.dft_groups_final = None
     res.exch_lr_fit = None
     res.exch_full_fit = None
+    res.pcm_cavity = None
     if res.hubbard_u_spec is not None:
         res.hubbard_u_spec.s_half_sub_j = None
     gc.collect()

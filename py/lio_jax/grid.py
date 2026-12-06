@@ -53,6 +53,9 @@ class GridGroup:
     shell_indices: np.ndarray # (n_sh_grp,) int32 global AO shell indices
     local_nuclei: np.ndarray  # (n_nuc_grp,) int32 unique atom indices owning local functions
     is_gpu_group: bool
+    point_atom: np.ndarray | None = None        # (npts,) int32 parent atom owning each grid point
+    raw_quad_weights: np.ndarray | None = None  # (npts,) float64 w_rad * w_ang before Becke weight
+    rm_atom: np.ndarray | None = None           # (natom,) float64 atomic Bragg-Slater radii used for Becke
 
 
 # ---------------------------------------------------------------------------
@@ -749,6 +752,8 @@ def build_dft_grid(
             nz = w_final != 0.0
             pts_g = pts_g[nz]
             w_final = w_final[nz]
+            w0_g = w0_g[nz]
+            home_g = home_g[nz]
 
         if len(pts_g) == 0:
             continue
@@ -761,7 +766,128 @@ def build_dft_grid(
                 shell_indices=sh_g,
                 local_nuclei=nuc_g,
                 is_gpu_group=is_gpu,
+                point_atom=np.ascontiguousarray(home_g, dtype=np.int32),
+                raw_quad_weights=np.ascontiguousarray(w0_g, dtype=np.float64),
+                rm_atom=rm_atom,
             )
         )
 
     return groups
+
+
+@jax.jit
+def _becke_weight_grad_chunk_gpu(
+    u_rel: jax.Array,      # (P, 3) float64 fixed offset r_p - R_{home(p)}
+    home_c: jax.Array,     # (P,) int32 home atom index
+    weight_e: jax.Array,   # (P,) float64 w_rad * w_ang * e_xc(r_p) (0 on padded rows)
+    loc_gidx: jax.Array,   # (K_loc,) int32 local nuclei indices (-1 on padded cols)
+    all_pos: jax.Array,    # (N_atom, 3) float64 nuclear coordinates
+    all_rm: jax.Array,     # (N_atom,) float64 atomic Becke radii
+) -> jax.Array:
+    """Exact VJP gradient `sum_p weight_e[p] * d(w_Becke(R_{home(p)} + u_p; R)) / dR` -> `(N_atom, 3)`."""
+    valid_l = loc_gidx >= 0
+    safe_lg = jnp.where(valid_l, loc_gidx, 0)
+    k_loc = loc_gidx.shape[0]
+    eye_l = jnp.eye(k_loc, dtype=bool)
+    loc_rm = all_rm[safe_lg]
+    chi = loc_rm[:, None] / loc_rm[None, :]
+    u_ij = (chi - 1.0) / (chi + 1.0)
+    a_ij = u_ij / (u_ij * u_ij - 1.0)
+
+    h_rm = all_rm[home_c]
+    chi_h = h_rm[:, None] / loc_rm[None, :]
+    u_h = (chi_h - 1.0) / (chi_h + 1.0)
+    a_h = u_h / (u_h * u_h - 1.0)
+
+    def _poly3(x: jax.Array) -> jax.Array:
+        x1 = 1.5 * x - 0.5 * x * x * x
+        x2 = 1.5 * x1 - 0.5 * x1 * x1 * x1
+        x3 = 1.5 * x2 - 0.5 * x2 * x2 * x2
+        return 0.5 * (1.0 - x3)
+
+    def _safe_norm(v: jax.Array) -> jax.Array:
+        d2 = jnp.sum(v * v, axis=-1)
+        return jnp.where(d2 > 1e-28, jnp.sqrt(jnp.where(d2 > 1e-28, d2, 1.0)), 0.0)
+
+    def _scalar_becke_energy(pos: jax.Array) -> jax.Array:
+        pts = pos[home_c] + u_rel                           # (P, 3) moves rigidly with home atom!
+        loc_pos = pos[safe_lg]                              # (K_loc, 3)
+        dist_pl = _safe_norm(pts[:, None, :] - loc_pos[None, :, :])  # (P, K_loc)
+        dist_ll = _safe_norm(loc_pos[:, None, :] - loc_pos[None, :, :])  # (K_loc, K_loc)
+        safe_ll = jnp.where(eye_l | (dist_ll <= 1e-14), 1.0, dist_ll)
+
+        mu = (dist_pl[:, :, None] - dist_pl[:, None, :]) / safe_ll[None, :, :]
+        nu = mu + a_ij[None, :, :] * (1.0 - mu * mu)
+        s_ij = jnp.where(eye_l[None, :, :] | (~valid_l[None, None, :]), 1.0, _poly3(nu))
+        p_cells = jnp.where(valid_l[None, :], jnp.prod(s_ij, axis=-1), 0.0)  # (P, K_loc)
+        p_total = jnp.sum(p_cells, axis=-1)
+
+        match = (home_c[:, None] == loc_gidx[None, :]) & valid_l[None, :]
+        has_own = jnp.any(match, axis=-1)
+        p_in = jnp.sum(jnp.where(match, p_cells, 0.0), axis=-1)
+
+        # Fallback if home atom not in loc_gidx
+        h_pos = pos[home_c]
+        d_ph = _safe_norm(u_rel)  # |pts - h_pos| == |u_rel| (constant!)
+        d_hl = _safe_norm(h_pos[:, None, :] - loc_pos[None, :, :])
+        s_hl = jnp.where(d_hl > 1e-14, d_hl, 1.0)
+        mu_h = (d_ph[:, None] - dist_pl) / s_hl
+        nu_h = mu_h + a_h * (1.0 - mu_h * mu_h)
+        s_h = jnp.where(valid_l[None, :], _poly3(nu_h), 1.0)
+        p_out = jnp.prod(s_h, axis=-1)
+
+        p_own = jnp.where(has_own, p_in, p_out)
+        bw = jnp.where(p_total > 1e-30, p_own / jnp.where(p_total > 1e-30, p_total, 1.0), 0.0)
+        return jnp.sum(weight_e * bw)
+
+    return jax.grad(_scalar_becke_energy)(all_pos)
+
+
+def compute_becke_weight_gradient(
+    groups: list[GridGroup],
+    rqm: np.ndarray,
+    eps_xc_per_group: list[np.ndarray],
+) -> np.ndarray:
+    """Compute exact analytical Becke partition-weight gradient `sum_p w_0 e_xc d(w_Becke)/dR (natom, 3)`."""
+    natom = len(rqm)
+    if natom <= 1 or not groups:
+        return np.zeros((natom, 3), dtype=np.float64)
+
+    rm_atom = groups[0].rm_atom
+    assert rm_atom is not None, "GridGroup missing rm_atom metadata for Becke gradient."
+    rqm_j = jnp.asarray(rqm, dtype=jnp.float64)
+    rm_j = jnp.asarray(rm_atom, dtype=jnp.float64)
+    grad_acc = jnp.zeros((natom, 3), dtype=jnp.float64)
+
+    # Bucket groups by local-nuclei capacity to minimize XLA recompilations and bound VRAM <= 64 MiB
+    by_k: dict[int, list[tuple[GridGroup, np.ndarray]]] = {}
+    for g, e_xc in zip(groups, eps_xc_per_group):
+        if len(g.points) == 0 or g.point_atom is None or g.raw_quad_weights is None:
+            continue
+        n_loc = len(g.local_nuclei)
+        k_cap = 16 if n_loc <= 16 else (32 if n_loc <= 32 else (64 if n_loc <= 64 else ((n_loc + 63) // 64) * 64))
+        by_k.setdefault(k_cap, []).append((g, e_xc))
+
+    for k_cap, items in by_k.items():
+        p_blk = 2048
+        while p_blk > 128 and (p_blk * k_cap * k_cap * 8 > 48 * 1024 * 1024):
+            p_blk //= 2
+        for g, e_xc in items:
+            assert g.point_atom is not None and g.raw_quad_weights is not None
+            n_pts = len(g.points)
+            u_rel_g = g.points - rqm[g.point_atom]
+            w_e_g = g.raw_quad_weights * e_xc
+            lg_pad = np.full((k_cap,), -1, dtype=np.int32)
+            lg_pad[: len(g.local_nuclei)] = g.local_nuclei
+            lg_j = jnp.asarray(lg_pad, dtype=jnp.int32)
+            for s0 in range(0, n_pts, p_blk):
+                s1 = min(s0 + p_blk, n_pts)
+                cur = s1 - s0
+                u_pad = np.zeros((p_blk, 3), dtype=np.float64); u_pad[:cur] = u_rel_g[s0:s1]
+                h_pad = np.zeros((p_blk,), dtype=np.int32); h_pad[:cur] = g.point_atom[s0:s1]
+                we_pad = np.zeros((p_blk,), dtype=np.float64); we_pad[:cur] = w_e_g[s0:s1]
+                grad_acc = grad_acc + _becke_weight_grad_chunk_gpu(
+                    jnp.asarray(u_pad), jnp.asarray(h_pad), jnp.asarray(we_pad), lg_j, rqm_j, rm_j
+                )
+
+    return np.asarray(grad_acc, dtype=np.float64)

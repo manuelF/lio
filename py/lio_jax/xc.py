@@ -27,9 +27,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .basis import BasisSetData
-from .constants import ANG_DEG, INV_SQRT3
-from .grid import GridGroup
+from .basis import BasisSetData, cartesian_axial_scale
+from .constants import ANG_DEG, CARTESIAN_POWERS, INV_SQRT3
+from .grid import GridGroup, compute_becke_weight_gradient
 from .xc_pallas import (
     PallasSparseXCData,
     build_pallas_sparse_data,
@@ -217,7 +217,7 @@ def _reconstruct_l_shells(
             four * th * vy * vz2 - two * tg * vy,
         ], axis=-1)
 
-    else:
+    elif l_val == 2:
         eta = jnp.asarray(INV_SQRT3 if normalize else 1.0, dtype=dtype)
         vxy = vx * vy
         vxz = vx * vz
@@ -301,6 +301,48 @@ def _reconstruct_l_shells(
             eta * (four * th * vz2 * vyz - four * tg * vyz),
         ], axis=-1)
 
+    elif l_val == 3:
+        pows3 = jnp.asarray(CARTESIAN_POWERS[3], dtype=jnp.int32)
+        scls3 = jnp.asarray(
+            [cartesian_axial_scale(p) if normalize else 1.0 for p in CARTESIAN_POWERS[3]],
+            dtype=dtype,
+        )
+        one = jnp.asarray(1.0, dtype=dtype)
+        zero = jnp.asarray(0.0, dtype=dtype)
+        three = jnp.asarray(3.0, dtype=dtype)
+
+        def _p1d(lv_arr: jax.Array, vf: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+            l0 = (lv_arr == 0)[None, None, :]
+            l1 = (lv_arr == 1)[None, None, :]
+            l2 = (lv_arr == 2)[None, None, :]
+            l3 = (lv_arr == 3)[None, None, :]
+            vv = vf[..., None]
+            pf = jnp.where(l0, one, jnp.where(l1, vv, jnp.where(l2, vv * vv, vv * vv * vv)))
+            df = jnp.where(l1, one, jnp.where(l2, two * vv, jnp.where(l3, three * vv * vv, zero)))
+            d2f = jnp.where(l2, two, jnp.where(l3, six * vv, zero))
+            return pf, df, d2f
+
+        px, dx, d2x = _p1d(pows3[:, 0], vx)
+        py, dy, d2y = _p1d(pows3[:, 1], vy)
+        pz, dz, d2z = _p1d(pows3[:, 2], vz)
+        eta3 = scls3[None, None, :]
+        t3, tg3, th3 = t[..., None], tg[..., None], th[..., None]
+        vx3, vy3, vz3 = vx[..., None], vy[..., None], vz[..., None]
+
+        phi = eta3 * px * py * pz * t3
+        gx = eta3 * (py * pz) * (dx * t3 - two * vx3 * px * tg3)
+        gy = eta3 * (px * pz) * (dy * t3 - two * vy3 * py * tg3)
+        gz = eta3 * (px * py) * (dz * t3 - two * vz3 * pz * tg3)
+        hxx = eta3 * (py * pz) * (d2x * t3 - two * (two * vx3 * dx + px) * tg3 + four * vx3 * vx3 * px * th3)
+        hyy = eta3 * (px * pz) * (d2y * t3 - two * (two * vy3 * dy + py) * tg3 + four * vy3 * vy3 * py * th3)
+        hzz = eta3 * (px * py) * (d2z * t3 - two * (two * vz3 * dz + pz) * tg3 + four * vz3 * vz3 * pz * th3)
+        hxy = eta3 * pz * (dx * dy * t3 - two * (vx3 * px * dy + vy3 * dx * py) * tg3 + four * vx3 * vy3 * px * py * th3)
+        hxz = eta3 * py * (dx * dz * t3 - two * (vx3 * px * dz + vz3 * dx * pz) * tg3 + four * vx3 * vz3 * px * pz * th3)
+        hyz = eta3 * px * (dy * dz * t3 - two * (vy3 * py * dz + vz3 * dy * pz) * tg3 + four * vy3 * vz3 * py * pz * th3)
+
+    else:
+        raise ValueError(f"Unsupported l_val={l_val} in _reconstruct_l_shells")
+
     p_len = points.shape[0]
     m_len = sh_centers.shape[0] * ANG_DEG[l_val]
     phi4 = jnp.stack([
@@ -367,15 +409,18 @@ def _reconstruct_sparse_tile(
     one = jnp.asarray(1.0, dtype=dtype)
     zero = jnp.asarray(0.0, dtype=dtype)
     two = jnp.asarray(2.0, dtype=dtype)
+    three = jnp.asarray(3.0, dtype=dtype)
     four = jnp.asarray(4.0, dtype=dtype)
+    six = jnp.asarray(6.0, dtype=dtype)
 
     def _pow_1d(l_vec: jax.Array, vf: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         l0 = (l_vec == 0)[None, :]
         l1 = (l_vec == 1)[None, :]
         l2 = (l_vec == 2)[None, :]
-        pf = jnp.where(l0, one, jnp.where(l1, vf, vf * vf))
-        df = jnp.where(l1, one, jnp.where(l2, two * vf, zero))
-        d2f = jnp.where(l2, two, zero)
+        l3 = (l_vec == 3)[None, :]
+        pf = jnp.where(l0, one, jnp.where(l1, vf, jnp.where(l2, vf * vf, vf * vf * vf)))
+        df = jnp.where(l1, one, jnp.where(l2, two * vf, jnp.where(l3, three * vf * vf, zero)))
+        d2f = jnp.where(l2, two, jnp.where(l3, six * vf, zero))
         return pf, df, d2f
 
     px, dx, d2x = _pow_1d(powers[:, 0], vx_f)
@@ -448,6 +493,33 @@ def _precompute_eager_basis_blocks(
         rp = _compute_radial_block(dtype, pts_c, p_ctr, p_exp, p_cof) if p_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
         rd = _compute_radial_block(dtype, pts_c, d_ctr, d_exp, d_cof) if d_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
         return _reconstruct_all_basis_block(normalize, dtype, pts_c, s_ctr, rs, p_ctr, rp, d_ctr, rd)
+
+    return jax.lax.map(_one_blk, pts_blocks)
+
+
+@partial(jax.jit, static_argnames=("normalize", "dtype"))
+def _precompute_eager_basis_blocks_f(
+    normalize: bool,
+    dtype: jnp.dtype,
+    pts_blocks: jax.Array,
+    s_ctr: jax.Array, s_exp: jax.Array, s_cof: jax.Array,
+    p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array,
+    d_ctr: jax.Array, d_exp: jax.Array, d_cof: jax.Array,
+    f_ctr: jax.Array, f_exp: jax.Array, f_cof: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Eagerly materialize `(phi4, hess1, hess2)` including `l = 3` f-shells."""
+    def _one_blk(pts_c: jax.Array):
+        rs = _compute_radial_block(dtype, pts_c, s_ctr, s_exp, s_cof) if s_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        rp = _compute_radial_block(dtype, pts_c, p_ctr, p_exp, p_cof) if p_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        rd = _compute_radial_block(dtype, pts_c, d_ctr, d_exp, d_cof) if d_ctr.shape[0] > 0 else jnp.zeros((3, pts_c.shape[0], 0), dtype=dtype)
+        rf = _compute_radial_block(dtype, pts_c, f_ctr, f_exp, f_cof)
+        p4_spd, h1_spd, h2_spd = _reconstruct_all_basis_block(normalize, dtype, pts_c, s_ctr, rs, p_ctr, rp, d_ctr, rd)
+        p4_f, h1_f, h2_f = _reconstruct_l_shells(3, normalize, dtype, pts_c, f_ctr, rf)
+        return (
+            jnp.concatenate([p4_spd, p4_f], axis=-1),
+            jnp.concatenate([h1_spd, h1_f], axis=-1),
+            jnp.concatenate([h2_spd, h2_f], axis=-1),
+        )
 
     return jax.lax.map(_one_blk, pts_blocks)
 
@@ -616,6 +688,8 @@ def build_xc_cache(
     s_ctr, s_exp, s_cof = _slice_l(0)
     p_ctr, p_exp, p_cof = _slice_l(1)
     d_ctr, d_exp, d_cof = _slice_l(2)
+    has_f_shells = ao_basis.max_l >= 3
+    f_ctr, f_exp, f_cof = _slice_l(3) if has_f_shells else (d_ctr[:0], d_exp[:0], d_cof[:0])
 
     total_pts = sum(len(g.points) for g in groups)
     if total_pts == 0:
@@ -649,12 +723,21 @@ def build_xc_cache(
 
         pts_blocks = jnp.asarray(all_pts.reshape(n_eager_blocks, blk_pts, 3), dtype=dtype)
         w_blocks = jnp.asarray(all_w.reshape(n_eager_blocks, blk_pts), dtype=dtype)
-        e_p4, e_h1, e_h2 = _precompute_eager_basis_blocks(
-            normalize, dtype, pts_blocks,
-            s_ctr, s_exp, s_cof,
-            p_ctr, p_exp, p_cof,
-            d_ctr, d_exp, d_cof,
-        )
+        if has_f_shells:
+            e_p4, e_h1, e_h2 = _precompute_eager_basis_blocks_f(
+                normalize, dtype, pts_blocks,
+                s_ctr, s_exp, s_cof,
+                p_ctr, p_exp, p_cof,
+                d_ctr, d_exp, d_cof,
+                f_ctr, f_exp, f_cof,
+            )
+        else:
+            e_p4, e_h1, e_h2 = _precompute_eager_basis_blocks(
+                normalize, dtype, pts_blocks,
+                s_ctr, s_exp, s_cof,
+                p_ctr, p_exp, p_cof,
+                d_ctr, d_exp, d_cof,
+            )
         if n_eager_blocks == 1:
             return XCCache(
                 m=m, iexch=iexch, normalize=normalize, dtype=dtype, mode="eager_single",
@@ -681,7 +764,7 @@ def build_xc_cache(
             **rs_kw,
         )
 
-    if can_use_pallas_sparse(groups, use_float32):
+    if (not has_f_shells) and can_use_pallas_sparse(groups, use_float32):
         p_data = build_pallas_sparse_data(groups, ao_basis, rqm, normalize=normalize)
         empty_pts = jnp.zeros((0, SCAN_BLOCK_PTS, 3), dtype=dtype)
         empty_w = jnp.zeros((0, SCAN_BLOCK_PTS), dtype=dtype)
@@ -737,6 +820,18 @@ def build_xc_cache(
         if can_cache_rad and tier.rad is not None:
             rem_rad_bytes -= int(tier.rad.size) * elem_bytes
         sparse_tiers_list.append(tier)
+
+    if core_groups and has_f_shells:
+        m_cap_f = max(m, 32)
+        s_cap_f = max(ao_basis.num_shells, 16)
+        t_pts_f = 512 if m_cap_f <= 512 else 256
+        sparse_tiers_list.append(
+            _pack_sparse_groups(
+                core_groups, ao_basis, rqm, normalize, dtype, np_dtype,
+                tile_pts=t_pts_f, m_cap=m_cap_f, s_cap=s_cap_f, cache_rad=False,
+            )
+        )
+        core_groups = []
 
     if core_groups:
         core_pts = np.concatenate([g.points for g in core_groups], axis=0).astype(np_dtype)
@@ -2983,4 +3078,452 @@ def evaluate_xc_forces(
     f_mu = np.asarray(f_mu_j)
     grad_qm = np.zeros((natom, 3), dtype=np.float64)
     np.add.at(grad_qm, func_atom, f_mu)
+    return grad_qm
+
+
+# ---------------------------------------------------------------------------
+# Exact Discrete Analytical XC Grid Forces (JGP + Grid-Origin Shift + Becke dw/dR)
+# ---------------------------------------------------------------------------
+
+def _pbe_closed_e_dens_rg_fp64(
+    rho: jax.Array,
+    gamma: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    """Exact FP64 closed-shell PBE / hybrid / ITYH-wPBE energy density `e_xc(rho, gamma) = rho * eps_xc`."""
+    rho_min = 1e-18
+    active = rho >= rho_min
+    rho_s = jnp.where(active, rho, 1.0)
+    gam_s = jnp.where(active, jnp.maximum(gamma, 0.0), 0.0)
+
+    pi32_pbe = 29.608813203268075856503472999628
+    ax = -0.738558766382022405884230032680836
+    uk = 0.804
+    ul = 0.273028573090195
+    gammainv = 32.1639684429148
+    beta = 0.06672455060314922
+    delta = 2.14612633996736
+    m_pi = math.pi
+
+    rho13 = jnp.cbrt(rho_s)
+    fk = math.cbrt(pi32_pbe) * rho13
+    s2 = gam_s / (4.0 * fk * fk * rho_s * rho_s)
+    fxpbe = 1.0 + uk - uk / (1.0 + ul * s2)
+    ex_raw = rho_s * (ax * rho13) * fxpbe
+
+    ex_mask = active & ((rho * rho) > rho_min)
+    ex_dens = jnp.where(ex_mask, ex_raw, 0.0)
+    if hf_alpha > 0.0 or hf_beta > 0.0:
+        ex_dens = (1.0 - float(hf_alpha) - float(hf_beta)) * ex_dens
+        if hf_beta > 0.0 and omega_rs > 0.0:
+            ex_sr = sr_wpbe_x_density_closed_fp64(rho_s, gam_s, omega_rs)
+            ex_dens = ex_dens + float(hf_beta) * jnp.where(ex_mask, ex_sr, 0.0)
+
+    ec_mask = active & (rho >= (rho_min * 1e6))
+    rho_c = jnp.where(ec_mask, rho, 1.0)
+    gam_c = jnp.where(ec_mask, jnp.maximum(gamma, 0.0), 0.0)
+    fk_c = math.cbrt(pi32_pbe) * jnp.cbrt(rho_c)
+    rs = jnp.cbrt(3.0 / (4.0 * m_pi * rho_c))
+    rtrs = jnp.sqrt(rs)
+    sk = jnp.sqrt(4.0 * fk_c / m_pi)
+    t2 = gam_c / (4.0 * sk * sk * rho_c * rho_c)
+    t4 = t2 * t2
+
+    eclda, _ = _gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+    pon = jnp.clip(-eclda * gammainv, 1e-20, 80.0)
+    b = delta / (jnp.exp(pon) - 1.0)
+    b2 = b * b
+    q4 = 1.0 + b * t2
+    q5 = 1.0 + b * t2 + b2 * t4
+    h = (beta / delta) * jnp.log(1.0 + delta * q4 * t2 / q5)
+    ec_dens = jnp.where(ec_mask, rho_c * (eclda + h), 0.0)
+    return ex_dens + ec_dens
+
+
+def _pbe_open_e_dens_rg_fp64(
+    da_in: jax.Array,
+    db_in: jax.Array,
+    gaa_in: jax.Array,
+    gbb_in: jax.Array,
+    gtt_in: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    """Exact FP64 open-shell PBE / hybrid / ITYH-wPBE energy density `e_xc(da, db, gaa, gbb, gtt)`."""
+    rho_min = 1e-18
+    da = jnp.maximum(da_in, 0.0)
+    db = jnp.maximum(db_in, 0.0)
+    active = (da_in > rho_min) | (db_in > rho_min)
+
+    pi32_pbe = 29.608813203268075856503472999628
+    ax = -0.738558766382022405884230032680836
+    uk = 0.804
+    ul = 0.273028573090195
+
+    def _spin_ex_dens(two_d: jax.Array, four_g2: jax.Array) -> jax.Array:
+        m = two_d > rho_min
+        td = jnp.where(m, two_d, 1.0)
+        fg2 = jnp.where(m, jnp.maximum(four_g2, 0.0), 0.0)
+        r13 = jnp.cbrt(td)
+        fk = math.cbrt(pi32_pbe) * r13
+        s2 = fg2 / (4.0 * fk * fk * td * td)
+        fx = 1.0 + uk - uk / (1.0 + ul * s2)
+        ex_pbe = jnp.where(m, 0.5 * td * (ax * r13) * fx, 0.0)
+        if hf_alpha > 0.0 or hf_beta > 0.0:
+            ex_pbe = (1.0 - float(hf_alpha) - float(hf_beta)) * ex_pbe
+            if hf_beta > 0.0 and omega_rs > 0.0:
+                ex_sr = 0.5 * sr_wpbe_x_density_closed_fp64(td, fg2, omega_rs)
+                ex_pbe = ex_pbe + float(hf_beta) * jnp.where(m, ex_sr, 0.0)
+        return ex_pbe
+
+    ex_dens = jnp.where(
+        active,
+        _spin_ex_dens(2.0 * da, 4.0 * gaa_in) + _spin_ex_dens(2.0 * db, 4.0 * gbb_in),
+        0.0,
+    )
+
+    rho = da + db
+    ec_mask = active & (rho >= (rho_min * 1e5))
+    da_c = jnp.where(ec_mask, da, 0.5)
+    db_c = jnp.where(ec_mask, db, 0.5)
+    rho_c = da_c + db_c
+    gtt_c = jnp.where(ec_mask, jnp.maximum(gtt_in, 0.0), 0.0)
+
+    m_pi = math.pi
+    gamma_c = 0.03109069086965489503494086371273
+    beta_c = 0.06672455060314922
+    delta_c = beta_c / gamma_c
+    gam = 0.5198420997897464
+    fzz = 8.0 / (9.0 * gam)
+
+    # Smooth regularization at |zet| -> 1 avoids 0^(-1/3) NaN in autodiff on fully polarized tails
+    zet = jnp.clip((da_c - db_c) / rho_c, -1.0 + 1e-12, 1.0 - 1e-12)
+    opz = 1.0 + zet
+    omz = 1.0 - zet
+    opz2 = opz * opz
+    omz2 = omz * omz
+    opz4 = opz2 * opz2
+    omz4 = omz2 * omz2
+    g = 0.5 * (jnp.cbrt(opz2) + jnp.cbrt(omz2))
+
+    fk = math.cbrt(pi32_pbe) * jnp.cbrt(rho_c)
+    alpha13 = math.cbrt(9.0 * m_pi / 4.0)
+    rs = alpha13 / fk
+    sk = jnp.sqrt(4.0 * fk / m_pi)
+    twoksg = 2.0 * sk * g
+    t2 = gtt_c / (twoksg * twoksg * rho_c * rho_c)
+    t4 = t2 * t2
+
+    rtrs = jnp.sqrt(rs)
+    eu, _ = _gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+    ep, _ = _gcorc(rtrs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
+    alfm, _ = _gcorc(rtrs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
+
+    z2 = zet * zet
+    z4 = z2 * z2
+    f_spin = (jnp.cbrt(opz4) + jnp.cbrt(omz4) - 2.0) / gam
+    ec = eu * (1.0 - f_spin * z4) + ep * f_spin * z4 - alfm * f_spin * (1.0 - z4) / fzz
+
+    g3 = g * g * g
+    pon = jnp.clip(-ec / (g3 * gamma_c), 1e-20, 80.0)
+    b = delta_c / (jnp.exp(pon) - 1.0)
+    b2 = b * b
+    q4 = 1.0 + b * t2
+    q5 = 1.0 + b * t2 + b2 * t4
+    h = g3 * (beta_c / delta_c) * jnp.log(1.0 + delta_c * q4 * t2 / q5)
+    ec_dens = jnp.where(ec_mask, rho_c * (ec + h), 0.0)
+    return ex_dens + ec_dens
+
+
+def _pbe_closed_exc_and_jgp_grad(
+    rho: jax.Array,
+    gx: jax.Array,
+    gy: jax.Array,
+    gz: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Return `(e_xc_dens, v_rho, v_gx, v_gy, v_gz)` in FP64 via exact `jax.value_and_grad`."""
+    gam = gx * gx + gy * gy + gz * gz
+
+    def _pt(r_s, g_s):
+        return _pbe_closed_e_dens_rg_fp64(r_s, g_s, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta)
+
+    e_xc, (v_rho, v_gam) = jax.vmap(jax.value_and_grad(_pt, argnums=(0, 1)))(rho, gam)
+    e_xc = jnp.where(jnp.isfinite(e_xc), e_xc, 0.0)
+    v_rho = jnp.where(jnp.isfinite(v_rho), v_rho, 0.0)
+    v_gam = jnp.where(jnp.isfinite(v_gam), v_gam, 0.0)
+    two_vg = 2.0 * v_gam
+    return e_xc, v_rho, two_vg * gx, two_vg * gy, two_vg * gz
+
+
+def _pbe_open_exc_and_jgp_grad(
+    da: jax.Array,
+    gxa: jax.Array,
+    gya: jax.Array,
+    gza: jax.Array,
+    db: jax.Array,
+    gxb: jax.Array,
+    gyb: jax.Array,
+    gzb: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Return `(e_xc, v_ra, v_gxa, v_gya, v_gza, v_rb, v_gxb, v_gyb, v_gzb)` in FP64."""
+    gaa = gxa * gxa + gya * gya + gza * gza
+    gbb = gxb * gxb + gyb * gyb + gzb * gzb
+    gxt, gyt, gzt = gxa + gxb, gya + gyb, gza + gzb
+    gtt = gxt * gxt + gyt * gyt + gzt * gzt
+
+    def _pt(ra_s, rb_s, gaa_s, gbb_s, gtt_s):
+        return _pbe_open_e_dens_rg_fp64(
+            ra_s, rb_s, gaa_s, gbb_s, gtt_s, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+        )
+
+    e_xc, (v_ra, v_rb, d_gaa, d_gbb, d_gtt) = jax.vmap(
+        jax.value_and_grad(_pt, argnums=(0, 1, 2, 3, 4))
+    )(da, db, gaa, gbb, gtt)
+    e_xc = jnp.where(jnp.isfinite(e_xc), e_xc, 0.0)
+    v_ra = jnp.where(jnp.isfinite(v_ra), v_ra, 0.0)
+    v_rb = jnp.where(jnp.isfinite(v_rb), v_rb, 0.0)
+    d_gaa = jnp.where(jnp.isfinite(d_gaa), d_gaa, 0.0)
+    d_gbb = jnp.where(jnp.isfinite(d_gbb), d_gbb, 0.0)
+    d_gtt = jnp.where(jnp.isfinite(d_gtt), d_gtt, 0.0)
+
+    v_gxa = 2.0 * d_gaa * gxa + 2.0 * d_gtt * gxt
+    v_gya = 2.0 * d_gaa * gya + 2.0 * d_gtt * gyt
+    v_gza = 2.0 * d_gaa * gza + 2.0 * d_gtt * gzt
+    v_gxb = 2.0 * d_gbb * gxb + 2.0 * d_gtt * gxt
+    v_gyb = 2.0 * d_gbb * gyb + 2.0 * d_gtt * gyt
+    v_gzb = 2.0 * d_gbb * gzb + 2.0 * d_gtt * gzt
+    return e_xc, v_ra, v_gxa, v_gya, v_gza, v_rb, v_gxb, v_gyb, v_gzb
+
+
+@partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
+def _exact_jgp_block_closed_gpu(
+    pts_c: jax.Array,      # (P, 3) float64
+    w_c: jax.Array,        # (P,) float64 (0 on padded rows)
+    sh_ctr: jax.Array,     # (S, 3) float64
+    sh_exp: jax.Array,     # (S, K) float64
+    sh_cof: jax.Array,     # (S, K) float64
+    loc_sh: jax.Array,     # (M_loc,) int32
+    powers: jax.Array,     # (M_loc, 3) int32
+    scales: jax.Array,     # (M_loc,) float64 (0 on padded cols)
+    p_loc: jax.Array,      # (M_loc, M_loc) float64
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Exact JGP XC gradient for one local grid chunk -> `(f_mu_loc (M,3), f_home_pt (P,3), e_xc (P,))`."""
+    rad_c = _compute_radial_block(jnp.float64, pts_c, sh_ctr, sh_exp, sh_cof)
+    phi4, hess1, hess2 = _reconstruct_sparse_tile(jnp.float64, pts_c, sh_ctr, rad_c, loc_sh, powers, scales)
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
+    u4 = jnp.matmul(phi4.reshape(4 * p_len, m_len), p_loc, precision=jax.lax.Precision.HIGHEST).reshape(4, p_len, m_len)
+    v0 = u4[0]
+    g1x, g1y, g1z = u4[1], u4[2], u4[3]
+    phi, gx, gy, gz = phi4[0], phi4[1], phi4[2], phi4[3]
+
+    rho = jnp.sum(phi * v0, axis=-1)
+    rgx = 2.0 * jnp.sum(gx * v0, axis=-1)
+    rgy = 2.0 * jnp.sum(gy * v0, axis=-1)
+    rgz = 2.0 * jnp.sum(gz * v0, axis=-1)
+
+    e_xc, v_rho, vgx, vgy, vgz = _pbe_closed_exc_and_jgp_grad(
+        rho, rgx, rgy, rgz, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
+    s_mu = v_rho[:, None] * v0 + vgx[:, None] * g1x + vgy[:, None] * g1y + vgz[:, None] * g1z
+    hv_x = vgx[:, None] * hess1[0] + vgy[:, None] * hess2[0] + vgz[:, None] * hess2[1]
+    hv_y = vgx[:, None] * hess2[0] + vgy[:, None] * hess1[1] + vgz[:, None] * hess2[2]
+    hv_z = vgx[:, None] * hess2[1] + vgy[:, None] * hess2[2] + vgz[:, None] * hess1[2]
+
+    pref = -2.0 * w_c[:, None]
+    fx = pref * (s_mu * gx + v0 * hv_x)
+    fy = pref * (s_mu * gy + v0 * hv_y)
+    fz = pref * (s_mu * gz + v0 * hv_z)
+
+    f_mu_loc = jnp.stack([jnp.sum(fx, axis=0), jnp.sum(fy, axis=0), jnp.sum(fz, axis=0)], axis=-1)
+    f_home_pt = -jnp.stack([jnp.sum(fx, axis=1), jnp.sum(fy, axis=1), jnp.sum(fz, axis=1)], axis=-1)
+    return f_mu_loc, f_home_pt, e_xc
+
+
+@partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
+def _exact_jgp_block_open_gpu(
+    pts_c: jax.Array,
+    w_c: jax.Array,
+    sh_ctr: jax.Array,
+    sh_exp: jax.Array,
+    sh_cof: jax.Array,
+    loc_sh: jax.Array,
+    powers: jax.Array,
+    scales: jax.Array,
+    pa_loc: jax.Array,
+    pb_loc: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Exact open-shell JGP XC gradient -> `(f_mu_loc (M,3), f_home_pt (P,3), e_xc (P,))`."""
+    rad_c = _compute_radial_block(jnp.float64, pts_c, sh_ctr, sh_exp, sh_cof)
+    phi4, hess1, hess2 = _reconstruct_sparse_tile(jnp.float64, pts_c, sh_ctr, rad_c, loc_sh, powers, scales)
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
+    p_ab = jnp.concatenate([pa_loc, pb_loc], axis=1)
+    u4_ab = jnp.matmul(phi4.reshape(4 * p_len, m_len), p_ab, precision=jax.lax.Precision.HIGHEST).reshape(
+        4, p_len, 2 * m_len
+    )
+    u4_a, u4_b = u4_ab[:, :, :m_len], u4_ab[:, :, m_len:]
+    v0a, g1xa, g1ya, g1za = u4_a[0], u4_a[1], u4_a[2], u4_a[3]
+    v0b, g1xb, g1yb, g1zb = u4_b[0], u4_b[1], u4_b[2], u4_b[3]
+    phi, gx, gy, gz = phi4[0], phi4[1], phi4[2], phi4[3]
+
+    da = jnp.sum(phi * v0a, axis=-1)
+    gxa = 2.0 * jnp.sum(gx * v0a, axis=-1)
+    gya = 2.0 * jnp.sum(gy * v0a, axis=-1)
+    gza = 2.0 * jnp.sum(gz * v0a, axis=-1)
+    db = jnp.sum(phi * v0b, axis=-1)
+    gxb = 2.0 * jnp.sum(gx * v0b, axis=-1)
+    gyb = 2.0 * jnp.sum(gy * v0b, axis=-1)
+    gzb = 2.0 * jnp.sum(gz * v0b, axis=-1)
+
+    e_xc, vra, vgxa, vgya, vgza, vrb, vgxb, vgyb, vgzb = _pbe_open_exc_and_jgp_grad(
+        da, gxa, gya, gza, db, gxb, gyb, gzb, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
+
+    s_mu = (
+        vra[:, None] * v0a + vgxa[:, None] * g1xa + vgya[:, None] * g1ya + vgza[:, None] * g1za
+        + vrb[:, None] * v0b + vgxb[:, None] * g1xb + vgyb[:, None] * g1yb + vgzb[:, None] * g1zb
+    )
+    v0_gx = vgxa[:, None] * v0a + vgxb[:, None] * v0b
+    v0_gy = vgya[:, None] * v0a + vgyb[:, None] * v0b
+    v0_gz = vgza[:, None] * v0a + vgzb[:, None] * v0b
+
+    pref = -2.0 * w_c[:, None]
+    fx = pref * (s_mu * gx + v0_gx * hess1[0] + v0_gy * hess2[0] + v0_gz * hess2[1])
+    fy = pref * (s_mu * gy + v0_gx * hess2[0] + v0_gy * hess1[1] + v0_gz * hess2[2])
+    fz = pref * (s_mu * gz + v0_gx * hess2[1] + v0_gy * hess2[2] + v0_gz * hess1[2])
+
+    f_mu_loc = jnp.stack([jnp.sum(fx, axis=0), jnp.sum(fy, axis=0), jnp.sum(fz, axis=0)], axis=-1)
+    f_home_pt = -jnp.stack([jnp.sum(fx, axis=1), jnp.sum(fy, axis=1), jnp.sum(fz, axis=1)], axis=-1)
+    return f_mu_loc, f_home_pt, e_xc
+
+
+def compute_exact_xc_grid_forces(
+    dft_groups: list[GridGroup],
+    ao_basis: BasisSetData,
+    rqm: np.ndarray,
+    rho_a: np.ndarray | jax.Array,
+    rho_b: np.ndarray | jax.Array | None = None,
+    *,
+    normalize: bool = True,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> np.ndarray:
+    """Exact discrete analytical XC gradient `(natom, 3)` including JGP basis, grid-origin shift & Becke `dw/dR`."""
+    natom = len(rqm)
+    if not dft_groups:
+        return np.zeros((natom, 3), dtype=np.float64)
+
+    ra_np = np.asarray(rho_a, dtype=np.float64)
+    rb_np = np.asarray(rho_b, dtype=np.float64) if rho_b is not None else None
+    all_sh_centers = np.asarray(rqm[ao_basis.shell_atom], dtype=np.float64)
+    all_sh_exps = np.asarray(ao_basis.shell_exps, dtype=np.float64)
+    all_sh_coefs = np.asarray(ao_basis.shell_coefs, dtype=np.float64)
+    max_k = all_sh_exps.shape[1]
+
+    grad_qm = np.zeros((natom, 3), dtype=np.float64)
+    f_mu_total = np.zeros((ao_basis.num_functions, 3), dtype=np.float64)
+    eps_xc_per_group: list[np.ndarray] = [np.zeros(len(g.points), dtype=np.float64) for g in dft_groups]
+
+    def _cap_pow2(n: int, step: int = 32) -> int:
+        if n <= step:
+            return step
+        c = step
+        while c < n and c < 256:
+            c *= 2
+        if c < n:
+            c = ((n + 127) // 128) * 128
+        return c
+
+    rs_kw = dict(omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta))
+
+    for g_idx, g in enumerate(dft_groups):
+        n_pts = len(g.points)
+        if n_pts == 0:
+            continue
+        assert g.point_atom is not None, "GridGroup missing point_atom for exact XC grid gradient."
+        fn_t = np.asarray(g.func_indices, dtype=np.int32)
+        if len(fn_t) == 0:
+            continue
+        sh_t = np.unique(ao_basis.func_shell[fn_t]).astype(np.int32)
+        n_f = len(fn_t)
+        n_s = len(sh_t)
+        m_cap = _cap_pow2(n_f, 32)
+        s_cap = _cap_pow2(n_s, 16)
+        p_blk = 1024 if m_cap <= 256 else 512
+
+        ctr_pad = np.zeros((s_cap, 3), dtype=np.float64)
+        exp_pad = np.ones((s_cap, max_k), dtype=np.float64)
+        cof_pad = np.zeros((s_cap, max_k), dtype=np.float64)
+        ctr_pad[:n_s] = all_sh_centers[sh_t]
+        exp_pad[:n_s] = all_sh_exps[sh_t]
+        cof_pad[:n_s] = all_sh_coefs[sh_t]
+
+        lsh_pad = np.zeros((m_cap,), dtype=np.int32)
+        pwr_pad = np.zeros((m_cap, 3), dtype=np.int32)
+        scl_pad = np.zeros((m_cap,), dtype=np.float64)
+        lsh_pad[:n_f] = np.searchsorted(sh_t, ao_basis.func_shell[fn_t]).astype(np.int32)
+        pwr_pad[:n_f] = ao_basis.func_powers[fn_t]
+        scl_pad[:n_f] = ao_basis.func_axial_scale[fn_t] if normalize else 1.0
+
+        pa_pad = np.zeros((m_cap, m_cap), dtype=np.float64)
+        pa_pad[:n_f, :n_f] = ra_np[np.ix_(fn_t, fn_t)]
+        pb_pad = None
+        if rb_np is not None:
+            pb_pad = np.zeros((m_cap, m_cap), dtype=np.float64)
+            pb_pad[:n_f, :n_f] = rb_np[np.ix_(fn_t, fn_t)]
+
+        ctr_j = jnp.asarray(ctr_pad)
+        exp_j = jnp.asarray(exp_pad)
+        cof_j = jnp.asarray(cof_pad)
+        lsh_j = jnp.asarray(lsh_pad)
+        pwr_j = jnp.asarray(pwr_pad)
+        scl_j = jnp.asarray(scl_pad)
+        pa_j = jnp.asarray(pa_pad)
+        pb_j = jnp.asarray(pb_pad) if pb_pad is not None else None
+
+        f_mu_g = np.zeros((n_f, 3), dtype=np.float64)
+        exc_g = eps_xc_per_group[g_idx]
+        for s0 in range(0, n_pts, p_blk):
+            s1 = min(s0 + p_blk, n_pts)
+            cur = s1 - s0
+            pts_pad = np.zeros((p_blk, 3), dtype=np.float64)
+            w_pad = np.zeros((p_blk,), dtype=np.float64)
+            pts_pad[:cur] = g.points[s0:s1]
+            w_pad[:cur] = g.weights[s0:s1]
+
+            if pb_j is None:
+                f_loc_j, f_home_j, exc_j = _exact_jgp_block_closed_gpu(
+                    jnp.asarray(pts_pad), jnp.asarray(w_pad),
+                    ctr_j, exp_j, cof_j, lsh_j, pwr_j, scl_j, pa_j,
+                    **rs_kw,
+                )
+            else:
+                f_loc_j, f_home_j, exc_j = _exact_jgp_block_open_gpu(
+                    jnp.asarray(pts_pad), jnp.asarray(w_pad),
+                    ctr_j, exp_j, cof_j, lsh_j, pwr_j, scl_j, pa_j, pb_j,
+                    **rs_kw,
+                )
+            f_mu_g += np.asarray(f_loc_j[:n_f], dtype=np.float64)
+            np.add.at(grad_qm, g.point_atom[s0:s1], np.asarray(f_home_j[:cur], dtype=np.float64))
+            exc_g[s0:s1] = np.asarray(exc_j[:cur], dtype=np.float64)
+
+        f_mu_total[fn_t] += f_mu_g
+
+    np.add.at(grad_qm, ao_basis.func_atom, f_mu_total)
+    grad_qm += compute_becke_weight_gradient(dft_groups, rqm, eps_xc_per_group)
     return grad_qm

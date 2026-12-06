@@ -22,7 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve, solve_triangular as sp_solve_triangular
 
-from .basis import BasisSetData
+from .basis import BasisSetData, cartesian_axial_scale
 from .boys import boys_all, boys_all_np
 from .constants import ANG_DEG, CARTESIAN_POWERS, INV_SQRT3, PI, PI32, PI5
 from .restart import pack_lower_operator
@@ -124,12 +124,9 @@ def compute_nuclear_repulsion(
 
 
 def _comp_axial_scales(l_val: int, normalize: bool = True) -> tuple[float, ...]:
-    if not normalize or l_val != 2:
+    if not normalize or l_val < 2:
         return (1.0,) * ANG_DEG[l_val]
-    return tuple(
-        INV_SQRT3 if (px == 2 or py == 2 or pz == 2) else 1.0
-        for (px, py, pz) in CARTESIAN_POWERS[2]
-    )
+    return tuple(cartesian_axial_scale(p) for p in CARTESIAN_POWERS[l_val])
 
 
 # ---------------------------------------------------------------------------
@@ -455,7 +452,7 @@ def _sum_point_charges_hermite_batched(
 
 def _shell_prims_by_l(basis: BasisSetData, coords: np.ndarray) -> dict[int, dict[str, np.ndarray]]:
     out: dict[int, dict[str, np.ndarray]] = {}
-    for lv in (0, 1, 2):
+    for lv in range(max(basis.max_l, 2) + 1):
         sh_mask = np.where(basis.shell_l == lv)[0]
         if len(sh_mask) == 0:
             out[lv] = {
@@ -613,7 +610,23 @@ def compute_one_electron_integrals(
     mm_pos_parts: list[np.ndarray] = []
     mm_exp_parts: list[np.ndarray] = []
 
-    for l_a in (0, 1, 2):
+    def _sum_charges_hi_np(l_ab: int, pos_p: np.ndarray, exp_p: np.ndarray, r_chg: np.ndarray, q_chg: np.ndarray) -> dict[tuple[int, int, int], np.ndarray]:
+        tuv_hi = tuple(
+            (t, u, tot - t - u) for tot in range(l_ab + 1) for t in range(tot + 1) for u in range(tot - t + 1)
+        )
+        out_r = {k: np.zeros(len(exp_p), dtype=np.float64) for k in tuv_hi}
+        for c0 in range(0, len(q_chg), 128):
+            c1 = min(c0 + 128, len(q_chg))
+            rx = pos_p[:, None, 0] - r_chg[None, c0:c1, 0]
+            ry = pos_p[:, None, 1] - r_chg[None, c0:c1, 1]
+            rz = pos_p[:, None, 2] - r_chg[None, c0:c1, 2]
+            r_tab = hermite_r_3d_np(l_ab, exp_p[:, None], rx, ry, rz)
+            qc = -q_chg[c0:c1]
+            for k in tuv_hi:
+                out_r[k] += r_tab[k] @ qc
+        return out_r
+
+    for l_a in range(ao_basis.max_l + 1):
         for l_b in range(l_a + 1):
             ga, gb = grps[l_a], grps[l_b]
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
@@ -695,27 +708,85 @@ def compute_one_electron_integrals(
             _scatter_shell_blocks_to_matrix(s_mat, s_sp, fa_starts, fb_starts, deg_a, deg_b, same_l)
             _scatter_shell_blocks_to_matrix(h_gas, h_sp, fa_starts, fb_starts, deg_a, deg_b, same_l)
 
-            nuc_pos_parts.append(p_pos)
-            nuc_exp_parts.append(p)
-            nuc_batches.append({
-                "n": num_prims, "l_a": l_a, "l_b": l_b, "deg_a": deg_a, "deg_b": deg_b,
-                "same_l": same_l, "num_sp": num_sp, "sp_k": sp_k, "ex": ex, "ey": ey, "ez": ez,
-                "pref_v": pref_v, "scales_a": scales_a, "scales_b": scales_b,
-                "fa_starts": fa_starts, "fb_starts": fb_starts,
-            })
+            if l_a + l_b <= 4:
+                nuc_pos_parts.append(p_pos)
+                nuc_exp_parts.append(p)
+                nuc_batches.append({
+                    "n": num_prims, "l_a": l_a, "l_b": l_b, "deg_a": deg_a, "deg_b": deg_b,
+                    "same_l": same_l, "num_sp": num_sp, "sp_k": sp_k, "ex": ex, "ey": ey, "ez": ez,
+                    "pref_v": pref_v, "scales_a": scales_a, "scales_b": scales_b,
+                    "fa_starts": fa_starts, "fb_starts": fb_starts,
+                })
 
-            if has_mm:
-                keep_mm = np.where(mu_d2 < rmax)[0]
-                if len(keep_mm) > 0:
-                    mm_pos_parts.append(p_pos[keep_mm])
-                    mm_exp_parts.append(p[keep_mm])
-                    mm_batches.append({
-                        "n": len(keep_mm), "keep": keep_mm, "l_a": l_a, "l_b": l_b,
-                        "deg_a": deg_a, "deg_b": deg_b, "same_l": same_l, "num_sp": num_sp,
-                        "sp_k": sp_k[keep_mm], "ex": ex, "ey": ey, "ez": ez,
-                        "pref_v": pref_v[keep_mm], "scales_a": scales_a, "scales_b": scales_b,
-                        "fa_starts": fa_starts, "fb_starts": fb_starts,
-                    })
+                if has_mm:
+                    keep_mm = np.where(mu_d2 < rmax)[0]
+                    if len(keep_mm) > 0:
+                        mm_pos_parts.append(p_pos[keep_mm])
+                        mm_exp_parts.append(p[keep_mm])
+                        mm_batches.append({
+                            "n": len(keep_mm), "keep": keep_mm, "l_a": l_a, "l_b": l_b,
+                            "deg_a": deg_a, "deg_b": deg_b, "same_l": same_l, "num_sp": num_sp,
+                            "sp_k": sp_k[keep_mm], "ex": ex, "ey": ey, "ez": ez,
+                            "pref_v": pref_v[keep_mm], "scales_a": scales_a, "scales_b": scales_b,
+                            "fa_starts": fa_starts, "fb_starts": fb_starts,
+                        })
+            else:
+                r_hi_nuc = _sum_charges_hi_np(l_a + l_b, p_pos, p, rqm, z_f64)
+                v_prim_hi = np.zeros((num_prims, deg_a, deg_b), dtype=np.float64)
+                for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
+                    sa = scales_a[idx_a]
+                    for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
+                        acc = np.zeros(num_prims, dtype=np.float64)
+                        for t in range(ix + jx + 1):
+                            ext = ex.get((ix, jx, t))
+                            if ext is None:
+                                continue
+                            for u in range(iy + jy + 1):
+                                eyu = ey.get((iy, jy, u))
+                                if eyu is None:
+                                    continue
+                                exy = ext * eyu
+                                for v in range(iz_p + jz + 1):
+                                    ezv = ez.get((iz_p, jz, v))
+                                    if ezv is None:
+                                        continue
+                                    acc += exy * ezv * r_hi_nuc[(t, u, v)]
+                        v_prim_hi[:, idx_a, idx_b] = pref_v * (sa * scales_b[idx_b]) * acc
+                v_sp_hi = np.zeros((num_sp, deg_a, deg_b), dtype=np.float64)
+                np.add.at(v_sp_hi, sp_k, v_prim_hi)
+                v_mat_hi = np.zeros((m, m), dtype=np.float64)
+                _scatter_shell_blocks_to_matrix(v_mat_hi, v_sp_hi, fa_starts, fb_starts, deg_a, deg_b, same_l)
+                h_gas += v_mat_hi
+
+                if has_mm:
+                    assert rmm is not None and pc_mm is not None
+                    keep_mm = np.where(mu_d2 < rmax)[0]
+                    if len(keep_mm) > 0:
+                        r_hi_mm = _sum_charges_hi_np(l_a + l_b, p_pos[keep_mm], p[keep_mm], rmm, pc_mm)
+                        vmm_hi = np.zeros((len(keep_mm), deg_a, deg_b), dtype=np.float64)
+                        for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
+                            sa = scales_a[idx_a]
+                            for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
+                                acc_m = np.zeros(len(keep_mm), dtype=np.float64)
+                                for t in range(ix + jx + 1):
+                                    ext = ex.get((ix, jx, t))
+                                    if ext is None:
+                                        continue
+                                    ext_k = ext[keep_mm]
+                                    for u in range(iy + jy + 1):
+                                        eyu = ey.get((iy, jy, u))
+                                        if eyu is None:
+                                            continue
+                                        exy_k = ext_k * eyu[keep_mm]
+                                        for v in range(iz_p + jz + 1):
+                                            ezv = ez.get((iz_p, jz, v))
+                                            if ezv is None:
+                                                continue
+                                            acc_m += exy_k * ezv[keep_mm] * r_hi_mm[(t, u, v)]
+                                vmm_hi[:, idx_a, idx_b] = pref_v[keep_mm] * (sa * scales_b[idx_b]) * acc_m
+                        vmm_sp_hi = np.zeros((num_sp, deg_a, deg_b), dtype=np.float64)
+                        np.add.at(vmm_sp_hi, sp_k[keep_mm], vmm_hi)
+                        _scatter_shell_blocks_to_matrix(v_mm_mat, vmm_sp_hi, fa_starts, fb_starts, deg_a, deg_b, same_l)
 
     # Batched QM nuclear attraction across all (l_a, l_b) -> ONE GPU/CPU Hermite call
     if nuc_exp_parts:
@@ -825,7 +896,7 @@ def compute_dipole_integrals(
     dip_dense = np.zeros((3, m, m), dtype=np.float64)
     grps = _shell_prims_by_l(ao_basis, rqm)
 
-    for l_a in (0, 1, 2):
+    for l_a in range(ao_basis.max_l + 1):
         for l_b in range(l_a + 1):
             ga, gb = grps[l_a], grps[l_b]
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
@@ -1199,7 +1270,7 @@ def compute_two_center_metric_np(
     g_mat_np = np.zeros((md, md), dtype=np.float64)
     aux_grps = _shell_prims_by_l(aux_basis, rqm)
 
-    for l_a in (0, 1, 2):
+    for l_a in range(aux_basis.max_l + 1):
         for l_b in range(l_a + 1):
             ga, gb = aux_grps[l_a], aux_grps[l_b]
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
@@ -1343,7 +1414,7 @@ def build_coulomb_fit_data(
 
     aux_info = {}
     exp_aux_off = 0
-    for l_c in (0, 1, 2):
+    for l_c in range(aux_basis.max_l + 1):
         gc = aux_grps[l_c]
         if gc["num_shells"] > 0:
             assert int(gc["shell_func_start"][0]) == exp_aux_off, (
@@ -1373,7 +1444,7 @@ def build_coulomb_fit_data(
     _bucket_q_map = {1: 3, 2: 9, 4: 36}
     _bucket_b_map = {1: 256, 2: 256, 4: 128}
 
-    for l_a in (0, 1, 2):
+    for l_a in range(ao_basis.max_l + 1):
         for l_b in range(l_a + 1):
             ga, gb = ao_grps[l_a], ao_grps[l_b]
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
@@ -1407,9 +1478,11 @@ def build_coulomb_fit_data(
 
             scales_a = _comp_axial_scales(l_a, normalize)
             scales_b = _comp_axial_scales(l_b, normalize)
-            l_ab_max = _bucket_l_map[(l_a, l_b)]
-            q_bucket = _bucket_q_map[l_ab_max]
-            tuv_idx_map = _TUV_INDEX_BY_L[l_ab_max]
+            use_cpu_pair = use_cpu_3c or (l_a >= 3) or (aux_basis.max_l > 2)
+            if not use_cpu_pair:
+                l_ab_max = _bucket_l_map[(l_a, l_b)]
+                q_bucket = _bucket_q_map[l_ab_max]
+                tuv_idx_map = _TUV_INDEX_BY_L[l_ab_max]
 
             for reg_name, mask_reg, np_dtype, k_list, c_list in (
                 ("tight", rexp < rmaxs, np.float64, kkind_d_parts, cool_d_parts),
@@ -1422,7 +1495,7 @@ def build_coulomb_fit_data(
                 deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
                 n_sel = len(sel)
 
-                if use_cpu_3c:
+                if use_cpu_pair:
                     active_sp, inv_sp = np.unique(sp_id[sel], return_inverse=True)
                     n_act_sp = len(active_sp)
                     sp_3c = np.zeros((n_act_sp, deg_a, deg_b, md), dtype=np_dtype)

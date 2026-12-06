@@ -30,6 +30,12 @@ class LioConfig:
     hubbard_l: int = 2                             # Angular momentum shell for Hubbard U (default 2 = d-orbitals)
     bs_spin_atoms: dict[int, float] | None = None  # Broken-symmetry UKS spin seeds {atom_idx: +up / -down}
     bs_seed_strength_ha: float = 0.30              # Local Lowdin Zeeman seed strength (Ha) on iter 0
+    pcm_enable: bool = False                       # Smooth SWIG C-PCM / COSMO continuum solvation
+    pcm_eps: float = 78.355                        # Static dielectric constant (78.355=water, ~4-10=protein)
+    pcm_eps_opt: float = 1.778                     # Optical dielectric constant (n^2) for non-eq TD-DFT
+    pcm_lebedev_n: int = 116                       # Lebedev points per atomic cavity sphere (50/116/194)
+    pcm_radii_scale: float = 1.20                  # vdW cavity radius scaling factor
+    pcm_cosmo_x: float = 0.0                       # Scaling shift x in f(eps)=(eps-1)/(eps+x) (0=C-PCM, 0.5=COSMO)
     use_libxc: bool = False
     ex_functional_id: int = 0
     ec_functional_id: int = 0
@@ -39,10 +45,13 @@ class LioConfig:
     fitting_set: str = "DZVP Coulomb Fitting"
     int_basis: bool = True
     norm: bool = True
+    spherical: bool = False                        # Pure spherical harmonics (5d/7f) vs Cartesian (6d/10f)
+    s_eval_cut: float = 1.0e-6                     # Canonical orthogonalizer overlap eigenvalue cutoff for diffuse bases
     rmax: float = 16.0
     rmaxs: float = 5.0
     igrid: int = 2
     igrid2: int = 2
+    exact_xc_grid_grad: bool = False               # Exact JGP + grid-origin shift + Becke dw/dR forces & FP64 final XC
 
     # Guess & Restart
     initial_guess: int = 0

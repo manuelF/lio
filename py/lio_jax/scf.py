@@ -31,7 +31,7 @@ import numpy as np
 from scipy import linalg as sp_linalg
 from scipy.linalg import lapack as sp_lapack
 
-from .basis import BasisSetData
+from .basis import BasisSetData, build_cart_to_sph_matrix
 from .cubegen import MovieWriter
 from .dftu import (
     HubbardUSpec,
@@ -137,11 +137,14 @@ class SCFResult:
     e_dftd3: float = 0.0
     e_hf_exchange: float = 0.0
     e_dftu: float = 0.0
+    e_pcm: float = 0.0
     s_squared: float = 0.0
     s_squared_ideal: float = 0.0
     lowdin_charges: np.ndarray | None = None
     lowdin_spins: np.ndarray | None = None
     hubbard_u_spec: HubbardUSpec | None = None
+    pcm_cavity: Any = None
+    pcm_charges: np.ndarray | None = None
     dft_groups_scf: Any = None
     dft_groups_final: Any = None
     tbdft_state: Any = None
@@ -168,6 +171,7 @@ class SCFSharedInit:
     exch_lr_fit: ExchangeLRFitData | None = None
     exch_full_fit: ExchangeLRFitData | None = None
     hubbard_u_spec: HubbardUSpec | None = None
+    pcm_cavity: Any = None
 
 
 def _eval_hf_exchange_closed_gpu(
@@ -272,27 +276,75 @@ def _build_orthogonalizer_gpu(s_mat: jax.Array, use_lowdin: bool = False) -> tup
     return x_mat, y_mat
 
 
-def _build_orthogonalizer_cpu(s_mat: np.ndarray, use_lowdin: bool = False) -> tuple[np.ndarray, np.ndarray]:
-    """Fast LAPACK Cholesky / `dsyevd` orthogonalizer (`< 1 ms` for small/medium `M < 450`)."""
+def _build_orthogonalizer_cpu(
+    s_mat: np.ndarray,
+    use_lowdin: bool = False,
+    *,
+    t_c2s: np.ndarray | None = None,
+    s_eval_cut: float = 1.0e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fast LAPACK Cholesky / `dsyevd` orthogonalizer with optional spherical `5d/7f` & linear-dependence pruning."""
     s_sym = 0.5 * (s_mat + s_mat.T)
+    if t_c2s is not None:
+        s_sph = t_c2s.T @ s_sym @ t_c2s
+        s_sph = 0.5 * (s_sph + s_sph.T)
+        evals, evecs = sp_linalg.eigh(s_sph, check_finite=False, driver="evd")
+        keep = evals > float(s_eval_cut)
+        if not np.any(keep):
+            keep = evals > 1.0e-12
+        x_sph = evecs[:, keep] / np.sqrt(evals[keep])[None, :]
+        x_mat = t_c2s @ x_sph
+        y_mat = s_sym @ x_mat
+        x_mat[np.abs(x_mat) < 1.0e-12] = 0.0
+        y_mat[np.abs(y_mat) < 1.0e-12] = 0.0
+        return x_mat, y_mat
+
     if use_lowdin:
         evals, evecs = sp_linalg.eigh(s_sym, check_finite=False, driver="evd")
-        sigma = np.sqrt(np.maximum(evals, 1.0e-30))
-        x_mat = (evecs / sigma[None, :]) @ evecs.T
-        y_mat = (evecs * sigma[None, :]) @ evecs.T
+        if s_eval_cut > 0.0 and float(evals[0]) <= float(s_eval_cut):
+            keep = evals > float(s_eval_cut)
+            x_mat = evecs[:, keep] / np.sqrt(evals[keep])[None, :]
+            y_mat = s_sym @ x_mat
+        else:
+            sigma = np.sqrt(np.maximum(evals, 1.0e-30))
+            x_mat = (evecs / sigma[None, :]) @ evecs.T
+            y_mat = (evecs * sigma[None, :]) @ evecs.T
     else:
-        l_chol = sp_linalg.cholesky(s_sym, lower=True, check_finite=False)
-        eye = np.eye(s_mat.shape[0], dtype=np.float64)
-        x_mat = sp_linalg.solve_triangular(l_chol, eye, lower=True, check_finite=False).T
-        y_mat = l_chol
+        use_canon = False
+        try:
+            l_chol = sp_linalg.cholesky(s_sym, lower=True, check_finite=False)
+            min_l2 = float(np.min(np.diag(l_chol))) ** 2
+            if s_eval_cut > 0.0 and min_l2 <= 10.0 * float(s_eval_cut):
+                evals, evecs = sp_linalg.eigh(s_sym, check_finite=False, driver="evd")
+                if float(evals[0]) <= float(s_eval_cut):
+                    use_canon = True
+                    keep = evals > float(s_eval_cut)
+                    x_mat = evecs[:, keep] / np.sqrt(evals[keep])[None, :]
+                    y_mat = s_sym @ x_mat
+        except np.linalg.LinAlgError:
+            use_canon = True
+            evals, evecs = sp_linalg.eigh(s_sym, check_finite=False, driver="evd")
+            keep = evals > max(float(s_eval_cut), 1.0e-10)
+            x_mat = evecs[:, keep] / np.sqrt(evals[keep])[None, :]
+            y_mat = s_sym @ x_mat
+        if not use_canon:
+            eye = np.eye(s_mat.shape[0], dtype=np.float64)
+            x_mat = sp_linalg.solve_triangular(l_chol, eye, lower=True, check_finite=False).T
+            y_mat = l_chol
     x_mat[np.abs(x_mat) < 1.0e-10] = 0.0
     y_mat[np.abs(y_mat) < 1.0e-10] = 0.0
     return x_mat, y_mat
 
 
-def build_orthogonalizer(s_mat: np.ndarray, use_lowdin: bool = False) -> tuple[np.ndarray, np.ndarray]:
-    if s_mat.shape[0] < GPU_EIGH_M_CROSSOVER:
-        return _build_orthogonalizer_cpu(s_mat, use_lowdin=use_lowdin)
+def build_orthogonalizer(
+    s_mat: np.ndarray,
+    use_lowdin: bool = False,
+    *,
+    t_c2s: np.ndarray | None = None,
+    s_eval_cut: float = 1.0e-6,
+) -> tuple[np.ndarray, np.ndarray]:
+    if t_c2s is not None or s_mat.shape[0] < GPU_EIGH_M_CROSSOVER:
+        return _build_orthogonalizer_cpu(s_mat, use_lowdin=use_lowdin, t_c2s=t_c2s, s_eval_cut=s_eval_cut)
     x_j, y_j = _build_orthogonalizer_gpu(jnp.asarray(s_mat, dtype=jnp.float64), use_lowdin=use_lowdin)
     return np.asarray(x_j), np.asarray(y_j)
 
@@ -1042,7 +1094,7 @@ def _build_initial_density(
         rem_p = np.array([_ATOMIC_EEC_SPD.get(int(z), (float(z), 0.0, 0.0))[1] for z in geom.iz], dtype=np.float64)
         rem_d = np.array([_ATOMIC_EEC_SPD.get(int(z), (float(z), 0.0, 0.0))[2] for z in geom.iz], dtype=np.float64)
 
-        ns0, np0, _ = ao_basis.nshell_by_l
+        ns0, np0, nd0 = ao_basis.nshell_by_l
         diag = np.zeros(m, dtype=np.float64)
 
         for i in range(ns0):
@@ -1063,7 +1115,7 @@ def _build_initial_density(
                 diag[i : i + 3] = rem_p[at] / 3.0
                 rem_p[at] = 0.0
 
-        for i in range(ns0 + np0, m, 6):
+        for i in range(ns0 + np0, ns0 + np0 + nd0, 6):
             at = int(ao_basis.func_atom[i])
             if rem_d[at] >= 10.0:
                 diag[i : i + 6] = 5.0 / 3.0
@@ -1188,6 +1240,7 @@ def _run_scf_cpu_linalg_loop(
     exch_full_fit: ExchangeLRFitData | None = None,
     exch_lr_fit: ExchangeLRFitData | None = None,
     hubbard_u_spec: HubbardUSpec | None = None,
+    pcm_cavity: Any = None,
 ) -> tuple[bool, int, float, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray | None, list[SCFStepLog]]:
     """L1/L2-cache-resident C/OpenBLAS/LAPACK SCF loop for small `M <= 96` (with GPU Tier-1 XC)."""
     iu_np, ju_np = np.triu_indices(m)
@@ -1222,10 +1275,11 @@ def _run_scf_cpu_linalg_loop(
     rho_ls_mode = cfg.rho_ls
     nmax_cur = cfg.nmax
 
-    fock_ring_a = np.zeros((ndiis, m, m), dtype=np.float64)
-    err_ring_a = np.zeros((ndiis, m, m), dtype=np.float64)
-    fock_ring_b = np.zeros((ndiis, m, m), dtype=np.float64) if cfg.open_shell else None
-    err_ring_b = np.zeros((ndiis, m, m), dtype=np.float64) if cfg.open_shell else None
+    m_on = x_mat_np.shape[1]
+    fock_ring_a = np.zeros((ndiis, m_on, m_on), dtype=np.float64)
+    err_ring_a = np.zeros((ndiis, m_on, m_on), dtype=np.float64)
+    fock_ring_b = np.zeros((ndiis, m_on, m_on), dtype=np.float64) if cfg.open_shell else None
+    err_ring_b = np.zeros((ndiis, m_on, m_on), dtype=np.float64) if cfg.open_shell else None
     diis_head = -1
     emat_win = np.zeros((0, 0), dtype=np.float64)
     slot_order: list[int] = []
@@ -1251,10 +1305,10 @@ def _run_scf_cpu_linalg_loop(
     niter = 0
     history: list[SCFStepLog] = []
 
-    eorbs_a = np.zeros((m,), dtype=np.float64)
-    eorbs_b = np.zeros((m,), dtype=np.float64) if cfg.open_shell else None
-    mo_a = np.zeros((m, m), dtype=np.float64)
-    mo_b = np.zeros((m, m), dtype=np.float64) if cfg.open_shell else None
+    eorbs_a = np.zeros((m_on,), dtype=np.float64)
+    eorbs_b = np.zeros((m_on,), dtype=np.float64) if cfg.open_shell else None
+    mo_a = np.zeros((m, m_on), dtype=np.float64)
+    mo_b = np.zeros((m, m_on), dtype=np.float64) if cfg.open_shell else None
     cur_mo_a = ca_occ_np
     cur_mo_b = cb_occ_np
 
@@ -1311,11 +1365,21 @@ def _run_scf_cpu_linalg_loop(
                 e_dftu_iter, vu_a, vu_b = eval_dftu_open(hubbard_u_spec, rho_a_np, rho_b_np)
                 vxc_a_np = vxc_a_np + vu_a
                 vxc_b_np = vxc_b_np + vu_b
+        e_pcm_iter = 0.0
+        if pcm_cavity is not None:
+            from .solvation import eval_pcm_scf
+
+            rho_tot_cur = rho_a_np if (not cfg.open_shell or rho_b_np is None) else (rho_a_np + rho_b_np)
+            e_pcm_iter, v_pcm_np, _ = eval_pcm_scf(pcm_cavity, rho_tot_cur, need_fock=True)
+            if v_pcm_np is not None:
+                vxc_a_np = vxc_a_np + v_pcm_np
+                if cfg.open_shell and vxc_b_np is not None:
+                    vxc_b_np = vxc_b_np + v_pcm_np
         tmr.pause("Exchange-correlation Fock")
         rec.xc_s = time.perf_counter() - t_xc0
 
         e1_iter = float(np.dot(p_tot_np, h_tot_packed))
-        e_iter = e1_iter + e2_val + enuc + ens + exc_iter + e_hfx_iter + e_dftu_iter
+        e_iter = e1_iter + e2_val + enuc + ens + exc_iter + e_hfx_iter + e_dftu_iter + e_pcm_iter
         tmr.pause("Fock integrals")
         rec.fock_s = time.perf_counter() - t_fock0
 
@@ -1560,7 +1624,13 @@ def _run_scf_cpu_linalg_loop(
                     exc_l, _, _ = evaluate_xc_open(xc_cache_scf, ra_l, rb_l, need_fock=False, need_energy=True)
                     ehfx_l, _, _ = _eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, rb_l, None, None)
                     edftu_l = eval_dftu_open(hubbard_u_spec, ra_l, rb_l)[0] if hubbard_u_spec is not None else 0.0
-                return e1_l + e2_l + enuc + ens + float(exc_l) + float(ehfx_l) + float(edftu_l)
+                epcm_l = 0.0
+                if pcm_cavity is not None:
+                    from .solvation import eval_pcm_scf
+
+                    rt_l = ra_l if not cfg.open_shell else (ra_l + rb_l)
+                    epcm_l, _, _ = eval_pcm_scf(pcm_cavity, rt_l, need_fock=False)
+                return e1_l + e2_l + enuc + ens + float(exc_l) + float(ehfx_l) + float(edftu_l) + float(epcm_l)
 
             if ls_first_call:
                 ls_pstepsize = 1.0
@@ -1674,6 +1744,7 @@ def build_scf_shared_init(
     m = ao_basis.num_functions
     use_cpu_linalg = (m <= CPU_LINALG_M_CUTOFF) and (cfg.rho_ls <= 1)
     use_cpu_eigh = m < GPU_EIGH_M_CROSSOVER
+    use_f32_scf = cfg.told >= 1.0e-7
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         grid_future = pool.submit(
@@ -1688,7 +1759,7 @@ def build_scf_shared_init(
             cfg.min_points_per_cube,
             cfg.assign_all_functions,
             cfg.remove_zero_weights,
-            True,
+            use_f32_scf,
         )
 
         enuc, ens = compute_nuclear_repulsion(
@@ -1712,8 +1783,11 @@ def build_scf_shared_init(
             h_tot_packed = h_tot_packed + v_ecp_packed
 
         tmr.start("Overlap diagonalization")
-        if use_cpu_eigh:
-            x_mat_np, y_mat_np = _build_orthogonalizer_cpu(s_mat, use_lowdin=cfg.lowdin)
+        t_c2s_np = build_cart_to_sph_matrix(ao_basis, normalize=cfg.norm) if cfg.spherical else None
+        if use_cpu_eigh or t_c2s_np is not None:
+            x_mat_np, y_mat_np = _build_orthogonalizer_cpu(
+                s_mat, use_lowdin=cfg.lowdin, t_c2s=t_c2s_np, s_eval_cut=cfg.s_eval_cut
+            )
             x_mat_j = None if use_cpu_linalg else jnp.asarray(x_mat_np, dtype=jnp.float64)
             y_mat_j = None if use_cpu_linalg else jnp.asarray(y_mat_np, dtype=jnp.float64)
             tmr.pause("Overlap diagonalization")
@@ -1725,12 +1799,13 @@ def build_scf_shared_init(
             y_mat_np = np.asarray(y_mat_j)
             tmr.pause("Overlap diagonalization", sync_after=(x_mat_j, y_mat_j))
 
+        rmaxs_eff = cfg.rmaxs if use_f32_scf else max(cfg.rmaxs, cfg.rmax)
         coulomb = build_coulomb_fit_data(
             ao_basis,
             aux_basis,
             geom.rqm,
             rmax=cfg.rmax,
-            rmaxs=cfg.rmaxs,
+            rmaxs=rmaxs_eff,
             normalize=cfg.norm,
             timer=tmr,
         )
@@ -1768,7 +1843,7 @@ def build_scf_shared_init(
             geom.rqm,
             iexch=cfg.iexch,
             normalize=cfg.norm,
-            use_float32=True,
+            use_float32=use_f32_scf,
             omega_rs=cfg.omega_rs,
             hf_alpha=cfg.hf_alpha,
             hf_beta=cfg.hf_beta,
@@ -1778,6 +1853,22 @@ def build_scf_shared_init(
     hubbard_u_spec = build_hubbard_u_spec(
         ao_basis, geom.iz, s_mat, cfg.hubbard_u_ev, hubbard_l=cfg.hubbard_l
     )
+    pcm_cavity = None
+    if cfg.pcm_enable:
+        from .solvation import build_pcm_cavity
+
+        pcm_cavity = build_pcm_cavity(
+            ao_basis,
+            geom.iz,
+            geom.rqm,
+            eps=cfg.pcm_eps,
+            eps_opt=cfg.pcm_eps_opt,
+            lebedev_n=cfg.pcm_lebedev_n,
+            radii_scale=cfg.pcm_radii_scale,
+            cosmo_x=cfg.pcm_cosmo_x,
+            rmax=cfg.rmax,
+            normalize=cfg.norm,
+        )
 
     return SCFSharedInit(
         enuc=enuc,
@@ -1795,6 +1886,7 @@ def build_scf_shared_init(
         exch_lr_fit=exch_lr_fit,
         exch_full_fit=exch_full_fit,
         hubbard_u_spec=hubbard_u_spec,
+        pcm_cavity=pcm_cavity,
     )
 
 
@@ -1859,6 +1951,23 @@ def run_scf(
             ao_basis, geom.iz, s_mat, cfg.hubbard_u_ev, hubbard_l=cfg.hubbard_l
         )
     has_dftu = hubbard_u_spec is not None
+    pcm_cavity = shared.pcm_cavity
+    if pcm_cavity is None and cfg.pcm_enable:
+        from .solvation import build_pcm_cavity
+
+        pcm_cavity = build_pcm_cavity(
+            ao_basis,
+            geom.iz,
+            geom.rqm,
+            eps=cfg.pcm_eps,
+            eps_opt=cfg.pcm_eps_opt,
+            lebedev_n=cfg.pcm_lebedev_n,
+            radii_scale=cfg.pcm_radii_scale,
+            cosmo_x=cfg.pcm_cosmo_x,
+            rmax=cfg.rmax,
+            normalize=cfg.norm,
+        )
+    has_pcm = pcm_cavity is not None
 
     # 6. Initial Density (`initial guess` / `restart.in`)
     tmr.start("initial guess")
@@ -1900,6 +2009,7 @@ def run_scf(
             v_bias_a_np, v_bias_b_np, tmr, step_callback, ls_switch_callback,
             exch_full_fit=exch_full_fit, exch_lr_fit=exch_lr_fit,
             hubbard_u_spec=hubbard_u_spec,
+            pcm_cavity=pcm_cavity,
         )
         p_tot_j = jnp.asarray(p_tot_np, dtype=jnp.float64)
         h_tot_j = jnp.asarray(h_tot_packed, dtype=jnp.float64)
@@ -1935,19 +2045,20 @@ def run_scf(
         rho_ls_mode = cfg.rho_ls
         nmax_cur = cfg.nmax
 
-        use_host_diis_ring = m > 4000
+        m_on = x_mat_np.shape[1]
+        use_host_diis_ring = m_on > 4000
         if use_host_diis_ring:
-            fock_ring_a_np = np.zeros((ndiis, m, m), dtype=np.float64)
-            err_ring_a_np = np.zeros((ndiis, m, m), dtype=np.float64)
-            fock_ring_b_np = np.zeros((ndiis, m, m), dtype=np.float64) if cfg.open_shell else None
-            err_ring_b_np = np.zeros((ndiis, m, m), dtype=np.float64) if cfg.open_shell else None
+            fock_ring_a_np = np.zeros((ndiis, m_on, m_on), dtype=np.float64)
+            err_ring_a_np = np.zeros((ndiis, m_on, m_on), dtype=np.float64)
+            fock_ring_b_np = np.zeros((ndiis, m_on, m_on), dtype=np.float64) if cfg.open_shell else None
+            err_ring_b_np = np.zeros((ndiis, m_on, m_on), dtype=np.float64) if cfg.open_shell else None
             fock_ring_a = err_ring_a = fock_ring_b = err_ring_b = None
         else:
             fock_ring_a_np = err_ring_a_np = fock_ring_b_np = err_ring_b_np = None
-            fock_ring_a = jnp.zeros((ndiis, m, m), dtype=jnp.float64)
-            err_ring_a = jnp.zeros((ndiis, m, m), dtype=jnp.float64)
-            fock_ring_b = jnp.zeros((ndiis, m, m), dtype=jnp.float64) if cfg.open_shell else None
-            err_ring_b = jnp.zeros((ndiis, m, m), dtype=jnp.float64) if cfg.open_shell else None
+            fock_ring_a = jnp.zeros((ndiis, m_on, m_on), dtype=jnp.float64)
+            err_ring_a = jnp.zeros((ndiis, m_on, m_on), dtype=jnp.float64)
+            fock_ring_b = jnp.zeros((ndiis, m_on, m_on), dtype=jnp.float64) if cfg.open_shell else None
+            err_ring_b = jnp.zeros((ndiis, m_on, m_on), dtype=jnp.float64) if cfg.open_shell else None
         diis_head = -1
         emat_win = np.zeros((0, 0), dtype=np.float64)
         slot_order: list[int] = []
@@ -1976,10 +2087,10 @@ def run_scf(
         niter = 0
         history = []
 
-        eorbs_a_j = jnp.zeros((m,), dtype=jnp.float64)
-        eorbs_b_j = jnp.zeros((m,), dtype=jnp.float64) if cfg.open_shell else None
-        mo_a_j = jnp.zeros((m, m), dtype=jnp.float64)
-        mo_b_j = jnp.zeros((m, m), dtype=jnp.float64) if cfg.open_shell else None
+        eorbs_a_j = jnp.zeros((m_on,), dtype=jnp.float64)
+        eorbs_b_j = jnp.zeros((m_on,), dtype=jnp.float64) if cfg.open_shell else None
+        mo_a_j = jnp.zeros((m, m_on), dtype=jnp.float64)
+        mo_b_j = jnp.zeros((m, m_on), dtype=jnp.float64) if cfg.open_shell else None
 
         f64_eigh_latched = (rho_ls_mode > 1) or (use_host_diis_ring and init_rho_override is not None)
         cur_c_on_occ_a: jax.Array | None = None
@@ -2052,6 +2163,20 @@ def run_scf(
                         v_xc_a = v_xc_a + vu_a_j
                         v_xc_b = v_xc_b + vu_b_j
                 e2_j = e2_j + e_dftu_j
+            if pcm_cavity is not None:
+                from .solvation import eval_pcm_scf
+
+                rho_tot_cur_np = np.asarray(rho_a_j, dtype=np.float64) if (not cfg.open_shell or rho_b_j is None) else (
+                    np.asarray(rho_a_j, dtype=np.float64) + np.asarray(rho_b_j, dtype=np.float64)
+                )
+                e_pcm_val, v_pcm_np, _ = eval_pcm_scf(pcm_cavity, rho_tot_cur_np, need_fock=True)
+                e2_j = e2_j + jnp.asarray(e_pcm_val, dtype=jnp.float64)
+                if v_pcm_np is not None:
+                    v_pcm_j = jnp.asarray(v_pcm_np, dtype=jnp.float64)
+                    if v_xc_a is not None:
+                        v_xc_a = v_xc_a + v_pcm_j
+                    if cfg.open_shell and v_xc_b is not None:
+                        v_xc_b = v_xc_b + v_pcm_j
             if sync_sub:
                 sync_jax((exc_iter_j, v_xc_a, v_xc_b))
             tmr.pause("Exchange-correlation Fock")
@@ -2439,14 +2564,22 @@ def run_scf(
                         exc_l, _, _ = evaluate_xc_open(xc_cache_scf, ra_l, rb_l, need_fock=False, need_energy=True)
                         ehfx_l, _, _ = _eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, rb_l, None, None)
                         edftu_l = float(eval_dftu_open_gpu(hubbard_u_spec, ra_l, rb_l)[0]) if hubbard_u_spec is not None else 0.0
-                    return float(_e12_nuc_at_lambda(lam)) + float(exc_l) + float(ehfx_l) + edftu_l
+                    epcm_l = 0.0
+                    if pcm_cavity is not None:
+                        from .solvation import eval_pcm_scf
+
+                        rt_l_np = np.asarray(ra_l, dtype=np.float64) if not cfg.open_shell else (
+                            np.asarray(ra_l, dtype=np.float64) + np.asarray(rb_l, dtype=np.float64)
+                        )
+                        epcm_l, _, _ = eval_pcm_scf(pcm_cavity, rt_l_np, need_fock=False)
+                    return float(_e12_nuc_at_lambda(lam)) + float(exc_l) + float(ehfx_l) + edftu_l + float(epcm_l)
 
                 just_latched_ls_f64 = (not ls_f64_latched) and (rho_diff < 1.0e-4)
                 if just_latched_ls_f64:
                     ls_f64_latched = True
 
                 def _full_energies_at_lambdas(lams_np: np.ndarray) -> np.ndarray:
-                    if xc_ls_prep is not None and (not has_hf_exch) and (not has_dftu):
+                    if xc_ls_prep is not None and (not has_hf_exch) and (not has_dftu) and (not has_pcm):
                         lams_j = jnp.asarray(lams_np, dtype=jnp.float64)
                         exc_vec = eval_xc_line_search_prepared(xc_ls_prep, lams_j, use_f64=ls_f64_latched)
                         return _e12_nuc_at_lambda(lams_np) + np.asarray(exc_vec, dtype=np.float64)
@@ -2577,7 +2710,8 @@ def run_scf(
 
     tmr.start("Finalize SCF")
     tmr.start("Exchange-correlation energy")
-    if cfg.igrid == cfg.igrid2:
+    use_f32_final = (not cfg.exact_xc_grid_grad) and (cfg.told >= 1.0e-7)
+    if cfg.igrid == cfg.igrid2 and (xc_cache_scf.dtype == jnp.float32) == use_f32_final:
         final_groups = scf_groups
         xc_cache_final = xc_cache_scf
     else:
@@ -2592,7 +2726,7 @@ def run_scf(
             min_points_per_cube=cfg.min_points_per_cube,
             assign_all_functions=cfg.assign_all_functions,
             remove_zero_weights=cfg.remove_zero_weights,
-            gpu_float32_becke=True,
+            gpu_float32_becke=use_f32_final,
         )
         xc_cache_final = build_xc_cache(
             final_groups,
@@ -2600,7 +2734,7 @@ def run_scf(
             geom.rqm,
             iexch=cfg.iexch,
             normalize=cfg.norm,
-            use_float32=True,
+            use_float32=use_f32_final,
             omega_rs=cfg.omega_rs,
             hf_alpha=cfg.hf_alpha,
             hf_beta=cfg.hf_beta,
@@ -2646,13 +2780,21 @@ def run_scf(
             assert rho_b_np is not None
             e_dftu_final, _, _ = eval_dftu_open(hubbard_u_spec, rho_a_np, rho_b_np)
 
+    e_pcm_final = 0.0
+    pcm_charges_final: np.ndarray | None = None
+    if pcm_cavity is not None:
+        from .solvation import eval_pcm_scf
+
+        rho_tot_fin = rho_a_np if rho_b_np is None else (rho_a_np + rho_b_np)
+        e_pcm_final, _, pcm_charges_final = eval_pcm_scf(pcm_cavity, rho_tot_fin, need_fock=False)
+
     e2_final_j, _ = solve_coulomb_ri_j(coulomb, p_tot_j, h_tot_j, energy_only=True)
     e2_final = float(e2_final_j)
     e1_tot = float(np.dot(p_tot_np, h_tot_packed))
     e1_gas = float(np.dot(p_tot_np, h_gas_packed))
     e_ecp = float(np.dot(p_tot_np, v_ecp_packed)) if v_ecp_packed is not None else 0.0
     e_qmmm_elec = e1_tot - e1_gas
-    total_energy = e1_tot + e2_final + enuc + ens + e_xc_final + e_hfx_final + e_dftu_final + e_dftd3
+    total_energy = e1_tot + e2_final + enuc + ens + e_xc_final + e_hfx_final + e_dftu_final + e_pcm_final + e_dftd3
 
     lowdin_charges = None
     lowdin_spins = None
@@ -2715,11 +2857,14 @@ def run_scf(
         e_dftd3=e_dftd3,
         e_hf_exchange=e_hfx_final,
         e_dftu=e_dftu_final,
+        e_pcm=e_pcm_final,
         s_squared=s2_val,
         s_squared_ideal=s2_ideal,
         lowdin_charges=lowdin_charges,
         lowdin_spins=lowdin_spins,
         hubbard_u_spec=hubbard_u_spec,
+        pcm_cavity=pcm_cavity,
+        pcm_charges=pcm_charges_final,
         dft_groups_scf=scf_groups,
         dft_groups_final=final_groups,
         exch_lr_fit=exch_lr_fit,

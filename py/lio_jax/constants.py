@@ -12,6 +12,7 @@ PI5: float = 34.9868366552497108        # 2 * pi^(5/2)
 PI52: float = 34.9868366552497108       # 2 * pi^(5/2)
 SQRT3: float = math.sqrt(3.0)
 INV_SQRT3: float = 1.0 / math.sqrt(3.0)
+INV_SQRT15: float = 1.0 / math.sqrt(15.0)
 
 # Physical conversion constants (lioamber/constants_mod.f90)
 # CRITICAL: LIO's read_coords divides Angstrom coordinates by BOHR (not * A_TO_BOHR).
@@ -42,9 +43,22 @@ CARTESIAN_POWERS: dict[int, tuple[tuple[int, int, int], ...]] = {
         (0, 1, 1),  # dyz
         (0, 0, 2),  # dzz (axial -> 1/sqrt(3) factor)
     ),
+    3: (
+        (3, 0, 0),  # fxxx (1/sqrt(15))
+        (2, 1, 0),  # fxxy (1/sqrt(3))
+        (2, 0, 1),  # fxxz (1/sqrt(3))
+        (1, 2, 0),  # fxyy (1/sqrt(3))
+        (1, 1, 1),  # fxyz (1.0)
+        (1, 0, 2),  # fxzz (1/sqrt(3))
+        (0, 3, 0),  # fyyy (1/sqrt(15))
+        (0, 2, 1),  # fyyz (1/sqrt(3))
+        (0, 1, 2),  # fyzz (1/sqrt(3))
+        (0, 0, 3),  # fzzz (1/sqrt(15))
+    ),
 }
 
-ANG_DEG: dict[int, int] = {0: 1, 1: 3, 2: 6}
+ANG_DEG: dict[int, int] = {0: 1, 1: 3, 2: 6, 3: 10}
+SPH_DEG: dict[int, int] = {0: 1, 1: 3, 2: 5, 3: 7}
 
 # Element symbols for optional symbol-based XYZ parsing or diagnostics
 SYMBOL_TO_Z: dict[str, int] = {
