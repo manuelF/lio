@@ -533,20 +533,21 @@ def compute_michaelis_menten(
     conc_grid_m: np.ndarray | None = None,
     temperature_k: float = 298.15,
     ts_kappas: Sequence[float] | None = None,
-    product_conc_m: float = 1e-6,
+    product_conc_m: float = 0.0,
     product_step_index: int | None = None,
 ) -> dict[str, Any]:
-    """Compute exact Michaelis-Menten curve `v([S])`, `k_cat`, `K_M`, and catalytic efficiency `k_cat / K_M`."""
+    """Compute exact initial-velocity Michaelis-Menten curve `v_0([S])`, `k_cat`, `K_M`, and `k_cat / K_M`."""
     n = len(intermediate_names)
     s_grid = np.geomspace(1e-9, 1e1, 45) if conc_grid_m is None else np.asarray(conc_grid_m, dtype=np.float64)
     v_grid = np.zeros_like(s_grid)
 
-    def _eval_at_s(s_val: float) -> float:
+    def _eval_at_s(s_val: float, p_conc: float) -> float:
         cf = np.ones((n,), dtype=np.float64)
         cr = np.ones((n,), dtype=np.float64)
         cf[int(substrate_step_index)] = float(s_val)
         if product_step_index is not None:
-            cr[int(product_step_index)] = float(product_conc_m)
+            # Initial-velocity limit ([P] -> 0) uses tiny floor 1e-30 to keep exact log-space stability
+            cr[int(product_step_index)] = max(float(p_conc), 1e-30)
         res = solve_catalytic_cycle(
             intermediate_names, intermediate_g_kcal, ts_names, ts_g_kcal, delta_g_rxn_kcal,
             temperature_k=temperature_k, ts_kappas=ts_kappas, step_conc_fwd=cf, step_conc_rev=cr,
@@ -554,12 +555,12 @@ def compute_michaelis_menten(
         return res["tof_s"]
 
     for i, sv in enumerate(s_grid):
-        v_grid[i] = _eval_at_s(float(sv))
+        v_grid[i] = _eval_at_s(float(sv), product_conc_m)
 
-    # Extract exact k_cat (saturating [S] -> high) and k_cat / K_M (low-[S] linear slope)
-    k_cat = _eval_at_s(1e6)
+    # Extract exact initial-rate k_cat (saturating [S]) and k_cat / K_M (low-[S] linear slope at [P]=0!)
+    k_cat = _eval_at_s(1e6, 0.0)
     s_low = 1e-12
-    k_cat_over_km = _eval_at_s(s_low) / s_low
+    k_cat_over_km = _eval_at_s(s_low, 0.0) / s_low
     k_m = k_cat / max(k_cat_over_km, 1e-300)
     return {
         "conc_s_m": s_grid,

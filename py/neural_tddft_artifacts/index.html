@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LIO-JAX Quantum Dynamics Showcase Hub — First-Principles DFT, RT-TDDFT, QM/MM &amp; 15-Decade Photosynthesis</title>
+  <title>LIO-JAX Quantum Dynamics Showcase Hub — First-Principles DFT, RT-TDDFT, QM/MM &amp; 16-Decade Photosynthesis &amp; Enzyme Catalysis</title>
   <style>
     :root {
       --bg: #070b14;
@@ -46,6 +46,7 @@
     .pill.orange { color: var(--orange); border-color: rgba(251, 146, 60, 0.45); }
     .pill.violet { color: var(--violet); border-color: rgba(167, 139, 250, 0.45); }
     .pill.amber { color: var(--amber); border-color: rgba(251, 191, 36, 0.45); }
+    .pill.pink { color: var(--pink); border-color: rgba(244, 114, 182, 0.45); }
     h1 { font-size: clamp(1.65rem, 2.8vw, 2.35rem); font-weight: 800; letter-spacing: -0.02em; color: #f8fafc; }
     h2 { font-size: 1.28rem; font-weight: 750; color: #f8fafc; margin-bottom: 8px; }
     h3 { font-size: 1.02rem; font-weight: 700; color: #f8fafc; margin-bottom: 6px; }
@@ -131,6 +132,8 @@
       padding: 6px 10px; font-size: 0.78rem; color: var(--muted); display: flex; justify-content: space-between;
     }
     .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
+    @media (max-width: 1120px) { .grid-3 { grid-template-columns: 1fr; } }
     @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
     .portal-card {
       display: flex; flex-direction: column; justify-content: space-between; gap: 14px;
@@ -239,6 +242,7 @@
         <a class="nav-link nav-active" href="index.html">🏠 Hub</a>
         <a class="nav-link" href="tddft_animations.html">⚡ RT-TDDFT &amp; 300 K Ehrenfest</a>
         <a class="nav-link" href="photosynthesis_animations.html">🌿 Photosynthesis (10⁻¹⁵ s → 10⁰ s)</a>
+        <a class="nav-link" href="biochemistry_catalysis.html">🧬 Enzymes &amp; PE-QM/MM (→ 10¹ s)</a>
       </div>
     </div>
   </nav>
@@ -247,18 +251,18 @@
       <div class="badge-row">
         <span class="pill cyan">100% General-Purpose LIO-JAX Engine · Zero Domain Hardcoding</span>
         <span class="pill emerald">RTX 3080 Ti (12 GB VRAM) · GPU FP64/FP32 Cooperative Execution</span>
-        <span class="pill orange">Milestones 1–6 Verified · 10⁻¹⁵ s → 10⁰ s (15 Orders of Magnitude)</span>
+        <span class="pill orange">Milestones 1–9 Verified · 10⁻¹⁵ s → 10¹ s (16 Orders of Magnitude)</span>
       </div>
       <h1>LIO-JAX First-Principles Quantum Dynamics &amp; Multiscale Showcase</h1>
       <p class="subtitle">
         Explore real-time electronic &amp; Ehrenfest nuclear dynamics, biomolecular PDB/AMBER QM/MM with SWIG C-PCM
         solvation and exact Becke grid-weight forces, exact quantum Heisenberg spin projection, and a complete
-        15-decade Photosystem II (<code>3WU2.pdb</code>) light-harvesting to O₂-evolution simulation — sharded cleanly
+        16-decade Photosystem II (<code>3WU2.pdb</code>), Spinach RuBisCO (<code>8RUC.pdb</code>), and Human Carbonic Anhydrase II (<code>2CBA.pdb</code>) biomolecular showcase — sharded cleanly
         across dedicated interactive web pages.
       </p>
     </header>
 
-    <section class="grid-2" style="margin-bottom: 26px;">
+    <section class="grid-3" style="margin-bottom: 26px;">
       <a class="portal-card" href="tddft_animations.html">
         <div>
           <div class="badge-row">
@@ -305,10 +309,34 @@
           <span class="btn-link" style="border-color:var(--emerald); color:var(--emerald);">Open Photosynthesis Showcase →</span>
         </div>
       </a>
+
+      <a class="portal-card" href="biochemistry_catalysis.html">
+        <div>
+          <div class="badge-row">
+            <span class="pill violet">Page 3 · Enzymes &amp; PE-QM/MM (M7–M9)</span>
+            <span class="pill pink">3WU2 · 8RUC RuBisCO · 2CBA CA-II</span>
+          </div>
+          <h2>🧬 Polarizable Embedding, Superexchange &amp; 300 K Catalysis</h2>
+          <p style="color: #cbd5e1; font-size: 0.90rem; margin-bottom: 12px;">
+            Three interactive tabs spanning protein-bridge electron transfer and metalloenzyme catalysis:
+            <strong>3WU2 PSII Superexchange</strong> (<code>79×</code> coupling boost, <code>ΔPhe186 −22,244×</code>),
+            <strong>8RUC Spinach RuBisCO</strong> Calvin-Cycle CO₂ vs ³O₂ (<code>k_cat = 7.02 s⁻¹</code>,
+            <code>S_c/o = 69.6</code>), and <strong>2CBA Carbonic Anhydrase II</strong>
+            300 K Ab Initio <code>XL-BOMD</code> <code>WHAM/MBAR</code> PMF &amp; Eckart proton tunneling (<code>KIE = 16.33</code>)!
+          </p>
+          <div class="portal-thumb">
+            <img src="m8_rubisco_catalysis_summary.png" alt="Spinach RuBisCO & Metalloenzyme Catalysis preview" />
+          </div>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span style="font-family:var(--mono); font-size:0.80rem; color:var(--violet);">3 Tabs · 3 Cinema Movies · 3 Official RCSB Enzymes</span>
+          <span class="btn-link" style="border-color:var(--violet); color:var(--violet);">Open Biochemistry Showcase →</span>
+        </div>
+      </a>
     </section>
 
     <section class="card">
-      <h2>General-Purpose LIO-JAX Engine Architecture (Milestones 1–6)</h2>
+      <h2>General-Purpose LIO-JAX Engine Architecture (Milestones 1–9)</h2>
       <p style="color:var(--muted); font-size:0.88rem; margin-bottom:10px;">
         Every physical capability below is implemented as a strictly general-purpose module inside <code>py/lio_jax/</code>
         with zero molecule- or domain-specific hardcoding and verified by dedicated analytical/finite-difference pytest suites.
@@ -353,6 +381,24 @@
               <td><code>spin_projection.py</code>, <code>exciton_network.py</code>, <code>cdft.py</code>, <code>kinetics.py</code></td>
               <td>Automated N-center BS-UKS → exact quantum HDvV diagonalization &amp; van Vleck <code>χ(T)T</code>; subsystem <code>TrEsp</code> exciton networks; SVD-cofactor Wu–Van Voorhis CDFT-CI; Marcus ET, SHS vibronic PCET (H/D KIE), stiff Radau ODE &amp; Gillespie KMC</td>
               <td><code>3WU2</code> OEC HDvV <code>S₀=2.5</code>; 19-pigment <code>CP43+RC</code> MASH (<code>τ=12.9 ps</code>); <code>P_D1⁺ Tyr_Z</code> CDFT-CI <code>S_AB=1.1e-05</code>; 15-decade KMC <code>Φ(O₂)=92.8%</code></td>
+            </tr>
+            <tr>
+              <td><strong>M7</strong></td>
+              <td><code>polarizable_mm.py</code>, <code>superexchange.py</code></td>
+              <td>AMOEBA/Thole mutual Polarizable Embedding (<code>PE-QM/MM</code>) with GPU scan Hermite fields, exact QM+MM forces, <code>cLR-PE</code> per-residue breakdown, &amp; Löwdin Green's-function bridge superexchange + mutagenesis knockout</td>
+              <td><code>3WU2</code> <code>Pheo→QA</code> &amp; <code>TyrZ→PD1</code> <code>79×</code> boost (<code>6,200×</code> rate); <code>ΔPhe186 −22,244×</code>; <code>cLR-PE −0.74 eV</code></td>
+            </tr>
+            <tr>
+              <td><strong>M8</strong></td>
+              <td><code>ts_irc.py</code>, <code>thermochem.py</code>, <code>kinetics.py</code></td>
+              <td>Partitioned RFO (<code>P-RFO</code>) saddle optimizer with Bofill updates, Gonzalez–Schlegel GS2 mass-weighted <code>IRC</code>, exact asymmetric Eckart quantum tunneling, Kozuch–Shaik Energetic Span, Campbell DRC &amp; Michaelis–Menten</td>
+              <td><code>8RUC</code> Spinach RuBisCO TS <code>ν‡=−318 cm⁻¹</code>; PBE0 CO₂ vs ³O₂; <code>k_cat=7.0 s⁻¹</code>, <code>K_M=55 μM</code>, <code>S_c/o=69.6</code></td>
+            </tr>
+            <tr>
+              <td><strong>M9</strong></td>
+              <td><code>sampling.py</code></td>
+              <td>Zero-overhead 7-type Collective Variables, symplectic BAOAB Langevin &amp; Niklasson <code>XL-BOMD</code>, Umbrella Sampling, 1D/2D Well-Tempered Metadynamics, &amp; overflow-safe log-space <code>WHAM</code> + <code>MBAR</code> with bootstrap error bars</td>
+              <td><code>2CBA</code> Human CA-II 7-window 300 K ab initio <code>XL-BOMD</code> WHAM/MBAR PMF + <code>WT-MetaD</code> + proton-wire Eckart KIE</td>
             </tr>
           </tbody>
         </table>

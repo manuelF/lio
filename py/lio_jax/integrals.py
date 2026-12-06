@@ -1673,8 +1673,10 @@ def build_coulomb_fit_data(
 
             unique_kk = np.unique(np.concatenate(valid_chunks))
             n_unique = len(unique_kk)
+            # Round GPU accumulation buffer & chunk count to clean buckets to avoid XLA recompiles during MD/NEB/IRC!
+            n_unique_pad = ((n_unique + 2047) // 2048) * 2048
             kkind_j = jnp.asarray(unique_kk, dtype=jnp.int32)
-            cool_acc = jnp.zeros((n_unique + 1, md), dtype=out_dtype)
+            cool_acc = jnp.zeros((n_unique_pad + 1, md), dtype=out_dtype)
 
             for l_ab_max in (1, 2, 4):
                 entries = buckets[l_ab_max]
@@ -1685,19 +1687,20 @@ def build_coulomb_fit_data(
                 e_ab_c = np.concatenate([e[2] for e in entries], axis=0)
                 kk_c = np.concatenate([e[3] for e in entries], axis=0)
 
-                dst_col = np.full(kk_c.shape, n_unique, dtype=np.int32)
+                dst_col = np.full(kk_c.shape, n_unique_pad, dtype=np.int32)
                 v_mask = kk_c >= 0
                 dst_col[v_mask] = np.searchsorted(unique_kk, kk_c[v_mask]).astype(np.int32)
 
                 b_size = _bucket_b_map[l_ab_max]
                 n_tot = len(p_pos_c)
-                n_chunks = (n_tot + b_size - 1) // b_size
+                n_chunks_raw = (n_tot + b_size - 1) // b_size
+                n_chunks = ((n_chunks_raw + 3) // 4) * 4
                 pad = n_chunks * b_size - n_tot
                 if pad > 0:
                     p_pos_c = np.pad(p_pos_c, ((0, pad), (0, 0)), constant_values=0.0)
                     p_exp_c = np.pad(p_exp_c, (0, pad), constant_values=1.0)
                     e_ab_c = np.pad(e_ab_c, ((0, pad), (0, 0), (0, 0)), constant_values=0.0)
-                    dst_col = np.pad(dst_col, ((0, pad), (0, 0)), constant_values=n_unique)
+                    dst_col = np.pad(dst_col, ((0, pad), (0, 0)), constant_values=n_unique_pad)
 
                 q_b = e_ab_c.shape[1]
                 m_b = e_ab_c.shape[2]

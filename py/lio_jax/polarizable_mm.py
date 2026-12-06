@@ -397,7 +397,8 @@ def _get_pe_gpu_scan_cache(pe: PolarizableMMData) -> dict[str, Any]:
             continue
         r_dim = 10 if l_ab_max == 2 else 35
         n_sub = len(idx_sub)
-        n_b_tiles = (n_sub + b_blk - 1) // b_blk
+        n_b_raw = (n_sub + b_blk - 1) // b_blk
+        n_b_tiles = ((n_b_raw + 3) // 4) * 4
         p_pad = np.zeros((n_b_tiles * b_blk, 3), dtype=np.float64)
         p_pad[:n_sub] = pe.p_pos[idx_sub]
         e_pad = np.ones((n_b_tiles * b_blk,), dtype=np.float64)
@@ -565,6 +566,52 @@ def build_polarizable_mm(
         rmax=rmax,
         cg_tol=float(cg_tol),
         max_cg_iter=int(max_cg_iter),
+    )
+
+
+def update_polarizable_mm_qm_coords(
+    pe: PolarizableMMData,
+    ao_basis: BasisSetData,
+    new_rqm: np.ndarray,
+) -> PolarizableMMData:
+    """Fast geometry update when only QM coordinates move (reuses MM Cholesky `chol_b` & `e_mm_stat`)."""
+    rqm_arr = np.asarray(new_rqm, dtype=np.float64)
+    s_pos = pe.s_pos
+    n_pol = len(s_pos)
+    if n_pol > 0 and len(rqm_arr) > 0:
+        diff_kn = s_pos[:, None, :] - rqm_arr[None, :, :]
+        r2_kn = np.sum(diff_kn * diff_kn, axis=-1)
+        inv_r3_kn = 1.0 / np.maximum(r2_kn * np.sqrt(np.maximum(r2_kn, 1e-24)), 1e-24)
+        e_nuc = np.einsum("kn,knx->kx", pe.iz[None, :].astype(np.float64) * inv_r3_kn, diff_kn)
+    else:
+        e_nuc = np.zeros((n_pol, 3), dtype=np.float64)
+    p_pos, p_exp, l_ab, batches = _precompute_ao_pair_table(
+        ao_basis, rqm_arr, rmax=pe.rmax, normalize=pe.normalize
+    )
+    return PolarizableMMData(
+        natom=pe.natom,
+        m=pe.m,
+        iz=pe.iz,
+        rqm=rqm_arr,
+        s_pos=pe.s_pos,
+        mm_charges=pe.mm_charges,
+        mm_alphas=pe.mm_alphas,
+        a_thole=pe.a_thole,
+        include_mm_static_field=pe.include_mm_static_field,
+        exclude_pairs=pe.exclude_pairs,
+        residue_ids=pe.residue_ids,
+        e_nuc=e_nuc,
+        e_mm_stat=pe.e_mm_stat,
+        chol_b=pe.chol_b,
+        p_pos=p_pos,
+        p_exp=p_exp,
+        l_ab=l_ab,
+        batches=batches,
+        normalize=pe.normalize,
+        rmax=pe.rmax,
+        cg_tol=pe.cg_tol,
+        max_cg_iter=pe.max_cg_iter,
+        last_dipoles=pe.last_dipoles,
     )
 
 
@@ -873,11 +920,28 @@ def _e_mm_pol_fixed_mu_jax(
     return e_dd + e_qd
 
 
+@partial(jax.jit, static_argnames=("a_thole", "include_mm_stat"))
+def _grad_e_mm_pol_fixed_mu_jit(
+    s_pos: jax.Array,
+    mm_charges: jax.Array,
+    mm_alphas: jax.Array,
+    mu_fixed: jax.Array,
+    a_thole: float,
+    include_mm_stat: bool,
+    exc_mask: jax.Array | None,
+) -> jax.Array:
+    return jax.grad(_e_mm_pol_fixed_mu_jax, argnums=0)(
+        s_pos, mm_charges, mm_alphas, mu_fixed, a_thole, include_mm_stat, exc_mask
+    )
+
+
 def compute_polarizable_mm_forces(
     pe: PolarizableMMData,
     ao_basis: BasisSetData,
     rho_tot: np.ndarray,
     mu_ind: np.ndarray | None = None,
+    *,
+    need_mm_grad: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact analytical PE-QM/MM gradients `(+dE_pol/dR_QM, +dE_pol/dR_MM)` in Ha/Bohr.
 
@@ -1037,25 +1101,26 @@ def compute_polarizable_mm_forces(
                         grc_pair[p0:p1, 2] -= q0s * _m_pol(t, u, v + 1)
 
                         # Direct MM site force accumulation: grad_mm[c, gamma] -= sum_p q0[p] * (mu_x R_{t+1} + mu_y R_{u+1} + mu_z R_{v+1})_shifted
-                        r_xx = q0s @ r_tab[(t + 2, u, v)]
-                        r_xy = q0s @ r_tab[(t + 1, u + 1, v)]
-                        r_xz = q0s @ r_tab[(t + 1, u, v + 1)]
-                        r_yy = q0s @ r_tab[(t, u + 2, v)]
-                        r_yz = q0s @ r_tab[(t, u + 1, v + 1)]
-                        r_zz = q0s @ r_tab[(t, u, v + 2)]
-                        grad_mm[c0:c1, 0] -= mux * r_xx + muy * r_xy + muz * r_xz
-                        grad_mm[c0:c1, 1] -= mux * r_xy + muy * r_yy + muz * r_yz
-                        grad_mm[c0:c1, 2] -= mux * r_xz + muy * r_yz + muz * r_zz
+                        if need_mm_grad:
+                            r_xx = q0s @ r_tab[(t + 2, u, v)]
+                            r_xy = q0s @ r_tab[(t + 1, u + 1, v)]
+                            r_xz = q0s @ r_tab[(t + 1, u, v + 1)]
+                            r_yy = q0s @ r_tab[(t, u + 2, v)]
+                            r_yz = q0s @ r_tab[(t, u + 1, v + 1)]
+                            r_zz = q0s @ r_tab[(t, u, v + 2)]
+                            grad_mm[c0:c1, 0] -= mux * r_xx + muy * r_xy + muz * r_xz
+                            grad_mm[c0:c1, 1] -= mux * r_xy + muy * r_yy + muz * r_yz
+                            grad_mm[c0:c1, 2] -= mux * r_xz + muy * r_yz + muz * r_zz
 
             grb = -(gra + grc_pair)
             np.add.at(grad_qm, ga["shell_atom"][sh_a][sp_k], gra)
             np.add.at(grad_qm, gb["shell_atom"][sh_b][sp_k], grb)
 
     # --- Term 3: Exact Thole-Damped MM-MM Polarization Gradient (via JAX autodiff at fixed mu*) ---
-    if n_pol > 1:
+    if need_mm_grad and n_pol > 1:
         exc_mask_np = _build_exclude_mask(n_pol, pe.exclude_pairs)
         exc_mask_j = None if exc_mask_np is None else jnp.asarray(exc_mask_np, dtype=jnp.float64)
-        g_mm_pol = jax.grad(_e_mm_pol_fixed_mu_jax, argnums=0)(
+        g_mm_pol = _grad_e_mm_pol_fixed_mu_jit(
             jnp.asarray(s_pos, dtype=jnp.float64),
             jnp.asarray(pe.mm_charges, dtype=jnp.float64),
             jnp.asarray(pe.mm_alphas, dtype=jnp.float64),

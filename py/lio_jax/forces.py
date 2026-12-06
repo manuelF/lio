@@ -1134,6 +1134,7 @@ def compute_all_forces(
     pcm_charges: np.ndarray | None = None,
     polarizable_mm: Any = None,
     mm_dipoles: np.ndarray | None = None,
+    need_pe_mm_grad: bool = True,
     dft_groups_final: Any = None,
     exact_xc_grid_grad: bool = False,
     timer: HierarchicalTimer | None = None,
@@ -2031,7 +2032,7 @@ def compute_all_forces(
         if timer is not None:
             timer.start("PE-MM Gradients")
         g_pe_qm, g_pe_mm = compute_polarizable_mm_forces(
-            polarizable_mm, ao_basis, rho_tot, mu_ind=mm_dipoles
+            polarizable_mm, ao_basis, rho_tot, mu_ind=mm_dipoles, need_mm_grad=need_pe_mm_grad
         )
         dxyzqm += g_pe_qm
         if len(g_pe_mm) > 0:

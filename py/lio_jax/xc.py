@@ -710,7 +710,8 @@ def build_xc_cache(
         n_eager_blocks = 1
     else:
         blk_pts = SCAN_BLOCK_PTS
-        n_eager_blocks = (total_pts + SCAN_BLOCK_PTS - 1) // SCAN_BLOCK_PTS
+        n_eager_raw = (total_pts + SCAN_BLOCK_PTS - 1) // SCAN_BLOCK_PTS
+        n_eager_blocks = ((n_eager_raw + 7) // 8) * 8
 
     eager_bytes = n_eager_blocks * blk_pts * 10 * m * elem_bytes
     if eager_bytes <= MAX_EAGER_BASIS_BYTES:

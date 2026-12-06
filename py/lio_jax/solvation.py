@@ -330,7 +330,8 @@ def _get_pcm_gpu_scan_cache(pcm: PCMCavityData) -> dict[str, Any]:
         if len(idx_sub) == 0:
             continue
         n_sub = len(idx_sub)
-        n_b_tiles = (n_sub + b_blk - 1) // b_blk
+        n_b_raw = (n_sub + b_blk - 1) // b_blk
+        n_b_tiles = ((n_b_raw + 3) // 4) * 4
         p_pad = np.zeros((n_b_tiles * b_blk, 3), dtype=np.float64)
         e_pad = np.ones((n_b_tiles * b_blk,), dtype=np.float64)
         p_pad[:n_sub] = pcm.p_pos[idx_sub]
