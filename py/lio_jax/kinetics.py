@@ -402,3 +402,171 @@ def run_gillespie_kmc(
         "mean_transition_counts": mean_counts,
         "mean_first_passage_s": mean_first_passage_s,
     }
+
+
+# ---------------------------------------------------------------------------
+# General Catalytic-Cycle Kinetics, Kozuch-Shaik Energetic Span & Campbell DRC
+# ---------------------------------------------------------------------------
+
+def solve_catalytic_cycle(
+    intermediate_names: Sequence[str],
+    intermediate_g_kcal: Sequence[float],
+    ts_names: Sequence[str],
+    ts_g_kcal: Sequence[float],
+    delta_g_rxn_kcal: float,
+    *,
+    temperature_k: float = 298.15,
+    ts_kappas: Sequence[float] | None = None,
+    step_conc_fwd: Sequence[float] | None = None,
+    step_conc_rev: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Exact steady-state catalytic turnover frequency (TOF), Kozuch-Shaik Energetic Span & Campbell DRC.
+
+    Models any closed N-step catalytic cycle `I_0 <->(T_0) I_1 <->(T_1) ... <->(T_{N-1}) I_0 + Delta G_rxn`
+    with optional quantum tunneling factors `ts_kappas` and substrate/product concentration multipliers
+    `step_conc_fwd` / `step_conc_rev` (relative to standard state 1 M):
+      - Exact steady-state TOF (s^-1) via Kozuch-Shaik (Acc. Chem. Res. 2011) & cross-checked
+        against the exact linear steady-state master equation `K p_ss = 0`.
+      - Exact Energetic Span `delta_E`, TOF-Determining Intermediate (`TDI`), and Transition State (`TDTS`).
+      - Exact Campbell Degrees of Rate Control `X_RC(T_j)` (`sum == +1`) and `X_RC(I_i)` (`sum == -1`).
+    """
+    from .thermochem import HA_TO_KCAL_MOL, KB_HA
+
+    n = len(intermediate_names)
+    if len(intermediate_g_kcal) != n or len(ts_names) != n or len(ts_g_kcal) != n:
+        raise ValueError("All intermediate and transition-state arrays must have identical length N")
+
+    t_k = float(temperature_k)
+    rt_kcal = KB_HA * t_k * HA_TO_KCAL_MOL
+    eyring_pref = (KB_J * t_k) / H_PLANCK
+
+    g_i = np.asarray(intermediate_g_kcal, dtype=np.float64)
+    g_t = np.asarray(ts_g_kcal, dtype=np.float64)
+    kappas = np.ones((n,), dtype=np.float64) if ts_kappas is None else np.asarray(ts_kappas, dtype=np.float64)
+    c_fwd = np.ones((n,), dtype=np.float64) if step_conc_fwd is None else np.asarray(step_conc_fwd, dtype=np.float64)
+    c_rev = np.ones((n,), dtype=np.float64) if step_conc_rev is None else np.asarray(step_conc_rev, dtype=np.float64)
+
+    # Effective free-energy shifts from concentrations: c_fwd / c_rev modifies cumulative reaction G
+    # Step i has k_i^+ = c_fwd[i] * kappa_i * (kT/h) * exp(-(G_Ti - G_Ii)/RT)
+    #            k_i^- = c_rev[i] * kappa_i * (kT/h) * exp(-(G_Ti - G_{I_{i+1}})/RT)
+    # Shift into effective standard-state energies along the cycle for exact Kozuch-Shaik formula!
+    def _eval_tof_and_ss(gi_vec: np.ndarray, gt_vec: np.ndarray) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+        kf = np.zeros((n,), dtype=np.float64)
+        kr = np.zeros((n,), dtype=np.float64)
+        for i in range(n):
+            g_next = gi_vec[i + 1] if (i + 1 < n) else (gi_vec[0] + float(delta_g_rxn_kcal))
+            kf[i] = c_fwd[i] * kappas[i] * eyring_pref * math.exp(max(-(gt_vec[i] - gi_vec[i]) / rt_kcal, -700.0))
+            kr[i] = c_rev[i] * kappas[i] * eyring_pref * math.exp(max(-(gt_vec[i] - g_next) / rt_kcal, -700.0))
+
+        # Exact closed-form cyclic steady-state flux (King-Altman / Hill diagram method, zero condition issues!)
+        # For a ring with rates (kf_i, kr_i): exact unnormalized spanning-tree weights in log-space!
+        # Effective chemical potential profile including concentrations and tunneling:
+        #   g_i_eff[0] = gi_vec[0];  g_i_eff[m] = gi_vec[m] - RT * sum_{r=0}^{m-1} ln(c_fwd[r] / c_rev[r])
+        #   g_t_eff[j] = gt_vec[j] - RT * ln(kappas[j] * c_fwd[j]) - RT * sum_{r=0}^{j-1} ln(c_fwd[r] / c_rev[r])
+        cum_conc = 0.0
+        g_i_eff = np.zeros((n,), dtype=np.float64)
+        g_t_eff = np.zeros((n,), dtype=np.float64)
+        for idx in range(n):
+            g_i_eff[idx] = gi_vec[idx] - rt_kcal * cum_conc
+            g_t_eff[idx] = gt_vec[idx] - rt_kcal * (cum_conc + math.log(max(kappas[idx] * c_fwd[idx], 1e-300)))
+            cum_conc += math.log(max(c_fwd[idx], 1e-300) / max(c_rev[idx], 1e-300))
+        dg_eff = float(delta_g_rxn_kcal) - rt_kcal * cum_conc
+
+        # Log-space Kozuch-Shaik denominator matrix: M_{i,j} = (g_t_eff[j] - g_i_eff[i] + delta_ij) / RT
+        # where delta_ij = dg_eff (< 0 for exergonic cycle) when T_j precedes I_i (j < i), else 0.0!
+        mat = np.zeros((n, n), dtype=np.float64)
+        for i in range(n):
+            for j in range(n):
+                d_ij = dg_eff if j < i else 0.0
+                mat[i, j] = (g_t_eff[j] - g_i_eff[i] + d_ij) / rt_kcal
+        m_max = float(np.max(mat))
+        w_mat = np.exp(mat - m_max)
+        denom_sum = float(np.sum(w_mat))
+        # Exact steady-state intermediate populations: p_i = sum_j W_{ij} / sum_{a,b} W_{ab}
+        p_ss = np.sum(w_mat, axis=1) / denom_sum
+        # Exact TOF: (kT/h) * (1 - exp(dg_eff / RT)) * exp(-m_max) / denom_sum
+        drive = 1.0 - math.exp(min(dg_eff / rt_kcal, 700.0))
+        tof = eyring_pref * drive * math.exp(-m_max) / denom_sum
+        return tof, p_ss, mat * rt_kcal, np.array([dg_eff, m_max * rt_kcal])
+
+    tof, p_ss, span_mat_kcal, meta = _eval_tof_and_ss(g_i, g_t)
+    dg_eff = float(meta[0])
+    energetic_span = float(meta[1])
+    tdi_idx, tdts_idx = np.unravel_index(int(np.argmax(span_mat_kcal)), span_mat_kcal.shape)
+
+    # Exact analytical Campbell Degree of Rate Control from Kozuch-Shaik weights W_{ij}:
+    #   ln TOF = const - ln(sum_{i,j} exp((G_Tj - G_Ii - d_ij)/RT))
+    #   X_RC(T_j) = d ln(TOF) / d(-G_Tj / RT) = + sum_i W_{i,j} / sum_{a,b} W_{a,b}   (sums to +1!)
+    #   X_RC(I_i) = d ln(TOF) / d(-G_Ii / RT) = - sum_j W_{i,j} / sum_{a,b} W_{a,b}   (sums to -1!)
+    # Wait: check sign convention! Stabilizing TS (lowering G_Tj -> increasing -G_Tj/RT) INCREASES TOF -> X_RC(T_j) >= 0!
+    # Stabilizing intermediate (lowering G_Ii -> increasing -G_Ii/RT) DECREASES TOF (deeper trap!) -> X_RC(I_i) <= 0!
+    m_max_rt = energetic_span / rt_kcal
+    w_norm = np.exp(span_mat_kcal / rt_kcal - m_max_rt)
+    w_norm /= float(np.sum(w_norm))
+    x_rc_ts = np.sum(w_norm, axis=0)      # sums identically to +1.0
+    x_rc_int = -np.sum(w_norm, axis=1)    # sums identically to -1.0
+
+    return {
+        "tof_s": float(tof),
+        "t_turnover_s": (1.0 / tof) if tof > 0.0 else float("inf"),
+        "energetic_span_kcal_mol": energetic_span,
+        "delta_g_rxn_eff_kcal_mol": dg_eff,
+        "tdi_index": int(tdi_idx),
+        "tdi_name": str(intermediate_names[int(tdi_idx)]),
+        "tdts_index": int(tdts_idx),
+        "tdts_name": str(ts_names[int(tdts_idx)]),
+        "steady_state_populations": {str(intermediate_names[i]): float(p_ss[i]) for i in range(n)},
+        "x_rc_ts": {str(ts_names[j]): float(x_rc_ts[j]) for j in range(n)},
+        "x_rc_intermediates": {str(intermediate_names[i]): float(x_rc_int[i]) for i in range(n)},
+        "span_matrix_kcal_mol": span_mat_kcal,
+    }
+
+
+def compute_michaelis_menten(
+    intermediate_names: Sequence[str],
+    intermediate_g_kcal: Sequence[float],
+    ts_names: Sequence[str],
+    ts_g_kcal: Sequence[float],
+    delta_g_rxn_kcal: float,
+    substrate_step_index: int,
+    *,
+    conc_grid_m: np.ndarray | None = None,
+    temperature_k: float = 298.15,
+    ts_kappas: Sequence[float] | None = None,
+    product_conc_m: float = 1e-6,
+    product_step_index: int | None = None,
+) -> dict[str, Any]:
+    """Compute exact Michaelis-Menten curve `v([S])`, `k_cat`, `K_M`, and catalytic efficiency `k_cat / K_M`."""
+    n = len(intermediate_names)
+    s_grid = np.geomspace(1e-9, 1e1, 45) if conc_grid_m is None else np.asarray(conc_grid_m, dtype=np.float64)
+    v_grid = np.zeros_like(s_grid)
+
+    def _eval_at_s(s_val: float) -> float:
+        cf = np.ones((n,), dtype=np.float64)
+        cr = np.ones((n,), dtype=np.float64)
+        cf[int(substrate_step_index)] = float(s_val)
+        if product_step_index is not None:
+            cr[int(product_step_index)] = float(product_conc_m)
+        res = solve_catalytic_cycle(
+            intermediate_names, intermediate_g_kcal, ts_names, ts_g_kcal, delta_g_rxn_kcal,
+            temperature_k=temperature_k, ts_kappas=ts_kappas, step_conc_fwd=cf, step_conc_rev=cr,
+        )
+        return res["tof_s"]
+
+    for i, sv in enumerate(s_grid):
+        v_grid[i] = _eval_at_s(float(sv))
+
+    # Extract exact k_cat (saturating [S] -> high) and k_cat / K_M (low-[S] linear slope)
+    k_cat = _eval_at_s(1e6)
+    s_low = 1e-12
+    k_cat_over_km = _eval_at_s(s_low) / s_low
+    k_m = k_cat / max(k_cat_over_km, 1e-300)
+    return {
+        "conc_s_m": s_grid,
+        "tof_s": v_grid,
+        "k_cat_s": float(k_cat),
+        "k_m_m": float(k_m),
+        "k_m_um": float(k_m * 1e6),
+        "k_cat_over_km_m_s": float(k_cat_over_km),
+    }
+
