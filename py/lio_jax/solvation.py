@@ -399,7 +399,7 @@ def build_pcm_cavity(
     safe_r = np.where(r_mat > 1e-12, r_mat, 1.0)
     s_off = sp_erf(zeta_ij * safe_r) / safe_r
     s_tilde = (s_sqrt_f[:, None] * s_sqrt_f[None, :]) * s_off
-    diag_vals = s_zeta / math.sqrt(2.0 * PI)
+    diag_vals = s_zeta * math.sqrt(2.0 / PI)
     np.fill_diagonal(s_tilde, diag_vals)
     s_tilde = 0.5 * (s_tilde + s_tilde.T)
 
@@ -797,10 +797,10 @@ def compute_pcm_forces(
     # --- Term 3: Cavity Matrix Derivative (1 / (2 f(eps))) * q^T (dS / dR) q ---
     inv_2f = 0.5 / pcm.f_eps
 
-    # 3a. Diagonal term: dS_{ii}/dR = -(zeta_i / (sqrt(2*pi) * F_i^2)) dF_i/dR
+    # 3a. Diagonal term: dS_{ii}/dR = -(zeta_i * sqrt(2/pi) / F_i^2) dF_i/dR
     # Using q_i = sqrt(F_i) * q_tilde_i => q_i^2 / F_i^2 = (q_i / F_i)^2 (well-defined because q_i = O(F_i))
     q_over_f = q_pcm / np.maximum(pcm.s_f, 1e-16)
-    diag_pref = -inv_2f * (pcm.s_zeta / math.sqrt(2.0 * PI)) * (q_over_f * q_over_f)  # (N_cav,)
+    diag_pref = -inv_2f * (pcm.s_zeta * math.sqrt(2.0 / PI)) * (q_over_f * q_over_f)  # (N_cav,)
     if natom > 1:
         r_kn = np.sqrt(d2_kn)
         x_kn = (r_kn - (pcm.radii_bohr[None, :] - pcm.sw_delta_bohr[None, :])) / (2.0 * pcm.sw_delta_bohr[None, :])

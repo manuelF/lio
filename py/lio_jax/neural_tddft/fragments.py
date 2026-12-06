@@ -264,7 +264,8 @@ def analyze_tda_fragments(
         if ct_tot[n] >= 0.45:
             labels.append(f"CT({frag.names[a_h]}->{frag.names[a_e]})")
         elif pr[n] >= 1.55 and n_f >= 2:
-            labels.append(f"Deloc-LE({'+'.join(frag.names[:2])})")
+            top2 = np.argsort(avg_pop[n])[-2:][::-1]
+            labels.append(f"Deloc-LE({frag.names[int(top2[0])]}+{frag.names[int(top2[1])]})")
         else:
             labels.append(f"LE({frag.names[a_h]})")
 

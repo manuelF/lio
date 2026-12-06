@@ -39,6 +39,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from ..solvation import eval_pcm_td_response
 from .ehrenfest import FS_PER_AU, HARTREE_TO_CM1, KB_HARTREE_PER_K, VibronicModel
 from .model import (
     ActiveSpaceSpec,
@@ -83,6 +84,7 @@ def solve_active_tda_states(
     tol: float = 1e-5,
     subspace_mult: int = 6,
     block_cap: int = 16,
+    tddft_sys: Any | None = None,
 ) -> ActiveTDAResult:
     """Solve lowest `n_states` excited states of the exact active-space TDDFT / TDA equations.
 
@@ -187,6 +189,19 @@ def solve_active_tda_states(
             off += sz
         return jnp.concatenate(apb_parts, axis=1), jnp.concatenate(amb_parts, axis=1)
 
+    # Optional non-equilibrium optical C-PCM linear-response operator (eps_opt)
+    pcm_cav = (
+        tddft_sys.pcm_cavity
+        if (tddft_sys is not None and getattr(tddft_sys, "pcm_cavity", None) is not None and tddft_sys.cfg.pcm_enable)
+        else None
+    )
+    c_act_pcm: list[np.ndarray] | None = None
+    if pcm_cav is not None and getattr(pcm_cav, "f_eps_opt", 0.0) != 0.0:
+        lo_p, hi_p = int(space.lo), int(space.hi)
+        c_act_pcm = [np.asarray(tddft_sys.c_mo_a[:, lo_p:hi_p], dtype=np.float64)]
+        if s_dim == 2:
+            c_act_pcm.append(np.asarray(tddft_sys.c_mo_b[:, lo_p:hi_p], dtype=np.float64))
+
     def _eval_cols_np(v_cols: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Apply `(A+B)` and `(A-B)` to columns `(N_ov, M_c)` in fixed GPU chunks."""
         n_c = v_cols.shape[1]
@@ -202,6 +217,34 @@ def solve_active_tda_states(
             p_b, q_b = _apply_apb_amb_batch(jnp.asarray(vb, dtype=jnp.float64))
             apb_out[:, i0:i1] = np.asarray(p_b[:cur], dtype=np.float64).T
             amb_out[:, i0:i1] = np.asarray(q_b[:cur], dtype=np.float64).T
+
+        # Add exact optical-dielectric C-PCM linear response Delta V_PCM(eps_opt, Delta rho) to (A + B)
+        if pcm_cav is not None and c_act_pcm is not None:
+            for j in range(n_c):
+                v_j = v_cols[:, j]
+                dr_ao = np.zeros((pcm_cav.m, pcm_cav.m), dtype=np.float64)
+                off = 0
+                for s_i in range(s_dim):
+                    n_o, n_v = n_occ_list[s_i], n_virt_list[s_i]
+                    sz = n_o * n_v
+                    if sz > 0:
+                        blk = v_j[off : off + sz].reshape((n_o, n_v))
+                        c_o = c_act_pcm[s_i][:, :n_o]
+                        c_v = c_act_pcm[s_i][:, n_o:]
+                        t_ao = c_o @ blk @ c_v.T
+                        dr_ao += t_ao + t_ao.T
+                    off += sz
+                dv_pcm = eval_pcm_td_response(pcm_cav, dr_ao)
+                off = 0
+                for s_i in range(s_dim):
+                    n_o, n_v = n_occ_list[s_i], n_virt_list[s_i]
+                    sz = n_o * n_v
+                    if sz > 0:
+                        c_o = c_act_pcm[s_i][:, :n_o]
+                        c_v = c_act_pcm[s_i][:, n_o:]
+                        k_pcm = (c_o.T @ dv_pcm @ c_v).reshape(-1)
+                        apb_out[off : off + sz, j] += occ_scale * k_pcm
+                    off += sz
         return apb_out, amb_out
 
     # Direct exact dense diagonalization for tiny active spaces (`N_ov <= 256`)

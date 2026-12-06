@@ -273,7 +273,7 @@ def _build_active_q_rij(
     return_numpy: bool = False,
 ) -> jax.Array | np.ndarray:
     """Build exact orthonormalized active-space RI-J packed upper-triangle tensor `(S, Md, R*(R+1)//2)`."""
-    m = sys.m
+    m = sys.ao_basis.num_functions
     md = sys.md
     r = hi - lo
     iu_r, ju_r = np.triu_indices(r)

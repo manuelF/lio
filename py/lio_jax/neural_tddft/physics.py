@@ -26,7 +26,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..basis import BasisSetData, load_basis_sets
+from ..basis import BasisSetData, build_cart_to_sph_matrix, load_basis_sets
 from ..grid import GridGroup, build_dft_grid
 from ..input_parser import LioConfig, SystemGeometry, read_namelist_file, read_xyz_coords
 from ..integrals import (
@@ -44,9 +44,11 @@ from ..scf import (
     SCFResult,
     _eval_hf_exchange_closed_gpu,
     _eval_hf_exchange_open_gpu,
+    build_orthogonalizer,
     get_electron_counts,
     run_scf,
 )
+from ..solvation import build_pcm_cavity, eval_pcm_scf
 from ..tddft import (
     FS_PER_AU,
     TDFieldSpec,
@@ -247,69 +249,65 @@ class TDDFTSystem:
     grid_groups: list[GridGroup] | None = None
     exch_lr_fit: ExchangeLRFitData | None = None
     exch_full_fit: ExchangeLRFitData | None = None
+    pcm_cavity: Any = None
+    e_scf_ha: float = 0.0
+    scf_converged: bool = True
+    scf_n_iter: int = 0
 
 
-def prepare_tddft_system(
-    case_dir: str | Path,
-    inp_name: str,
-    xyz_name: str,
+def build_tddft_system(
+    cfg: LioConfig,
+    geom: SystemGeometry,
+    ao_basis: BasisSetData,
+    aux_basis: BasisSetData,
     *,
-    basis_file: str | None = None,
-    int_basis: bool | None = None,
+    workdir: str | Path = ".",
     sign: float = -1.0,
     xc_float32: bool = True,
-    name: str | None = None,
+    name: str = "system",
     init_rho_override: tuple[np.ndarray, np.ndarray | None] | None = None,
     skip_scf_with_rho: tuple[np.ndarray, np.ndarray | None] | None = None,
-    omega_rs: float | None = None,
-    hf_alpha: float | None = None,
-    hf_beta: float | None = None,
+    scf_result: SCFResult | None = None,
 ) -> TDDFTSystem:
-    """Run converged SCF in `lio_jax` (or load a converged density) and build exact MO-basis `TDDFTSystem`."""
-    d = Path(case_dir)
-    cfg = LioConfig()
-    if basis_file is not None:
-        cfg.basis_set = basis_file
-        cfg.int_basis = False
-    elif int_basis is not None:
-        cfg.int_basis = int_basis
-    cfg = read_namelist_file(d / inp_name, cfg)
-    if omega_rs is not None:
-        cfg.omega_rs = float(omega_rs)
-    if hf_alpha is not None:
-        cfg.hf_alpha = float(hf_alpha)
-    if hf_beta is not None:
-        cfg.hf_beta = float(hf_beta)
-    geom = read_xyz_coords(d / xyz_name, natom=cfg.natom, nsol=cfg.nsol)
-    ao_basis, aux_basis = load_basis_sets(
-        geom.iz,
-        basis_set=cfg.basis_set,
-        fitting_set=cfg.fitting_set,
-        int_basis=cfg.int_basis,
-        normalize=cfg.norm,
-        workdir=d,
-    )
+    """Build exact MO-basis `TDDFTSystem` from programmatic `(cfg, geom, ao_basis, aux_basis)`.
 
-    if skip_scf_with_rho is not None:
+    Supports Cartesian (`6d/10f`) and spherical (`5d/7f`) bases, range-separated hybrids
+    (`LC-wPBE`, `CAM-PBE`, `PBE0`), QM/MM point charges, and SWIG C-PCM continuum solvation
+    (embedding the converged ground-state equilibrium reaction field `V_PCM` into `F0`).
+    """
+    m_ao = ao_basis.num_functions
+    md = aux_basis.num_functions
+    if scf_result is not None:
+        scf: SCFResult | None = scf_result
+        ra_scf_np = np.asarray(scf.rho_a, dtype=np.float64)
+        rb_scf_np = (
+            np.asarray(scf.rho_b, dtype=np.float64)
+            if (cfg.open_shell and scf.rho_b is not None)
+            else np.zeros((m_ao, m_ao), dtype=np.float64)
+        )
+    elif skip_scf_with_rho is not None:
         scf = None
         ra_scf_np = np.asarray(skip_scf_with_rho[0], dtype=np.float64)
         rb_scf_np = (
             np.asarray(skip_scf_with_rho[1], dtype=np.float64)
             if (cfg.open_shell and skip_scf_with_rho[1] is not None)
-            else np.zeros((ao_basis.num_functions, ao_basis.num_functions), dtype=np.float64)
+            else np.zeros((m_ao, m_ao), dtype=np.float64)
         )
     else:
-        scf: SCFResult | None = run_scf(
-            cfg, geom, ao_basis, aux_basis, workdir=d, init_rho_override=init_rho_override
+        scf = run_scf(
+            cfg, geom, ao_basis, aux_basis, workdir=workdir, init_rho_override=init_rho_override
         )
         ra_scf_np = np.asarray(scf.rho_a, dtype=np.float64)
         rb_scf_np = (
             np.asarray(scf.rho_b, dtype=np.float64)
             if cfg.open_shell
-            else np.zeros((ao_basis.num_functions, ao_basis.num_functions), dtype=np.float64)
+            else np.zeros((m_ao, m_ao), dtype=np.float64)
         )
-    m = ao_basis.num_functions
-    md = aux_basis.num_functions
+
+    e_scf_ha = float(scf.total_energy) if scf is not None else 0.0
+    scf_conv = bool(scf.converged) if scf is not None else True
+    scf_niter = int(scf.n_iterations) if scf is not None else 0
+
     nco, nco_b = get_electron_counts(geom.iz, cfg.charge, cfg.nunp, cfg.open_shell)
     n_elec = (2 * nco) if not cfg.open_shell else (nco + nco_b)
     occ_scale = 1.0 if cfg.open_shell else 2.0
@@ -338,6 +336,20 @@ def prepare_tddft_system(
     )
     exch_full_fit = scf.exch_full_fit if scf is not None else None
     exch_lr_fit = scf.exch_lr_fit if scf is not None else None
+    pcm_cavity = scf.pcm_cavity if scf is not None else None
+    if cfg.pcm_enable and pcm_cavity is None:
+        pcm_cavity = build_pcm_cavity(
+            geom.iz,
+            geom.rqm,
+            ao_basis,
+            eps=cfg.pcm_eps,
+            eps_opt=cfg.pcm_eps_opt,
+            lebedev_n=cfg.pcm_lebedev_n,
+            radii_scale=cfg.pcm_radii_scale,
+            cosmo_x=cfg.pcm_cosmo_x,
+            rmax=cfg.rmax,
+            normalize=cfg.norm,
+        )
     if cfg.hf_alpha > 0.0 and exch_full_fit is None:
         exch_full_fit = build_lr_exchange_fit_data(
             ao_basis, aux_basis, geom.rqm, omega=0.0, coulomb_reuse=coulomb,
@@ -350,7 +362,8 @@ def prepare_tddft_system(
         )
 
     # Free SCF's internal XC cache before building TD grid cache to avoid peak VRAM duplication
-    del scf
+    if scf_result is None:
+        del scf
 
     td_groups = build_dft_grid(
         geom.iz,
@@ -377,8 +390,20 @@ def prepare_tddft_system(
         hf_beta=cfg.hf_beta,
     )
 
-    x_mat_j, y_mat_j = _build_td_canonical_on(s_mat_np)
-    iu_np, ju_np = np.triu_indices(m)
+    if cfg.spherical:
+        t_c2s = build_cart_to_sph_matrix(ao_basis)
+        x_mat_np, y_mat_np = build_orthogonalizer(
+            s_mat_np, use_lowdin=True, t_c2s=t_c2s, s_eval_cut=cfg.s_eval_cut
+        )
+        x_mat_j = jnp.asarray(x_mat_np, dtype=jnp.float64)
+        y_mat_j = jnp.asarray(y_mat_np, dtype=jnp.float64)
+        m = int(x_mat_np.shape[1])
+    else:
+        x_mat_j, y_mat_j = _build_td_canonical_on(s_mat_np)
+        y_mat_np = np.asarray(y_mat_j, dtype=np.float64)
+        m = m_ao
+
+    iu_np, ju_np = np.triu_indices(m_ao)
     iu_j = jnp.asarray(iu_np, dtype=jnp.int32)
     ju_j = jnp.asarray(ju_np, dtype=jnp.int32)
     h_tot_j = jnp.asarray(h_tot_packed_np, dtype=jnp.float64)
@@ -390,7 +415,14 @@ def prepare_tddft_system(
     p_tot_j = ra_j + rb_j if cfg.open_shell else ra_j
     p_pack0 = _pack_real_density_jnp(p_tot_j, iu_j, ju_j)
     _, f_hj_pack = solve_coulomb_ri_j(coulomb, p_pack0, h_tot_j, energy_only=False)
-    f_hj_ao = _unpack_op_jnp(f_hj_pack, iu_j, ju_j, m)
+    f_hj_ao = _unpack_op_jnp(f_hj_pack, iu_j, ju_j, m_ao)
+
+    # Add equilibrium SWIG C-PCM ground-state reaction field when enabled
+    if cfg.pcm_enable and pcm_cavity is not None:
+        p_tot_np = (ra_scf_np + rb_scf_np) if cfg.open_shell else ra_scf_np
+        _, v_pcm_ao, _ = eval_pcm_scf(pcm_cavity, p_tot_np, need_fock=True)
+        if v_pcm_ao is not None:
+            f_hj_ao = f_hj_ao + jnp.asarray(v_pcm_ao, dtype=jnp.float64)
 
     if cfg.open_shell:
         _, vxc_a, vxc_b = evaluate_xc_open(xc_cache, ra_j, rb_j, need_fock=True, need_energy=False)
@@ -409,8 +441,6 @@ def prepare_tddft_system(
             vxc_a = vxc_a - ka_j
         f0_ao_a = 0.5 * ((f_hj_ao + vxc_a) + (f_hj_ao + vxc_a).T)
         f0_ao_b = f0_ao_a
-
-    y_mat_np = np.asarray(y_mat_j, dtype=np.float64)
 
     def _canonicalize_spin(f0_on_mat: np.ndarray, rho_ao_scf: np.ndarray, n_occ: int) -> tuple[np.ndarray, np.ndarray]:
         """Diagonalize `F0_on` within the exact converged SCF occupied & virtual subspaces.
@@ -489,7 +519,7 @@ def prepare_tddft_system(
     dip0_debye = (u_nuc_j - dip_factor * u_el0) * DEBYE_LIO
 
     return TDDFTSystem(
-        name=name or d.name,
+        name=name,
         open_shell=bool(cfg.open_shell),
         m=m,
         md=md,
@@ -534,6 +564,64 @@ def prepare_tddft_system(
         grid_groups=td_groups,
         exch_lr_fit=exch_lr_fit,
         exch_full_fit=exch_full_fit,
+        pcm_cavity=pcm_cavity,
+        e_scf_ha=e_scf_ha,
+        scf_converged=scf_conv,
+        scf_n_iter=scf_niter,
+    )
+
+
+def prepare_tddft_system(
+    case_dir: str | Path,
+    inp_name: str,
+    xyz_name: str,
+    *,
+    basis_file: str | None = None,
+    int_basis: bool | None = None,
+    sign: float = -1.0,
+    xc_float32: bool = True,
+    name: str | None = None,
+    init_rho_override: tuple[np.ndarray, np.ndarray | None] | None = None,
+    skip_scf_with_rho: tuple[np.ndarray, np.ndarray | None] | None = None,
+    omega_rs: float | None = None,
+    hf_alpha: float | None = None,
+    hf_beta: float | None = None,
+) -> TDDFTSystem:
+    """Run converged SCF in `lio_jax` (or load a converged density) and build exact MO-basis `TDDFTSystem`."""
+    d = Path(case_dir)
+    cfg = LioConfig()
+    if basis_file is not None:
+        cfg.basis_set = basis_file
+        cfg.int_basis = False
+    elif int_basis is not None:
+        cfg.int_basis = int_basis
+    cfg = read_namelist_file(d / inp_name, cfg)
+    if omega_rs is not None:
+        cfg.omega_rs = float(omega_rs)
+    if hf_alpha is not None:
+        cfg.hf_alpha = float(hf_alpha)
+    if hf_beta is not None:
+        cfg.hf_beta = float(hf_beta)
+    geom = read_xyz_coords(d / xyz_name, natom=cfg.natom, nsol=cfg.nsol)
+    ao_basis, aux_basis = load_basis_sets(
+        geom.iz,
+        basis_set=cfg.basis_set,
+        fitting_set=cfg.fitting_set,
+        int_basis=cfg.int_basis,
+        normalize=cfg.norm,
+        workdir=d,
+    )
+    return build_tddft_system(
+        cfg,
+        geom,
+        ao_basis,
+        aux_basis,
+        workdir=d,
+        sign=sign,
+        xc_float32=xc_float32,
+        name=name or d.name,
+        init_rho_override=init_rho_override,
+        skip_scf_with_rho=skip_scf_with_rho,
     )
 
 

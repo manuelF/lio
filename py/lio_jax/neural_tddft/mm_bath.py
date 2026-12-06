@@ -715,3 +715,53 @@ class OpenMMBathBridge:
         self._ext_force.updateParametersInContext(self.simulation.context)
         self.simulation.step(int(n_steps))
         return self.get_positions_bohr()
+
+
+@dataclass
+class TrajectoryMMReplayBath:
+    """Zero-dependency classical MD trajectory replay bath for time-dependent MM electrostatics `V_MM(t)`.
+
+    Interpolates any precomputed MM coordinate trajectory `(N_frames, N_mm, 3)` (in Bohr) at arbitrary
+    electronic/excitonic time `t_au` to generate exact time-dependent site-energy fluctuations
+    `Delta V_MM(t)` and spectral densities `J(omega)` for RT-TDDFT or MASH/FSSH.
+    """
+
+    r_frames_bohr: np.ndarray     # (N_frames, N_mm, 3) float64
+    charges: np.ndarray           # (N_mm,) float64
+    dt_frame_au: float            # Time spacing between frames in atomic units (1 fs = 41.34137 a.u.)
+    periodic_wrap: bool = True
+
+    def positions_at(self, t_au: float) -> np.ndarray:
+        """Return smoothly linearly interpolated MM positions `(N_mm, 3)` at time `t_au`."""
+        n_f = self.r_frames_bohr.shape[0]
+        if n_f <= 1 or self.dt_frame_au <= 0.0:
+            return self.r_frames_bohr[0].copy()
+        u = float(t_au) / float(self.dt_frame_au)
+        if self.periodic_wrap:
+            u = u % float(n_f)
+            i0 = int(math.floor(u)) % n_f
+            i1 = (i0 + 1) % n_f
+            frac = u - math.floor(u)
+        else:
+            u = min(max(u, 0.0), float(n_f - 1))
+            i0 = int(math.floor(u))
+            i1 = min(i0 + 1, n_f - 1)
+            frac = u - float(i0)
+        return (1.0 - frac) * self.r_frames_bohr[i0] + frac * self.r_frames_bohr[i1]
+
+    def sample_site_potential_trajectory(
+        self,
+        cache: MMCouplingCache,
+        times_au: np.ndarray,
+    ) -> np.ndarray:
+        """Evaluate active-MO perturbation `Delta V_MM(t)` of shape `(len(times), S, R, R)` along `times_au`."""
+        s_dim, _, r_dim = cache.c_act_np.shape
+        out = np.zeros((len(times_au), s_dim, r_dim, r_dim), dtype=np.float64)
+        for ti, t_val in enumerate(times_au):
+            r_t = self.positions_at(float(t_val))
+            dv_ao = compute_mm_potential_ao(cache, r_t, self.charges) - cache.v_mm_ref_ao
+            for s_i in range(s_dim):
+                c_s = cache.c_act_np[s_i]
+                ms = c_s.T @ dv_ao @ c_s
+                out[ti, s_i] = 0.5 * (ms + ms.T)
+        return out

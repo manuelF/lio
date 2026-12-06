@@ -1087,7 +1087,7 @@ class CRPAScreening:
 def _lift_aux_to_ao_potential(sys: TDDFTSystem, a_vec: np.ndarray) -> np.ndarray:
     """Evaluate AO potential matrix `V_ao[mu, nu] = sum_l a_vec[l] (mu nu | l)` for one vector `a_vec`."""
     coul = sys.coulomb
-    m = sys.m
+    m = sys.ao_basis.num_functions
     iu = np.asarray(sys.iu, dtype=np.int32)
     ju = np.asarray(sys.ju, dtype=np.int32)
     mm = int(iu.shape[0])
@@ -1602,7 +1602,7 @@ def build_exact_isdf_xc_kernel(
         def _accum_isdf_dense(pts_b: jax.Array, w_b: jax.Array) -> jax.Array:
             p_len = pts_b.shape[0]
             phi4 = _eval_phi4_dense_block(normalize, work_dt, pts_b.astype(work_dt), ao_s, ao_p, ao_d)
-            phi_2d = phi4.reshape(4 * p_len, sys.m)
+            phi_2d = phi4.reshape(4 * p_len, sys.ao_basis.num_functions)
 
             # Ground-state density & exact FP64 PBE Hessian
             psi4_oa = jnp.matmul(phi_2d, c_occ_j[0], precision=jax.lax.Precision.HIGHEST).reshape(p_len, 4, -1)
@@ -1935,7 +1935,7 @@ def build_exact_mo_xc_kernel(
     def _accum_mo_block(pts_b: jax.Array, w_b: jax.Array) -> jax.Array:
         p_len = pts_b.shape[0]
         phi4 = _eval_phi4_dense_block(normalize, work_dt, pts_b.astype(work_dt), ao_s, ao_p, ao_d)
-        phi_2d = phi4.reshape(4 * p_len, sys.m)
+        phi_2d = phi4.reshape(4 * p_len, sys.ao_basis.num_functions)
 
         psi4_oa = jnp.matmul(phi_2d, c_occ_j[0], precision=jax.lax.Precision.HIGHEST).reshape(p_len, 4, -1)
         da = jnp.sum(psi4_oa[:, 0] ** 2, axis=-1)
