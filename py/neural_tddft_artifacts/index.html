@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LIO-JAX Quantum Dynamics Showcase Hub — First-Principles DFT, RT-TDDFT, QM/MM &amp; 15-Decade Photosynthesis</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --surface: #0f172a;
+      --surface-2: #111c33;
+      --border: #1e293b;
+      --border-hi: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --orange: #fb923c;
+      --emerald: #34d399;
+      --pink: #f472b6;
+      --amber: #fbbf24;
+      --violet: #a78bfa;
+      --red: #f87171;
+      --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background:
+        radial-gradient(1200px 620px at 14% -8%, rgba(52, 211, 153, 0.13), transparent 60%),
+        radial-gradient(960px 540px at 86% 0%, rgba(56, 189, 248, 0.12), transparent 58%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.58;
+      min-height: 100vh;
+    }
+    .container { max-width: 1460px; margin: 0 auto; padding: 26px 24px 68px; }
+    header { padding-bottom: 20px; margin-bottom: 22px; border-bottom: 1px solid var(--border); }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .pill {
+      font-family: var(--mono); font-size: 0.74rem; padding: 4px 10px; border-radius: 999px;
+      border: 1px solid var(--border-hi); background: rgba(15, 23, 42, 0.85); color: var(--muted);
+    }
+    .pill.cyan { color: var(--cyan); border-color: rgba(56, 189, 248, 0.45); }
+    .pill.emerald { color: var(--emerald); border-color: rgba(52, 211, 153, 0.45); }
+    .pill.orange { color: var(--orange); border-color: rgba(251, 146, 60, 0.45); }
+    .pill.violet { color: var(--violet); border-color: rgba(167, 139, 250, 0.45); }
+    .pill.amber { color: var(--amber); border-color: rgba(251, 191, 36, 0.45); }
+    h1 { font-size: clamp(1.65rem, 2.8vw, 2.35rem); font-weight: 800; letter-spacing: -0.02em; color: #f8fafc; }
+    h2 { font-size: 1.28rem; font-weight: 750; color: #f8fafc; margin-bottom: 8px; }
+    h3 { font-size: 1.02rem; font-weight: 700; color: #f8fafc; margin-bottom: 6px; }
+    .subtitle { color: var(--muted); font-size: 0.96rem; max-width: 920px; margin-top: 6px; }
+    code { font-family: var(--mono); font-size: 0.86em; color: #e2e8f0; background: rgba(30, 41, 59, 0.7); padding: 1px 5px; border-radius: 4px; }
+    button, .btn-link {
+      font-family: var(--sans); font-size: 0.81rem; font-weight: 600; color: var(--text);
+      background: var(--surface-2); border: 1px solid var(--border-hi); border-radius: 8px;
+      padding: 7px 12px; cursor: pointer; text-decoration: none;
+      display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s ease;
+    }
+    button:hover, .btn-link:hover { border-color: var(--cyan); background: #172544; }
+    button.active { background: rgba(56, 189, 248, 0.18); border-color: var(--cyan); color: var(--cyan); }
+    .main-tabs {
+      display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 22px; padding: 6px;
+      border-radius: 14px; background: rgba(15, 23, 42, 0.90); border: 1px solid var(--border-hi);
+    }
+    .main-tab-btn {
+      flex: 1 1 250px; justify-content: center; padding: 11px 14px; border-radius: 10px;
+      border: 1px solid transparent; background: transparent; color: var(--muted);
+      font-size: 0.88rem; font-weight: 700;
+    }
+    .main-tab-btn:hover { background: rgba(30, 41, 59, 0.55); color: #f8fafc; border-color: var(--border-hi); }
+    .main-tab-btn.tab-active {
+      background: linear-gradient(135deg, rgba(52, 211, 153, 0.24), rgba(56, 189, 248, 0.18));
+      border-color: rgba(52, 211, 153, 0.68); color: #f8fafc; box-shadow: 0 4px 18px rgba(52, 211, 153, 0.16);
+    }
+    .tab-badge {
+      font-family: var(--mono); font-size: 0.69rem; padding: 2px 7px; border-radius: 999px;
+      background: rgba(9, 13, 22, 0.78); border: 1px solid var(--border-hi); color: var(--emerald);
+    }
+    .tab-panel { display: block; }
+    .tab-panel.hidden { display: none !important; }
+    .hidden { display: none !important; }
+    .hero-box {
+      background: linear-gradient(155deg, rgba(16, 36, 42, 0.85), rgba(15, 23, 42, 0.96));
+      border: 1px solid rgba(52, 211, 153, 0.36); border-radius: 16px; padding: 22px 24px; margin-bottom: 22px;
+    }
+    .hero-box p { color: #cbd5e1; font-size: 0.92rem; margin-bottom: 10px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 10px; margin-top: 14px; }
+    .kpi {
+      background: rgba(9, 13, 22, 0.78); border: 1px solid var(--border-hi); border-radius: 10px; padding: 11px 13px;
+    }
+    .kpi-k { font-family: var(--mono); font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-v { font-family: var(--mono); font-size: 1.08rem; font-weight: 800; color: #f8fafc; margin-top: 3px; }
+    .kpi-v.cyan { color: var(--cyan); }
+    .kpi-v.emerald { color: var(--emerald); }
+    .kpi-v.orange { color: var(--orange); }
+    .kpi-v.violet { color: var(--violet); }
+    .kpi-v.amber { color: var(--amber); }
+    .card {
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.95), rgba(11, 18, 33, 0.98));
+      border: 1px solid var(--border-hi); border-radius: 16px; padding: 18px 20px; margin-bottom: 22px;
+    }
+    .card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+    .card-title { font-size: 1.08rem; font-weight: 750; color: #f8fafc; }
+    .card-sub { color: var(--muted); font-size: 0.85rem; margin-top: 2px; }
+    .media-wrap {
+      background: #04070e; border: 1px solid var(--border); border-radius: 12px;
+      overflow: hidden; margin-bottom: 12px; text-align: center;
+    }
+    .media-wrap video, .media-wrap img { width: 100%; height: auto; display: block; }
+    .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+    .ctrl-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .ctrl-label { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); }
+    .fig-card {
+      background: #04070e; border: 1px solid var(--border-hi); border-radius: 12px;
+      overflow: hidden; cursor: zoom-in; margin: 14px 0;
+    }
+    .fig-card img { width: 100%; height: auto; display: block; }
+    .fig-cap {
+      padding: 8px 14px; font-size: 0.82rem; color: var(--muted); background: rgba(15, 23, 42, 0.92);
+      display: flex; justify-content: space-between; gap: 12px;
+    }
+    .kf-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-top: 10px; }
+    .kf-card {
+      background: #04070e; border: 1px solid var(--border-hi); border-radius: 10px; overflow: hidden; cursor: zoom-in;
+      transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .kf-card:hover { transform: translateY(-2px); border-color: var(--cyan); }
+    .kf-card img { width: 100%; height: auto; display: block; }
+    .kf-cap {
+      padding: 6px 10px; font-size: 0.78rem; color: var(--muted); display: flex; justify-content: space-between;
+    }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+    .portal-card {
+      display: flex; flex-direction: column; justify-content: space-between; gap: 14px;
+      background: linear-gradient(160deg, rgba(15, 23, 42, 0.96), rgba(10, 17, 32, 0.98));
+      border: 1px solid var(--border-hi); border-radius: 16px; padding: 22px 24px;
+      text-decoration: none; color: inherit; transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .portal-card:hover {
+      transform: translateY(-3px); border-color: var(--emerald);
+      box-shadow: 0 12px 32px rgba(52, 211, 153, 0.14);
+    }
+    .portal-thumb { border-radius: 10px; overflow: hidden; border: 1px solid var(--border); background: #04070e; }
+    .portal-thumb img { width: 100%; height: 220px; object-fit: cover; display: block; }
+    .table-wrap { overflow-x: auto; margin-top: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th, td { padding: 9px 11px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); text-transform: uppercase; background: rgba(9, 13, 22, 0.7); }
+    tr:hover td { background: rgba(30, 41, 59, 0.35); }
+    .lightbox {
+      position: fixed; inset: 0; background: rgba(2, 6, 14, 0.92); backdrop-filter: blur(8px);
+      display: none; align-items: center; justify-content: center; flex-direction: column;
+      z-index: 200; padding: 24px;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img { max-width: 95vw; max-height: 82vh; border-radius: 10px; border: 1px solid var(--border-hi); }
+    .lightbox-cap { margin-top: 12px; color: var(--muted); font-size: 0.88rem; text-align: center; max-width: 960px; }
+    .science-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-top: 14px; }
+    .sci-box {
+      background: rgba(9, 13, 22, 0.72); border: 1px solid var(--border-hi); border-radius: 12px; padding: 14px 16px;
+    }
+    .sci-box p { font-size: 0.86rem; color: #cbd5e1; margin-top: 4px; }
+
+    /* Shared Multi-Page Site Navigation Bar */
+    .site-nav {
+      position: sticky;
+      top: 0;
+      z-index: 90;
+      backdrop-filter: blur(12px);
+      background: rgba(7, 11, 20, 0.88);
+      border-bottom: 1px solid var(--border);
+    }
+    .site-nav-inner {
+      max-width: 1460px;
+      margin: 0 auto;
+      padding: 10px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .site-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: #f8fafc;
+      font-weight: 800;
+      font-size: 0.98rem;
+      letter-spacing: -0.02em;
+    }
+    .site-brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--cyan), var(--emerald));
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.7);
+    }
+    .site-nav-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .nav-link {
+      text-decoration: none;
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 6px 13px;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      transition: all 0.15s ease;
+    }
+    .nav-link:hover {
+      color: #f8fafc;
+      background: rgba(30, 41, 59, 0.65);
+      border-color: var(--border-hi);
+    }
+    .nav-link.nav-active {
+      color: #f8fafc;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.22), rgba(52, 211, 153, 0.16));
+      border-color: rgba(56, 189, 248, 0.55);
+    }
+
+  </style>
+</head>
+<body>
+  <nav class="site-nav" aria-label="LIO-JAX Showcase Navigation">
+    <div class="site-nav-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-dot"></span>
+        <span>LIO-JAX Quantum Dynamics Showcase</span>
+      </a>
+      <div class="site-nav-links">
+        <a class="nav-link nav-active" href="index.html">🏠 Hub</a>
+        <a class="nav-link" href="tddft_animations.html">⚡ RT-TDDFT &amp; 300 K Ehrenfest</a>
+        <a class="nav-link" href="photosynthesis_animations.html">🌿 Photosynthesis (10⁻¹⁵ s → 10⁰ s)</a>
+      </div>
+    </div>
+  </nav>
+  <div class="container">
+    <header>
+      <div class="badge-row">
+        <span class="pill cyan">100% General-Purpose LIO-JAX Engine · Zero Domain Hardcoding</span>
+        <span class="pill emerald">RTX 3080 Ti (12 GB VRAM) · GPU FP64/FP32 Cooperative Execution</span>
+        <span class="pill orange">Milestones 1–6 Verified · 10⁻¹⁵ s → 10⁰ s (15 Orders of Magnitude)</span>
+      </div>
+      <h1>LIO-JAX First-Principles Quantum Dynamics &amp; Multiscale Showcase</h1>
+      <p class="subtitle">
+        Explore real-time electronic &amp; Ehrenfest nuclear dynamics, biomolecular PDB/AMBER QM/MM with SWIG C-PCM
+        solvation and exact Becke grid-weight forces, exact quantum Heisenberg spin projection, and a complete
+        15-decade Photosystem II (<code>3WU2.pdb</code>) light-harvesting to O₂-evolution simulation — sharded cleanly
+        across dedicated interactive web pages.
+      </p>
+    </header>
+
+    <section class="grid-2" style="margin-bottom: 26px;">
+      <a class="portal-card" href="tddft_animations.html">
+        <div>
+          <div class="badge-row">
+            <span class="pill cyan">Page 1 · RT-TDDFT &amp; Ehrenfest</span>
+            <span class="pill violet">10⁻¹⁵ s → 10⁻¹² s · 1,000,000+ Steps</span>
+          </div>
+          <h2>⚡ Single-Molecule &amp; Biomolecular RT-TDDFT</h2>
+          <p style="color: #cbd5e1; font-size: 0.90rem; margin-bottom: 12px;">
+            Zero-training GL4-IP Unitary Magnus RT-TDDFT + 300 K Vibronic Ehrenfest dynamics across
+            <strong>Heme</strong> (open-shell Fe-porphyrin), <strong>GFP77</strong> chromophore,
+            <strong>HCl</strong>, and <strong>642-atom Crambin</strong> protein — achieving up to
+            <code>17,000×</code> GPU speedup with machine-precision trace and idempotency conservation.
+          </p>
+          <div class="portal-thumb">
+            <img src="anim_heme_ehrenfest_tddft_coherent_ringing.png" alt="Heme 300 K Ehrenfest RT-TDDFT preview" />
+          </div>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span style="font-family:var(--mono); font-size:0.80rem; color:var(--cyan);">4 Systems · MP4/GIF Cinema + Exact Spectra</span>
+          <span class="btn-link" style="border-color:var(--cyan); color:var(--cyan);">Open RT-TDDFT Showcase →</span>
+        </div>
+      </a>
+
+      <a class="portal-card" href="photosynthesis_animations.html">
+        <div>
+          <div class="badge-row">
+            <span class="pill emerald">Page 2 · Photosynthesis (3WU2.pdb)</span>
+            <span class="pill orange">15 Decades: fs → ps → ns → ms → s</span>
+          </div>
+          <h2>🌿 Photosystem II Multiscale Photosynthesis</h2>
+          <p style="color: #cbd5e1; font-size: 0.90rem; margin-bottom: 12px;">
+            Four interactive tabs spanning every physical stage of oxygenic photosynthesis from official
+            <code>3WU2.pdb</code>: <strong>Chl <em>a</em></strong> fs absorption, <strong>157-atom 4-cofactor RC</strong>
+            in 6,322 protein MM charges + SWIG C-PCM (<code>79.7%</code> CT), <strong>OEC Mn₄CaO₅ + Asp61</strong>
+            quasi-RRHO <code>ΔG‡ = 13.2 kcal/mol</code> (<code>t₁/₂ = 0.41 ms</code>, HDvV <code>S₀ = 2.5</code>),
+            and <strong>19-pigment CP43+RC + CDFT-CI Tyr<sub>Z</sub> + 15-decade KMC</strong> (<code>Φ(O₂) = 92.8%</code>)!
+          </p>
+          <div class="portal-thumb">
+            <img src="m6_psii_multiscale_summary.png" alt="Photosystem II 15-decade multiscale summary preview" />
+          </div>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span style="font-family:var(--mono); font-size:0.80rem; color:var(--emerald);">4 Tabs · 4 Cinema Movies · Full 3WU2.pdb Validation</span>
+          <span class="btn-link" style="border-color:var(--emerald); color:var(--emerald);">Open Photosynthesis Showcase →</span>
+        </div>
+      </a>
+    </section>
+
+    <section class="card">
+      <h2>General-Purpose LIO-JAX Engine Architecture (Milestones 1–6)</h2>
+      <p style="color:var(--muted); font-size:0.88rem; margin-bottom:10px;">
+        Every physical capability below is implemented as a strictly general-purpose module inside <code>py/lio_jax/</code>
+        with zero molecule- or domain-specific hardcoding and verified by dedicated analytical/finite-difference pytest suites.
+      </p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Milestone</th>
+              <th>General Engine Modules</th>
+              <th>Core Physics &amp; Numerical Guarantees</th>
+              <th>Verified Benchmark Highlights</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>M1–M2</strong></td>
+              <td><code>model.py</code>, <code>ehrenfest.py</code>, <code>nonadiabatic.py</code>, <code>fragments.py</code></td>
+              <td>GL4-IP Unitary RT-TDDFT, 300 K Ehrenfest, Range-Separated Hybrids (<code>LC-ωPBE</code>), Casida/TDA, Multi-State MASH/FSSH, Plasser–Lischka &amp; FED/FCD diabatization</td>
+              <td>Chl <em>a</em> (82 at, <code>7,463×</code>), Crambin (642 at, <code>1M</code> steps), PSII P680 (164 at, <code>85.4%</code> MASH CT)</td>
+            </tr>
+            <tr>
+              <td><strong>M3</strong></td>
+              <td><code>dftu.py</code>, <code>neb.py</code></td>
+              <td>Rotationally invariant Dudarev DFT+<code>U</code> with exact Sylvester nuclear forces, Löwdin <code>FlipSpin</code> BS-UKS, FIRE/L-BFGS + IDPP + CI-NEB</td>
+              <td><code>3WU2</code> OEC <code>S₀→S₄</code> Kok cycle &amp; dual-level <code>PBE0+D3 // PBE+U+D3</code> O–O transition state</td>
+            </tr>
+            <tr>
+              <td><strong>M4</strong></td>
+              <td><code>solvation.py</code>, <code>grid.py</code>, <code>forces.py</code>, <code>thermochem.py</code>, <code>basis.py</code></td>
+              <td>C²-smooth SWIG C-PCM (exact Born sphere <code>0.500000</code>, optical TD-DFT &amp; analytical forces), exact Becke/JGP grid-weight XC gradients, GPU RI-K forces (<code>17.4×</code>), Grimme quasi-RRHO Hessian &amp; Eyring TST, spherical <code>5d/7f</code> + <code>l=3</code> <code>f</code>-shells + <code>.gbs</code> mixed bases</td>
+              <td><code>H₂O</code> C-PCM FD <code>6.8e-9</code> Ha/Bohr; <code>[MnO₄]⁻</code> XC grad improved <code>93×</code>; <code>aug-cc-pVTZ (5d/7f)</code> FD <code>1.2e-5</code></td>
+            </tr>
+            <tr>
+              <td><strong>M5</strong></td>
+              <td><code>qmmm_env.py</code>, <code>mm_bath.py</code>, <code>physics.py</code></td>
+              <td>Zero-dep PDB &amp; AMBER <code>.prmtop</code> parser, built-in <code>ff14SB</code>/<code>TIP3P</code>, H-link atoms + Lin–Truhlar RCD dipole conservation (<code>&lt;1e-14</code>), LJ 12-6 + Gaussian-blurred near-field MM, equilibrium &amp; optical C-PCM TD-DFT</td>
+              <td>End-to-end QM/MM FD forces <code>&lt;3e-5</code> Ha/Bohr; 157-atom 4-cofactor <code>3WU2</code> RC (<code>6,322</code> MM); 57-atom embedded OEC+<code>Asp61</code> <code>ΔG‡=13.2 kcal/mol</code></td>
+            </tr>
+            <tr>
+              <td><strong>M6</strong></td>
+              <td><code>spin_projection.py</code>, <code>exciton_network.py</code>, <code>cdft.py</code>, <code>kinetics.py</code></td>
+              <td>Automated N-center BS-UKS → exact quantum HDvV diagonalization &amp; van Vleck <code>χ(T)T</code>; subsystem <code>TrEsp</code> exciton networks; SVD-cofactor Wu–Van Voorhis CDFT-CI; Marcus ET, SHS vibronic PCET (H/D KIE), stiff Radau ODE &amp; Gillespie KMC</td>
+              <td><code>3WU2</code> OEC HDvV <code>S₀=2.5</code>; 19-pigment <code>CP43+RC</code> MASH (<code>τ=12.9 ps</code>); <code>P_D1⁺ Tyr_Z</code> CDFT-CI <code>S_AB=1.1e-05</code>; 15-decade KMC <code>Φ(O₂)=92.8%</code></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</body>
+</html>

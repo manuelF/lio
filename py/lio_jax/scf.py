@@ -1540,10 +1540,11 @@ def _run_scf_cpu_linalg_loop(
         if ls_applied:
             occ_f_ls = 1.0 if cfg.open_shell else 2.0
             p_occ_on_a = (y_mat_np.T @ (rho_a_np @ y_mat_np)) / occ_f_ls
-            f_on_a = f_on_a + cfg.lvl_shift_en * (np.eye(m, dtype=np.float64) - p_occ_on_a)
+            eye_on = np.eye(f_on_a.shape[0], dtype=np.float64)
+            f_on_a = f_on_a + cfg.lvl_shift_en * (eye_on - p_occ_on_a)
             if cfg.open_shell and f_on_b is not None and rho_b_np is not None:
                 p_occ_on_b = y_mat_np.T @ (rho_b_np @ y_mat_np)
-                f_on_b = f_on_b + cfg.lvl_shift_en * (np.eye(m, dtype=np.float64) - p_occ_on_b)
+                f_on_b = f_on_b + cfg.lvl_shift_en * (eye_on - p_occ_on_b)
 
         tmr.pause("SCF acceleration")
         rec.accel_extrap_s = time.perf_counter() - t_ext0
@@ -2427,7 +2428,7 @@ def run_scf(
 
             ls_applied = cfg.level_shift and (niter == 1 or hl_gap < cfg.lvl_shift_cut)
             if ls_applied:
-                eye_m = jnp.eye(m, dtype=jnp.float64)
+                eye_m = jnp.eye(f_on_a.shape[0], dtype=jnp.float64)
                 if cur_c_on_occ_a is not None:
                     p_occ_a = jnp.matmul(cur_c_on_occ_a, cur_c_on_occ_a.T)
                 else:

@@ -27,7 +27,13 @@ from lio_jax.integrals import compute_one_electron_integrals
 from lio_jax.neb import make_lio_evaluator, optimize_geometry
 from lio_jax.restart import unpack_lower_operator
 from lio_jax.scf import run_scf
-from lio_jax.solvation import build_pcm_cavity, compute_pcm_forces, eval_pcm_scf, eval_pcm_td_response
+from lio_jax.solvation import (
+    build_pcm_cavity,
+    compute_pcm_forces,
+    eval_pcm_clr_correction,
+    eval_pcm_scf,
+    eval_pcm_td_response,
+)
 from lio_jax.thermochem import compute_eyring_rate, compute_harmonic_hessian, compute_thermochemistry
 from lio_jax.xc import build_xc_cache, compute_exact_xc_grid_forces, evaluate_xc_closed
 
@@ -112,9 +118,15 @@ def test_swig_cpcm_solvation_and_analytical_forces() -> None:
     assert np.max(np.abs(g_an - g_fd)) < 1e-6
 
     # Optical TD-DFT linear-response potential must be symmetric & finite
-    dv_opt = eval_pcm_td_response(res_pcm.pcm_cavity, res_pcm.rho_a - res_gas.rho_a)
+    dr_test = res_pcm.rho_a - res_gas.rho_a
+    dv_opt = eval_pcm_td_response(res_pcm.pcm_cavity, dr_test)
     assert np.all(np.isfinite(dv_opt))
     assert np.max(np.abs(dv_opt - dv_opt.T)) < 1e-12
+
+    # State-specific cLR-PCM dielectric stabilization & reorganization energy
+    clr = eval_pcm_clr_correction(res_pcm.pcm_cavity, dr_test)
+    assert clr["de_clr_eq_ha"] <= clr["de_clr_opt_ha"] <= 0.0
+    assert abs(clr["reorg_pcm_ha"] - (clr["de_clr_opt_ha"] - clr["de_clr_eq_ha"])) < 1e-15
 
     # Charged ion NH4+ solvation & Gauss law
     iz_nh4 = np.array([7, 1, 1, 1, 1], dtype=np.int32)

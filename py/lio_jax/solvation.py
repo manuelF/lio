@@ -97,6 +97,7 @@ class PCMCavityData:
     batches: list[dict[str, Any]]
     normalize: bool
     rmax: float
+    gpu_scan_cache: dict[str, Any] | None = None
 
 
 def _smoothstep_quintic(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -246,23 +247,115 @@ def _precompute_ao_pair_table(
 
 
 @partial(jax.jit, static_argnames=("l_ab_max",))
-def _eval_esp_hermite_gpu(
+def _eval_esp_scan_gpu(
     l_ab_max: int,
-    p_pos: jax.Array,    # (B, 3)
-    p_exp: jax.Array,    # (B,)
-    q_mult: jax.Array,   # (B, 10|35) density-weighted Hermite moments
-    s_pos: jax.Array,    # (C, 3) cavity positions
+    pos_blk: jax.Array,   # (Nb, B, 3)
+    exp_blk: jax.Array,   # (Nb, B)
+    q_blk: jax.Array,     # (Nb, B, 10|35)
+    s_blk: jax.Array,     # (Nc, C, 3)
 ) -> jax.Array:
-    """Evaluate `-sum_{p,t,u,v} Q_{p,tuv} R_{tuv}(p_p, P_p - s_k)` -> `(C,)` electronic ESP."""
+    """Fused nested-scan GPU evaluation of `Phi_elec (Nc, C)` with bounded `<80 MiB` scratch VRAM."""
     tuv_list = TUV_LIST_L4[:10] if l_ab_max == 2 else TUV_LIST_L4
-    rx = p_pos[:, None, 0] - s_pos[None, :, 0]
-    ry = p_pos[:, None, 1] - s_pos[None, :, 1]
-    rz = p_pos[:, None, 2] - s_pos[None, :, 2]
-    r_tab = hermite_r_3d(l_ab_max, p_exp[:, None], rx, ry, rz)
-    acc = jnp.zeros((s_pos.shape[0],), dtype=jnp.float64)
-    for idx, tuv in enumerate(tuv_list):
-        acc = acc - jnp.dot(q_mult[:, idx], r_tab[tuv], precision=jax.lax.Precision.HIGHEST)
-    return acc
+    n_c_blk, c_blk, _ = s_blk.shape
+
+    def _one_c(carry_none, s_tile):
+        def _acc_b(phi_c, b_tuple):
+            p_p, p_e, q_m = b_tuple
+            rx = p_p[:, None, 0] - s_tile[None, :, 0]
+            ry = p_p[:, None, 1] - s_tile[None, :, 1]
+            rz = p_p[:, None, 2] - s_tile[None, :, 2]
+            r_tab = hermite_r_3d(l_ab_max, p_e[:, None], rx, ry, rz)
+            acc = phi_c
+            for idx, tuv in enumerate(tuv_list):
+                acc = acc - jnp.dot(q_m[:, idx], r_tab[tuv], precision=jax.lax.Precision.HIGHEST)
+            return acc, None
+
+        phi_init = jnp.zeros((c_blk,), dtype=jnp.float64)
+        phi_out, _ = jax.lax.scan(_acc_b, phi_init, (pos_blk, exp_blk, q_blk))
+        return carry_none, phi_out
+
+    _, phi_all = jax.lax.scan(_one_c, None, s_blk)
+    return phi_all  # (Nc, C)
+
+
+@partial(jax.jit, static_argnames=("l_ab_max",))
+def _sum_moments_scan_gpu(
+    l_ab_max: int,
+    pos_blk: jax.Array,   # (Nb, B, 3)
+    exp_blk: jax.Array,   # (Nb, B)
+    s_blk: jax.Array,     # (Nc, C, 3)
+    qc_blk: jax.Array,    # (Nc, C)
+) -> jax.Array:
+    """Fused nested-scan GPU evaluation of Hermite moments `M (Nb, B, 10|35)` with `<80 MiB` scratch VRAM."""
+    tuv_list = TUV_LIST_L4[:10] if l_ab_max == 2 else TUV_LIST_L4
+    r_dim = len(tuv_list)
+    b_blk = pos_blk.shape[1]
+
+    def _one_b(carry_none, b_tuple):
+        p_p, p_e = b_tuple
+
+        def _acc_c(m_b, c_tuple):
+            s_t, q_t = c_tuple
+            rx = p_p[:, None, 0] - s_t[None, :, 0]
+            ry = p_p[:, None, 1] - s_t[None, :, 1]
+            rz = p_p[:, None, 2] - s_t[None, :, 2]
+            r_tab = hermite_r_3d(l_ab_max, p_e[:, None], rx, ry, rz)
+            neg_q = -q_t
+            cols = [jnp.dot(r_tab[tuv], neg_q, precision=jax.lax.Precision.HIGHEST) for tuv in tuv_list]
+            return m_b + jnp.stack(cols, axis=1), None
+
+        m_init = jnp.zeros((b_blk, r_dim), dtype=jnp.float64)
+        m_out, _ = jax.lax.scan(_acc_c, m_init, (s_blk, qc_blk))
+        return carry_none, m_out
+
+    _, m_all = jax.lax.scan(_one_b, None, (pos_blk, exp_blk))
+    return m_all  # (Nb, B, r_dim)
+
+
+def _get_pcm_gpu_scan_cache(pcm: PCMCavityData) -> dict[str, Any]:
+    """Lazily build static tiled `(p_pos, p_exp, s_pos)` arrays on GPU ONCE per fixed cavity."""
+    if pcm.gpu_scan_cache is not None:
+        return pcm.gpu_scan_cache
+    b_blk = 1024
+    c_blk = 128 if len(pcm.s_pos) <= 128 else 256
+    n_c = len(pcm.s_pos)
+    n_c_tiles = (n_c + c_blk - 1) // c_blk
+    s_pad = np.zeros((n_c_tiles * c_blk, 3), dtype=np.float64)
+    s_pad[:n_c] = pcm.s_pos
+    s_blk_j = jnp.asarray(s_pad.reshape((n_c_tiles, c_blk, 3)))
+
+    buckets: list[dict[str, Any]] = []
+    for l_ab_max, mask in [(2, pcm.l_ab <= 2), (4, (pcm.l_ab > 2) & (pcm.l_ab <= 4))]:
+        idx_sub = np.where(mask)[0]
+        if len(idx_sub) == 0:
+            continue
+        n_sub = len(idx_sub)
+        n_b_tiles = (n_sub + b_blk - 1) // b_blk
+        p_pad = np.zeros((n_b_tiles * b_blk, 3), dtype=np.float64)
+        e_pad = np.ones((n_b_tiles * b_blk,), dtype=np.float64)
+        p_pad[:n_sub] = pcm.p_pos[idx_sub]
+        e_pad[:n_sub] = pcm.p_exp[idx_sub]
+        buckets.append({
+            "l_ab_max": l_ab_max,
+            "r_dim": 10 if l_ab_max == 2 else 35,
+            "idx_sub": idx_sub,
+            "n_sub": n_sub,
+            "n_b_tiles": n_b_tiles,
+            "b_blk": b_blk,
+            "pos_blk_j": jnp.asarray(p_pad.reshape((n_b_tiles, b_blk, 3))),
+            "exp_blk_j": jnp.asarray(e_pad.reshape((n_b_tiles, b_blk))),
+        })
+
+    cache = {
+        "n_c": n_c,
+        "c_blk": c_blk,
+        "n_c_tiles": n_c_tiles,
+        "s_blk_j": s_blk_j,
+        "buckets": buckets,
+        "idx_hi": np.where(pcm.l_ab > 4)[0],
+    }
+    pcm.gpu_scan_cache = cache
+    return cache
 
 
 def _eval_esp_from_moments_batched(
@@ -271,6 +364,8 @@ def _eval_esp_from_moments_batched(
     q_mult_np: np.ndarray,
     s_pos_np: np.ndarray,
     l_ab_np: np.ndarray,
+    *,
+    pcm_cache: dict[str, Any] | None = None,
 ) -> np.ndarray:
     """Evaluate exact electronic ESP `Phi_elec(s_k)` at cavity points `s_pos_np`."""
     n_p = len(p_exp_np)
@@ -292,40 +387,46 @@ def _eval_esp_from_moments_batched(
                 phi -= q_mult_np[:, idx] @ r_tab[tuv]
         return phi
 
-    b_blk = 4096
-    c_blk = 128 if n_c <= 128 else (256 if n_c <= 256 else 1024)
-    s_chunks = []
-    for c0 in range(0, n_c, c_blk):
-        c1 = min(c0 + c_blk, n_c)
-        cur_c = c1 - c0
-        s_pad = np.zeros((c_blk, 3), dtype=np.float64)
-        s_pad[:cur_c] = s_pos_np[c0:c1]
-        s_chunks.append((cur_c, jnp.asarray(s_pad)))
-
-    acc_chunks = [jnp.zeros((c_blk,), dtype=jnp.float64) for _ in s_chunks]
-    for l_ab_max, mask in [(2, l_ab_np <= 2), (4, (l_ab_np > 2) & (l_ab_np <= 4))]:
-        idx_sub = np.where(mask)[0]
-        if len(idx_sub) == 0:
-            continue
-        r_dim = 10 if l_ab_max == 2 else 35
-        sub_pos = p_pos_np[idx_sub]
-        sub_exp = p_exp_np[idx_sub]
-        sub_q = q_mult_np[idx_sub, :r_dim]
-        for s0 in range(0, len(idx_sub), b_blk):
-            s1 = min(s0 + b_blk, len(idx_sub))
-            cur_b = s1 - s0
-            pos_pad = np.zeros((b_blk, 3), dtype=np.float64); pos_pad[:cur_b] = sub_pos[s0:s1]
-            exp_pad = np.ones((b_blk,), dtype=np.float64); exp_pad[:cur_b] = sub_exp[s0:s1]
-            q_pad = np.zeros((b_blk, r_dim), dtype=np.float64); q_pad[:cur_b] = sub_q[s0:s1]
-            pos_j, exp_j, q_j = jnp.asarray(pos_pad), jnp.asarray(exp_pad), jnp.asarray(q_pad)
-            for ci, (_, s_j) in enumerate(s_chunks):
-                acc_chunks[ci] = acc_chunks[ci] + _eval_esp_hermite_gpu(l_ab_max, pos_j, exp_j, q_j, s_j)
-
-    parts = [np.asarray(acc_chunks[ci][:cur_c], dtype=np.float64) for ci, (cur_c, _) in enumerate(s_chunks)]
-    phi_out = np.concatenate(parts, axis=0)
+    phi_out = np.zeros((n_c,), dtype=np.float64)
+    if pcm_cache is not None:
+        s_blk_j = pcm_cache["s_blk_j"]
+        for bk in pcm_cache["buckets"]:
+            r_dim = bk["r_dim"]
+            n_sub = bk["n_sub"]
+            q_pad = np.zeros((bk["n_b_tiles"] * bk["b_blk"], r_dim), dtype=np.float64)
+            q_pad[:n_sub] = q_mult_np[bk["idx_sub"], :r_dim]
+            q_blk_j = jnp.asarray(q_pad.reshape((bk["n_b_tiles"], bk["b_blk"], r_dim)))
+            phi_tiles = _eval_esp_scan_gpu(bk["l_ab_max"], bk["pos_blk_j"], bk["exp_blk_j"], q_blk_j, s_blk_j)
+            phi_out += np.asarray(phi_tiles, dtype=np.float64).reshape(-1)[:n_c]
+        idx_hi = pcm_cache["idx_hi"]
+    else:
+        b_blk = 1024
+        c_blk = 128 if n_c <= 128 else 256
+        n_c_tiles = (n_c + c_blk - 1) // c_blk
+        s_pad = np.zeros((n_c_tiles * c_blk, 3), dtype=np.float64)
+        s_pad[:n_c] = s_pos_np
+        s_blk_j = jnp.asarray(s_pad.reshape((n_c_tiles, c_blk, 3)))
+        for l_ab_max, mask in [(2, l_ab_np <= 2), (4, (l_ab_np > 2) & (l_ab_np <= 4))]:
+            idx_sub = np.where(mask)[0]
+            if len(idx_sub) == 0:
+                continue
+            r_dim = 10 if l_ab_max == 2 else 35
+            n_sub = len(idx_sub)
+            n_b_tiles = (n_sub + b_blk - 1) // b_blk
+            p_pad = np.zeros((n_b_tiles * b_blk, 3), dtype=np.float64); p_pad[:n_sub] = p_pos_np[idx_sub]
+            e_pad = np.ones((n_b_tiles * b_blk,), dtype=np.float64); e_pad[:n_sub] = p_exp_np[idx_sub]
+            q_pad = np.zeros((n_b_tiles * b_blk, r_dim), dtype=np.float64); q_pad[:n_sub] = q_mult_np[idx_sub, :r_dim]
+            phi_tiles = _eval_esp_scan_gpu(
+                l_ab_max,
+                jnp.asarray(p_pad.reshape((n_b_tiles, b_blk, 3))),
+                jnp.asarray(e_pad.reshape((n_b_tiles, b_blk))),
+                jnp.asarray(q_pad.reshape((n_b_tiles, b_blk, r_dim))),
+                s_blk_j,
+            )
+            phi_out += np.asarray(phi_tiles, dtype=np.float64).reshape(-1)[:n_c]
+        idx_hi = np.where(l_ab_np > 4)[0]
 
     # High angular momentum pairs (d-f, f-f: l_ab in {5, 6}) — tiny count, exact CPU Hermite_R
-    idx_hi = np.where(l_ab_np > 4)[0]
     if len(idx_hi) > 0:
         l_hi = int(np.max(l_ab_np[idx_hi]))
         pos_hi, exp_hi, q_hi = p_pos_np[idx_hi], p_exp_np[idx_hi], q_mult_np[idx_hi]
@@ -494,21 +595,30 @@ def solve_pcm_charges(pcm: PCMCavityData, phi: np.ndarray, *, optical: bool = Fa
 
 
 def _sum_pcm_moments(pcm: PCMCavityData, q_vec: np.ndarray) -> np.ndarray:
-    max_lab = int(np.max(pcm.l_ab)) if len(pcm.l_ab) > 0 else 0
-    if max_lab <= 4:
-        return _sum_point_charges_hermite_batched(pcm.p_pos, pcm.p_exp, pcm.s_pos, q_vec, l_ab_np=pcm.l_ab)
     n_p = len(pcm.p_exp)
-    out = np.zeros((n_p, len(TUV_LIST_L6)), dtype=np.float64)
-    idx_lo = np.where(pcm.l_ab <= 4)[0]
-    if len(idx_lo) > 0:
-        out[idx_lo, :35] = _sum_point_charges_hermite_batched(
-            pcm.p_pos[idx_lo], pcm.p_exp[idx_lo], pcm.s_pos, q_vec, l_ab_np=pcm.l_ab[idx_lo]
-        )
-    idx_hi = np.where(pcm.l_ab > 4)[0]
+    n_c = len(q_vec)
+    max_lab = int(np.max(pcm.l_ab)) if n_p > 0 else 0
+    if n_p * n_c <= 60_000 and max_lab <= 4:
+        return _sum_point_charges_hermite_batched(pcm.p_pos, pcm.p_exp, pcm.s_pos, q_vec, l_ab_np=pcm.l_ab)
+
+    out_cols = len(TUV_LIST_L6) if max_lab > 4 else 35
+    out = np.zeros((n_p, out_cols), dtype=np.float64)
+    cache = _get_pcm_gpu_scan_cache(pcm)
+    q_pad = np.zeros((cache["n_c_tiles"] * cache["c_blk"],), dtype=np.float64)
+    q_pad[:n_c] = q_vec
+    qc_blk_j = jnp.asarray(q_pad.reshape((cache["n_c_tiles"], cache["c_blk"])))
+    s_blk_j = cache["s_blk_j"]
+
+    for bk in cache["buckets"]:
+        m_tiles = _sum_moments_scan_gpu(bk["l_ab_max"], bk["pos_blk_j"], bk["exp_blk_j"], s_blk_j, qc_blk_j)
+        m_np = np.asarray(m_tiles, dtype=np.float64).reshape((-1, bk["r_dim"]))[: bk["n_sub"]]
+        out[bk["idx_sub"], : bk["r_dim"]] = m_np
+
+    idx_hi = cache["idx_hi"]
     if len(idx_hi) > 0:
         pos_hi, exp_hi = pcm.p_pos[idx_hi], pcm.p_exp[idx_hi]
-        for c0 in range(0, len(q_vec), 256):
-            c1 = min(c0 + 256, len(q_vec))
+        for c0 in range(0, n_c, 256):
+            c1 = min(c0 + 256, n_c)
             rx = pos_hi[:, None, 0] - pcm.s_pos[None, c0:c1, 0]
             ry = pos_hi[:, None, 1] - pcm.s_pos[None, c0:c1, 1]
             rz = pos_hi[:, None, 2] - pcm.s_pos[None, c0:c1, 2]
@@ -535,7 +645,10 @@ def eval_pcm_scf(
         return 0.0, v_zero, np.zeros((len(pcm.s_pos),), dtype=np.float64)
 
     q_mult = _compute_density_moments(pcm, rho_tot)
-    phi_elec = _eval_esp_from_moments_batched(pcm.p_pos, pcm.p_exp, q_mult, pcm.s_pos, pcm.l_ab)
+    cache = _get_pcm_gpu_scan_cache(pcm) if (len(pcm.p_exp) * len(pcm.s_pos) > 60_000) else None
+    phi_elec = _eval_esp_from_moments_batched(
+        pcm.p_pos, pcm.p_exp, q_mult, pcm.s_pos, pcm.l_ab, pcm_cache=cache
+    )
     phi_tot = pcm.phi_nuc + phi_elec
     q_pcm = solve_pcm_charges(pcm, phi_tot, optical=False)
     e_pcm = 0.5 * float(np.dot(q_pcm, phi_tot))
@@ -553,10 +666,45 @@ def eval_pcm_td_response(pcm: PCMCavityData, delta_rho_tot: np.ndarray) -> np.nd
     if pcm.f_eps_opt == 0.0 or len(pcm.s_pos) == 0:
         return np.zeros((pcm.m, pcm.m), dtype=np.float64)
     q_mult = _compute_density_moments(pcm, delta_rho_tot)
-    dphi = _eval_esp_from_moments_batched(pcm.p_pos, pcm.p_exp, q_mult, pcm.s_pos, pcm.l_ab)
+    cache = _get_pcm_gpu_scan_cache(pcm) if (len(pcm.p_exp) * len(pcm.s_pos) > 60_000) else None
+    dphi = _eval_esp_from_moments_batched(
+        pcm.p_pos, pcm.p_exp, q_mult, pcm.s_pos, pcm.l_ab, pcm_cache=cache
+    )
     dq = solve_pcm_charges(pcm, dphi, optical=True)
     m_mom = _sum_pcm_moments(pcm, dq)
     return _scatter_moments_to_ao(pcm, m_mom)
+
+
+def eval_pcm_clr_correction(
+    pcm: PCMCavityData,
+    delta_rho_es: np.ndarray,
+) -> dict[str, float]:
+    """Caricato-Mennucci-Tomasi (JCP 2006) Corrected Linear-Response / State-Specific C-PCM energy.
+
+    Given an excited-state particle-minus-hole density shift `Delta P = P_elec - P_hole` (in AO basis,
+    satisfying `Tr[Delta P S] == 0`), evaluates the exact dielectric polarization stabilization of the
+    permanent excited-state dipole/charge redistribution:
+      `dE_cLR(eps) = 0.5 * q_PCM(Delta P, eps)^T * Phi_elec(Delta P) <= 0`
+    at both the fast optical dielectric (`eps_opt`, vertical non-equilibrium excitation) and the full
+    static dielectric (`eps`, thermally relaxed excited/CT state), along with the exact ab initio
+    outer-sphere solvent/protein reorganization energy `lambda_PCM = dE_opt - dE_eq >= 0`!
+    """
+    if len(pcm.s_pos) == 0 or (pcm.f_eps == 0.0 and pcm.f_eps_opt == 0.0):
+        return {"de_clr_opt_ha": 0.0, "de_clr_eq_ha": 0.0, "reorg_pcm_ha": 0.0}
+    q_mult = _compute_density_moments(pcm, delta_rho_es)
+    cache = _get_pcm_gpu_scan_cache(pcm) if (len(pcm.p_exp) * len(pcm.s_pos) > 60_000) else None
+    dphi = _eval_esp_from_moments_batched(
+        pcm.p_pos, pcm.p_exp, q_mult, pcm.s_pos, pcm.l_ab, pcm_cache=cache
+    )
+    q_opt = solve_pcm_charges(pcm, dphi, optical=True)
+    q_eq = solve_pcm_charges(pcm, dphi, optical=False)
+    de_opt = 0.5 * float(np.dot(q_opt, dphi))
+    de_eq = 0.5 * float(np.dot(q_eq, dphi))
+    return {
+        "de_clr_opt_ha": de_opt,
+        "de_clr_eq_ha": de_eq,
+        "reorg_pcm_ha": max(0.0, de_opt - de_eq),
+    }
 
 
 def compute_pcm_forces(

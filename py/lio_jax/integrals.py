@@ -396,9 +396,9 @@ def _sum_point_charges_hermite_batched(
             out[:, idx] = -np.dot(r_tab[tuv], charges_np)
         return out
 
-    # Large batch: adaptive charge block size (`64/128/256/1024`) to avoid 16x padding on QM atoms
-    b_blk = 4096
-    c_blk = 64 if n_c <= 64 else (128 if n_c <= 128 else (256 if n_c <= 256 else 1024))
+    # Large batch: bounded tile sizes keep Hermite workspace < 100 MiB even for 6,000+ MM/PCM charges!
+    b_blk = 1024
+    c_blk = 64 if n_c <= 64 else (128 if n_c <= 128 else 256)
 
     # Pre-pad charge chunks
     c_chunks = []
