@@ -138,6 +138,7 @@ class SCFResult:
     e_hf_exchange: float = 0.0
     e_dftu: float = 0.0
     e_pcm: float = 0.0
+    e_pol_mm: float = 0.0
     s_squared: float = 0.0
     s_squared_ideal: float = 0.0
     lowdin_charges: np.ndarray | None = None
@@ -145,6 +146,8 @@ class SCFResult:
     hubbard_u_spec: HubbardUSpec | None = None
     pcm_cavity: Any = None
     pcm_charges: np.ndarray | None = None
+    polarizable_mm: Any = None
+    mm_dipoles: np.ndarray | None = None
     dft_groups_scf: Any = None
     dft_groups_final: Any = None
     tbdft_state: Any = None
@@ -172,6 +175,7 @@ class SCFSharedInit:
     exch_full_fit: ExchangeLRFitData | None = None
     hubbard_u_spec: HubbardUSpec | None = None
     pcm_cavity: Any = None
+    polarizable_mm: Any = None
 
 
 def _eval_hf_exchange_closed_gpu(
@@ -1241,6 +1245,7 @@ def _run_scf_cpu_linalg_loop(
     exch_lr_fit: ExchangeLRFitData | None = None,
     hubbard_u_spec: HubbardUSpec | None = None,
     pcm_cavity: Any = None,
+    polarizable_mm: Any = None,
 ) -> tuple[bool, int, float, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray | None, list[SCFStepLog]]:
     """L1/L2-cache-resident C/OpenBLAS/LAPACK SCF loop for small `M <= 96` (with GPU Tier-1 XC)."""
     iu_np, ju_np = np.triu_indices(m)
@@ -1375,11 +1380,21 @@ def _run_scf_cpu_linalg_loop(
                 vxc_a_np = vxc_a_np + v_pcm_np
                 if cfg.open_shell and vxc_b_np is not None:
                     vxc_b_np = vxc_b_np + v_pcm_np
+        e_pol_iter = 0.0
+        if polarizable_mm is not None:
+            from .polarizable_mm import eval_polarizable_mm_scf
+
+            rho_tot_cur = rho_a_np if (not cfg.open_shell or rho_b_np is None) else (rho_a_np + rho_b_np)
+            e_pol_iter, v_pol_np, _ = eval_polarizable_mm_scf(polarizable_mm, rho_tot_cur, need_fock=True)
+            if v_pol_np is not None:
+                vxc_a_np = vxc_a_np + v_pol_np
+                if cfg.open_shell and vxc_b_np is not None:
+                    vxc_b_np = vxc_b_np + v_pol_np
         tmr.pause("Exchange-correlation Fock")
         rec.xc_s = time.perf_counter() - t_xc0
 
         e1_iter = float(np.dot(p_tot_np, h_tot_packed))
-        e_iter = e1_iter + e2_val + enuc + ens + exc_iter + e_hfx_iter + e_dftu_iter + e_pcm_iter
+        e_iter = e1_iter + e2_val + enuc + ens + exc_iter + e_hfx_iter + e_dftu_iter + e_pcm_iter + e_pol_iter
         tmr.pause("Fock integrals")
         rec.fock_s = time.perf_counter() - t_fock0
 
@@ -1631,7 +1646,13 @@ def _run_scf_cpu_linalg_loop(
 
                     rt_l = ra_l if not cfg.open_shell else (ra_l + rb_l)
                     epcm_l, _, _ = eval_pcm_scf(pcm_cavity, rt_l, need_fock=False)
-                return e1_l + e2_l + enuc + ens + float(exc_l) + float(ehfx_l) + float(edftu_l) + float(epcm_l)
+                epol_l = 0.0
+                if polarizable_mm is not None:
+                    from .polarizable_mm import eval_polarizable_mm_scf
+
+                    rt_l = ra_l if not cfg.open_shell else (ra_l + rb_l)
+                    epol_l, _, _ = eval_polarizable_mm_scf(polarizable_mm, rt_l, need_fock=False)
+                return e1_l + e2_l + enuc + ens + float(exc_l) + float(ehfx_l) + float(edftu_l) + float(epcm_l) + float(epol_l)
 
             if ls_first_call:
                 ls_pstepsize = 1.0
@@ -1906,6 +1927,7 @@ def run_scf(
     step_callback: Callable[[SCFStepLog], None] | None = None,
     ls_switch_callback: Callable[[int], None] | None = None,
     movie_writer: MovieWriter | None = None,
+    polarizable_mm: Any = None,
 ) -> SCFResult:
     """Execute full Kohn-Sham SCF calculation with hybrid CPU + GPU acceleration & timing."""
     workdir_p = Path(workdir)
@@ -1969,6 +1991,9 @@ def run_scf(
             normalize=cfg.norm,
         )
     has_pcm = pcm_cavity is not None
+    if polarizable_mm is None:
+        polarizable_mm = shared.polarizable_mm
+    has_pol_mm = polarizable_mm is not None
 
     # 6. Initial Density (`initial guess` / `restart.in`)
     tmr.start("initial guess")
@@ -2011,6 +2036,7 @@ def run_scf(
             exch_full_fit=exch_full_fit, exch_lr_fit=exch_lr_fit,
             hubbard_u_spec=hubbard_u_spec,
             pcm_cavity=pcm_cavity,
+            polarizable_mm=polarizable_mm,
         )
         p_tot_j = jnp.asarray(p_tot_np, dtype=jnp.float64)
         h_tot_j = jnp.asarray(h_tot_packed, dtype=jnp.float64)
@@ -2178,6 +2204,20 @@ def run_scf(
                         v_xc_a = v_xc_a + v_pcm_j
                     if cfg.open_shell and v_xc_b is not None:
                         v_xc_b = v_xc_b + v_pcm_j
+            if polarizable_mm is not None:
+                from .polarizable_mm import eval_polarizable_mm_scf
+
+                rho_tot_cur_np = np.asarray(rho_a_j, dtype=np.float64) if (not cfg.open_shell or rho_b_j is None) else (
+                    np.asarray(rho_a_j, dtype=np.float64) + np.asarray(rho_b_j, dtype=np.float64)
+                )
+                e_pol_val, v_pol_np, _ = eval_polarizable_mm_scf(polarizable_mm, rho_tot_cur_np, need_fock=True)
+                e2_j = e2_j + jnp.asarray(e_pol_val, dtype=jnp.float64)
+                if v_pol_np is not None:
+                    v_pol_j = jnp.asarray(v_pol_np, dtype=jnp.float64)
+                    if v_xc_a is not None:
+                        v_xc_a = v_xc_a + v_pol_j
+                    if cfg.open_shell and v_xc_b is not None:
+                        v_xc_b = v_xc_b + v_pol_j
             if sync_sub:
                 sync_jax((exc_iter_j, v_xc_a, v_xc_b))
             tmr.pause("Exchange-correlation Fock")
@@ -2573,14 +2613,22 @@ def run_scf(
                             np.asarray(ra_l, dtype=np.float64) + np.asarray(rb_l, dtype=np.float64)
                         )
                         epcm_l, _, _ = eval_pcm_scf(pcm_cavity, rt_l_np, need_fock=False)
-                    return float(_e12_nuc_at_lambda(lam)) + float(exc_l) + float(ehfx_l) + edftu_l + float(epcm_l)
+                    epol_l = 0.0
+                    if polarizable_mm is not None:
+                        from .polarizable_mm import eval_polarizable_mm_scf
+
+                        rt_l_np = np.asarray(ra_l, dtype=np.float64) if not cfg.open_shell else (
+                            np.asarray(ra_l, dtype=np.float64) + np.asarray(rb_l, dtype=np.float64)
+                        )
+                        epol_l, _, _ = eval_polarizable_mm_scf(polarizable_mm, rt_l_np, need_fock=False)
+                    return float(_e12_nuc_at_lambda(lam)) + float(exc_l) + float(ehfx_l) + edftu_l + float(epcm_l) + float(epol_l)
 
                 just_latched_ls_f64 = (not ls_f64_latched) and (rho_diff < 1.0e-4)
                 if just_latched_ls_f64:
                     ls_f64_latched = True
 
                 def _full_energies_at_lambdas(lams_np: np.ndarray) -> np.ndarray:
-                    if xc_ls_prep is not None and (not has_hf_exch) and (not has_dftu) and (not has_pcm):
+                    if xc_ls_prep is not None and (not has_hf_exch) and (not has_dftu) and (not has_pcm) and (not has_pol_mm):
                         lams_j = jnp.asarray(lams_np, dtype=jnp.float64)
                         exc_vec = eval_xc_line_search_prepared(xc_ls_prep, lams_j, use_f64=ls_f64_latched)
                         return _e12_nuc_at_lambda(lams_np) + np.asarray(exc_vec, dtype=np.float64)
@@ -2789,13 +2837,21 @@ def run_scf(
         rho_tot_fin = rho_a_np if rho_b_np is None else (rho_a_np + rho_b_np)
         e_pcm_final, _, pcm_charges_final = eval_pcm_scf(pcm_cavity, rho_tot_fin, need_fock=False)
 
+    e_pol_final = 0.0
+    mm_dipoles_final: np.ndarray | None = None
+    if polarizable_mm is not None:
+        from .polarizable_mm import eval_polarizable_mm_scf
+
+        rho_tot_fin = rho_a_np if rho_b_np is None else (rho_a_np + rho_b_np)
+        e_pol_final, _, mm_dipoles_final = eval_polarizable_mm_scf(polarizable_mm, rho_tot_fin, need_fock=False)
+
     e2_final_j, _ = solve_coulomb_ri_j(coulomb, p_tot_j, h_tot_j, energy_only=True)
     e2_final = float(e2_final_j)
     e1_tot = float(np.dot(p_tot_np, h_tot_packed))
     e1_gas = float(np.dot(p_tot_np, h_gas_packed))
     e_ecp = float(np.dot(p_tot_np, v_ecp_packed)) if v_ecp_packed is not None else 0.0
     e_qmmm_elec = e1_tot - e1_gas
-    total_energy = e1_tot + e2_final + enuc + ens + e_xc_final + e_hfx_final + e_dftu_final + e_pcm_final + e_dftd3
+    total_energy = e1_tot + e2_final + enuc + ens + e_xc_final + e_hfx_final + e_dftu_final + e_pcm_final + e_pol_final + e_dftd3
 
     lowdin_charges = None
     lowdin_spins = None
@@ -2859,6 +2915,7 @@ def run_scf(
         e_hf_exchange=e_hfx_final,
         e_dftu=e_dftu_final,
         e_pcm=e_pcm_final,
+        e_pol_mm=e_pol_final,
         s_squared=s2_val,
         s_squared_ideal=s2_ideal,
         lowdin_charges=lowdin_charges,
@@ -2866,6 +2923,8 @@ def run_scf(
         hubbard_u_spec=hubbard_u_spec,
         pcm_cavity=pcm_cavity,
         pcm_charges=pcm_charges_final,
+        polarizable_mm=polarizable_mm,
+        mm_dipoles=mm_dipoles_final,
         dft_groups_scf=scf_groups,
         dft_groups_final=final_groups,
         exch_lr_fit=exch_lr_fit,

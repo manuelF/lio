@@ -1132,6 +1132,8 @@ def compute_all_forces(
     hubbard_u_spec: Any = None,
     pcm_cavity: Any = None,
     pcm_charges: np.ndarray | None = None,
+    polarizable_mm: Any = None,
+    mm_dipoles: np.ndarray | None = None,
     dft_groups_final: Any = None,
     exact_xc_grid_grad: bool = False,
     timer: HierarchicalTimer | None = None,
@@ -2021,6 +2023,26 @@ def compute_all_forces(
         dxyzqm += compute_pcm_forces(pcm_cavity, ao_basis, rho_tot, q_pcm=pcm_charges)
         if timer is not None:
             timer.pause("PCM Gradients")
+
+    # 8. Optional Thole Polarizable Embedding (`PE-QM/MM`) Gradients
+    if polarizable_mm is not None:
+        from .polarizable_mm import compute_polarizable_mm_forces
+
+        if timer is not None:
+            timer.start("PE-MM Gradients")
+        g_pe_qm, g_pe_mm = compute_polarizable_mm_forces(
+            polarizable_mm, ao_basis, rho_tot, mu_ind=mm_dipoles
+        )
+        dxyzqm += g_pe_qm
+        if len(g_pe_mm) > 0:
+            if len(dxyzcl) == len(g_pe_mm):
+                dxyzcl += g_pe_mm
+            elif len(dxyzcl) == 0:
+                dxyzcl = g_pe_mm.copy()
+            elif len(g_pe_mm) < len(dxyzcl):
+                dxyzcl[: len(g_pe_mm)] += g_pe_mm
+        if timer is not None:
+            timer.pause("PE-MM Gradients")
 
     if timer is not None:
         timer.pause("Forces")
