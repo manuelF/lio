@@ -252,7 +252,7 @@
       <div class="badge-row">
         <span class="pill cyan">100% General-Purpose LIO-JAX Engine · Zero Domain Hardcoding</span>
         <span class="pill emerald">RTX 3080 Ti (12 GB VRAM) · GPU FP64/FP32 Cooperative Execution</span>
-        <span class="pill orange">Milestones 1–12 Verified · 10⁻¹⁵ s → 10¹ s + 50 μT Quantum Spin Biology</span>
+        <span class="pill orange">Milestones 1–13 Verified · 10⁻¹⁵ s → 10¹ s + Explicit-Solvent 50 μT Quantum Spin Biology</span>
       </div>
       <h1>LIO-JAX First-Principles Quantum Dynamics &amp; Multiscale Showcase</h1>
       <p class="subtitle">
@@ -338,7 +338,7 @@
       <a class="portal-card" href="quantum_magnetoreception.html">
         <div>
           <div class="badge-row">
-            <span class="pill amber">Page 4 · Quantum Compass (M10–M12)</span>
+            <span class="pill amber">Page 4 · Quantum Compass (M10–M13)</span>
             <span class="pill cyan">6PU0.pdb Cryptochrome 4 · 50 μT SLE</span>
           </div>
           <h2>🧭 Avian Quantum Magnetoreception (Cry4)</h2>
@@ -354,14 +354,14 @@
           </div>
         </div>
         <div style="display:flex; justify-content:space-between; align-items:center;">
-          <span style="font-family:var(--mono); font-size:0.80rem; color:var(--amber);">4 Tabs · Interactive 3D Studio · 3 HD Cinemas</span>
+          <span style="font-family:var(--mono); font-size:0.80rem; color:var(--amber);">5 Tabs · Interactive 3D Studio · 4 HD Cinemas · M13 Ensemble</span>
           <span class="btn-link" style="border-color:var(--amber); color:var(--amber);">Open Quantum Compass →</span>
         </div>
       </a>
     </section>
 
     <section class="card">
-      <h2>General-Purpose LIO-JAX Engine Architecture (Milestones 1–12)</h2>
+      <h2>General-Purpose LIO-JAX Engine Architecture (Milestones 1–13)</h2>
       <p style="color:var(--muted); font-size:0.88rem; margin-bottom:10px;">
         Every physical capability below is implemented as a strictly general-purpose module inside <code>py/lio_jax/</code>
         with zero molecule- or domain-specific hardcoding and verified by dedicated analytical/finite-difference pytest suites.
@@ -436,6 +436,12 @@
               <td><em>Frontier Science Validation</em></td>
               <td>End-to-end ab initio Avian Quantum Magnetoreception study on official RCSB <code>6PU0.pdb</code> (<em>ClCry4</em>): burial-screened AMOEBA <code>PE-QM/MM</code>, <em>in silico</em> mutations, 4-Trp Löwdin superexchange, GPU <code>MASH</code>, <code>300 K</code> <code>XL-BOMD</code>, ab initio EPR tensors, &amp; <code>50 μT</code> GPU <code>SLE</code> compass</td>
               <td><code>PE-QM/MM</code> sign-flip <code>+127→−47 meV</code>; <code>Asp367Asn</code> <code>86%→30%</code> switch; <code>HOH745</code> <code>3.7×</code> interference; <code>FAD N5 +63.3 MHz</code>; <code>D = −0.489/−0.288 mT</code>; Composite compass &amp; <code>1.40 MHz</code> RF disruption</td>
+            </tr>
+            <tr>
+              <td><strong>M13</strong></td>
+              <td><code>mm_md.py</code>, <code>spin_dynamics.py</code></td>
+              <td>Pure-JAX GPU explicit-solvent all-atom <code>ff14SB + TIP3P</code> MD &amp; droplet solvation (exact FD forces <code>&lt;1e-5</code>, NVE &amp; 300 K BAOAB), plus <code>P_T = I − P_S</code> + batched <code>FP32/FP64</code> large-Hilbert (<code>d = 288, 576</code>) asymmetric (<code>k_S ≠ k_T</code>) GPU <code>SLE</code></td>
+              <td><code>6 × 60 ps</code> <code>300 K</code> explicit-water MD (<code>1,150</code> <code>PE-QM/MM</code> SCFs): <code>λ_PE = 0.45 eV</code> (<code>2.85×</code> cut), <code>Asp367Asn +1,074 meV (&gt;9σ)</code>, <code>HOH745</code> 300 K fluctuating phase (<code>0.87×</code>), <code>150 fs</code> solvated <code>XL-BOMD</code> (<code>73</code> hops), &amp; <code>5–6</code> spin asymmetric SLE (<code>5.5× RPD / 5.7×</code> narrowing)</td>
             </tr>
           </tbody>
         </table>
