@@ -430,13 +430,6 @@
       overflow: hidden;
     }
     .media-wrap video,
-    .media-wrap img.gif-view {
-      width: 100%;
-      height: 100%;
-      display: block;
-      object-fit: contain;
-      background: #090d16;
-    }
     .hidden { display: none !important; }
 
     /* Custom control bar */
@@ -878,7 +871,6 @@
           <video id="vid-heme" autoplay loop muted playsinline controls poster="anim_heme_ehrenfest_tddft_coherent_ringing.png">
             <source id="src-heme" src="anim_heme_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-heme" class="gif-view hidden" data-src="anim_heme_ehrenfest_tddft.gif" alt="Heme Ehrenfest TDDFT GIF animation" />
         </div>
 
         <div class="controls">
@@ -897,7 +889,6 @@
             <button class="speed-btn" onclick="setSpeed('heme', 2.0, this)">2×</button>
           </div>
           <div class="ctrl-group">
-            <button onclick="toggleFormat('heme')" id="fmt-heme">Switch to GIF</button>
             <a class="btn-link" id="dl-heme" href="anim_heme_100x_tddft.mp4" download>↓ MP4 (4.11 MB)</a>
           </div>
         </div>
@@ -933,7 +924,6 @@
           <video id="vid-gfp77" autoplay loop muted playsinline controls poster="anim_gfp77_ehrenfest_tddft_coherent_ringing.png">
             <source id="src-gfp77" src="anim_gfp77_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-gfp77" class="gif-view hidden" data-src="anim_gfp77_ehrenfest_tddft.gif" alt="GFP77 Ehrenfest TDDFT GIF animation" />
         </div>
 
         <div class="controls">
@@ -952,7 +942,6 @@
             <button class="speed-btn" onclick="setSpeed('gfp77', 2.0, this)">2×</button>
           </div>
           <div class="ctrl-group">
-            <button onclick="toggleFormat('gfp77')" id="fmt-gfp77">Switch to GIF</button>
             <a class="btn-link" id="dl-gfp77" href="anim_gfp77_100x_tddft.mp4" download>↓ MP4 (4.10 MB)</a>
           </div>
         </div>
@@ -988,7 +977,6 @@
           <video id="vid-hcl" autoplay loop muted playsinline controls poster="anim_hcl_ehrenfest_tddft_coherent_ringing.png">
             <source id="src-hcl" src="anim_hcl_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-hcl" class="gif-view hidden" data-src="anim_hcl_ehrenfest_tddft.gif" alt="HCl Ehrenfest TDDFT GIF animation" />
         </div>
 
         <div class="controls">
@@ -1007,7 +995,6 @@
             <button class="speed-btn" onclick="setSpeed('hcl', 2.0, this)">2×</button>
           </div>
           <div class="ctrl-group">
-            <button onclick="toggleFormat('hcl')" id="fmt-hcl">Switch to GIF</button>
             <a class="btn-link" id="dl-hcl" href="anim_hcl_100x_tddft.mp4" download>↓ MP4 (2.51 MB)</a>
           </div>
         </div>
@@ -1044,7 +1031,6 @@
           <video id="vid-crambin" autoplay loop muted playsinline controls poster="anim_crambin_ehrenfest_tddft_coherent_ringing.png">
             <source id="src-crambin" src="anim_crambin_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-crambin" class="gif-view hidden" data-src="anim_crambin_ehrenfest_tddft.gif" alt="Crambin 642-atom Ehrenfest TDDFT GIF animation" />
         </div>
 
         <div class="controls">
@@ -1063,7 +1049,6 @@
             <button class="speed-btn" onclick="setSpeed('crambin', 2.0, this)">2×</button>
           </div>
           <div class="ctrl-group">
-            <button onclick="toggleFormat('crambin')" id="fmt-crambin">Switch to GIF</button>
             <a class="btn-link" id="dl-crambin" href="anim_crambin_100x_tddft.mp4" download>↓ MP4 (3.88 MB)</a>
           </div>
         </div>
@@ -1097,7 +1082,6 @@
           <video id="vid-chlorophyll" autoplay loop muted playsinline controls poster="anim_chlorophyll_ehrenfest_tddft_coherent_ringing.png">
             <source id="src-chlorophyll" src="anim_chlorophyll_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-chlorophyll" class="gif-view hidden" data-src="anim_chlorophyll_ehrenfest_tddft.gif" alt="Chlorophyll a Ehrenfest TDDFT GIF animation" />
         </div>
 
         <div class="controls">
@@ -1116,7 +1100,6 @@
             <button class="speed-btn" onclick="setSpeed('chlorophyll', 2.0, this)">2×</button>
           </div>
           <div class="ctrl-group">
-            <button onclick="toggleFormat('chlorophyll')" id="fmt-chlorophyll">Switch to GIF</button>
             <a class="btn-link" id="dl-chlorophyll" href="anim_chlorophyll_ehrenfest_tddft.mp4" download>↓ MP4 (1.39 MB)</a>
           </div>
         </div>
@@ -1517,7 +1500,6 @@
           badge: "2,440× · 300 K Ehrenfest (8 modes)",
           mp4: "anim_heme_ehrenfest_tddft.mp4",
           mp4Size: "1.35 MB",
-          gif: "anim_heme_ehrenfest_tddft.gif",
           poster: "anim_heme_ehrenfest_tddft_coherent_ringing.png",
           stats: [
             { k: "Ehrenfest Horizon", v: "500k steps (48.38 fs · 300K)", cls: "cyan" },
@@ -1538,7 +1520,6 @@
           badge: "615.3× vs Fortran (5.05 days → 11.8 min)",
           mp4: "anim_heme_100x_tddft.mp4",
           mp4Size: "4.64 MB",
-          gif: "anim_heme_100x_tddft.gif",
           poster: "anim_heme_100x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "2,400,000 steps (232.2 fs)", cls: "cyan" },
@@ -1559,7 +1540,6 @@
           badge: "445.0× vs Fortran (12.1 hr → 1.6 min)",
           mp4: "anim_heme_10x_tddft.mp4",
           mp4Size: "3.00 MB",
-          gif: "anim_heme_10x_tddft.gif",
           poster: "anim_heme_10x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "240,000 steps (23.22 fs)", cls: "cyan" },
@@ -1580,7 +1560,6 @@
           badge: "112.3× vs Fortran (73.3 min → 39 s)",
           mp4: "anim_heme_tddft.mp4",
           mp4Size: "1.33 MB",
-          gif: "anim_heme_tddft.gif",
           poster: "anim_heme_tddft_peak_dipole.png",
           stats: [
             { k: "Exact Horizon", v: "24,000 steps (2.32 fs)", cls: "cyan" },
@@ -1603,7 +1582,6 @@
           badge: "781× · 300 K Ehrenfest (8 modes)",
           mp4: "anim_gfp77_ehrenfest_tddft.mp4",
           mp4Size: "1.03 MB",
-          gif: "anim_gfp77_ehrenfest_tddft.gif",
           poster: "anim_gfp77_ehrenfest_tddft_coherent_ringing.png",
           stats: [
             { k: "Ehrenfest Horizon", v: "200k steps (48.38 fs · 300K)", cls: "cyan" },
@@ -1624,7 +1602,6 @@
           badge: "241.8× vs Fortran (26.2 hr → 6.5 min)",
           mp4: "anim_gfp77_100x_tddft.mp4",
           mp4Size: "4.00 MB",
-          gif: "anim_gfp77_100x_tddft.gif",
           poster: "anim_gfp77_100x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "1,000,000 steps (241.9 fs)", cls: "cyan" },
@@ -1645,7 +1622,6 @@
           badge: "195.9× vs Fortran (2.6 hr → 48 s)",
           mp4: "anim_gfp77_10x_tddft.mp4",
           mp4Size: "2.68 MB",
-          gif: "anim_gfp77_10x_tddft.gif",
           poster: "anim_gfp77_10x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "99,840 steps (24.15 fs)", cls: "cyan" },
@@ -1666,7 +1642,6 @@
           badge: "61.7× vs Fortran (16.0 min → 15.6 s)",
           mp4: "anim_gfp77_tddft.mp4",
           mp4Size: "1.19 MB",
-          gif: "anim_gfp77_tddft.gif",
           poster: "anim_gfp77_tddft_peak_dipole.png",
           stats: [
             { k: "Exact Horizon", v: "10,000 steps (2.42 fs)", cls: "cyan" },
@@ -1689,7 +1664,6 @@
           badge: "3110 cm⁻¹ · 0.385 eV Vibronic Comb",
           mp4: "anim_hcl_ehrenfest_tddft.mp4",
           mp4Size: "0.79 MB",
-          gif: "anim_hcl_ehrenfest_tddft.gif",
           poster: "anim_hcl_ehrenfest_tddft_coherent_ringing.png",
           stats: [
             { k: "Ehrenfest Horizon", v: "1,000,000 steps (96.76 fs)", cls: "cyan" },
@@ -1710,7 +1684,6 @@
           badge: "spec_r = 0.9997 (0.000 eV) · 13.5× Fort cold-start",
           mp4: "anim_hcl_100x_tddft.mp4",
           mp4Size: "2.49 MB",
-          gif: "anim_hcl_100x_tddft.gif",
           poster: "anim_hcl_100x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "1,000,000 steps (96.76 fs)", cls: "cyan" },
@@ -1731,7 +1704,6 @@
           badge: "4.5×–17.9× vs Fortran+CUDA",
           mp4: "anim_hcl_10x_tddft.mp4",
           mp4Size: "1.72 MB",
-          gif: "anim_hcl_10x_tddft.gif",
           poster: "anim_hcl_10x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "100,000 steps (9.68 fs)", cls: "cyan" },
@@ -1752,7 +1724,6 @@
           badge: "1.35 s (w/ JIT) · Full fp64",
           mp4: "anim_hcl_tddft.mp4",
           mp4Size: "0.86 MB",
-          gif: "anim_hcl_tddft.gif",
           poster: "anim_hcl_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "10,000 steps (0.97 fs)", cls: "cyan" },
@@ -1775,7 +1746,6 @@
           badge: "44,550× · 300 K Ehrenfest (642 atoms)",
           mp4: "anim_crambin_ehrenfest_tddft.mp4",
           mp4Size: "1.08 MB",
-          gif: "anim_crambin_ehrenfest_tddft.gif",
           poster: "anim_crambin_ehrenfest_tddft_coherent_ringing.png",
           stats: [
             { k: "Ehrenfest Horizon", v: "250k steps (24.19 fs · 300K)", cls: "cyan" },
@@ -1796,7 +1766,6 @@
           badge: "63,893× vs Exact · −2.04 eV cRPA Shift",
           mp4: "anim_crambin_100x_tddft.mp4",
           mp4Size: "4.14 MB",
-          gif: "anim_crambin_100x_tddft.gif",
           poster: "anim_crambin_100x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "999,900 steps (96.75 fs)", cls: "cyan" },
@@ -1817,7 +1786,6 @@
           badge: "64,224× vs Exact · Unscreened Exact M_xc",
           mp4: "anim_crambin_100x_unscr_tddft.mp4",
           mp4Size: "3.86 MB",
-          gif: "anim_crambin_100x_unscr_tddft.gif",
           poster: "anim_crambin_100x_unscr_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "999,900 steps (96.75 fs)", cls: "cyan" },
@@ -1838,7 +1806,6 @@
           badge: "57,277× vs Exact (14.1 days → 21.3 s)",
           mp4: "anim_crambin_10x_tddft.mp4",
           mp4Size: "2.45 MB",
-          gif: "anim_crambin_10x_tddft.gif",
           poster: "anim_crambin_10x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "100,000 steps (9.68 fs)", cls: "cyan" },
@@ -1859,7 +1826,6 @@
           badge: "15,372× w/ JIT+Mull (33.9 hr → 7.9 s)",
           mp4: "anim_crambin_tddft.mp4",
           mp4Size: "1.11 MB",
-          gif: "anim_crambin_tddft.gif",
           poster: "anim_crambin_tddft_peak_dipole.png",
           stats: [
             { k: "Exact Horizon", v: "10,000 steps (0.97 fs)", cls: "cyan" },
@@ -1882,7 +1848,6 @@
           badge: "7,463× · 300 K Chl a (8 modes)",
           mp4: "anim_chlorophyll_ehrenfest_tddft.mp4",
           mp4Size: "1.39 MB",
-          gif: "anim_chlorophyll_ehrenfest_tddft.gif",
           poster: "anim_chlorophyll_ehrenfest_tddft_coherent_ringing.png",
           stats: [
             { k: "Ehrenfest Horizon", v: "500k steps (48.38 fs · 300K)", cls: "cyan" },
@@ -1903,7 +1868,6 @@
           badge: "9,640× vs Exact (70.8 hr → 26.4 s)",
           mp4: "anim_chlorophyll_100x_tddft.mp4",
           mp4Size: "3.95 MB",
-          gif: "anim_chlorophyll_100x_tddft.gif",
           poster: "anim_chlorophyll_100x_tddft_coherent_ringing.png",
           stats: [
             { k: "Exact Horizon", v: "1,000,000 steps (96.76 fs)", cls: "cyan" },
@@ -1969,7 +1933,6 @@
 
       const v = getVid(id);
       const srcEl = document.getElementById("src-" + id);
-      const gifEl = document.getElementById("gif-" + id);
       const dlEl = document.getElementById("dl-" + id);
 
       if (srcEl.getAttribute("src") !== cfg.mp4) {
@@ -1977,12 +1940,11 @@
         v.setAttribute("poster", cfg.poster);
         v.load();
         v.playbackRate = currentSpeed[id];
-        if (autoPlay && gifEl.classList.contains("hidden")) {
+        if (autoPlay) {
           v.play().catch(() => {});
           document.getElementById("play-" + id).textContent = "⏸ Pause";
         }
       }
-      gifEl.setAttribute("src", cfg.gif);
       dlEl.setAttribute("href", cfg.mp4);
       dlEl.textContent = "↓ MP4 (" + cfg.mp4Size + ")";
 
@@ -2054,24 +2016,6 @@
       el.classList.add("active");
     }
 
-    function toggleFormat(id) {
-      const v = getVid(id);
-      const g = document.getElementById("gif-" + id);
-      const btn = document.getElementById("fmt-" + id);
-      const showingGif = !g.classList.contains("hidden");
-      if (showingGif) {
-        g.classList.add("hidden");
-        v.classList.remove("hidden");
-        v.play();
-        btn.textContent = "Switch to GIF";
-      } else {
-        v.pause();
-        v.classList.add("hidden");
-        g.classList.remove("hidden");
-        btn.textContent = "Switch to MP4";
-      }
-    }
-
     let allPlaying = true;
     function toggleAll() {
       allPlaying = !allPlaying;
@@ -2120,22 +2064,9 @@
   
     /* LIO_SOCKET_GUARD */
     (function() {
-      // Lazily populate data-src on hidden GIFs whenever their 'hidden' class is toggled off
-      const mo = new MutationObserver(muts => {
-        for (const m of muts) {
-          const el = m.target;
-          if (el && el.tagName === 'IMG' && el.dataset && el.dataset.src && !el.classList.contains('hidden') && !el.getAttribute('src')) {
-            el.src = el.dataset.src;
-          }
-        }
-      });
-      document.querySelectorAll('img[data-src]').forEach(img => mo.observe(img, { attributes: true, attributeFilter: ['class'] }));
-      // Pause & free HTTP/1.x video sockets when backgrounding or leaving the tab so localhost:8000 never starves new tabs!
-      function pauseAll() {
-        document.querySelectorAll('video').forEach(v => { try { v.pause(); } catch (_) {} });
-      }
-      document.addEventListener('visibilitychange', () => { if (document.hidden) pauseAll(); });
-      window.addEventListener('pagehide', pauseAll);
+      function pauseAll() { document.querySelectorAll("video").forEach(v => { try { v.pause(); } catch (_) {} }); }
+      document.addEventListener("visibilitychange", () => { if (document.hidden) pauseAll(); });
+      window.addEventListener("pagehide", pauseAll);
     })();
 </script>
 </body>

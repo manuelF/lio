@@ -306,7 +306,6 @@
           </div>
           <div class="ctrl-group">
             <button onclick="togglePlay('chla')" id="play-chla">⏸ Pause</button>
-            <button onclick="toggleFmt('chla')" id="fmt-chla">Switch to GIF</button>
             <a class="btn-link" href="anim_chlorophyll_ehrenfest_tddft.mp4" download>↓ MP4</a>
           </div>
         </div>
@@ -314,7 +313,6 @@
           <video id="vid-chla" autoplay loop muted playsinline controls poster="anim_chlorophyll_ehrenfest_tddft_coherent_ringing.png">
             <source src="anim_chlorophyll_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-chla" class="hidden" data-src="anim_chlorophyll_ehrenfest_tddft.gif" alt="Chlorophyll a Ehrenfest GIF" />
         </div>
         <div class="kf-row">
           <div class="kf-card" onclick="openLightbox('anim_chlorophyll_ehrenfest_tddft_peak_laser.png', 'Chl a Peak Laser Excitation (t ~ 0.1 fs)')">
@@ -371,7 +369,6 @@
           </div>
           <div class="ctrl-group">
             <button onclick="togglePlay('rc4')" id="play-rc4">⏸ Pause</button>
-            <button onclick="toggleFmt('rc4')" id="fmt-rc4">Switch to GIF</button>
             <a class="btn-link" href="anim_psii_rc4_qmmm.mp4" download>↓ MP4</a>
           </div>
         </div>
@@ -379,7 +376,6 @@
           <video id="vid-rc4" autoplay loop muted playsinline controls poster="anim_psii_rc4_keyframe_cs.png">
             <source src="anim_psii_rc4_qmmm.mp4" type="video/mp4" />
           </video>
-          <img id="gif-rc4" class="hidden" data-src="anim_psii_rc4_qmmm.gif" alt="4-cofactor PSII RC QM/MM MASH GIF" />
         </div>
         <div class="fig-card" onclick="openLightbox('m5_psii_rc4_summary.png', 'Milestone 5A: Gas-Phase vs 3WU2 Protein MM + C-PCM Excited States, Native Electric Field, and 10 ps MASH Charge Separation')">
           <img src="m5_psii_rc4_summary.png" alt="Milestone 5A 3-panel summary" loading="lazy" />
@@ -415,7 +411,6 @@
           </div>
           <div class="ctrl-group">
             <button onclick="togglePlay('p680')" id="play-p680">▶ Play</button>
-            <button onclick="toggleFmt('p680')" id="fmt-p680">Switch to GIF</button>
             <a class="btn-link" href="anim_psii_p680_mash.mp4" download>↓ MP4</a>
           </div>
         </div>
@@ -423,7 +418,6 @@
           <video id="vid-p680" loop muted playsinline controls poster="anim_psii_p680_t48ps_charge_sep.png">
             <source src="anim_psii_p680_mash.mp4" type="video/mp4" />
           </video>
-          <img id="gif-p680" class="hidden" data-src="anim_psii_p680_mash.gif" alt="PSII P680 Dimer GIF" />
         </div>
         <div class="fig-card" onclick="openLightbox('psii_p680_milestone2_summary.png', 'Milestone 2: 164-Atom PSII P680 Dimer Summary')">
           <img src="psii_p680_milestone2_summary.png" alt="PSII P680 M2 Summary" loading="lazy" />
@@ -504,7 +498,6 @@
           </div>
           <div class="ctrl-group">
             <button onclick="togglePlay('oec')" id="play-oec">▶ Play</button>
-            <button onclick="toggleFmt('oec')" id="fmt-oec">Switch to GIF</button>
             <a class="btn-link" href="anim_oec_neb_o2.mp4" download>↓ MP4</a>
           </div>
         </div>
@@ -512,7 +505,6 @@
           <video id="vid-oec" loop muted playsinline controls poster="anim_oec_neb_ts_oo_bond.png">
             <source src="anim_oec_neb_o2.mp4" type="video/mp4" />
           </video>
-          <img id="gif-oec" class="hidden" data-src="anim_oec_neb_o2.gif" alt="OEC O-O bond formation GIF" />
         </div>
         <div class="fig-card" onclick="openLightbox('oec_kok_milestone3_summary.png', 'Milestone 3: Complete S0 -> S4 Kok Cycle Summary')">
           <img src="oec_kok_milestone3_summary.png" alt="Milestone 3 Kok cycle summary" loading="lazy" />
@@ -564,7 +556,6 @@
           </div>
           <div class="ctrl-group">
             <button onclick="togglePlay('net')" id="play-net">▶ Play</button>
-            <button onclick="toggleFmt('net')" id="fmt-net">Switch to GIF</button>
             <a class="btn-link" href="anim_psii_cp43_network.mp4" download>↓ MP4</a>
           </div>
         </div>
@@ -572,7 +563,6 @@
           <video id="vid-net" loop muted playsinline controls poster="anim_psii_cp43_keyframe_funnel.png">
             <source src="anim_psii_cp43_network.mp4" type="video/mp4" />
           </video>
-          <img id="gif-net" class="hidden" data-src="anim_psii_cp43_network.gif" alt="19-pigment CP43+RC MASH funneling GIF" />
         </div>
         <div class="fig-card" onclick="openLightbox('m6_psii_multiscale_summary.png', 'Milestone 6 Full 4-Panel Multiscale PSII Dashboard: HDvV Spin Ladder, 19-Pigment MASH, CDFT-CI Tyr_Z PCET, and 15-Decade ODE/KMC')">
           <img src="m6_psii_multiscale_summary.png" alt="Milestone 6 4-panel multiscale dashboard" loading="lazy" />
@@ -638,18 +628,6 @@
       else { v.pause(); b.textContent = "▶ Play"; }
     }
 
-    function toggleFmt(id) {
-      const v = document.getElementById("vid-" + id);
-      const g = document.getElementById("gif-" + id);
-      const b = document.getElementById("fmt-" + id);
-      const showGif = g.classList.contains("hidden");
-      if (showGif) {
-        v.pause(); v.classList.add("hidden"); g.classList.remove("hidden"); b.textContent = "Switch to MP4";
-      } else {
-        g.classList.add("hidden"); v.classList.remove("hidden"); v.play().catch(() => {}); b.textContent = "Switch to GIF";
-      }
-    }
-
     function openLightbox(src, cap) {
       document.getElementById("lb-img").src = src;
       document.getElementById("lb-cap").textContent = cap + "  (Click anywhere or press Esc to close)";
@@ -664,22 +642,9 @@
   
     /* LIO_SOCKET_GUARD */
     (function() {
-      // Lazily populate data-src on hidden GIFs whenever their 'hidden' class is toggled off
-      const mo = new MutationObserver(muts => {
-        for (const m of muts) {
-          const el = m.target;
-          if (el && el.tagName === 'IMG' && el.dataset && el.dataset.src && !el.classList.contains('hidden') && !el.getAttribute('src')) {
-            el.src = el.dataset.src;
-          }
-        }
-      });
-      document.querySelectorAll('img[data-src]').forEach(img => mo.observe(img, { attributes: true, attributeFilter: ['class'] }));
-      // Pause & free HTTP/1.x video sockets when backgrounding or leaving the tab so localhost:8000 never starves new tabs!
-      function pauseAll() {
-        document.querySelectorAll('video').forEach(v => { try { v.pause(); } catch (_) {} });
-      }
-      document.addEventListener('visibilitychange', () => { if (document.hidden) pauseAll(); });
-      window.addEventListener('pagehide', pauseAll);
+      function pauseAll() { document.querySelectorAll("video").forEach(v => { try { v.pause(); } catch (_) {} }); }
+      document.addEventListener("visibilitychange", () => { if (document.hidden) pauseAll(); });
+      window.addEventListener("pagehide", pauseAll);
     })();
 </script>
 </body>

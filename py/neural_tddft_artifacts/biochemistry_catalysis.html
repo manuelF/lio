@@ -228,11 +228,9 @@
           <h3>3D Cinema — Dual 3WU2.pdb Protein Superexchange Bridges</h3>
           <div class="media-box">
             <video id="vid-m7" loop muted playsinline controls preload="none" data-src="anim_psii_superexchange.mp4"></video>
-            <img id="gif-m7" class="hidden" data-src="anim_psii_superexchange.gif" alt="PSII superexchange animation GIF" />
             <div class="media-toolbar">
               <span style="font-family:var(--mono); font-size:0.77rem; color:var(--muted);">Pheo_D1 ↔ Trp253/Ile213 ↔ Q_A &amp; Tyr_Z ↔ Phe186/Ile290 ↔ P_D1</span>
               <div>
-                <button onclick="toggleMedia('m7')">Switch MP4 / GIF</button>
                 <button onclick="openLightbox('anim_psii_superexchange_keyframe.png', '3WU2.pdb Dual Quantum Superexchange Bridges (PBE0/DZVP + AMOEBA/Thole PE-QM/MM)')">Zoom Keyframe</button>
               </div>
             </div>
@@ -296,11 +294,9 @@
           <h3>3D Cinema — 8RUC.pdb Mg²⁺ Active-Site CO₂ Nucleophilic Attack</h3>
           <div class="media-box">
             <video id="vid-m8" loop muted playsinline controls preload="none" data-src="anim_rubisco_co2_irc.mp4"></video>
-            <img id="gif-m8" class="hidden" data-src="anim_rubisco_co2_irc.gif" alt="RuBisCO CO2 carboxylation animation GIF" />
             <div class="media-toolbar">
               <span style="font-family:var(--mono); font-size:0.77rem; color:var(--muted);">Mg²⁺(KCX201)(Asp203)(Glu204) + RuBP Enediolate + CO₂</span>
               <div>
-                <button onclick="toggleMedia('m8')">Switch MP4 / GIF</button>
                 <button onclick="openLightbox('anim_rubisco_co2_keyframe.png', '8RUC.pdb Spinach RuBisCO P-RFO Transition State (ν‡ = -318.3 cm⁻¹)')">Zoom Keyframe</button>
               </div>
             </div>
@@ -369,11 +365,9 @@
           <h3>3D Cinema — Real 300 K Ab Initio XL-BOMD WT-MetaD Trajectory</h3>
           <div class="media-box">
             <video id="vid-m9" loop muted playsinline controls preload="none" data-src="anim_ca2_bomd_pmf.mp4"></video>
-            <img id="gif-m9" class="hidden" data-src="anim_ca2_bomd_pmf.gif" alt="Carbonic Anhydrase II 300 K XL-BOMD animation GIF" />
             <div class="media-toolbar">
               <span style="font-family:var(--mono); font-size:0.77rem; color:var(--muted);">2CBA.pdb Zn²⁺(His)₃(OH⁻) + CO₂ · Real DFT Forces @ 300 K</span>
               <div>
-                <button onclick="toggleMedia('m9')">Switch MP4 / GIF</button>
                 <button onclick="openLightbox('anim_ca2_bomd_keyframe.png', '2CBA.pdb Carbonic Anhydrase II — Real 300 K Ab Initio XL-BOMD Snapshot')">Zoom Keyframe</button>
               </div>
             </div>
@@ -438,22 +432,6 @@
       if (panel) { panel.classList.remove('hidden'); activateVids(panel); }
       const btn = document.querySelector(`.main-tab-btn[data-tab="${id}"]`);
       if (btn) btn.classList.add('tab-active');
-    }
-    function toggleMedia(key) {
-      const v = document.getElementById('vid-' + key);
-      const g = document.getElementById('gif-' + key);
-      if (!v || !g) return;
-      const showGif = !v.classList.contains('hidden');
-      if (showGif) {
-        try { v.pause(); } catch (_) {}
-        v.removeAttribute('src'); v.load();
-        if (!g.getAttribute('src') && g.dataset.src) g.src = g.dataset.src;
-      } else {
-        if (!v.getAttribute('src') && v.dataset.src) { v.src = v.dataset.src; v.load(); }
-        const p = v.play(); if (p && typeof p.catch === 'function') p.catch(() => {});
-      }
-      v.classList.toggle('hidden', showGif);
-      g.classList.toggle('hidden', !showGif);
     }
     document.addEventListener('DOMContentLoaded', () => activateVids(document.querySelector('.tab-panel:not(.hidden)')));
     document.addEventListener('visibilitychange', () => {
