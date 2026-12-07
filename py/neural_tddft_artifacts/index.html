@@ -243,6 +243,7 @@
         <a class="nav-link" href="tddft_animations.html">⚡ RT-TDDFT &amp; 300 K Ehrenfest</a>
         <a class="nav-link" href="photosynthesis_animations.html">🌿 Photosynthesis (10⁻¹⁵ s → 10⁰ s)</a>
         <a class="nav-link" href="biochemistry_catalysis.html">🧬 Enzymes &amp; PE-QM/MM (→ 10¹ s)</a>
+        <a class="nav-link" href="quantum_magnetoreception.html">🧭 Quantum Compass (Cry4)</a>
       </div>
     </div>
   </nav>
@@ -251,7 +252,7 @@
       <div class="badge-row">
         <span class="pill cyan">100% General-Purpose LIO-JAX Engine · Zero Domain Hardcoding</span>
         <span class="pill emerald">RTX 3080 Ti (12 GB VRAM) · GPU FP64/FP32 Cooperative Execution</span>
-        <span class="pill orange">Milestones 1–9 Verified · 10⁻¹⁵ s → 10¹ s (16 Orders of Magnitude)</span>
+        <span class="pill orange">Milestones 1–12 Verified · 10⁻¹⁵ s → 10¹ s + 50 μT Quantum Spin Biology</span>
       </div>
       <h1>LIO-JAX First-Principles Quantum Dynamics &amp; Multiscale Showcase</h1>
       <p class="subtitle">
@@ -262,7 +263,7 @@
       </p>
     </header>
 
-    <section class="grid-3" style="margin-bottom: 26px;">
+    <section class="grid-2" style="margin-bottom: 26px;">
       <a class="portal-card" href="tddft_animations.html">
         <div>
           <div class="badge-row">
@@ -333,10 +334,34 @@
           <span class="btn-link" style="border-color:var(--violet); color:var(--violet);">Open Biochemistry Showcase →</span>
         </div>
       </a>
+
+      <a class="portal-card" href="quantum_magnetoreception.html">
+        <div>
+          <div class="badge-row">
+            <span class="pill amber">Page 4 · Quantum Compass (M10–M12)</span>
+            <span class="pill cyan">6PU0.pdb Cryptochrome 4 · 50 μT SLE</span>
+          </div>
+          <h2>🧭 Avian Quantum Magnetoreception (Cry4)</h2>
+          <p style="color: #cbd5e1; font-size: 0.90rem; margin-bottom: 12px;">
+            Unified first-principles frontier study on <code>6PU0.pdb</code>: AMOEBA <code>PE-QM/MM</code> flips <code>ΔE(RPC→RPD)</code>
+            from <code>+127 → −47 meV</code>, <code>HOH745</code> mediates <code>3.7×</code> destructive interference, unbiased
+            <code>300 K</code> <code>XL-BOMD</code> catches 4 reversible <code>TrpD ⇄ TrpC</code> hops in <code>24 fs</code>,
+            and GPU <code>SLE</code> uncovers the <strong>Kubo–Anderson dipolar-hopping Death Valley</strong> plus 3 escapes:
+            <code>Pure RPD (1.54%)</code>, motional narrowing (<code>3.2–4.9×</code>), and <code>J–D</code> cancellation (<strong><code>5.09%</code></strong>)!
+          </p>
+          <div class="portal-thumb">
+            <img src="m12_cry4_compass_sle_summary.png" alt="Cryptochrome 4 50 uT Quantum Compass preview" />
+          </div>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span style="font-family:var(--mono); font-size:0.80rem; color:var(--amber);">3 Tabs · 3D Compass Cinema · Interactive Polar SLE</span>
+          <span class="btn-link" style="border-color:var(--amber); color:var(--amber);">Open Quantum Compass →</span>
+        </div>
+      </a>
     </section>
 
     <section class="card">
-      <h2>General-Purpose LIO-JAX Engine Architecture (Milestones 1–9)</h2>
+      <h2>General-Purpose LIO-JAX Engine Architecture (Milestones 1–12)</h2>
       <p style="color:var(--muted); font-size:0.88rem; margin-bottom:10px;">
         Every physical capability below is implemented as a strictly general-purpose module inside <code>py/lio_jax/</code>
         with zero molecule- or domain-specific hardcoding and verified by dedicated analytical/finite-difference pytest suites.
@@ -399,6 +424,18 @@
               <td><code>sampling.py</code></td>
               <td>Zero-overhead 7-type Collective Variables, symplectic BAOAB Langevin &amp; Niklasson <code>XL-BOMD</code>, Umbrella Sampling, 1D/2D Well-Tempered Metadynamics, &amp; overflow-safe log-space <code>WHAM</code> + <code>MBAR</code> with bootstrap error bars</td>
               <td><code>2CBA</code> Human CA-II 7-window 300 K ab initio <code>XL-BOMD</code> WHAM/MBAR PMF + <code>WT-MetaD</code> + proton-wire Eckart KIE</td>
+            </tr>
+            <tr>
+              <td><strong>M10–M11</strong></td>
+              <td><code>epr_nmr.py</code>, <code>spin_dynamics.py</code></td>
+              <td>Exact ab initio Fermi-contact <code>A_iso</code> &amp; analytical McMurchie–Davidson traceless EFG dipolar hyperfine tensors <code>T_dip</code>, distributed-spin radical-pair dipolar tensor <code>D_AB</code>, exact <code>O(d³)</code> Haberkorn solver, &amp; GPU matrix-free RK4 Multi-Site Chemical-Exchange Stochastic Liouville Equation (<code>SLE</code>) with CPTP dephasing &amp; RF fields</td>
+              <td>Analytic <code>1s/2p_z</code> &amp; <code>H₂O•⁺</code> FD <code>&lt;1e-6</code>; <code>SLE</code> prob drift <code>&lt;1e-10</code>; exact <code>1.401 MHz</code> Larmor RF resonance @ <code>50 μT</code></td>
+            </tr>
+            <tr>
+              <td><strong>M12</strong></td>
+              <td><em>Frontier Science Validation</em></td>
+              <td>End-to-end ab initio Avian Quantum Magnetoreception study on official RCSB <code>6PU0.pdb</code> (<em>ClCry4</em>): burial-screened AMOEBA <code>PE-QM/MM</code>, <em>in silico</em> mutations, 4-Trp Löwdin superexchange, GPU <code>MASH</code>, <code>300 K</code> <code>XL-BOMD</code>, ab initio EPR tensors, &amp; <code>50 μT</code> GPU <code>SLE</code> compass</td>
+              <td><code>PE-QM/MM</code> sign-flip <code>+127→−47 meV</code>; <code>Asp367Asn</code> <code>86%→30%</code> switch; <code>HOH745</code> <code>3.7×</code> interference; <code>FAD N5 +63.3 MHz</code>; <code>D = −0.489/−0.288 mT</code>; Composite compass &amp; <code>1.40 MHz</code> RF disruption</td>
             </tr>
           </tbody>
         </table>

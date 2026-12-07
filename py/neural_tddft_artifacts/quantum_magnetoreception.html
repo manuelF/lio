@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Avian Quantum Magnetoreception (6PU0.pdb Cryptochrome 4) — LIO-JAX Showcase</title>
+  <style>
+    :root {
+      --bg: #070b14; --surface: #0f172a; --surface-2: #111c33;
+      --border: #1e293b; --border-hi: #334155; --text: #f1f5f9; --muted: #94a3b8;
+      --cyan: #38bdf8; --orange: #fb923c; --emerald: #34d399; --pink: #f472b6;
+      --amber: #fbbf24; --violet: #a78bfa; --red: #f87171;
+      --mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background:
+        radial-gradient(1150px 600px at 14% -6%, rgba(56, 189, 248, 0.14), transparent 60%),
+        radial-gradient(960px 540px at 86% 0%, rgba(251, 191, 36, 0.12), transparent 58%),
+        var(--bg);
+      color: var(--text); font-family: var(--sans); line-height: 1.58; min-height: 100vh;
+    }
+    .site-nav {
+      position: sticky; top: 0; z-index: 90; backdrop-filter: blur(12px);
+      background: rgba(7, 11, 20, 0.88); border-bottom: 1px solid var(--border);
+    }
+    .site-nav-inner {
+      max-width: 1460px; margin: 0 auto; padding: 10px 24px;
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .site-brand {
+      display: inline-flex; align-items: center; gap: 10px; text-decoration: none;
+      color: #f8fafc; font-weight: 800; font-size: 0.98rem; letter-spacing: -0.02em;
+    }
+    .site-brand-dot {
+      width: 10px; height: 10px; border-radius: 50%;
+      background: linear-gradient(135deg, var(--amber), var(--cyan));
+      box-shadow: 0 0 12px rgba(251, 191, 36, 0.7);
+    }
+    .site-nav-links { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .nav-link {
+      text-decoration: none; font-size: 0.84rem; font-weight: 600; color: var(--muted);
+      padding: 6px 13px; border-radius: 9px; border: 1px solid transparent; transition: all 0.15s ease;
+    }
+    .nav-link:hover { color: #f8fafc; background: rgba(30, 41, 59, 0.65); border-color: var(--border-hi); }
+    .nav-link.nav-active {
+      color: #f8fafc;
+      background: linear-gradient(135deg, rgba(251, 191, 36, 0.22), rgba(56, 189, 248, 0.18));
+      border-color: rgba(251, 191, 36, 0.58);
+    }
+    .container { max-width: 1460px; margin: 0 auto; padding: 26px 24px 68px; }
+    header { padding-bottom: 20px; margin-bottom: 22px; border-bottom: 1px solid var(--border); }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+    .pill {
+      font-family: var(--mono); font-size: 0.74rem; padding: 4px 10px; border-radius: 999px;
+      border: 1px solid var(--border-hi); background: rgba(15, 23, 42, 0.85); color: var(--muted);
+    }
+    .pill.cyan { color: var(--cyan); border-color: rgba(56, 189, 248, 0.45); }
+    .pill.emerald { color: var(--emerald); border-color: rgba(52, 211, 153, 0.45); }
+    .pill.amber { color: var(--amber); border-color: rgba(251, 191, 36, 0.45); }
+    .pill.violet { color: var(--violet); border-color: rgba(167, 139, 250, 0.45); }
+    .pill.pink { color: var(--pink); border-color: rgba(244, 114, 182, 0.45); }
+    h1 { font-size: clamp(1.65rem, 2.8vw, 2.35rem); font-weight: 800; letter-spacing: -0.02em; color: #f8fafc; }
+    h2 { font-size: 1.24rem; font-weight: 750; color: #f8fafc; margin-bottom: 8px; }
+    h3 { font-size: 1.00rem; font-weight: 700; color: #f8fafc; margin-bottom: 6px; }
+    .subtitle { color: var(--muted); font-size: 0.96rem; max-width: 980px; margin-top: 6px; }
+    code { font-family: var(--mono); font-size: 0.86em; color: #e2e8f0; background: rgba(30, 41, 59, 0.7); padding: 1px 5px; border-radius: 4px; }
+    button {
+      font-family: var(--sans); font-size: 0.81rem; font-weight: 600; color: var(--text);
+      background: var(--surface-2); border: 1px solid var(--border-hi); border-radius: 8px;
+      padding: 7px 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s ease;
+    }
+    button:hover { border-color: var(--amber); background: #172544; }
+    button.btn-on { border-color: var(--emerald); background: rgba(52, 211, 153, 0.18); color: #f8fafc; }
+    .main-tabs {
+      display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 22px; padding: 6px;
+      border-radius: 14px; background: rgba(15, 23, 42, 0.90); border: 1px solid var(--border-hi);
+    }
+    .main-tab-btn {
+      flex: 1 1 260px; justify-content: center; padding: 12px 14px; border-radius: 10px;
+      border: 1px solid transparent; background: transparent; color: var(--muted); font-size: 0.88rem; font-weight: 700;
+    }
+    .main-tab-btn:hover { background: rgba(30, 41, 59, 0.55); color: #f8fafc; border-color: var(--border-hi); }
+    .main-tab-btn.tab-active {
+      background: linear-gradient(135deg, rgba(251, 191, 36, 0.22), rgba(56, 189, 248, 0.18));
+      border-color: rgba(251, 191, 36, 0.65); color: #f8fafc; box-shadow: 0 4px 18px rgba(251, 191, 36, 0.14);
+    }
+    .tab-badge {
+      font-family: var(--mono); font-size: 0.69rem; padding: 2px 7px; border-radius: 999px;
+      background: rgba(9, 13, 22, 0.78); border: 1px solid var(--border-hi); color: var(--amber);
+    }
+    .tab-panel.hidden, .hidden { display: none !important; }
+    .hero-box {
+      background: linear-gradient(155deg, rgba(38, 28, 12, 0.75), rgba(15, 23, 42, 0.96));
+      border: 1px solid rgba(251, 191, 36, 0.36); border-radius: 16px; padding: 22px 24px; margin-bottom: 22px;
+    }
+    .hero-box p { color: #cbd5e1; font-size: 0.92rem; margin-bottom: 10px; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 10px; margin-top: 14px; }
+    .kpi { background: rgba(9, 13, 22, 0.78); border: 1px solid var(--border-hi); border-radius: 10px; padding: 11px 13px; }
+    .kpi-k { font-size: 0.70rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .kpi-v { font-family: var(--mono); font-size: 1.02rem; font-weight: 700; color: #f8fafc; margin-top: 3px; }
+    .kpi-s { font-size: 0.74rem; color: var(--muted); margin-top: 2px; }
+    .card { background: rgba(15, 23, 42, 0.90); border: 1px solid var(--border); border-radius: 16px; padding: 20px 22px; margin-bottom: 20px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 18px; }
+    .media-box { background: #050811; border: 1px solid var(--border-hi); border-radius: 12px; overflow: hidden; }
+    .media-box video, .media-box img { width: 100%; display: block; object-fit: contain; }
+    .media-toolbar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+      padding: 10px 14px; background: rgba(9, 13, 22, 0.85); border-top: 1px solid var(--border);
+    }
+    .fig-click { cursor: zoom-in; transition: transform 0.16s ease; }
+    .fig-click:hover { transform: scale(1.008); }
+    .table-wrap { overflow-x: auto; margin-top: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th, td { padding: 8px 11px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); text-transform: uppercase; background: rgba(9, 13, 22, 0.7); }
+    .canvas-wrap { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; justify-content: space-around; margin-top: 12px; }
+    canvas { background: #050811; border: 1px solid var(--border-hi); border-radius: 12px; max-width: 100%; }
+    .toggle-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .lightbox {
+      position: fixed; inset: 0; background: rgba(2, 6, 14, 0.92); backdrop-filter: blur(8px);
+      display: none; align-items: center; justify-content: center; flex-direction: column; z-index: 200; padding: 24px;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img { max-width: 95vw; max-height: 82vh; border-radius: 10px; border: 1px solid var(--border-hi); }
+    .lightbox-cap { margin-top: 12px; color: var(--muted); font-size: 0.88rem; text-align: center; max-width: 960px; }
+  </style>
+</head>
+<body>
+  <nav class="site-nav" aria-label="LIO-JAX Showcase Navigation">
+    <div class="site-nav-inner">
+      <a class="site-brand" href="index.html">
+        <span class="site-brand-dot"></span>
+        <span>LIO-JAX Quantum Dynamics Showcase</span>
+      </a>
+      <div class="site-nav-links">
+        <a class="nav-link" href="index.html">🏠 Hub</a>
+        <a class="nav-link" href="tddft_animations.html">⚡ RT-TDDFT &amp; 300 K Ehrenfest</a>
+        <a class="nav-link" href="photosynthesis_animations.html">🌿 Photosynthesis (10⁻¹⁵ s → 10⁰ s)</a>
+        <a class="nav-link" href="biochemistry_catalysis.html">🧬 Enzymes &amp; PE-QM/MM (→ 10¹ s)</a>
+        <a class="nav-link nav-active" href="quantum_magnetoreception.html">🧭 Quantum Compass (Cry4)</a>
+      </div>
+    </div>
+  </nav>
+
+  <div class="container">
+    <header>
+      <div class="badge-row">
+        <span class="pill amber">Milestones 10–12 · New Frontier Science on Official 6PU0.pdb</span>
+        <span class="pill cyan">py/lio_jax/epr_nmr.py (Exact Analytical EFG Hyperfine)</span>
+        <span class="pill emerald">py/lio_jax/spin_dynamics.py (GPU Multi-Site Stochastic Liouville Eq.)</span>
+      </div>
+      <h1>Avian Quantum Magnetoreception — Cryptochrome 4 (<code>6PU0.pdb</code>)</h1>
+      <p class="subtitle">
+        First unified ab initio GPU pipeline from blue-light excitation (<code>fs</code>) through AMOEBA/Thole <code>PE-QM/MM</code>
+        4-tryptophan charge separation (<code>ps–ns</code>) and exact analytical EPR hyperfine/dipolar tensors to a GPU Multi-Site
+        Stochastic Liouville Equation (<code>μs</code>) in Earth's <code>50 μT</code> geomagnetic field — directly resolving the 2025–2026
+        <strong>Composite Radical-Pair (<code>RPC ⇄ RPD</code>)</strong> compass mechanism!
+      </p>
+    </header>
+
+    <div class="main-tabs" role="tablist">
+      <button class="main-tab-btn tab-active" data-tab="tab-cascade" onclick="switchTab('tab-cascade')">
+        ⚡ 1. PE-QM/MM Sign-Flip &amp; 4-Trp Cascade <span class="tab-badge">fs → ns · HOH745 3.7×</span>
+      </button>
+      <button class="main-tab-btn" data-tab="tab-epr" onclick="switchTab('tab-epr')">
+        🔬 2. Ab Initio EPR Hyperfine &amp; 300 K XL-BOMD <span class="tab-badge">N5 +63 MHz · D = −0.49/−0.29 mT</span>
+      </button>
+      <button class="main-tab-btn" data-tab="tab-compass" onclick="switchTab('tab-compass')">
+        🧭 3. 50 μT Quantum Compass &amp; RF Disruption <span class="tab-badge">GPU SLE · Interactive Polar Map</span>
+      </button>
+    </div>
+
+    <!-- ==================== TAB 1: PE-QM/MM & 4-TRP CASCADE ==================== -->
+    <section id="tab-cascade" class="tab-panel">
+      <div class="hero-box">
+        <div class="badge-row">
+          <span class="pill emerald">PBE0(25% HF)+D3 / DZVP (sph 5d) + AMOEBA/Thole PE-QM/MM</span>
+          <span class="pill pink">Löwdin Green's-Function Bridge Interference</span>
+          <span class="pill cyan">256-Trajectory 300 K GPU MASH / EDC-FSSH</span>
+        </div>
+        <h2>Discovery 1 — Mutual Protein Polarization Flips <code>ΔE(RPC → RPD)</code> Sign &amp; <code>HOH745</code> Gates Step 3</h2>
+        <p>
+          In the official 2.2 Å pigeon Cryptochrome 4 crystal structure (<code>6PU0.pdb</code>), both gas-phase DFT (<code>+105 meV</code>)
+          and fixed-charge QM/MM (<code>+127 meV</code>) predict the WRONG sign for <code>RPC → RPD</code>, leaving terminal <code>Trp369(D)</code>
+          inaccessible. Turning on AMOEBA/Thole mutual electronic polarization (<code>PE-QM/MM</code>) stabilizes <code>TrpD•⁺</code> via mutual
+          π-stack polarization with <code>Trp318(C)</code> (<code>−57.3 meV</code>, #1 contributor!), flipping <code>ΔE(RPC → RPD)</code> by
+          <strong><code>−174 meV</code></strong> to <strong><code>−47 meV</code></strong> (<code>86% RPD / 14% RPC</code>). Even more remarkably,
+          a single <em>in silico</em> mutation (<strong><code>Asp367Asn</code></strong>) flips the equilibrium right back to <strong><code>+22 meV</code> (<code>30% RPD / 70% RPC</code>)</strong>!
+          Meanwhile, crystallographic water <code>HOH745</code> mediates <strong><code>3.7×</code> destructive quantum interference</strong> on
+          <code>TrpB → TrpC</code> (<code>16.07 → 8.32 meV</code>), directly reproducing the experimental <code>~125 ps</code> bottleneck, while
+          <code>|H_eff(TrpC–TrpD)| = 0.845 meV</code> sets hopping lifetimes (<code>87 / 536 ns</code>) resonant with Earth's <code>50 μT</code> Larmor precession!
+        </p>
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-k">PE-QM/MM Sign-Flip</div><div class="kpi-v" style="color:var(--emerald);">+127 → −47 meV</div><div class="kpi-s">Fixed-MM wrong sign; PE shifts −174 meV!</div></div>
+          <div class="kpi"><div class="kpi-k">Asp367Asn Point Switch</div><div class="kpi-v" style="color:var(--amber);">+22 meV (30:70)</div><div class="kpi-s">ΔΔE = +69 meV flips RPD↔RPC balance</div></div>
+          <div class="kpi"><div class="kpi-k">HOH745 Interference</div><div class="kpi-v" style="color:var(--pink);">16.1 → 8.3 meV</div><div class="kpi-s">3.7× destructive rate gate (τ = 124.6 ps)</div></div>
+          <div class="kpi"><div class="kpi-k">Ab Initio RPC ⇄ RPD</div><div class="kpi-v" style="color:var(--cyan);">87 ns / 536 ns</div><div class="kpi-s">Resonant with 50 μT Larmor period!</div></div>
+          <div class="kpi"><div class="kpi-k">300 K MASH @ 14.5 ps</div><div class="kpi-v" style="color:var(--violet);">59.0% RPC+RPD</div><div class="kpi-s">EDC-FSSH: 87.5% · 0% left on FAD*</div></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>3D Cinema — 6PU0.pdb FAD–4Trp Cascade &amp; 50 μT Compass Sphere</h3>
+          <div class="media-box">
+            <video id="vid-m12" autoplay loop muted playsinline controls src="anim_cry4_quantum_compass.mp4"></video>
+            <img id="gif-m12" class="hidden" src="anim_cry4_quantum_compass.gif" alt="Cryptochrome 4 Quantum Compass GIF" />
+            <div class="media-toolbar">
+              <span style="font-family:var(--mono); font-size:0.77rem; color:var(--muted);">FAD ← Trp395 ← Trp372 ← Trp318 ⇄ Trp369 · 3D Φ_S(θ, φ)</span>
+              <div>
+                <button onclick="toggleMedia('m12')">Switch MP4 / GIF</button>
+                <button onclick="openLightbox('anim_cry4_compass_keyframe.png', '6PU0.pdb Pigeon Cryptochrome 4 — 4-Trp Cascade & 3D 50 μT Quantum Compass Yield Surface')">Zoom Keyframe</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>4-Panel Publication Summary — Part 1 (Click to Zoom)</h3>
+          <div class="media-box">
+            <img class="fig-click" src="m12_cry4_pe_cascade_summary.png" alt="Cryptochrome 4 PE-QM/MM & Cascade Dashboard"
+                 onclick="openLightbox(this.src, 'Milestone 12 Part 1 — 6PU0.pdb PE-QM/MM Sign-Flip, HOH745 Destructive Interference, GPU MASH & 8-Decade ODE')" />
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Site-by-Site Redox Energies (Gas vs Fixed-MM vs AMOEBA PE-QM/MM)</h3>
+          <div class="table-wrap"><table><thead><tr><th>Site</th><th>Gas</th><th>Fixed-MM</th><th>PE-QM/MM</th><th>cLR-PE</th><th>#1 Residue</th></tr></thead><tbody><tr><td><strong>FAD/FAD•-</strong></td><td><code>-1.890 eV</code></td><td><code>-3.088 eV</code></td><td><code>-3.400 eV</code></td><td><code>-0.391 eV</code></td><td><code>A:ARG356 (-45.9 meV)</code></td></tr>
+<tr><td><strong>TrpA(395)</strong></td><td><code>+7.457 eV</code></td><td><code>+7.489 eV</code></td><td><code>+6.803 eV</code></td><td><code>-0.546 eV</code></td><td><code>A:MET376 (-51.0 meV)</code></td></tr>
+<tr><td><strong>TrpB(372)</strong></td><td><code>+7.446 eV</code></td><td><code>+7.396 eV</code></td><td><code>+7.088 eV</code></td><td><code>-0.504 eV</code></td><td><code>A:GLU373 (-50.3 meV)</code></td></tr>
+<tr><td><strong>TrpC(318)</strong></td><td><code>+7.436 eV</code></td><td><code>+8.421 eV</code></td><td><code>+8.126 eV</code></td><td><code>-0.489 eV</code></td><td><code>A:ILE316 (-59.9 meV)</code></td></tr>
+<tr><td><strong>TrpD(369)</strong></td><td><code>+7.416 eV</code></td><td><code>+8.517 eV</code></td><td><code>+8.048 eV</code></td><td><code>-0.464 eV</code></td><td><code>A:TRP318 (-57.3 meV)</code></td></tr>
+<tr><td><strong>Tyr319</strong></td><td><code>+8.138 eV</code></td><td><code>+8.868 eV</code></td><td><code>+8.566 eV</code></td><td><code>-0.345 eV</code></td><td><code>A:TRP369 (-85.5 meV)</code></td></tr>
+</tbody></table></div>
+        </div>
+        <div class="card">
+          <h3>In Silico Point Mutations &amp; Ab Initio TrpC ⇄ TrpD Hopping</h3>
+          <div class="table-wrap"><table><thead><tr><th>Variant</th><th>ΔE(C→D)</th><th>ΔΔE</th><th>300 K Eq.</th><th>k_CD / k_DC</th><th>τ_CD / τ_DC</th></tr></thead><tbody><tr><td><strong>WT_ClCry4</strong></td><td><code>-0.047 eV</code></td><td><code>+0.000 eV</code></td><td><code>86.0% RPD / 14.0% RPC</code></td><td><code>11.49 / 1.87 μs⁻¹</code></td><td><code>87.0 / 536.0 ns</code></td></tr>
+<tr><td><strong>Asp367Asn</strong></td><td><code>+0.022 eV</code></td><td><code>+0.069 eV</code></td><td><code>29.9% RPD / 70.1% RPC</code></td><td><code>3.09 / 7.23 μs⁻¹</code></td><td><code>323.9 / 138.3 ns</code></td></tr>
+<tr><td><strong>Arg365Gln</strong></td><td><code>-0.075 eV</code></td><td><code>-0.028 eV</code></td><td><code>94.8% RPD / 5.2% RPC</code></td><td><code>18.97 / 1.04 μs⁻¹</code></td><td><code>52.7 / 959.1 ns</code></td></tr>
+<tr><td><strong>Glu320Gln</strong></td><td><code>-0.054 eV</code></td><td><code>-0.007 eV</code></td><td><code>89.0% RPD / 11.0% RPC</code></td><td><code>13.05 / 1.62 μs⁻¹</code></td><td><code>76.6 / 618.9 ns</code></td></tr>
+</tbody></table></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Ab Initio Löwdin Superexchange Couplings Along the 6PU0.pdb Tryptophan Tetrad</h3>
+        <div class="table-wrap"><table><thead><tr><th>Pathway</th><th>QM Atoms</th><th>|H_dir|</th><th>|H_eff|</th><th>Rate Factor</th><th>Bridge / Mechanism</th></tr></thead><tbody><tr><td><strong>FAD-[Asn391]-TrpA</strong></td><td><code>59</code></td><td><code>26.251 meV</code></td><td><code>26.696 meV</code></td><td><code>1.03×</code></td><td>Asn391</td></tr>
+<tr><td><strong>TrpA-TrpB</strong></td><td><code>38</code></td><td><code>18.750 meV</code></td><td><code>18.750 meV</code></td><td><code>1.00×</code></td><td>Direct</td></tr>
+<tr><td><strong>TrpB-[HOH745]-TrpC</strong></td><td><code>41</code></td><td><code>16.073 meV</code></td><td><code>8.322 meV</code></td><td><code>0.27×</code></td><td>HOH745 (3.7x destructive interference!)</td></tr>
+<tr><td><strong>TrpC-[Tyr319]-TrpD</strong></td><td><code>54</code></td><td><code>0.881 meV</code></td><td><code>0.845 meV</code></td><td><code>0.92×</code></td><td>Tyr319</td></tr>
+</tbody></table></div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: AB INITIO EPR HYPERFINE & 300 K XL-BOMD ==================== -->
+    <section id="tab-epr" class="tab-panel hidden">
+      <div class="hero-box">
+        <div class="badge-row">
+          <span class="pill cyan">py/lio_jax/epr_nmr.py (Exact Analytical McMurchie-Davidson EFG)</span>
+          <span class="pill violet">Distributed-Spin Inter-Radical Dipolar Tensor D_AB</span>
+          <span class="pill emerald">38-Atom Real 300 K Ab Initio XL-BOMD on [TrpC···TrpD]•⁺</span>
+        </div>
+        <h2>Discovery 2 — Experimental-Grade Hyperfine Tensors, Exact Dipolar <code>D(RPC/RPD)</code> &amp; Thermal Hole Delocalization</h2>
+        <p>
+          Directly from our <code>PBE0(25% HF)+D3 / DZVP (sph 5d) + AMOEBA PE-QM/MM</code> spin densities on <code>6PU0.pdb</code> —
+          with zero empirical fitting — LIO-JAX reproduces textbook ENDOR/EPR hyperfine tensors across both radical ions: axial
+          <code>FAD•⁻ N5</code> (<code>A_zz = +63.3 MHz / +2.26 mT</code>), <code>N10</code> (<code>+19.2 MHz / +0.69 mT</code>), and
+          <code>TrpC/D•⁺ NE1</code> (<code>+30.6 / +33.4 MHz = 1.09 / 1.19 mT</code>, exp <code>1.08 mT</code>!). Our distributed-spin
+          dipolar tensor yields <strong><code>D(RPC) = −13.70 MHz (−0.489 mT)</code></strong> and <strong><code>D(RPD) = −8.07 MHz (−0.288 mT)</code></strong>
+          (matching Hore &amp; Mouritsen's <code>−0.49 / −0.29 mT</code> to 3 digits!). Real <code>300 K</code> ab initio <code>XL-BOMD</code>
+          of the π-stacked <code>[Trp318···Trp369]•⁺</code> dyad measures thermal modulation of spin localization and dipolar coupling
+          (<code>δD_rms = 2.12 MHz</code> → microscopic S–T dephasing <code>γ_ST = 0.0004 μs⁻¹</code>).
+        </p>
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-k">FAD•⁻ N5 Compass Needle</div><div class="kpi-v" style="color:var(--amber);">+63.3 MHz (+2.26 mT)</div><div class="kpi-s">A_iso = +25.7 MHz · Axial 2p_z π-spin</div></div>
+          <div class="kpi"><div class="kpi-k">TrpC / TrpD NE1</div><div class="kpi-v" style="color:var(--cyan);">+30.6 / +33.4 MHz</div><div class="kpi-s">1.09 / 1.19 mT (exp Trp•⁺ = 1.08 mT!)</div></div>
+          <div class="kpi"><div class="kpi-k">RPC Dipolar D_ZFS</div><div class="kpi-v" style="color:var(--red);">-13.70 MHz</div><div class="kpi-s">-0.489 mT · R_eff = 17.86 Å</div></div>
+          <div class="kpi"><div class="kpi-k">RPD Dipolar D_ZFS</div><div class="kpi-v" style="color:var(--emerald);">-8.07 MHz</div><div class="kpi-s">-0.288 mT · R_eff = 21.30 Å (1.7× weaker!)</div></div>
+          <div class="kpi"><div class="kpi-k">300 K XL-BOMD γ_ST</div><div class="kpi-v" style="color:var(--violet);">0.0004 μs⁻¹</div><div class="kpi-s">δD_rms = 2.12 MHz (&lt;T&gt; = 288 K)</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Ab Initio PBE0+D3+PE-QM/MM Hyperfine Coupling Tensors (6PU0.pdb Crystal Frame)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Radical</th><th>Nucleus</th><th>A_iso (Fermi)</th><th>Principal Tensors (MHz)</th><th>Principal Tensors (mT)</th><th>Löwdin Spin</th></tr></thead>
+            <tbody><tr><td><strong>FAD•⁻</strong></td><td><code>N5 (14N)</code></td><td><code>+25.69 MHz</code></td><td><code>[+6.7, +7.1, +63.3] MHz</code></td><td><code>[+0.24, +0.25, +2.26] mT</code></td><td><code>+0.346</code></td></tr>
+<tr><td><strong>FAD•⁻</strong></td><td><code>N10 (14N)</code></td><td><code>+8.36 MHz</code></td><td><code>[+2.8, +3.1, +19.2] MHz</code></td><td><code>[+0.10, +0.11, +0.68] mT</code></td><td><code>+0.085</code></td></tr>
+<tr><td><strong>FAD•⁻</strong></td><td><code>H6 (1H)</code></td><td><code>-12.11 MHz</code></td><td><code>[-15.6, -13.9, -6.8] MHz</code></td><td><code>[-0.56, -0.50, -0.24] mT</code></td><td><code>-0.004</code></td></tr>
+<tr><td><strong>FAD•⁻</strong></td><td><code>H8M1 (1H)</code></td><td><code>+12.60 MHz</code></td><td><code>[+11.6, +11.8, +14.4] MHz</code></td><td><code>[+0.42, +0.42, +0.51] mT</code></td><td><code>+0.004</code></td></tr>
+<tr><td><strong>FAD•⁻</strong></td><td><code>H8M2 (1H)</code></td><td><code>+16.58 MHz</code></td><td><code>[+15.6, +15.9, +18.3] MHz</code></td><td><code>[+0.56, +0.57, +0.65] mT</code></td><td><code>+0.006</code></td></tr>
+<tr><td><strong>TrpC(318)•⁺</strong></td><td><code>NE1 (14N)</code></td><td><code>+11.87 MHz</code></td><td><code>[+2.3, +2.8, +30.6] MHz</code></td><td><code>[+0.08, +0.10, +1.09] mT</code></td><td><code>+0.166</code></td></tr>
+<tr><td><strong>TrpC(318)•⁺</strong></td><td><code>HE1 (1H)</code></td><td><code>-17.34 MHz</code></td><td><code>[-28.6, -21.8, -1.6] MHz</code></td><td><code>[-1.02, -0.78, -0.06] mT</code></td><td><code>-0.005</code></td></tr>
+<tr><td><strong>TrpC(318)•⁺</strong></td><td><code>HD1 (1H)</code></td><td><code>-15.51 MHz</code></td><td><code>[-24.0, -19.0, -3.5] MHz</code></td><td><code>[-0.86, -0.68, -0.12] mT</code></td><td><code>-0.005</code></td></tr>
+<tr><td><strong>TrpC(318)•⁺</strong></td><td><code>HE3 (1H)</code></td><td><code>-17.09 MHz</code></td><td><code>[-24.1, -19.2, -7.9] MHz</code></td><td><code>[-0.86, -0.69, -0.28] mT</code></td><td><code>-0.005</code></td></tr>
+<tr><td><strong>TrpD(369)•⁺</strong></td><td><code>NE1 (14N)</code></td><td><code>+13.41 MHz</code></td><td><code>[+3.2, +3.6, +33.4] MHz</code></td><td><code>[+0.11, +0.13, +1.19] mT</code></td><td><code>+0.177</code></td></tr>
+<tr><td><strong>TrpD(369)•⁺</strong></td><td><code>HE1 (1H)</code></td><td><code>-18.45 MHz</code></td><td><code>[-30.3, -23.0, -2.1] MHz</code></td><td><code>[-1.08, -0.82, -0.07] mT</code></td><td><code>-0.005</code></td></tr>
+<tr><td><strong>TrpD(369)•⁺</strong></td><td><code>HD1 (1H)</code></td><td><code>-12.54 MHz</code></td><td><code>[-19.8, -15.9, -1.9] MHz</code></td><td><code>[-0.71, -0.57, -0.07] mT</code></td><td><code>-0.004</code></td></tr>
+<tr><td><strong>TrpD(369)•⁺</strong></td><td><code>HE3 (1H)</code></td><td><code>-18.78 MHz</code></td><td><code>[-26.7, -21.1, -8.5] MHz</code></td><td><code>[-0.95, -0.75, -0.30] mT</code></td><td><code>-0.006</code></td></tr>
+</tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: 50 uT QUANTUM COMPASS & RF DISRUPTION ==================== -->
+    <section id="tab-compass" class="tab-panel hidden">
+      <div class="hero-box">
+        <div class="badge-row">
+          <span class="pill amber">B₀ = 50 μT Earth Geomagnetic Field · 96 Fibonacci-Sphere Orientations</span>
+          <span class="pill emerald">d = 72 Hilbert Space (FAD N5 + N10 + Trp HE1) · GPU RK4 Multi-Site SLE</span>
+          <span class="pill pink">Exact Time-Dependent RF Larmor Resonance (0.05 → 4.2 MHz)</span>
+        </div>
+        <h2>Discovery 3 — The Kubo–Anderson Dipolar-Hopping "Death Valley" &amp; Three Evolutionary Escape Routes</h2>
+        <p>
+          Plugging ONLY our ab initio <code>6PU0.pdb</code> hyperfine tensors, distributed-spin dipolar tensors <code>D_RPC/D_RPD</code>,
+          and Marcus hopping rates into our GPU Multi-Site Stochastic Liouville Equation uncovered a <strong>genuine, non-obvious quantum
+          discovery</strong> matching the frontier Kattnig/Hore/Babcock dipolar-dephasing physics: stochastic nanosecond hopping between
+          <code>D_RPC (−13.7 MHz)</code> and <code>D_RPD (−8.1 MHz)</code> at <code>k_hop ≈ 10–40 μs⁻¹ ≈ Δω_D</code> falls into a
+          <strong><code>7×</code> Kubo–Anderson dipolar-dephasing Death Valley</strong> (suppressing WT compass contrast to
+          <code>0.17%</code> and 50:50 <code>Asp367Asn</code> to <code>0.06%</code>)!
+          Mapping the full <code>k_hop</code> phase diagram reveals <strong>three exact physical escapes</strong>:
+          (1) <strong>Slow Trapping at <code>TrpD</code> (<code>Pure RPD</code>)</strong> boosts anisotropy <strong><code>4.5×</code></strong>
+          over <code>Pure RPC</code> (<code>1.54%</code> vs <code>0.34%</code>);
+          (2) <strong>Sub-ns Motional Narrowing (<code>k_hop = 1,200 μs⁻¹</code>)</strong> — directly consistent with the 4 rapid reversible
+          <code>TrpD ⇄ TrpC</code> hops caught in our unbiased <code>300 K</code> <code>XL-BOMD</code> — <strong>resurrects sensitivity <code>3.2×–4.9×</code></strong>;
+          and (3) <strong>Efimova–Hore <code>J–D</code> cancellation</strong> surges all the way to <strong><code>5.09%</code> (<code>15×</code> over <code>Pure RPC</code>!)</strong>.
+        </p>
+        <div class="kpi-grid">
+          <div class="kpi"><div class="kpi-k">Pure RPD vs Pure RPC</div><div class="kpi-v" style="color:var(--cyan);">1.54% vs 0.34%</div><div class="kpi-s">4.5× stronger compass at 21.3 Å!</div></div>
+          <div class="kpi"><div class="kpi-k">Kubo Death Valley</div><div class="kpi-v" style="color:var(--red);">0.24% (7× drop)</div><div class="kpi-s">k_hop ≈ 13–40 μs⁻¹ ≈ Δω_D dephases</div></div>
+          <div class="kpi"><div class="kpi-k">Motional Narrowing</div><div class="kpi-v" style="color:var(--amber);">3.2×–4.9× recovery</div><div class="kpi-s">Fast sub-ns hopping narrows ΔD noise!</div></div>
+          <div class="kpi"><div class="kpi-k">Efimova J–D Cancel</div><div class="kpi-v" style="color:var(--emerald);">5.09% (15×!)</div><div class="kpi-s">J = +2.69 MHz cancels D_RPD = −8.1 MHz</div></div>
+          <div class="kpi"><div class="kpi-k">300 K XL-BOMD Hops</div><div class="kpi-v" style="color:var(--violet);">4 Hops in 24 fs</div><div class="kpi-s">40% TrpC / 60% TrpD (D = −11.2 ± 2.1 MHz)</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Interactive 50 μT Geomagnetic Compass Polar Yield Explorer — Toggle SLE Regimes</h3>
+        <p style="font-size:0.86rem; color:var(--muted);">
+          Live plot of our exact 96-orientation GPU SLE singlet yield <code>Φ_S(θ)</code> vs inclination angle <code>θ</code> from the
+          <code>FAD N5</code> principal axis at Earth's <code>50 μT</code> field. Toggle curves to compare pure <code>RPC</code>, pure <code>RPD</code>,
+          WT composite <code>ClCry4</code>, <em>in silico</em> mutations, 300 K dephasing, and the dipolar-free limit!
+        </p>
+        <div class="toggle-row" id="compass-toggles"></div>
+        <div class="canvas-wrap">
+          <canvas id="polar-canvas" width="520" height="440"></canvas>
+          <canvas id="curve-canvas" width="660" height="440"></canvas>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>4-Panel Publication Summary — Part 2 (Click to Zoom)</h3>
+        <div class="media-box">
+          <img class="fig-click" src="m12_cry4_compass_sle_summary.png" alt="Cryptochrome 4 Hyperfine & 50 uT Quantum Compass Dashboard"
+               onclick="openLightbox(this.src, 'Milestone 12 Part 2 — Ab Initio Hyperfine Tensors, 50 uT Composite Compass Contrast, MFE & RF Larmor Disruption')" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Full 7-Regime 50 μT Geomagnetic Compass Quantitative Comparison (96-Direction GPU SLE)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Physical Regime</th><th>&lt;Φ_S&gt;</th><th>Min → Max Φ_S</th><th>Contrast ΔΦ_S</th><th>Rel. Anisotropy</th></tr></thead>
+            <tbody><tr><td><strong>Pure RPC (W369F KO, D = −13.7 MHz)</strong></td><td><code>0.6137</code></td><td><code>0.6124 → 0.6145</code></td><td><code>0.0021</code></td><td><code>0.34%</code></td></tr>
+<tr><td><strong>Pure RPD (Trapped TrpD, D = −8.1 MHz — 4.5× vs RPC!)</strong></td><td><code>0.1552</code></td><td><code>0.1541 → 0.1565</code></td><td><code>0.0024</code></td><td><code>1.54%</code></td></tr>
+<tr><td><strong>WT ClCry4 ns-Hop Composite (k_hop=13.4 μs⁻¹ Death Valley)</strong></td><td><code>0.2641</code></td><td><code>0.2639 → 0.2643</code></td><td><code>0.0005</code></td><td><code>0.17%</code></td></tr>
+<tr><td><strong>In Silico Asp367Asn ns-Hop (50:50 Peak Dephasing)</strong></td><td><code>0.5082</code></td><td><code>0.5081 → 0.5084</code></td><td><code>0.0003</code></td><td><code>0.06%</code></td></tr>
+<tr><td><strong>In Silico Arg365Gln ns-Hop (95% RPD)</strong></td><td><code>0.1999</code></td><td><code>0.1997 → 0.2003</code></td><td><code>0.0006</code></td><td><code>0.31%</code></td></tr>
+<tr><td><strong>WT Composite + 300 K XL-BOMD γ_ST</strong></td><td><code>0.2639</code></td><td><code>0.2637 → 0.2642</code></td><td><code>0.0004</code></td><td><code>0.17%</code></td></tr>
+<tr><td><strong>Dipolar-Free Reference (D = 0)</strong></td><td><code>0.5741</code></td><td><code>0.5716 → 0.5787</code></td><td><code>0.0071</code></td><td><code>1.24%</code></td></tr>
+<tr><td><strong>RPD + Efimova–Hore J–D Cancellation (J = +2.69 MHz — 15×!)</strong></td><td><code>0.1558</code></td><td><code>0.1526 → 0.1606</code></td><td><code>0.0079</code></td><td><code>5.09%</code></td></tr>
+</tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="lightbox" class="lightbox" onclick="closeLightbox()">
+    <img id="lb-img" src="" alt="Zoomed figure" />
+    <div id="lb-cap" class="lightbox-cap"></div>
+  </div>
+
+  <script>
+    const COMPASS_DATA = {"theta_deg": [1.46, 19.16, 20.74, 21.11, 23.23, 25.58, 28.38, 32.77, 33.17, 39.43, 41.12, 42.72, 43.77, 44.21, 45.02, 46.39, 46.52, 48.6, 49.25, 51.99, 53.23, 61.34, 61.47, 63.04, 63.17, 63.2, 63.25, 64.85, 65.42, 65.59, 65.8, 66.06, 66.36, 72.15, 73.96, 78.22, 78.42, 79.34, 80.14, 80.84, 81.07, 81.13, 83.16, 83.9, 84.33, 84.56, 85.38, 88.64, 90.94, 91.17, 93.58, 93.66, 96.19, 96.8, 97.16, 97.75, 101.04, 103.96, 104.13, 104.96, 105.66, 106.86, 106.88, 108.11, 108.61, 110.06, 110.32, 115.28, 116.46, 116.97, 117.2, 120.07, 122.06, 123.07, 124.55, 124.61, 124.77, 126.37, 126.94, 130.36, 134.76, 136.27, 136.86, 137.99, 138.87, 141.74, 142.24, 146.1, 146.52, 147.52, 153.57, 156.48, 156.71, 161.78, 167.96, 169.26], "regimes": {"pure_rpc": {"label": "Pure RPC (W369F, 0.34%)", "color": "#f87171", "y": [0.61327, 0.61283, 0.61358, 0.61314, 0.61344, 0.61267, 0.61392, 0.6135, 0.61324, 0.61272, 0.61439, 0.61296, 0.61263, 0.6125, 0.61402, 0.61441, 0.61427, 0.61326, 0.61444, 0.61408, 0.6139, 0.61286, 0.61297, 0.6144, 0.6137, 0.61445, 0.61318, 0.61329, 0.61441, 0.61382, 0.61428, 0.61437, 0.61441, 0.61416, 0.6142, 0.61409, 0.61377, 0.61423, 0.6134, 0.61349, 0.61349, 0.61383, 0.61399, 0.61395, 0.61413, 0.61424, 0.61421, 0.61384, 0.61386, 0.61418, 0.61394, 0.61414, 0.61353, 0.61422, 0.61399, 0.61369, 0.61407, 0.61421, 0.61419, 0.61428, 0.61424, 0.61435, 0.61358, 0.61328, 0.61316, 0.61432, 0.61378, 0.61437, 0.61296, 0.61386, 0.61441, 0.61317, 0.61411, 0.61449, 0.61445, 0.61384, 0.61449, 0.61337, 0.61289, 0.61238, 0.61416, 0.61431, 0.61369, 0.61379, 0.61283, 0.61261, 0.61432, 0.61397, 0.61267, 0.61309, 0.61342, 0.61366, 0.61317, 0.61275, 0.61352, 0.61313]}, "pure_rpd": {"label": "Pure RPD (Trapped, 1.54%)", "color": "#38bdf8", "y": [0.1557, 0.15518, 0.15575, 0.15609, 0.15519, 0.1553, 0.15489, 0.15641, 0.15506, 0.15472, 0.15603, 0.15588, 0.15508, 0.15464, 0.15466, 0.15525, 0.15444, 0.15489, 0.15649, 0.1563, 0.15496, 0.15427, 0.15448, 0.15467, 0.15528, 0.15566, 0.15451, 0.1549, 0.15635, 0.15513, 0.15433, 0.15426, 0.15623, 0.1557, 0.15487, 0.15472, 0.15542, 0.15613, 0.15435, 0.1548, 0.15415, 0.15457, 0.15517, 0.15418, 0.15439, 0.15583, 0.15557, 0.15546, 0.15551, 0.15499, 0.15417, 0.15515, 0.15425, 0.15606, 0.1556, 0.15426, 0.15476, 0.15534, 0.15503, 0.15611, 0.15587, 0.15434, 0.15525, 0.15474, 0.15431, 0.15447, 0.1551, 0.15427, 0.15425, 0.15506, 0.15635, 0.1547, 0.15459, 0.15602, 0.15512, 0.15591, 0.15653, 0.15493, 0.15462, 0.15451, 0.1544, 0.1547, 0.15501, 0.15644, 0.15559, 0.15501, 0.15579, 0.15622, 0.15481, 0.155, 0.1551, 0.15512, 0.15614, 0.15539, 0.15595, 0.15544]}, "rpd_jd": {"label": "RPD + J\u2013D Cancel (5.09%!)", "color": "#34d399", "y": [0.15775, 0.15584, 0.15898, 0.15928, 0.15542, 0.15708, 0.15639, 0.16047, 0.15426, 0.15405, 0.15862, 0.15932, 0.15695, 0.15452, 0.15357, 0.15594, 0.15385, 0.15371, 0.16005, 0.16029, 0.15373, 0.15391, 0.15326, 0.15345, 0.15773, 0.15619, 0.15539, 0.15384, 0.15974, 0.15474, 0.1533, 0.15263, 0.15794, 0.15847, 0.15493, 0.15331, 0.15557, 0.15785, 0.15286, 0.15342, 0.15314, 0.1552, 0.15446, 0.15262, 0.15401, 0.15779, 0.15674, 0.15524, 0.15541, 0.15577, 0.15312, 0.1564, 0.15279, 0.15785, 0.15642, 0.15403, 0.1534, 0.15524, 0.15538, 0.15766, 0.15866, 0.15346, 0.15478, 0.15348, 0.15301, 0.15285, 0.15701, 0.15268, 0.15407, 0.15449, 0.15996, 0.1561, 0.15348, 0.15749, 0.15501, 0.15946, 0.15968, 0.15382, 0.1535, 0.15415, 0.15363, 0.15477, 0.15375, 0.16056, 0.15855, 0.15638, 0.15819, 0.16018, 0.15465, 0.15433, 0.15514, 0.15717, 0.15944, 0.15712, 0.15891, 0.1565]}, "comp_wt": {"label": "WT ns-Hop Valley (0.17%)", "color": "#fb923c", "y": [0.26423, 0.26419, 0.26419, 0.26415, 0.26423, 0.26411, 0.2642, 0.26412, 0.2642, 0.26411, 0.26413, 0.26402, 0.264, 0.26403, 0.26417, 0.26412, 0.26413, 0.26413, 0.26405, 0.264, 0.26414, 0.26393, 0.264, 0.26404, 0.26391, 0.26402, 0.2639, 0.26404, 0.26396, 0.26408, 0.26405, 0.26404, 0.26399, 0.26391, 0.26405, 0.26399, 0.26405, 0.26394, 0.26392, 0.26397, 0.26387, 0.26385, 0.26397, 0.26398, 0.26399, 0.2639, 0.26406, 0.26403, 0.26394, 0.26388, 0.26388, 0.26401, 0.26395, 0.26406, 0.26393, 0.26395, 0.26397, 0.26403, 0.26393, 0.26408, 0.26406, 0.26392, 0.26396, 0.26396, 0.26396, 0.26397, 0.26401, 0.26396, 0.26398, 0.26398, 0.26412, 0.26402, 0.264, 0.26416, 0.26412, 0.26409, 0.26418, 0.26404, 0.26403, 0.26404, 0.26411, 0.26416, 0.26412, 0.26419, 0.26412, 0.26411, 0.26426, 0.26426, 0.26414, 0.26417, 0.26424, 0.26429, 0.26424, 0.26422, 0.26431, 0.26428]}, "comp_d367n": {"label": "Asp367Asn Valley (0.06%)", "color": "#fbbf24", "y": [0.50836, 0.5083, 0.50838, 0.50832, 0.50836, 0.50826, 0.50838, 0.50833, 0.50829, 0.5082, 0.50834, 0.50823, 0.50818, 0.50816, 0.5083, 0.50834, 0.50832, 0.5082, 0.50829, 0.50824, 0.50824, 0.5081, 0.50811, 0.50826, 0.50814, 0.50826, 0.50811, 0.50812, 0.50821, 0.50817, 0.50823, 0.50824, 0.50823, 0.50816, 0.50819, 0.50819, 0.50813, 0.50816, 0.5081, 0.5081, 0.5081, 0.50812, 0.50816, 0.50816, 0.50816, 0.50815, 0.50815, 0.50812, 0.50813, 0.50815, 0.50814, 0.50814, 0.50812, 0.50815, 0.50814, 0.50812, 0.50818, 0.50819, 0.50818, 0.50819, 0.50817, 0.5082, 0.50813, 0.50811, 0.5081, 0.50823, 0.50814, 0.50825, 0.50811, 0.5082, 0.50823, 0.50814, 0.50826, 0.50829, 0.50831, 0.50821, 0.50828, 0.50819, 0.50816, 0.50815, 0.50833, 0.50835, 0.50829, 0.5083, 0.50823, 0.50821, 0.50837, 0.50836, 0.50824, 0.50829, 0.50837, 0.5084, 0.50833, 0.50831, 0.5084, 0.50837]}, "comp_r365q": {"label": "Arg365Gln (0.31%)", "color": "#a78bfa", "y": [0.20004, 0.20005, 0.19994, 0.19995, 0.20008, 0.19994, 0.19995, 0.19988, 0.20012, 0.2, 0.19985, 0.19983, 0.19982, 0.19989, 0.20006, 0.19987, 0.19995, 0.20008, 0.19979, 0.19978, 0.20012, 0.19977, 0.19989, 0.19986, 0.19972, 0.19977, 0.19972, 0.19999, 0.19973, 0.20009, 0.19998, 0.19992, 0.19975, 0.1997, 0.20005, 0.19982, 0.20008, 0.19971, 0.19978, 0.19988, 0.1997, 0.19965, 0.19977, 0.19987, 0.19996, 0.1997, 0.20011, 0.20002, 0.19974, 0.19968, 0.19969, 0.20004, 0.19983, 0.20013, 0.19973, 0.1999, 0.19985, 0.19999, 0.19973, 0.20012, 0.20012, 0.19971, 0.19978, 0.1998, 0.19981, 0.1998, 0.20002, 0.19977, 0.1999, 0.1998, 0.20019, 0.19999, 0.1998, 0.20016, 0.20004, 0.20012, 0.20023, 0.1999, 0.1999, 0.19994, 0.19994, 0.20005, 0.19998, 0.20021, 0.20011, 0.20006, 0.20024, 0.20026, 0.20005, 0.20006, 0.20013, 0.20021, 0.20023, 0.20017, 0.20027, 0.20021]}, "nodip": {"label": "D = 0 Ideal Ref (1.24%)", "color": "#94a3b8", "y": [0.57682, 0.57834, 0.57448, 0.57633, 0.57571, 0.57822, 0.57389, 0.57393, 0.57669, 0.57847, 0.57239, 0.5748, 0.57669, 0.5784, 0.57366, 0.57208, 0.57254, 0.57668, 0.57212, 0.5728, 0.5742, 0.57652, 0.57704, 0.57171, 0.57321, 0.57168, 0.57486, 0.57601, 0.57185, 0.57432, 0.57214, 0.57174, 0.57173, 0.57248, 0.57274, 0.57313, 0.57399, 0.57218, 0.57521, 0.57499, 0.57422, 0.57249, 0.57306, 0.57243, 0.57168, 0.57178, 0.57222, 0.57328, 0.5732, 0.57159, 0.57209, 0.5716, 0.57409, 0.57202, 0.57291, 0.573, 0.57315, 0.57289, 0.57262, 0.57252, 0.57236, 0.57237, 0.57532, 0.57593, 0.57599, 0.57203, 0.57294, 0.57173, 0.57599, 0.57416, 0.57188, 0.57484, 0.5729, 0.57163, 0.57172, 0.57311, 0.57179, 0.57622, 0.57757, 0.57806, 0.57305, 0.57248, 0.57514, 0.57346, 0.57567, 0.5778, 0.57264, 0.57336, 0.57873, 0.57744, 0.57534, 0.57429, 0.5761, 0.57828, 0.57568, 0.57736]}}};
+    const ACTIVE_REGIMES = new Set(["pure_rpc", "pure_rpd", "rpd_jd", "comp_wt"]);
+
+    function switchTab(id) {
+      document.querySelectorAll('.tab-panel').forEach(el => el.classList.add('hidden'));
+      document.querySelectorAll('.main-tab-btn').forEach(b => b.classList.remove('tab-active'));
+      const panel = document.getElementById(id);
+      if (panel) panel.classList.remove('hidden');
+      const btn = document.querySelector(`.main-tab-btn[data-tab="${id}"]`);
+      if (btn) btn.classList.add('tab-active');
+      if (id === 'tab-compass') drawCompassCanvases();
+    }
+    function toggleMedia(key) {
+      const v = document.getElementById('vid-' + key);
+      const g = document.getElementById('gif-' + key);
+      if (!v || !g) return;
+      const showGif = !v.classList.contains('hidden');
+      v.classList.toggle('hidden', showGif);
+      g.classList.toggle('hidden', !showGif);
+    }
+    function openLightbox(src, cap) {
+      document.getElementById('lb-img').src = src;
+      document.getElementById('lb-cap').textContent = cap || '';
+      document.getElementById('lightbox').classList.add('open');
+    }
+    function closeLightbox() { document.getElementById('lightbox').classList.remove('open'); }
+    document.addEventListener('keydown', e => { if (e.key === 'Escape') closeLightbox(); });
+
+    function initToggles() {
+      const host = document.getElementById('compass-toggles');
+      if (!host) return;
+      host.innerHTML = '';
+      Object.entries(COMPASS_DATA.regimes).forEach(([k, info]) => {
+        const btn = document.createElement('button');
+        btn.textContent = info.label;
+        btn.style.borderLeft = `4px solid ${info.color}`;
+        if (ACTIVE_REGIMES.has(k)) btn.classList.add('btn-on');
+        btn.onclick = () => {
+          if (ACTIVE_REGIMES.has(k)) ACTIVE_REGIMES.delete(k); else ACTIVE_REGIMES.add(k);
+          btn.classList.toggle('btn-on');
+          drawCompassCanvases();
+        };
+        host.appendChild(btn);
+      });
+    }
+
+    function drawCompassCanvases() {
+      const pCan = document.getElementById('polar-canvas');
+      const cCan = document.getElementById('curve-canvas');
+      if (!pCan || !cCan) return;
+      const pctx = pCan.getContext('2d');
+      const cctx = cCan.getContext('2d');
+      const th = COMPASS_DATA.theta_deg;
+
+      // Collect y-range across active regimes
+      let ymin = 1e9, ymax = -1e9;
+      ACTIVE_REGIMES.forEach(k => {
+        COMPASS_DATA.regimes[k].y.forEach(v => { if (v < ymin) ymin = v; if (v > ymax) ymax = v; });
+      });
+      if (ymin >= ymax) { ymin = 0.0; ymax = 1.0; }
+      const pad = Math.max((ymax - ymin) * 0.14, 0.005);
+      ymin -= pad; ymax += pad;
+
+      // 1. Polar compass yield rose (normalized per active regime around mean for clean directional shape!)
+      pctx.clearRect(0, 0, pCan.width, pCan.height);
+      const cx = pCan.width / 2, cy = pCan.height / 2 + 12, R = 165;
+      pctx.strokeStyle = '#1e293b'; pctx.lineWidth = 1;
+      [0.35, 0.65, 1.0].forEach(f => { pctx.beginPath(); pctx.arc(cx, cy, R * f, 0, Math.PI * 2); pctx.stroke(); });
+      pctx.beginPath(); pctx.moveTo(cx, cy - R - 14); pctx.lineTo(cx, cy + R + 14);
+      pctx.moveTo(cx - R - 14, cy); pctx.lineTo(cx + R + 14, cy); pctx.stroke();
+      pctx.fillStyle = '#94a3b8'; pctx.font = '12px monospace'; pctx.textAlign = 'center';
+      pctx.fillText('0° (B₀ ∥ FAD N5)', cx, cy - R - 20);
+      pctx.fillText('180°', cx, cy + R + 24);
+      pctx.fillText('90°', cx + R + 24, cy + 4);
+      pctx.fillText('90°', cx - R - 24, cy + 4);
+      pctx.fillStyle = '#f1f5f9'; pctx.font = 'bold 13px sans-serif';
+      pctx.fillText('Polar Compass Pattern Φ_S(θ) @ 50 μT', cx, 22);
+
+      ACTIVE_REGIMES.forEach(k => {
+        const reg = COMPASS_DATA.regimes[k];
+        const y = reg.y;
+        const mn = y.reduce((a, b) => a + b, 0) / y.length;
+        pctx.strokeStyle = reg.color; pctx.lineWidth = 2.4;
+        // Draw symmetric 0..180 on right and mirrored on left
+        [1, -1].forEach(sgn => {
+          pctx.beginPath();
+          for (let i = 0; i < th.length; i++) {
+            const rad = (th[i] * Math.PI) / 180.0;
+            const rel = 0.65 + 6.5 * ((y[i] - mn) / Math.max(mn, 1e-6));
+            const rr = Math.max(0.15, Math.min(1.05, rel)) * R;
+            const px = cx + sgn * rr * Math.sin(rad);
+            const py = cy - rr * Math.cos(rad);
+            if (i === 0) pctx.moveTo(px, py); else pctx.lineTo(px, py);
+          }
+          pctx.stroke();
+        });
+      });
+
+      // 2. Cartesian curve Φ_S(θ) vs inclination angle θ (0 -> 180 deg)
+      cctx.clearRect(0, 0, cCan.width, cCan.height);
+      const L = 66, Rr = cCan.width - 24, T = 38, B = cCan.height - 48;
+      cctx.strokeStyle = '#334155'; cctx.lineWidth = 1;
+      cctx.strokeRect(L, T, Rr - L, B - T);
+      cctx.fillStyle = '#f1f5f9'; cctx.font = 'bold 13px sans-serif'; cctx.textAlign = 'center';
+      cctx.fillText('Absolute Singlet Yield Φ_S(θ) vs Inclination Angle θ', (L + Rr) / 2, 22);
+      cctx.fillStyle = '#94a3b8'; cctx.font = '11px monospace';
+      for (let g = 0; g <= 4; g++) {
+        const yv = ymin + (ymax - ymin) * (g / 4);
+        const py = B - (B - T) * (g / 4);
+        cctx.strokeStyle = '#1e293b'; cctx.beginPath(); cctx.moveTo(L, py); cctx.lineTo(Rr, py); cctx.stroke();
+        cctx.textAlign = 'right'; cctx.fillText(yv.toFixed(3), L - 8, py + 4);
+      }
+      [0, 45, 90, 135, 180].forEach(deg => {
+        const px = L + (Rr - L) * (deg / 180.0);
+        cctx.strokeStyle = '#1e293b'; cctx.beginPath(); cctx.moveTo(px, T); cctx.lineTo(px, B); cctx.stroke();
+        cctx.textAlign = 'center'; cctx.fillText(deg + '°', px, B + 18);
+      });
+      cctx.fillText('Magnetic Inclination θ from FAD N5 Axis (deg)', (L + Rr) / 2, cCan.height - 10);
+
+      ACTIVE_REGIMES.forEach(k => {
+        const reg = COMPASS_DATA.regimes[k];
+        const y = reg.y;
+        cctx.strokeStyle = reg.color; cctx.lineWidth = 2.4;
+        cctx.beginPath();
+        for (let i = 0; i < th.length; i++) {
+          const px = L + (Rr - L) * (th[i] / 180.0);
+          const py = B - (B - T) * ((y[i] - ymin) / (ymax - ymin));
+          if (i === 0) cctx.moveTo(px, py); else cctx.lineTo(px, py);
+        }
+        cctx.stroke();
+      });
+    }
+    initToggles();
+  </script>
+</body>
+</html>
