@@ -10,20 +10,21 @@ Hardware-aware CPU + GPU cooperative execution:
        GPU launch latency & `cuSolver` startup), while fused Tier-1 XC runs on GPU!
      - `96 < M < 450` (medium QM & QM/MM, e.g. `02_Fe3H2O6`, `03_fosfatoQMMM`): keeps RI-J,
        XC, DIIS, and `DGEMM`s on GPU cuBLAS while running `dsyevd` on multi-core CPU LAPACK
-       (`2–6 ms` vs `11–12 ms` `cuSolver` launch floor).
+       (`2-6 ms` vs `11-12 ms` `cuSolver` launch floor).
      - `M >= 450` (large QM, e.g. `13_Heme` `M=685`): keeps 100% of SCF algebra, DIIS, and
        `jnp.linalg.eigh` device-resident on GPU (`OMP`-invariant & faster than CPU).
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 import math
 from pathlib import Path
 import time
-from typing import Any, Callable
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -1292,9 +1293,9 @@ def _run_scf_gpu_closed_while_jit(
 
     def _one_scf_iter(state, *, use_mo_flag: bool):
         (
-            niter, converged, p_tot, rho_a, mo_occ_scaled, c_on_prev,
-            eorbs_a, mo_a, fock_damped, has_damped, scf_prev_was_diis,
-            evieja, rho_diff, e_diff, diis_err_last,
+            niter, _converged, p_tot, rho_a, mo_occ_scaled, c_on_prev,
+            _eorbs_a, _mo_a, fock_damped, has_damped, scf_prev_was_diis,
+            evieja, rho_diff, _e_diff, _diis_err_last,
             fock_ring, err_ring, emat_full, ring_count, ring_head,
         ) = state
 
@@ -1692,7 +1693,6 @@ def _run_scf_cpu_linalg_loop(
     evieja = 0.0
     rho_diff = 1.0e10
     scf_prev_was_diis = False
-    scf_prev_energy_rise = 0.0
     hl_gap = 10.0
     diis_started = False
     bdiis_started = False
@@ -2072,19 +2072,28 @@ def _run_scf_cpu_linalg_loop(
 
         tmr.start("Rho linear search")
         if rho_ls_mode > 1 and niter > 10:
-            def _full_energy_at_lambda(lam: float) -> float:
-                pt_l = (1.0 - lam) * p_tot_np + lam * p_tot_new
+            def _full_energy_at_lambda(
+                lam: float,
+                *,
+                _p_tot_np=p_tot_np,
+                _p_tot_new=p_tot_new,
+                _rho_a_np=rho_a_np,
+                _rho_a_new=rho_a_new,
+                _rho_b_np=rho_b_np,
+                _rho_b_new=rho_b_new,
+            ) -> float:
+                pt_l = (1.0 - lam) * _p_tot_np + lam * _p_tot_new
                 e1_l = float(np.dot(pt_l, h_tot_packed))
                 e2_l, _ = _solve_j_cpu(pt_l, energy_only=True)
                 if not cfg.open_shell:
-                    ra_l = (1.0 - lam) * rho_a_np + lam * rho_a_new
+                    ra_l = (1.0 - lam) * _rho_a_np + lam * _rho_a_new
                     exc_l, _ = evaluate_xc_closed(xc_cache_scf, ra_l, need_fock=False, need_energy=True)
                     ehfx_l, _ = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, None)
                     edftu_l = eval_dftu_closed(hubbard_u_spec, ra_l)[0] if hubbard_u_spec is not None else 0.0
                 else:
-                    assert rho_b_np is not None and rho_b_new is not None
-                    ra_l = (1.0 - lam) * rho_a_np + lam * rho_a_new
-                    rb_l = (1.0 - lam) * rho_b_np + lam * rho_b_new
+                    assert _rho_b_np is not None and _rho_b_new is not None
+                    ra_l = (1.0 - lam) * _rho_a_np + lam * _rho_a_new
+                    rb_l = (1.0 - lam) * _rho_b_np + lam * _rho_b_new
                     exc_l, _, _ = evaluate_xc_open(xc_cache_scf, ra_l, rb_l, need_fock=False, need_energy=True)
                     ehfx_l, _, _ = _eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, rb_l, None, None)
                     edftu_l = eval_dftu_open(hubbard_u_spec, ra_l, rb_l)[0] if hubbard_u_spec is not None else 0.0
@@ -2146,7 +2155,6 @@ def _run_scf_cpu_linalg_loop(
         tmr.pause("Rho linear search")
 
         e_diff = abs(e_iter - evieja)
-        scf_prev_energy_rise = e_iter - evieja
 
         if e_diff < cfg.etold:
             if conver_method == 1 or rho_ls_mode > 1:
@@ -2218,15 +2226,11 @@ def build_scf_shared_init(
     use_f32_scf = cfg.told >= 1.0e-7
 
     use_fused_gpu = False
-    if (m * aux_basis.num_functions > 4_000):
+    if m * aux_basis.num_functions > 4_000:
         from .cuda_ffi import cuda_ffi_available
 
         if prefer_gpu_3c or (cuda_ffi_available() and use_f32_scf and not cfg.exact_xc_grid_grad):
-            from .gpu_integrals import (
-                can_use_gpu_integrals,
-                finish_1e_and_coulomb_fused_gpu,
-                launch_1e_and_coulomb_fused_gpu,
-            )
+            from .gpu_integrals import can_use_gpu_integrals
 
             use_fused_gpu = can_use_gpu_integrals(ao_basis, aux_basis)
 
@@ -2239,6 +2243,11 @@ def build_scf_shared_init(
     )
 
     if use_fused_gpu and use_flat_gpu_xc:
+        from .gpu_integrals import (
+            finish_1e_and_coulomb_fused_gpu,
+            launch_1e_and_coulomb_fused_gpu,
+        )
+
         # Pure-GPU overlapped setup: enqueue 1e+2c+3c AND flat grid+Becke+eager XC back-to-back on GPU,
         # then compute CPU G^-1 (LAPACK) and CPU S^-1/2 (eigh) concurrently while GPU builds eager XC!
         tmr.start("1-e Fock")
@@ -2335,6 +2344,11 @@ def build_scf_shared_init(
             )
 
             if use_fused_gpu:
+                from .gpu_integrals import (
+                    finish_1e_and_coulomb_fused_gpu,
+                    launch_1e_and_coulomb_fused_gpu,
+                )
+
                 tmr.start("1-e Fock")
                 gpu_topo, gpu_1e_outs = launch_1e_and_coulomb_fused_gpu(
                     ao_basis,
@@ -2712,7 +2726,6 @@ def run_scf(
         evieja = 0.0
         rho_diff = 1.0e10
         scf_prev_was_diis = False
-        scf_prev_energy_rise = 0.0
         hl_gap = 10.0
         diis_started = False
         bdiis_started = False
@@ -3114,20 +3127,19 @@ def run_scf(
                 else:
                     c_on_b = None
             else:
-                if not f64_eigh_latched:
-                    if (
-                        (conver_method != 1 and diis_error < 5.0e-3)
-                        or (conver_method == 1 and rho_diff < 5.0e-4)
-                        or (use_host_diis_ring and (rho_diff < 5.0e-3 or diis_on))
-                        or (niter >= 60)
-                        or (nmax_cur > 10 and niter >= nmax_cur - 5)
-                    ):
-                        f64_eigh_latched = True
-                        if use_host_diis_ring:
-                            slot_order.clear()
-                            energy_hist.clear()
-                            emat_win = np.zeros((0, 0), dtype=np.float64)
-                            has_damped = False
+                if (not f64_eigh_latched) and (
+                    (conver_method != 1 and diis_error < 5.0e-3)
+                    or (conver_method == 1 and rho_diff < 5.0e-4)
+                    or (use_host_diis_ring and (rho_diff < 5.0e-3 or diis_on))
+                    or (niter >= 60)
+                    or (nmax_cur > 10 and niter >= nmax_cur - 5)
+                ):
+                    f64_eigh_latched = True
+                    if use_host_diis_ring:
+                        slot_order.clear()
+                        energy_hist.clear()
+                        emat_win = np.zeros((0, 0), dtype=np.float64)
+                        has_damped = False
                 if cfg.open_shell:
                     assert f_on_b is not None
                     diag_open_fn = _diag_fock_open_gpu if f64_eigh_latched else _diag_fock_open_gpu_f32
@@ -3193,8 +3205,16 @@ def run_scf(
                     float(ep_np[0]), float(ep_np[1]), float(ep_np[2]), float(ep_np[3]), float(ep_np[4])
                 )
 
-                def _e12_nuc_at_lambda(lam: float | np.ndarray):
-                    return (e1_0 + e2_0 + enuc + ens) + lam * (de1 + de2_lin) + (lam * lam) * de2_quad
+                def _e12_nuc_at_lambda(
+                    lam: float | np.ndarray,
+                    *,
+                    _e1_0=e1_0,
+                    _e2_0=e2_0,
+                    _de1=de1,
+                    _de2_lin=de2_lin,
+                    _de2_quad=de2_quad,
+                ):
+                    return (_e1_0 + _e2_0 + enuc + ens) + lam * (_de1 + _de2_lin) + (lam * lam) * _de2_quad
 
                 if not cfg.open_shell:
                     xc_ls_prep = prepare_xc_line_search_closed(xc_cache_scf, rho_a_j, rho_a_new_j)
@@ -3204,16 +3224,23 @@ def run_scf(
                         xc_cache_scf, rho_a_j, rho_b_j, rho_a_new_j, rho_b_new_j
                     )
 
-                def _full_energy_at_lambda(lam: float) -> float:
+                def _full_energy_at_lambda(
+                    lam: float,
+                    *,
+                    _rho_a_j=rho_a_j,
+                    _rho_a_new_j=rho_a_new_j,
+                    _rho_b_j=rho_b_j,
+                    _rho_b_new_j=rho_b_new_j,
+                ) -> float:
                     if not cfg.open_shell:
-                        ra_l = (1.0 - lam) * rho_a_j + lam * rho_a_new_j
+                        ra_l = (1.0 - lam) * _rho_a_j + lam * _rho_a_new_j
                         exc_l, _ = evaluate_xc_closed(xc_cache_scf, ra_l, need_fock=False, need_energy=True)
                         ehfx_l, _ = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, None)
                         edftu_l = float(eval_dftu_closed_gpu(hubbard_u_spec, ra_l)[0]) if hubbard_u_spec is not None else 0.0
                     else:
-                        assert rho_b_j is not None and rho_b_new_j is not None
-                        ra_l = (1.0 - lam) * rho_a_j + lam * rho_a_new_j
-                        rb_l = (1.0 - lam) * rho_b_j + lam * rho_b_new_j
+                        assert _rho_b_j is not None and _rho_b_new_j is not None
+                        ra_l = (1.0 - lam) * _rho_a_j + lam * _rho_a_new_j
+                        rb_l = (1.0 - lam) * _rho_b_j + lam * _rho_b_new_j
                         exc_l, _, _ = evaluate_xc_open(xc_cache_scf, ra_l, rb_l, need_fock=False, need_energy=True)
                         ehfx_l, _, _ = _eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_l, rb_l, None, None)
                         edftu_l = float(eval_dftu_open_gpu(hubbard_u_spec, ra_l, rb_l)[0]) if hubbard_u_spec is not None else 0.0
@@ -3239,10 +3266,15 @@ def run_scf(
                 if just_latched_ls_f64:
                     ls_f64_latched = True
 
-                def _full_energies_at_lambdas(lams_np: np.ndarray) -> np.ndarray:
-                    if xc_ls_prep is not None and (not has_hf_exch) and (not has_dftu) and (not has_pcm) and (not has_pol_mm):
+                def _full_energies_at_lambdas(
+                    lams_np: np.ndarray,
+                    *,
+                    _xc_ls_prep=xc_ls_prep,
+                    _ls_f64_latched=ls_f64_latched,
+                ) -> np.ndarray:
+                    if _xc_ls_prep is not None and (not has_hf_exch) and (not has_dftu) and (not has_pcm) and (not has_pol_mm):
                         lams_j = jnp.asarray(lams_np, dtype=jnp.float64)
-                        exc_vec = eval_xc_line_search_prepared(xc_ls_prep, lams_j, use_f64=ls_f64_latched)
+                        exc_vec = eval_xc_line_search_prepared(_xc_ls_prep, lams_j, use_f64=_ls_f64_latched)
                         return _e12_nuc_at_lambda(lams_np) + np.asarray(exc_vec, dtype=np.float64)
                     return np.array([_full_energy_at_lambda(float(lv)) for lv in lams_np], dtype=np.float64)
 
@@ -3295,7 +3327,6 @@ def run_scf(
             tmr.pause("Rho linear search")
 
             e_diff = abs(e_iter - evieja)
-            scf_prev_energy_rise = e_iter - evieja
 
             if e_diff < cfg.etold:
                 if conver_method == 1 or rho_ls_mode > 1:

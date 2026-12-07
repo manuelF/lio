@@ -202,5 +202,5 @@ def test_sander_e2e_nh4_qmmm_parity_with_fortran_lio(tmp_path: Path) -> None:
     f_escf = _run("fortran", f"{REPO_ROOT / 'lioamber'}:{REPO_ROOT / 'g2g'}")
     j_escf = _run("jax", str(BRIDGE_DIR))
     assert len(f_escf) == len(j_escf) == 4
-    max_diff_kcal = max(abs(a - b) for a, b in zip(f_escf, j_escf))
+    max_diff_kcal = max(abs(a - b) for a, b in zip(f_escf, j_escf, strict=True))
     assert max_diff_kcal < 0.01, f"Fortran vs JAX AMBER ESCF mismatch: {max_diff_kcal:.6f} kcal/mol"

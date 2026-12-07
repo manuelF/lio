@@ -228,15 +228,30 @@ def get_gpu_integral_topology(
                 n_chunks = (n_tot + b_blk - 1) // b_blk
                 pad = n_chunks * b_blk - n_tot
 
-            def _pad_1d(arr: np.ndarray, val: float | int) -> jax.Array:
-                if pad > 0:
-                    arr = np.pad(arr, (0, pad), constant_values=val)
-                return jnp.asarray(arr.reshape(n_chunks, b_blk))
+            def _pad_1d(
+                arr: np.ndarray,
+                val: float | int,
+                *,
+                _pad: int = pad,
+                _n_chunks: int = n_chunks,
+                _b_blk: int = b_blk,
+            ) -> jax.Array:
+                if _pad > 0:
+                    arr = np.pad(arr, (0, _pad), constant_values=val)
+                return jnp.asarray(arr.reshape((_n_chunks, _b_blk)))
 
-            def _pad_2d(arr: np.ndarray, val: int) -> jax.Array:
-                if pad > 0:
-                    arr = np.pad(arr, ((0, pad), (0, 0)), constant_values=val)
-                return jnp.asarray(arr.reshape(n_chunks, b_blk, q_dim))
+            def _pad_2d(
+                arr: np.ndarray,
+                val: int,
+                *,
+                _pad: int = pad,
+                _n_chunks: int = n_chunks,
+                _b_blk: int = b_blk,
+                _q_dim: int = q_dim,
+            ) -> jax.Array:
+                if _pad > 0:
+                    arr = np.pad(arr, ((0, _pad), (0, 0)), constant_values=val)
+                return jnp.asarray(arr.reshape((_n_chunks, _b_blk, _q_dim)))
 
             ao_blocks.append(
                 _AOPairBlock(
@@ -413,6 +428,13 @@ def get_gpu_integral_topology(
     return topo
 
 
+def _mm_bucket_blocks(nsol: int, bucket: int) -> int:
+    """Round MM count up to coarse bucket blocks to prevent dynamic-qmcut XLA recompiles."""
+    n_raw = (nsol + bucket - 1) // bucket
+    step = 1 if n_raw <= 4 else (2 if n_raw <= 12 else (4 if n_raw <= 32 else 8))
+    return ((n_raw + step - 1) // step) * step
+
+
 def pack_mm_chunks(
     rmm: np.ndarray | None,
     pc_mm: np.ndarray | None,
@@ -427,9 +449,7 @@ def pack_mm_chunks(
             0,
         )
     nsol = len(pc_mm)
-    n_raw = (nsol + c_blk - 1) // c_blk
-    step = 1 if n_raw <= 4 else (2 if n_raw <= 12 else (4 if n_raw <= 32 else 8))
-    n_blk = ((n_raw + step - 1) // step) * step
+    n_blk = _mm_bucket_blocks(nsol, c_blk)
     n_pad = n_blk * c_blk
     r_pad = np.zeros((n_pad, 3), dtype=np.float64)
     q_pad = np.zeros(n_pad, dtype=np.float64)
@@ -437,8 +457,8 @@ def pack_mm_chunks(
     q_pad[:nsol] = pc_mm
     return (
         True,
-        jnp.asarray(r_pad.reshape(n_blk, c_blk, 3), dtype=jnp.float64),
-        jnp.asarray(q_pad.reshape(n_blk, c_blk), dtype=jnp.float64),
+        jnp.asarray(r_pad.reshape((n_blk, c_blk, 3)), dtype=jnp.float64),
+        jnp.asarray(q_pad.reshape((n_blk, c_blk)), dtype=jnp.float64),
         nsol,
     )
 
@@ -578,7 +598,19 @@ def _build_1e_and_coulomb_jit(topo: GPUIntegralTopology):
             tuv_idx = {k: i for i, k in enumerate(tuv_ab)}
             n_tuv = len(tuv_ab)
 
-            def _chunk_fn(carry, ch_data):
+            def _chunk_fn(
+                carry,
+                ch_data,
+                *,
+                l_a=l_a,
+                l_b=l_b,
+                l_ab=l_ab,
+                scales_a=scales_a,
+                scales_b=scales_b,
+                tuv_ab=tuv_ab,
+                tuv_idx=tuv_idx,
+                n_tuv=n_tuv,
+            ):
                 s_buf, h_buf, vmm_buf, c_buf = carry
                 at_a, at_b, al, be, p, inv_p, inv_2p, mu, ca_cb, kk_mat = ch_data
                 b_len = p.shape[0]
@@ -942,8 +974,28 @@ def _build_nonxc_forces_jit(topo: GPUIntegralTopology):
                         l_map[1, mc_i, idx_r[(t + tp, u + up + 1, v + vp)]] = m_i
                         l_map[2, mc_i, idx_r[(t + tp, u + up, v + vp + 1)]] = m_i
                 aux_maps.append((tuv_r, n_r, m_c, jnp.asarray(hi_map, dtype=jnp.int32), jnp.asarray(l_map, dtype=jnp.int32)))
+            aux_maps_t = tuple(aux_maps)
 
-            def _frc_chunk(carry, ch_data):
+            def _frc_chunk(
+                carry,
+                ch_data,
+                *,
+                l_a=l_a,
+                l_b=l_b,
+                l_ab=l_ab,
+                scales_a=scales_a,
+                scales_b=scales_b,
+                tuv_hi=tuv_hi,
+                idx_lo=idx_lo,
+                idx_hi=idx_hi,
+                n_lo=n_lo,
+                n_hi=n_hi,
+                shift_x=shift_x,
+                shift_y=shift_y,
+                shift_z=shift_z,
+                l_for_hi_j=l_for_hi_j,
+                aux_maps=aux_maps_t,
+            ):
                 dqm_buf, dcl_buf = carry
                 at_a, at_b, al, be, p, inv_p, inv_2p, mu, ca_cb, fa_mat, fb_mat, sym_fac = ch_data
                 b_len = p.shape[0]
@@ -1258,9 +1310,7 @@ def pack_mm_flat(
             0,
         )
     nsol = len(pc_mm)
-    n_raw = (nsol + bucket - 1) // bucket
-    step = 1 if n_raw <= 4 else (2 if n_raw <= 12 else (4 if n_raw <= 32 else 8))
-    n_pad = ((n_raw + step - 1) // step) * step * bucket
+    n_pad = _mm_bucket_blocks(nsol, bucket) * bucket
     if n_pad == nsol:
         return (
             True,

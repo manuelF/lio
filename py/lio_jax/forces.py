@@ -32,9 +32,7 @@ from .integrals import (
     _comp_axial_scales,
     _expand_shell_pair_primitives,
     _shell_prims_by_l,
-    hermite_e_1d,
     hermite_e_1d_np,
-    hermite_e_single_center_1d,
     hermite_e_single_center_1d_np,
     hermite_r_3d,
     hermite_r_3d_np,
@@ -42,6 +40,21 @@ from .integrals import (
 from .restart import pack_lower_density
 from .timers import HierarchicalTimer
 from .xc import XCCache, compute_exact_xc_grid_forces, evaluate_xc_forces
+
+
+def _da_1d_np(
+    e_tab: dict[tuple[int, int, int], np.ndarray],
+    al: np.ndarray,
+    ip: int,
+    jp: int,
+    t: int,
+    zeros: np.ndarray,
+) -> np.ndarray:
+    """Exact 1D Gaussian bra center derivative `d/dA_x E^{ij}_t = 2*al*E^{i+1,j}_t - i*E^{i-1,j}_t`."""
+    res = 2.0 * al * e_tab.get((ip + 1, jp, t), zeros)
+    if ip >= 1:
+        res = res - float(ip) * e_tab.get((ip - 1, jp, t), zeros)
+    return res
 
 
 # All 56 (t, u, v) tuples for t + u + v <= 5 (needed for bra shift i+1 -> l_a + l_b + 1 = 5)
@@ -932,9 +945,12 @@ def compute_ri_k_forces(
         for k0 in range(0, k_tot_b, k_blk):
             k1 = min(k0 + k_blk, k_tot_b)
             cur_k = k1 - k0
-            rc_p = np.zeros((k_blk, 3), dtype=np.float64); rc_p[:cur_k] = rc_b[k0:k1]
-            gm_p = np.ones(k_blk, dtype=np.float64); gm_p[:cur_k] = gam_b[k0:k1]
-            cc_p = np.zeros(k_blk, dtype=np.float64); cc_p[:cur_k] = cc_b[k0:k1]
+            rc_p = np.zeros((k_blk, 3), dtype=np.float64)
+            rc_p[:cur_k] = rc_b[k0:k1]
+            gm_p = np.ones(k_blk, dtype=np.float64)
+            gm_p[:cur_k] = gam_b[k0:k1]
+            cc_p = np.zeros(k_blk, dtype=np.float64)
+            cc_p[:cur_k] = cc_b[k0:k1]
             cc_g_j = jnp.asarray(cc_p / gm_p, dtype=jnp.float64)
             qec_mode_chunks = []
             for m0 in range(0, n_modes, r_blk):
@@ -1028,12 +1044,6 @@ def compute_ri_k_forces(
                 ez = hermite_e_1d_np(l_a + 1, l_b, p_pos_c[:, 2] - ra_c[:, 2], p_pos_c[:, 2] - rb_c[:, 2], inv_2p)
                 zeros = np.zeros_like(p_c)
 
-                def _da_s(e_tab, ip: int, jp: int, t: int) -> np.ndarray:
-                    res = 2.0 * al_c * e_tab.get((ip + 1, jp, t), zeros)
-                    if ip >= 1:
-                        res = res - float(ip) * e_tab.get((ip - 1, jp, t), zeros)
-                    return res
-
                 h_e0 = np.zeros((cur_b, dab, q0_dim), dtype=np.float64)
                 h_dx = np.zeros((cur_b, dab, qd_dim), dtype=np.float64)
                 h_dy = np.zeros((cur_b, dab, qd_dim), dtype=np.float64)
@@ -1046,17 +1056,17 @@ def compute_ri_k_forces(
                         ab_i = idx_a * deg_b + idx_b
                         for t in range(ix + jx + 2):
                             ex0 = ex.get((ix, jx, t), zeros)
-                            dax = _da_s(ex, ix, jx, t)
+                            dax = _da_1d_np(ex, al_c, ix, jx, t, zeros)
                             for u in range(iy + jy + 2):
                                 if t + u > max_tuv_sum:
                                     break
                                 ey0 = ey.get((iy, jy, u), zeros)
-                                day = _da_s(ey, iy, jy, u)
+                                day = _da_1d_np(ey, al_c, iy, jy, u, zeros)
                                 for v in range(iz_p + jz + 2):
                                     if t + u + v > max_tuv_sum:
                                         break
                                     ez0 = ez.get((iz_p, jz, v), zeros)
-                                    daz = _da_s(ez, iz_p, jz, v)
+                                    daz = _da_1d_np(ez, al_c, iz_p, jz, v, zeros)
                                     ih = tuv_hi_idx[(t, u, v)]
                                     if t <= ix + jx and u <= iy + jy and v <= iz_p + jz:
                                         h_e0[:, ab_i, tuv_lo_idx[(t, u, v)]] += ex0 * ey0 * ez0
@@ -1067,9 +1077,12 @@ def compute_ri_k_forces(
                                     if t <= ix + jx and u <= iy + jy:
                                         h_dz[:, ab_i, ih] += ex0 * ey0 * daz
 
-                pos_pad = np.zeros((b_blk, 3), dtype=np.float64); pos_pad[:cur_b] = p_pos_c
-                exp_pad = np.ones(b_blk, dtype=np.float64); exp_pad[:cur_b] = p_c
-                prb_pad = np.zeros(b_blk, dtype=np.float64); prb_pad[:cur_b] = pref_b_c
+                pos_pad = np.zeros((b_blk, 3), dtype=np.float64)
+                pos_pad[:cur_b] = p_pos_c
+                exp_pad = np.ones(b_blk, dtype=np.float64)
+                exp_pad[:cur_b] = p_c
+                prb_pad = np.zeros(b_blk, dtype=np.float64)
+                prb_pad[:cur_b] = pref_b_c
                 pos_j = jnp.asarray(pos_pad)
                 exp_j = jnp.asarray(exp_pad)
                 prb_j = jnp.asarray(prb_pad)
@@ -1177,11 +1190,13 @@ def compute_all_forces(
         from .cuda_ffi import cuda_ffi_available
 
         if prefer_gpu_3c or (cuda_ffi_available() and not exact_xc_grid_grad):
-            from .gpu_integrals import can_use_gpu_integrals, eval_nonxc_forces_fused_gpu
+            from .gpu_integrals import can_use_gpu_integrals
 
             use_fused_gpu = can_use_gpu_integrals(ao_basis, aux_basis)
 
     if use_fused_gpu:
+        from .gpu_integrals import eval_nonxc_forces_fused_gpu
+
         if timer is not None:
             timer.start("Coulomb+Exchange-correlation")
             timer.start("Coulomb gradients")
@@ -1335,12 +1350,6 @@ def compute_all_forces(
                 scales_a = np.asarray(_comp_axial_scales(l_a, normalize), dtype=np.float64)
                 scales_b = np.asarray(_comp_axial_scales(l_b, normalize), dtype=np.float64)
 
-                def _da_1d(e_tab, ip: int, jp: int, t: int) -> np.ndarray:
-                    res = 2.0 * al * e_tab.get((ip + 1, jp, t), zeros)
-                    if ip >= 1:
-                        res = res - float(ip) * e_tab.get((ip - 1, jp, t), zeros)
-                    return res
-
                 # 2a. Overlap Pulay + Kinetic Gradient (`dB = -dA`)
                 if timer is not None:
                     timer.start("Overlap gradients")
@@ -1366,9 +1375,9 @@ def compute_all_forces(
                         sx = ex.get((ix, jx, 0), zeros)
                         sy = ey.get((iy, jy, 0), zeros)
                         sz = ez.get((iz_p, jz, 0), zeros)
-                        dsx = _da_1d(ex, ix, jx, 0)
-                        dsy = _da_1d(ey, iy, jy, 0)
-                        dsz = _da_1d(ez, iz_p, jz, 0)
+                        dsx = _da_1d_np(ex, al, ix, jx, 0, zeros)
+                        dsy = _da_1d_np(ey, al, iy, jy, 0, zeros)
+                        dsz = _da_1d_np(ez, al, iz_p, jz, 0, zeros)
 
                         sx_p2 = ex.get((ix, jx + 2, 0), zeros)
                         sy_p2 = ey.get((iy, jy + 2, 0), zeros)
@@ -1377,12 +1386,12 @@ def compute_all_forces(
                         sy_m2 = ey.get((iy, jy - 2, 0), zeros) if jy >= 2 else zeros
                         sz_m2 = ez.get((iz_p, jz - 2, 0), zeros) if jz >= 2 else zeros
 
-                        dsx_p2 = _da_1d(ex, ix, jx + 2, 0)
-                        dsy_p2 = _da_1d(ey, iy, jy + 2, 0)
-                        dsz_p2 = _da_1d(ez, iz_p, jz + 2, 0)
-                        dsx_m2 = _da_1d(ex, ix, jx - 2, 0) if jx >= 2 else zeros
-                        dsy_m2 = _da_1d(ey, iy, jy - 2, 0) if jy >= 2 else zeros
-                        dsz_m2 = _da_1d(ez, iz_p, jz - 2, 0) if jz >= 2 else zeros
+                        dsx_p2 = _da_1d_np(ex, al, ix, jx + 2, 0, zeros)
+                        dsy_p2 = _da_1d_np(ey, al, iy, jy + 2, 0, zeros)
+                        dsz_p2 = _da_1d_np(ez, al, iz_p, jz + 2, 0, zeros)
+                        dsx_m2 = _da_1d_np(ex, al, ix, jx - 2, 0, zeros) if jx >= 2 else zeros
+                        dsy_m2 = _da_1d_np(ey, al, iy, jy - 2, 0, zeros) if jy >= 2 else zeros
+                        dsz_m2 = _da_1d_np(ez, al, iz_p, jz - 2, 0, zeros) if jz >= 2 else zeros
 
                         tx = be * float(2 * jx + 1) * sx - 2.0 * (be * be) * sx_p2 - 0.5 * float(jx * (jx - 1)) * sx_m2
                         ty = be * float(2 * jy + 1) * sy - 2.0 * (be * be) * sy_p2 - 0.5 * float(jy * (jy - 1)) * sy_m2
@@ -1401,17 +1410,17 @@ def compute_all_forces(
                             assert q_mult35 is not None and q_dax56 is not None and q_day56 is not None and q_daz56 is not None
                             for t in range(ix + jx + 2):
                                 ex0 = ex.get((ix, jx, t), zeros)
-                                dax = _da_1d(ex, ix, jx, t)
+                                dax = _da_1d_np(ex, al, ix, jx, t, zeros)
                                 for u in range(iy + jy + 2):
                                     if t + u > 5:
                                         break
                                     ey0 = ey.get((iy, jy, u), zeros)
-                                    day = _da_1d(ey, iy, jy, u)
+                                    day = _da_1d_np(ey, al, iy, jy, u, zeros)
                                     for v in range(iz_p + jz + 2):
                                         if t + u + v > 5:
                                             break
                                         ez0 = ez.get((iz_p, jz, v), zeros)
-                                        daz = _da_1d(ez, iz_p, jz, v)
+                                        daz = _da_1d_np(ez, al, iz_p, jz, v, zeros)
                                         idx5 = TUV_INDEX_L5[(t, u, v)]
                                         if t <= ix + jx and u <= iy + jy and v <= iz_p + jz:
                                             q_mult35[:, TUV_INDEX_L4[(t, u, v)]] += w_v * ex0 * ey0 * ez0
@@ -1424,13 +1433,13 @@ def compute_all_forces(
                         else:
                             for t in range(ix + jx + 2):
                                 ex0 = ex.get((ix, jx, t), zeros)
-                                dax = _da_1d(ex, ix, jx, t)
+                                dax = _da_1d_np(ex, al, ix, jx, t, zeros)
                                 for u in range(iy + jy + 2):
                                     ey0 = ey.get((iy, jy, u), zeros)
-                                    day = _da_1d(ey, iy, jy, u)
+                                    day = _da_1d_np(ey, al, iy, jy, u, zeros)
                                     for v in range(iz_p + jz + 2):
                                         ez0 = ez.get((iz_p, jz, v), zeros)
-                                        daz = _da_1d(ez, iz_p, jz, v)
+                                        daz = _da_1d_np(ez, al, iz_p, jz, v, zeros)
                                         key = (t, u, v)
                                         if t <= ix + jx and u <= iy + jy and v <= iz_p + jz:
                                             val = w_v * ex0 * ey0 * ez0
@@ -1706,8 +1715,6 @@ def compute_all_forces(
                     at_b_s = gb["shell_atom"][sh_b][sp_id[sel]]
                     p_s = p_sp[sp_id[sel]]
 
-                    for _, (at_c, rc_c, gam_c, cc_c, af_c) in aux_c_np.items():
-                        pass
                     for l_c, (at_c, rc_c, gam_c, cc_c, af_c) in aux_c_np.items():
                         gra_3, grb_3, grc_3 = _grad_3c_analytic_np(
                             l_a, l_b, l_c, normalize,
@@ -1800,7 +1807,7 @@ def compute_all_forces(
 
             p_pos_parts, p_exp_parts, prefb_parts = [], [], []
             qe0_parts, qdx_parts, qdy_parts, qdz_parts = [], [], [], []
-            ata_parts, atb_parts, rexp_parts, lab_parts = [], [], [], []
+            ata_parts, atb_parts, lab_parts = [], [], []
 
             for l_a in (0, 1, 2):
                 for l_b in range(l_a + 1):
@@ -1846,12 +1853,6 @@ def compute_all_forces(
                     scales_a = _comp_axial_scales(l_a, normalize)
                     scales_b = _comp_axial_scales(l_b, normalize)
 
-                    def _da_s(e_tab, ip: int, jp: int, t: int) -> np.ndarray:
-                        res = 2.0 * al * e_tab.get((ip + 1, jp, t), zeros)
-                        if ip >= 1:
-                            res = res - float(ip) * e_tab.get((ip - 1, jp, t), zeros)
-                        return res
-
                     qe0 = np.zeros((len(sel), 35), dtype=np.float64)
                     qdx = np.zeros((len(sel), 56), dtype=np.float64)
                     qdy = np.zeros((len(sel), 56), dtype=np.float64)
@@ -1862,17 +1863,17 @@ def compute_all_forces(
                             w_ab = p_s[:, idx_a, idx_b] * (sa * scales_b[idx_b])
                             for t in range(ix + jx + 2):
                                 ex0 = ex.get((ix, jx, t), zeros)
-                                dax = _da_s(ex, ix, jx, t)
+                                dax = _da_1d_np(ex, al, ix, jx, t, zeros)
                                 for u in range(iy + jy + 2):
                                     if t + u > 5:
                                         break
                                     ey0 = ey.get((iy, jy, u), zeros)
-                                    day = _da_s(ey, iy, jy, u)
+                                    day = _da_1d_np(ey, al, iy, jy, u, zeros)
                                     for v in range(iz_p + jz + 2):
                                         if t + u + v > 5:
                                             break
                                         ez0 = ez.get((iz_p, jz, v), zeros)
-                                        daz = _da_s(ez, iz_p, jz, v)
+                                        daz = _da_1d_np(ez, al, iz_p, jz, v, zeros)
                                         idx5 = TUV_INDEX_L5[(t, u, v)]
                                         if t <= ix + jx and u <= iy + jy and v <= iz_p + jz:
                                             qe0[:, TUV_INDEX_L4[(t, u, v)]] += w_ab * ex0 * ey0 * ez0
@@ -1892,7 +1893,6 @@ def compute_all_forces(
                     qdz_parts.append(qdz)
                     ata_parts.append(ga["shell_atom"][sh_a][sp_id[sel]])
                     atb_parts.append(gb["shell_atom"][sh_b][sp_id[sel]])
-                    rexp_parts.append(rexp[sel])
                     lab_parts.append(np.full(len(sel), l_a + l_b, dtype=np.int32))
 
             if p_exp_parts:
@@ -1905,7 +1905,6 @@ def compute_all_forces(
                 all_qdz = np.concatenate(qdz_parts, axis=0)
                 all_ata = np.concatenate(ata_parts, axis=0)
                 all_atb = np.concatenate(atb_parts, axis=0)
-                all_rexp = np.concatenate(rexp_parts, axis=0)
                 all_lab = np.concatenate(lab_parts, axis=0)
 
                 aux_chunks_f32 = [
@@ -1947,13 +1946,20 @@ def compute_all_forces(
                     for s0 in range(0, n_tot_b, b_blk):
                         s1 = min(s0 + b_blk, n_tot_b)
                         cur_b = s1 - s0
-                        pos_p = np.zeros((b_blk, 3), dtype=np_dt); pos_p[:cur_b] = sub_pos[s0:s1]
-                        exp_p = np.ones(b_blk, dtype=np_dt); exp_p[:cur_b] = sub_exp[s0:s1]
-                        prb_p = np.zeros(b_blk, dtype=np_dt); prb_p[:cur_b] = sub_prb[s0:s1]
-                        qe0_p = np.zeros((b_blk, q0_dim), dtype=np_dt); qe0_p[:cur_b] = sub_qe0[s0:s1]
-                        qdx_p = np.zeros((b_blk, qd_dim), dtype=np_dt); qdx_p[:cur_b] = sub_qdx[s0:s1]
-                        qdy_p = np.zeros((b_blk, qd_dim), dtype=np_dt); qdy_p[:cur_b] = sub_qdy[s0:s1]
-                        qdz_p = np.zeros((b_blk, qd_dim), dtype=np_dt); qdz_p[:cur_b] = sub_qdz[s0:s1]
+                        pos_p = np.zeros((b_blk, 3), dtype=np_dt)
+                        pos_p[:cur_b] = sub_pos[s0:s1]
+                        exp_p = np.ones(b_blk, dtype=np_dt)
+                        exp_p[:cur_b] = sub_exp[s0:s1]
+                        prb_p = np.zeros(b_blk, dtype=np_dt)
+                        prb_p[:cur_b] = sub_prb[s0:s1]
+                        qe0_p = np.zeros((b_blk, q0_dim), dtype=np_dt)
+                        qe0_p[:cur_b] = sub_qe0[s0:s1]
+                        qdx_p = np.zeros((b_blk, qd_dim), dtype=np_dt)
+                        qdx_p[:cur_b] = sub_qdx[s0:s1]
+                        qdy_p = np.zeros((b_blk, qd_dim), dtype=np_dt)
+                        qdy_p[:cur_b] = sub_qdy[s0:s1]
+                        qdz_p = np.zeros((b_blk, qd_dim), dtype=np_dt)
+                        qdz_p[:cur_b] = sub_qdz[s0:s1]
 
                         pos_j = jnp.asarray(pos_p, dtype=j_dt)
                         exp_j = jnp.asarray(exp_p, dtype=j_dt)

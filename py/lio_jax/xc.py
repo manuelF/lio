@@ -128,7 +128,8 @@ class XCCache:
             self.rad_p,
             self.rad_d,
             self.eager_phi4,
-        ) + tuple(t.rad if t.rad is not None else t.points for t in self.sparse_tiers)
+            *(t.rad if t.rad is not None else t.points for t in self.sparse_tiers),
+        )
         if self.pallas_data is not None:
             return base + self.pallas_data.sync_tensors()
         return base
@@ -680,7 +681,7 @@ def build_xc_cache(
     hf_beta: float = 0.0,
 ) -> XCCache:
     """Build hardware-optimal Tier-1 (Eager L2/VRAM) or Tier-2 (Sparse+Core) `XCCache`."""
-    rs_kw = dict(omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta))
+    rs_kw = {"omega_rs": float(omega_rs), "hf_alpha": float(hf_alpha), "hf_beta": float(hf_beta)}
     m = ao_basis.num_functions
     dtype = jnp.float32 if use_float32 else jnp.float64
     np_dtype = np.float32 if use_float32 else np.float64
@@ -734,8 +735,8 @@ def build_xc_cache(
             all_pts = np.pad(all_pts, ((0, pad), (0, 0)), constant_values=0.0)
             all_w = np.pad(all_w, (0, pad), constant_values=0.0)
 
-        pts_blocks = jnp.asarray(all_pts.reshape(n_eager_blocks, blk_pts, 3), dtype=dtype)
-        w_blocks = jnp.asarray(all_w.reshape(n_eager_blocks, blk_pts), dtype=dtype)
+        pts_blocks = jnp.asarray(all_pts.reshape((n_eager_blocks, blk_pts, 3)), dtype=dtype)
+        w_blocks = jnp.asarray(all_w.reshape((n_eager_blocks, blk_pts)), dtype=dtype)
         if has_f_shells:
             e_p4, e_h1, e_h2 = _precompute_eager_basis_blocks_f(
                 normalize, dtype, pts_blocks,
@@ -858,8 +859,8 @@ def build_xc_cache(
             core_pts = np.pad(core_pts, ((0, pad), (0, 0)), constant_values=0.0)
             core_w = np.pad(core_w, (0, pad), constant_values=0.0)
         n_core_blocks = len(core_pts) // core_blk_pts
-        pts_blocks = jnp.asarray(core_pts.reshape(n_core_blocks, core_blk_pts, 3), dtype=dtype)
-        w_blocks = jnp.asarray(core_w.reshape(n_core_blocks, core_blk_pts), dtype=dtype)
+        pts_blocks = jnp.asarray(core_pts.reshape((n_core_blocks, core_blk_pts, 3)), dtype=dtype)
+        w_blocks = jnp.asarray(core_w.reshape((n_core_blocks, core_blk_pts)), dtype=dtype)
 
         est_bytes = n_core_blocks * 3 * core_blk_pts * ao_basis.num_shells * elem_bytes
         if est_bytes <= MAX_RADIAL_CACHE_BYTES:
@@ -1336,7 +1337,7 @@ def build_flat_gpu_xc_cache(
             tmpl.sh_atom_p, tmpl.p_exps, tmpl.p_coefs,
             tmpl.sh_atom_d, tmpl.d_exps, tmpl.d_coefs,
         )
-    rs_kw = dict(omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta))
+    rs_kw = {"omega_rs": float(omega_rs), "hf_alpha": float(hf_alpha), "hf_beta": float(hf_beta)}
     return XCCache(
         m=ao_basis.num_functions,
         iexch=iexch,
@@ -2651,7 +2652,7 @@ def evaluate_xc_closed(
         z0 = jnp.asarray(0.0, dtype=jnp.float64)
         return z0, (jnp.zeros((cache.m, cache.m), dtype=jnp.float64) if need_fock else None)
 
-    rs_kw = dict(omega_rs=cache.omega_rs, hf_alpha=cache.hf_alpha, hf_beta=cache.hf_beta)
+    rs_kw = {"omega_rs": cache.omega_rs, "hf_alpha": cache.hf_alpha, "hf_beta": cache.hf_beta}
 
     if cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
@@ -2740,7 +2741,7 @@ def evaluate_xc_open(
         zm = jnp.zeros((cache.m, cache.m), dtype=jnp.float64) if need_fock else None
         return z0, zm, zm
 
-    rs_kw = dict(omega_rs=cache.omega_rs, hf_alpha=cache.hf_alpha, hf_beta=cache.hf_beta)
+    rs_kw = {"omega_rs": cache.omega_rs, "hf_alpha": cache.hf_alpha, "hf_beta": cache.hf_beta}
 
     if cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
@@ -3626,7 +3627,7 @@ def evaluate_xc_forces(
 
     ra_j = jnp.asarray(rho_a, dtype=cache.dtype)
     rb_j = jnp.asarray(rho_b, dtype=cache.dtype) if rho_b is not None else None
-    rs_kw = dict(omega_rs=cache.omega_rs, hf_alpha=cache.hf_alpha, hf_beta=cache.hf_beta)
+    rs_kw = {"omega_rs": cache.omega_rs, "hf_alpha": cache.hf_alpha, "hf_beta": cache.hf_beta}
 
     if cache.mode == "eager_single":
         assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
@@ -4092,7 +4093,7 @@ def compute_exact_xc_grid_forces(
             c = ((n + 127) // 128) * 128
         return c
 
-    rs_kw = dict(omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta))
+    rs_kw = {"omega_rs": float(omega_rs), "hf_alpha": float(hf_alpha), "hf_beta": float(hf_beta)}
 
     for g_idx, g in enumerate(dft_groups):
         n_pts = len(g.points)

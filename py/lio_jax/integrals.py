@@ -3,7 +3,7 @@
 Architecture for optimal CPU + GPU utilization:
   1. Vectorized C/NumPy Hermite engine (`hermite_e_1d_np`, `hermite_r_3d_np`) evaluates
      1e (`S, T, dipole`), 2c (`G_kl`), and small/medium `V_nuc` / `3c` batches directly in
-     host L2/L3 cache in 1–60 ms with ZERO XLA kernel deserialization overhead.
+     host L2/L3 cache in 1-60 ms with ZERO XLA kernel deserialization overhead.
   2. Unified single-kernel GPU Hermite multipole solver (`_sum_point_charges_hermite_gpu`)
      evaluates QM nuclear & large QM/MM point-charge potentials (`N_sol = 2,954+`) across
      all `(s, p, d)` shell pairs in ONE compiled XLA kernel instead of 12 per-`(l_a, l_b)` kernels.
@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-import math
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -24,9 +24,9 @@ from scipy.linalg import cho_factor, cho_solve, solve_triangular as sp_solve_tri
 
 from .basis import BasisSetData, cartesian_axial_scale
 from .boys import boys_all, boys_all_np
-from .constants import ANG_DEG, CARTESIAN_POWERS, INV_SQRT3, PI, PI32, PI5
+from .constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
 from .restart import pack_lower_operator
-from .timers import HierarchicalTimer, sync_jax
+from .timers import HierarchicalTimer
 
 
 # Ordered list of all 35 (t, u, v) Hermite multipole tuples for t + u + v <= 4
@@ -1521,11 +1521,11 @@ def build_coulomb_fit_data(
                                 omega=omega,
                             )
                             if adev["all_single_prim"]:
-                                flat_c = blk_np.reshape(nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c)
+                                flat_c = blk_np.reshape((nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c))
                             else:
                                 sh_buf = np.zeros((nb_cur, deg_a, deg_b, adev["num_shells"], deg_c), dtype=np_dtype)
                                 np.add.at(sh_buf, (slice(None), slice(None), slice(None), adev["prim_local_sh"], slice(None)), blk_np)
-                                flat_c = sh_buf.reshape(nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c)
+                                flat_c = sh_buf.reshape((nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c))
                             np.add.at(sp_3c[:, :, :, c0 : c0 + adev["num_shells"] * deg_c], inv_b, flat_c)
 
                     act_sh_a = sh_a[active_sp]
@@ -1685,7 +1685,7 @@ def build_coulomb_fit_data(
             valid_chunks = [v for v in valid_chunks if len(v) > 0]
             if not valid_chunks:
                 return 0
-            return int(len(np.unique(np.concatenate(valid_chunks))))
+            return len(np.unique(np.concatenate(valid_chunks)))
 
         n_u_tight = _count_unique("tight")
         n_u_loose = _count_unique("loose")
@@ -1736,10 +1736,10 @@ def build_coulomb_fit_data(
                     l_ab_max, normalize, out_dtype,
                     has_s, has_p, has_d, sp_s, sp_p, sp_d, n_sh_s, n_sh_p, n_sh_d,
                     cool_acc,
-                    jnp.asarray(p_pos_c.reshape(n_chunks, b_size, 3), dtype=jnp.float64),
-                    jnp.asarray(p_exp_c.reshape(n_chunks, b_size), dtype=jnp.float64),
-                    jnp.asarray(e_ab_c.reshape(n_chunks, b_size, q_b, m_b), dtype=jnp.float64),
-                    jnp.asarray(dst_col.reshape(n_chunks, b_size, q_b), dtype=jnp.int32),
+                    jnp.asarray(p_pos_c.reshape((n_chunks, b_size, 3)), dtype=jnp.float64),
+                    jnp.asarray(p_exp_c.reshape((n_chunks, b_size)), dtype=jnp.float64),
+                    jnp.asarray(e_ab_c.reshape((n_chunks, b_size, q_b, m_b)), dtype=jnp.float64),
+                    jnp.asarray(dst_col.reshape((n_chunks, b_size, q_b)), dtype=jnp.int32),
                     rc_s, g_s, cc_s, psh_s,
                     rc_p, g_p, cc_p, psh_p,
                     rc_d, g_d, cc_d, psh_d,

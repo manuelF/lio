@@ -9,6 +9,7 @@ warm across all AMBER MD steps with zero per-step PJRT startup cost and zero
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -198,7 +199,7 @@ class AmberLioServer:
         # 6. Optional qm.xyz trajectory file
         if cfg.writexyz:
             fcoord_name = str(params.get("fcoord", "qm.xyz")).strip() or "qm.xyz"
-            self.fcoord_fh = open(self.workdir / fcoord_name, "w", encoding="utf-8")
+            self.fcoord_fh = open(self.workdir / fcoord_name, "w", encoding="utf-8")  # noqa: SIM115
 
         nco, nco_b = get_electron_counts(self.iz_eff, cfg.charge, cfg.nunp, cfg.open_shell)
         devs = jax.devices()
@@ -224,7 +225,6 @@ class AmberLioServer:
         (nsol,) = struct.unpack_from("<i", payload, 0)
         off = 4
         qm_bytes = self.natom * 3 * 8
-        mm_bytes = nsol * 4 * 8
         qm_ang = np.frombuffer(payload, dtype="<f8", count=self.natom * 3, offset=off).reshape(
             self.natom, 3
         )
@@ -245,7 +245,7 @@ class AmberLioServer:
         # Optional QM XYZ frame dump (Angstrom, matching SCF_exter.f90:42-52)
         if self.fcoord_fh is not None:
             self.fcoord_fh.write(f"{self.natom}\n\n")
-            for z_i, xyz in zip(self.iz_orig, qm_ang):
+            for z_i, xyz in zip(self.iz_orig, qm_ang, strict=True):
                 self.fcoord_fh.write(f"  {int(z_i):2d}  {xyz[0]:10.6f}  {xyz[1]:10.6f}  {xyz[2]:10.6f}\n")
             self.fcoord_fh.flush()
 
@@ -274,17 +274,18 @@ class AmberLioServer:
         if self.ecp_data is not None:
             from .ecp import compute_ecp_integrals
 
+            self.timer.start("ECP_full")
             v_ecp_packed = compute_ecp_integrals(
-                self.ao_basis,
                 self.ecp_data,
+                self.ao_basis,
                 geom.rqm,
-                normalize=self.cfg.norm,
                 cutecp=self.cfg.cutecp,
                 cut2_0=self.cfg.cut2_0,
                 cut3_0=self.cfg.cut3_0,
-                ecp_full_range=self.cfg.ecp_full_range_int,
-                timer=self.timer,
+                full_range=self.cfg.ecp_full_range_int,
+                normalize=self.cfg.norm,
             )
+            self.timer.pause("ECP_full")
         self.v_ecp_packed = v_ecp_packed
 
         # Extrapolate initial density guess from recent converged BOMD steps
@@ -306,43 +307,26 @@ class AmberLioServer:
         elif len(self.rho_history) == 1:
             guess_rho = self.rho_history[-1]
 
-        result = run_scf(
-            self.cfg,
-            geom,
-            self.ao_basis,
-            self.aux_basis,
-            workdir=self.workdir,
-            v_ecp_packed=v_ecp_packed,
-            init_rho_override=guess_rho,
-            prefer_gpu_3c=True,
-            timer=self.timer,
-        )
+        def _solve_scf(init_rho: tuple[np.ndarray, np.ndarray | None] | None) -> SCFResult:
+            return run_scf(
+                self.cfg,
+                geom,
+                self.ao_basis,
+                self.aux_basis,
+                workdir=self.workdir,
+                v_ecp_packed=v_ecp_packed,
+                init_rho_override=init_rho,
+                prefer_gpu_3c=True,
+                timer=self.timer,
+            )
+
+        result = _solve_scf(guess_rho)
         if (not result.converged) and len(self.rho_history) >= 2:
             # Fallback 1: 0th-order previous density
-            result = run_scf(
-                self.cfg,
-                geom,
-                self.ao_basis,
-                self.aux_basis,
-                workdir=self.workdir,
-                v_ecp_packed=v_ecp_packed,
-                init_rho_override=self.rho_history[-1],
-                prefer_gpu_3c=True,
-                timer=self.timer,
-            )
+            result = _solve_scf(self.rho_history[-1])
         if (not result.converged) and (guess_rho is not None):
             # Fallback 2: fresh initial guess
-            result = run_scf(
-                self.cfg,
-                geom,
-                self.ao_basis,
-                self.aux_basis,
-                workdir=self.workdir,
-                v_ecp_packed=v_ecp_packed,
-                init_rho_override=None,
-                prefer_gpu_3c=True,
-                timer=self.timer,
-            )
+            result = _solve_scf(None)
 
         self.last_scf = result
         if result.converged:
@@ -382,10 +366,18 @@ class AmberLioServer:
             write_mulliken_files(self.workdir, geom.iz, mull_q, mull_spin)
 
         if self.cfg.restart_freq > 0 and (self.step_count % self.cfg.restart_freq == 0):
+            assert result.mo_a is not None
             write_restart(
                 self.workdir / self.cfg.frestart,
-                result.rho_a,
-                result.rho_b,
+                mo_a=result.mo_a,
+                mo_b=result.mo_b,
+                rho_a=result.rho_a,
+                rho_b=result.rho_b,
+                nco=nco,
+                nunp=self.cfg.nunp,
+                open_shell=self.cfg.open_shell,
+                indexii=self.ao_basis.indexii,
+                rst_dens=self.cfg.rst_dens,
             )
 
         if self.cfg.timedep > 0:
@@ -529,10 +521,8 @@ def run_server(fd_in: int, fd_out: int) -> int:
             tb = traceback.format_exc()
             sys.stderr.write(f"[LIO-JAX AMBER Bridge ERROR]\n{tb}\n")
             sys.stderr.flush()
-            try:
+            with contextlib.suppress(OSError):
                 _send_msg(fd_out, OP_ERR, str(exc).encode("utf-8"))
-            except OSError:
-                pass
             return 1
 
 

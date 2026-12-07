@@ -507,7 +507,7 @@ def build_dft_grid(
     for a in range(natom):
         nr = int(shells_per_atom[a])
         rm = float(rm_atom[a])
-        inc_shells = int(math.ceil(sphere_radius * nr)) if sphere_radius > 0.0 else 0
+        inc_shells = math.ceil(sphere_radius * nr) if sphere_radius > 0.0 else 0
         if inc_shells > 0:
             x_sph = math.cos((math.pi / (nr + 1)) * (nr - inc_shells + 1))
             sphere_radii[a] = rm * (1.0 + x_sph) / (1.0 - x_sph)
@@ -907,9 +907,12 @@ def compute_becke_weight_gradient(
             for s0 in range(0, n_pts, p_blk):
                 s1 = min(s0 + p_blk, n_pts)
                 cur = s1 - s0
-                u_pad = np.zeros((p_blk, 3), dtype=np.float64); u_pad[:cur] = u_rel_g[s0:s1]
-                h_pad = np.zeros((p_blk,), dtype=np.int32); h_pad[:cur] = g.point_atom[s0:s1]
-                we_pad = np.zeros((p_blk,), dtype=np.float64); we_pad[:cur] = w_e_g[s0:s1]
+                u_pad = np.zeros((p_blk, 3), dtype=np.float64)
+                u_pad[:cur] = u_rel_g[s0:s1]
+                h_pad = np.zeros((p_blk,), dtype=np.int32)
+                h_pad[:cur] = g.point_atom[s0:s1]
+                we_pad = np.zeros((p_blk,), dtype=np.float64)
+                we_pad[:cur] = w_e_g[s0:s1]
                 grad_acc = grad_acc + _becke_weight_grad_chunk_gpu(
                     jnp.asarray(u_pad), jnp.asarray(h_pad), jnp.asarray(we_pad), lg_j, rqm_j, rm_j
                 )
