@@ -1,0 +1,256 @@
+"""Native CUDA XLA FFI bindings for LIO-JAX (`py/lio_jax/cuda_kernels/liblio_cuda_ffi.so`).
+
+Provides zero-compile-overhead, CUDA-Graph-compatible fused GPU kernels:
+  1. `lio_flat_grid_basis_f32/f64`: single-launch warp-parallel Becke + coalesced flat eager basis.
+  2. `lio_eval_1e_2c_3c_f64`: exact FP64 `enuc, ens, S, H_gas, H_tot, G, cool_d` (+ FP32 Hermite `V_mm`).
+  3. `lio_eval_nonxc_forces_f64`: fused analytical `dE_nuc, dE_ns, dS, dT, dV_nuc, dV_mm, d3c, d2c`.
+  4. `lio_sym_eigh_small_f64`: single-block shared-memory symmetric eigensolver (`N <= 96`).
+"""
+
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+
+_SO_PATH = Path(__file__).resolve().parent / "cuda_kernels" / "liblio_cuda_ffi.so"
+_REGISTERED = False
+_AVAILABLE: bool | None = None
+_LIB_HANDLE: ctypes.CDLL | None = None
+
+
+def cuda_ffi_available() -> bool:
+    """Return True if the compiled CUDA FFI shared library is loaded and a CUDA GPU is active."""
+    global _AVAILABLE, _REGISTERED, _LIB_HANDLE
+    if _AVAILABLE is not None:
+        return _AVAILABLE
+    devs = jax.devices()
+    if not (devs and devs[0].platform == "gpu") or not _SO_PATH.is_file():
+        _AVAILABLE = False
+        return False
+    try:
+        lib = ctypes.CDLL(str(_SO_PATH))
+        _LIB_HANDLE = lib
+        if not _REGISTERED:
+            for name, sym in (
+                ("lio_flat_grid_basis_f32", "LioFlatGridBasisF32"),
+                ("lio_flat_grid_basis_f64", "LioFlatGridBasisF64"),
+                ("lio_eval_1e_2c_3c_f64", "LioEval1e2c3cF64"),
+                ("lio_eval_nonxc_forces_f64", "LioEvalNonxcForcesF64"),
+                ("lio_sym_eigh_small_f64", "LioSymEighSmallF64"),
+                ("lio_sym_eigh_warm_f64", "LioSymEighWarmF64"),
+            ):
+                jax.ffi.register_ffi_target(
+                    name,
+                    jax.ffi.pycapsule(getattr(lib, sym)),
+                    platform="CUDA",
+                )
+            _REGISTERED = True
+        _AVAILABLE = True
+    except Exception:
+        _AVAILABLE = False
+    return _AVAILABLE
+
+
+def flat_grid_basis_cuda(
+    rqm: jax.Array,
+    rel_pts: jax.Array,
+    w0_quad: jax.Array,
+    home_atom: jax.Array,
+    a_ij: jax.Array,
+    atom_max_rad: jax.Array,
+    sh_atom: jax.Array,
+    sh_nprim: jax.Array,
+    sh_exps: jax.Array,
+    sh_coefs: jax.Array,
+    fn_shell: jax.Array,
+    fn_l: jax.Array,
+    fn_comp: jax.Array,
+    *,
+    normalize: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Single-launch fused CUDA flat atomic grid + Becke + eager `(phi4, hess1, hess2)`."""
+    assert cuda_ffi_available()
+    dtype = rqm.dtype
+    n_pts = rel_pts.shape[0]
+    m_funcs = fn_shell.shape[0]
+    target = "lio_flat_grid_basis_f32" if dtype == jnp.float32 else "lio_flat_grid_basis_f64"
+    call = jax.ffi.ffi_call(
+        target,
+        (
+            jax.ShapeDtypeStruct((n_pts, 3), dtype),
+            jax.ShapeDtypeStruct((n_pts,), dtype),
+            jax.ShapeDtypeStruct((4, n_pts, m_funcs), dtype),
+            jax.ShapeDtypeStruct((3, n_pts, m_funcs), dtype),
+            jax.ShapeDtypeStruct((3, n_pts, m_funcs), dtype),
+        ),
+    )
+    return call(
+        rqm, rel_pts, w0_quad, home_atom, a_ij, atom_max_rad,
+        sh_atom, sh_nprim, sh_exps, sh_coefs,
+        fn_shell, fn_l, fn_comp,
+        normalize=1 if normalize else 0,
+    )
+
+
+def eval_1e_2c_3c_cuda(
+    rqm: jax.Array,
+    iz: jax.Array,
+    rmm: jax.Array,
+    qmm: jax.Array,
+    ao_at_a: jax.Array,
+    ao_at_b: jax.Array,
+    ao_la: jax.Array,
+    ao_lb: jax.Array,
+    ao_fa0: jax.Array,
+    ao_fb0: jax.Array,
+    ao_same_sh: jax.Array,
+    ao_al: jax.Array,
+    ao_be: jax.Array,
+    ao_cacb: jax.Array,
+    aux_at_c: jax.Array,
+    aux_lc: jax.Array,
+    aux_fc0: jax.Array,
+    aux_gamma: jax.Array,
+    aux_cc_over_g: jax.Array,
+    g2_at_a: jax.Array,
+    g2_at_b: jax.Array,
+    g2_la: jax.Array,
+    g2_lb: jax.Array,
+    g2_fa0: jax.Array,
+    g2_fb0: jax.Array,
+    g2_same_sh: jax.Array,
+    g2_al: jax.Array,
+    g2_be: jax.Array,
+    g2_pref: jax.Array,
+    *,
+    m_funcs: int,
+    mm: int,
+    md: int,
+    normalize: bool,
+    rmax: float,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Fused native CUDA 1e (`enuc, ens, S, H_gas, H_tot`), 2c (`G`), and exact FP64 3c (`cool_d`)."""
+    assert cuda_ffi_available()
+    call = jax.ffi.ffi_call(
+        "lio_eval_1e_2c_3c_f64",
+        (
+            jax.ShapeDtypeStruct((1,), jnp.float64),
+            jax.ShapeDtypeStruct((1,), jnp.float64),
+            jax.ShapeDtypeStruct((m_funcs, m_funcs), jnp.float64),
+            jax.ShapeDtypeStruct((mm,), jnp.float64),
+            jax.ShapeDtypeStruct((mm,), jnp.float64),
+            jax.ShapeDtypeStruct((md, md), jnp.float64),
+            jax.ShapeDtypeStruct((md, mm), jnp.float64),
+        ),
+    )
+    return call(
+        rqm, iz, rmm, qmm,
+        ao_at_a, ao_at_b, ao_la, ao_lb, ao_fa0, ao_fb0, ao_same_sh, ao_al, ao_be, ao_cacb,
+        aux_at_c, aux_lc, aux_fc0, aux_gamma, aux_cc_over_g,
+        g2_at_a, g2_at_b, g2_la, g2_lb, g2_fa0, g2_fb0, g2_same_sh, g2_al, g2_be, g2_pref,
+        m_funcs=int(m_funcs),
+        mm=int(mm),
+        md=int(md),
+        normalize=1 if normalize else 0,
+        rmax=float(rmax),
+    )
+
+
+def eval_nonxc_forces_cuda(
+    rqm: jax.Array,
+    iz: jax.Array,
+    rmm: jax.Array,
+    qmm: jax.Array,
+    rho_tot: jax.Array,
+    neg_w: jax.Array,
+    af: jax.Array,
+    ao_at_a: jax.Array,
+    ao_at_b: jax.Array,
+    ao_la: jax.Array,
+    ao_lb: jax.Array,
+    ao_fa0: jax.Array,
+    ao_fb0: jax.Array,
+    ao_same_sh: jax.Array,
+    ao_al: jax.Array,
+    ao_be: jax.Array,
+    ao_cacb: jax.Array,
+    aux_at_c: jax.Array,
+    aux_lc: jax.Array,
+    aux_fc0: jax.Array,
+    aux_gamma: jax.Array,
+    aux_cc_over_g: jax.Array,
+    g2_at_a: jax.Array,
+    g2_at_b: jax.Array,
+    g2_la: jax.Array,
+    g2_lb: jax.Array,
+    g2_fa0: jax.Array,
+    g2_fb0: jax.Array,
+    g2_same_sh: jax.Array,
+    g2_al: jax.Array,
+    g2_be: jax.Array,
+    g2_pref: jax.Array,
+    *,
+    m_funcs: int,
+    normalize: bool,
+    rmax: float,
+) -> tuple[jax.Array, jax.Array]:
+    """Fused native CUDA analytical non-XC forces `(dxyzqm, dxyzcl)` in Hartree/Bohr."""
+    assert cuda_ffi_available()
+    natom = rqm.shape[0]
+    nsol = qmm.shape[0]
+    n_pairs = ao_at_a.shape[0]
+    call = jax.ffi.ffi_call(
+        "lio_eval_nonxc_forces_f64",
+        (
+            jax.ShapeDtypeStruct((natom, 3), jnp.float64),
+            jax.ShapeDtypeStruct((nsol, 3), jnp.float64),
+            jax.ShapeDtypeStruct((max(n_pairs, 1), 208), jnp.float32),
+        ),
+    )
+    dqm, dcl, _ = call(
+        rqm, iz, rmm, qmm, rho_tot, neg_w, af,
+        ao_at_a, ao_at_b, ao_la, ao_lb, ao_fa0, ao_fb0, ao_same_sh, ao_al, ao_be, ao_cacb,
+        aux_at_c, aux_lc, aux_fc0, aux_gamma, aux_cc_over_g,
+        g2_at_a, g2_at_b, g2_la, g2_lb, g2_fa0, g2_fb0, g2_same_sh, g2_al, g2_be, g2_pref,
+        m_funcs=int(m_funcs),
+        normalize=1 if normalize else 0,
+        rmax=float(rmax),
+    )
+    return dqm, dcl
+
+
+def sym_eigh_small_cuda(a: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Single-block FP32 Jacobi + multi-block FP64 Ogita-Aishima eigensolver (`N <= 96`)."""
+    assert cuda_ffi_available()
+    n = a.shape[0]
+    call = jax.ffi.ffi_call(
+        "lio_sym_eigh_small_f64",
+        (
+            jax.ShapeDtypeStruct((n,), jnp.float64),
+            jax.ShapeDtypeStruct((n, n), jnp.float64),
+            jax.ShapeDtypeStruct((5 * n * n + 8,), jnp.float64),
+        ),
+    )
+    w, v, _ = call(a)
+    return w, v
+
+
+def sym_eigh_warm_cuda(a: jax.Array, v_init: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Warm-start exact FP64 symmetric eigensolver (`N <= 96`): ~0.22 ms when V_init is close,
+    falling back seamlessly to FP32 Jacobi + 2-pass FP64 Ogita-Aishima when cold."""
+    assert cuda_ffi_available()
+    n = a.shape[0]
+    call = jax.ffi.ffi_call(
+        "lio_sym_eigh_warm_f64",
+        (
+            jax.ShapeDtypeStruct((n,), jnp.float64),
+            jax.ShapeDtypeStruct((n, n), jnp.float64),
+            jax.ShapeDtypeStruct((5 * n * n + 8,), jnp.float64),
+        ),
+    )
+    w, v, _ = call(a, v_init)
+    return w, v

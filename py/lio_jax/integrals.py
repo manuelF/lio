@@ -76,7 +76,7 @@ class DirectCoulomb3cData:
 @partial(
     jax.tree_util.register_dataclass,
     data_fields=["g_mat", "g_inv", "kkind_d", "cool_d", "kkind_s", "cool_s"],
-    meta_fields=["m", "md", "direct", "use_cholesky_g", "g_cho_cpu"],
+    meta_fields=["m", "md", "direct", "use_cholesky_g", "g_cho_cpu", "is_dense_ordered"],
 )
 @dataclass
 class CoulombFitData:
@@ -93,6 +93,7 @@ class CoulombFitData:
     direct: DirectCoulomb3cData | None = None
     use_cholesky_g: bool = False
     g_cho_cpu: tuple[np.ndarray, bool] | None = None
+    is_dense_ordered: bool = False  # True iff kkind_s is empty and kkind_d == arange(MM) in identity order
 
 
 def compute_nuclear_repulsion(
@@ -425,6 +426,7 @@ def _sum_point_charges_hermite_batched(
         sub_pos = p_pos_np[idx_sub]
         sub_exp = p_exp_np[idx_sub]
         dev_chunks: list[jax.Array] = []
+        chunk_spans: list[tuple[int, int]] = []
         for s0 in range(0, n_sub, b_blk):
             s1 = min(s0 + b_blk, n_sub)
             cur_b = s1 - s0
@@ -438,10 +440,13 @@ def _sum_point_charges_hermite_batched(
             acc_j = jnp.zeros((b_blk, r_dim), dtype=jnp.float64)
             for rc_j, q_j in c_chunks:
                 acc_j = acc_j + _sum_point_charges_hermite_gpu(l_ab_max, pos_j, exp_j, rc_j, q_j)
-            dev_chunks.append(acc_j[:cur_b])
+            dev_chunks.append(acc_j)
+            chunk_spans.append((s0, s1))
 
-        all_j = dev_chunks[0] if len(dev_chunks) == 1 else jnp.concatenate(dev_chunks, axis=0)
-        out_np[idx_sub, :r_dim] = np.asarray(all_j, dtype=np.float64)
+        # Transfer fixed-shape chunks and slice tail in NumPy (zero variable-shape XLA slice/concat compiles!)
+        host_chunks = jax.device_get(dev_chunks)
+        for chunk_np, (s0, s1) in zip(host_chunks, chunk_spans):
+            out_np[idx_sub[s0:s1], :r_dim] = np.asarray(chunk_np[: s1 - s0], dtype=np.float64)
 
     return out_np
 
@@ -1357,6 +1362,7 @@ def build_coulomb_fit_data(
     normalize: bool = True,
     timer: HierarchicalTimer | None = None,
     omega: float = 0.0,
+    prefer_gpu_3c: bool = False,
 ) -> CoulombFitData:
     """Precompute 2-center metric G, Cholesky G^-1, and mixed-precision 3c-2e tensors (hybrid CPU/GPU)."""
     m = ao_basis.num_functions
@@ -1410,7 +1416,7 @@ def build_coulomb_fit_data(
     neighbor_atoms = (mu_at * d2_at) < rmax
 
     ao_grps = _shell_prims_by_l(ao_basis, rqm)
-    use_cpu_3c = (m * md) <= 60_000
+    use_cpu_3c = (m * md) <= (4_000 if prefer_gpu_3c else 60_000)
 
     aux_info = {}
     exp_aux_off = 0
@@ -1608,13 +1614,31 @@ def build_coulomb_fit_data(
 
                     gpu_buckets[reg_name][l_ab_max].append((p_pos, p_s, e_ab, kk_ab))
 
+    mm_tot = (m * (m + 1)) // 2
+    kk_bucket_step = 256 if mm_tot <= 8192 else 2048
+
+    def _bucket_pad_unique_kk(unique_kk: np.ndarray) -> tuple[np.ndarray, int]:
+        """Pad unique packed indices up to a clean bucket (<= mm_tot) with strictly unique unused indices."""
+        n_u = len(unique_kk)
+        n_pad = min(mm_tot, ((n_u + kk_bucket_step - 1) // kk_bucket_step) * kk_bucket_step)
+        if n_pad <= n_u:
+            return unique_kk.astype(np.int32, copy=False), n_u
+        used = np.zeros(mm_tot, dtype=bool)
+        used[unique_kk] = True
+        pad_idx = np.flatnonzero(~used)[: n_pad - n_u].astype(np.int32)
+        return np.concatenate([unique_kk.astype(np.int32, copy=False), pad_idx]), n_pad
+
     if use_cpu_3c:
         if kkind_d_parts:
             kkind_d_np = np.concatenate(kkind_d_parts)
             cool_d_np = np.concatenate(cool_d_parts, axis=0)
             order_d = np.argsort(kkind_d_np)
-            kkind_d_j = jnp.asarray(kkind_d_np[order_d], dtype=jnp.int32)
-            cool_d_j = jnp.asarray(np.ascontiguousarray(cool_d_np[order_d].T), dtype=jnp.float64)
+            kk_d_sorted = kkind_d_np[order_d]
+            kk_d_pad, n_d_pad = _bucket_pad_unique_kk(kk_d_sorted)
+            cool_d_t = np.zeros((md, n_d_pad), dtype=np.float64)
+            cool_d_t[:, : len(kk_d_sorted)] = cool_d_np[order_d].T
+            kkind_d_j = jnp.asarray(kk_d_pad, dtype=jnp.int32)
+            cool_d_j = jnp.asarray(cool_d_t, dtype=jnp.float64)
         else:
             kkind_d_j = jnp.zeros((0,), dtype=jnp.int32)
             cool_d_j = jnp.zeros((md, 0), dtype=jnp.float64)
@@ -1623,8 +1647,12 @@ def build_coulomb_fit_data(
             kkind_s_np = np.concatenate(kkind_s_parts)
             cool_s_np = np.concatenate(cool_s_parts, axis=0)
             order_s = np.argsort(kkind_s_np)
-            kkind_s_j = jnp.asarray(kkind_s_np[order_s], dtype=jnp.int32)
-            cool_s_j = jnp.asarray(np.ascontiguousarray(cool_s_np[order_s].T), dtype=jnp.float32)
+            kk_s_sorted = kkind_s_np[order_s]
+            kk_s_pad, n_s_pad = _bucket_pad_unique_kk(kk_s_sorted)
+            cool_s_t = np.zeros((md, n_s_pad), dtype=np.float32)
+            cool_s_t[:, : len(kk_s_sorted)] = cool_s_np[order_s].T
+            kkind_s_j = jnp.asarray(kk_s_pad, dtype=jnp.int32)
+            cool_s_j = jnp.asarray(cool_s_t, dtype=jnp.float32)
         else:
             kkind_s_j = jnp.zeros((0,), dtype=jnp.int32)
             cool_s_j = jnp.zeros((md, 0), dtype=jnp.float32)
@@ -1672,10 +1700,10 @@ def build_coulomb_fit_data(
                 return jnp.zeros((0,), dtype=jnp.int32), jnp.zeros((md, 0), dtype=out_dtype)
 
             unique_kk = np.unique(np.concatenate(valid_chunks))
-            n_unique = len(unique_kk)
-            # Round GPU accumulation buffer & chunk count to clean buckets to avoid XLA recompiles during MD/NEB/IRC!
-            n_unique_pad = ((n_unique + 2047) // 2048) * 2048
-            kkind_j = jnp.asarray(unique_kk, dtype=jnp.int32)
+            # Bucket-pad unique pair dimension (with strictly unique unused indices and zero columns)
+            # so MD/NEB/IRC steps keep constant shapes for _strip_and_transpose_3c and RI-J kernels!
+            kk_padded, n_unique_pad = _bucket_pad_unique_kk(unique_kk)
+            kkind_j = jnp.asarray(kk_padded, dtype=jnp.int32)
             cool_acc = jnp.zeros((n_unique_pad + 1, md), dtype=out_dtype)
 
             for l_ab_max in (1, 2, 4):
@@ -1718,7 +1746,7 @@ def build_coulomb_fit_data(
                     omega=omega,
                 )
 
-            cool_t = _strip_and_transpose_3c(cool_acc, n_unique)
+            cool_t = _strip_and_transpose_3c(cool_acc, n_unique_pad)
             del cool_acc
             return kkind_j, cool_t
 
@@ -2101,8 +2129,11 @@ def _direct_3c_fock_scan_gpu(
     return f_out
 
 
-def compute_coulomb_rc(coulomb: CoulombFitData, p_packed: jax.Array) -> jax.Array:
-    """Compute auxiliary Coulomb projection `rc[k] = sum_{ab} (ab|k) P_{ab}` (precomputed, hybrid, or direct)."""
+@jax.jit
+def _compute_coulomb_rc_precomputed(coulomb: CoulombFitData, p_packed: jax.Array) -> jax.Array:
+    """JIT-fused auxiliary Coulomb projection `rc[k] = sum_{ab} (ab|k) P_{ab}`."""
+    if coulomb.is_dense_ordered:
+        return jnp.dot(coulomb.cool_d, p_packed)
     rc = jnp.zeros((coulomb.md,), dtype=jnp.float64)
     if coulomb.kkind_d.shape[0] > 0:
         rc = rc + jnp.dot(coulomb.cool_d, p_packed[coulomb.kkind_d])
@@ -2110,6 +2141,12 @@ def compute_coulomb_rc(coulomb: CoulombFitData, p_packed: jax.Array) -> jax.Arra
         rc = rc + jnp.dot(
             coulomb.cool_s, p_packed[coulomb.kkind_s].astype(jnp.float32), precision=jax.lax.Precision.HIGHEST
         ).astype(jnp.float64)
+    return rc
+
+
+def compute_coulomb_rc(coulomb: CoulombFitData, p_packed: jax.Array) -> jax.Array:
+    """Compute auxiliary Coulomb projection `rc[k] = sum_{ab} (ab|k) P_{ab}` (precomputed, hybrid, or direct)."""
+    rc = _compute_coulomb_rc_precomputed(coulomb, p_packed)
     if coulomb.direct is None:
         return rc
 
@@ -2152,13 +2189,17 @@ def _solve_coulomb_ri_j_precomputed(
     energy_only: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Dunlap variational Coulomb fit using precomputed transposed `(Md, N)` GPU tensors."""
-    rc = jnp.zeros((coulomb.md,), dtype=jnp.float64)
-    if coulomb.kkind_d.shape[0] > 0:
-        p_d = p_packed[coulomb.kkind_d]
-        rc = rc + jnp.dot(coulomb.cool_d, p_d)
-    if coulomb.kkind_s.shape[0] > 0:
-        p_s = p_packed[coulomb.kkind_s].astype(jnp.float32)
-        rc = rc + jnp.dot(coulomb.cool_s, p_s, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
+    dense_full = coulomb.is_dense_ordered
+    if dense_full:
+        rc = jnp.dot(coulomb.cool_d, p_packed)
+    else:
+        rc = jnp.zeros((coulomb.md,), dtype=jnp.float64)
+        if coulomb.kkind_d.shape[0] > 0:
+            p_d = p_packed[coulomb.kkind_d]
+            rc = rc + jnp.dot(coulomb.cool_d, p_d)
+        if coulomb.kkind_s.shape[0] > 0:
+            p_s = p_packed[coulomb.kkind_s].astype(jnp.float32)
+            rc = rc + jnp.dot(coulomb.cool_s, p_s, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
 
     af = solve_g_metric(coulomb, rc)
     if coulomb.use_cholesky_g:
@@ -2170,6 +2211,9 @@ def _solve_coulomb_ri_j_precomputed(
 
     if energy_only:
         return e2, h_packed
+
+    if dense_full:
+        return e2, h_packed + jnp.dot(af, coulomb.cool_d)
 
     f_hj = h_packed
     if coulomb.kkind_d.shape[0] > 0:

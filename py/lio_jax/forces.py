@@ -161,6 +161,7 @@ def _eval_point_charge_moments_and_grad_c(
         sub_exp = p_exp_np[idx_sub]
         sub_qm = q_mult35_np[idx_sub, :q_dim]
         dev_r_chunks: list[jax.Array] = []
+        chunk_spans: list[tuple[int, int]] = []
         for s0 in range(0, n_sub, b_blk):
             s1 = min(s0 + b_blk, n_sub)
             cur_b = s1 - s0
@@ -180,14 +181,21 @@ def _eval_point_charge_moments_and_grad_c(
                 r_sub, grc_sub = _grad_point_charges_hermite_gpu(l_ab_max, pos_j, exp_j, qm_j, rc_j, q_j)
                 acc_r = acc_r + r_sub.astype(jnp.float64)
                 dev_grad_c_accs[ci] = dev_grad_c_accs[ci] + grc_sub.astype(jnp.float64)
-            dev_r_chunks.append(acc_r[:cur_b])
+            dev_r_chunks.append(acc_r)
+            chunk_spans.append((s0, s1))
 
-        all_r_j = dev_r_chunks[0] if len(dev_r_chunks) == 1 else jnp.concatenate(dev_r_chunks, axis=0)
-        r_sum_out[idx_sub, :r_dim] = np.asarray(all_r_j, dtype=np.float64)
+        # Transfer fixed-shape chunks and slice tails in NumPy (zero variable-shape XLA slice/concat compiles!)
+        host_r_chunks = jax.device_get(dev_r_chunks)
+        for chunk_np, (s0, s1) in zip(host_r_chunks, chunk_spans):
+            r_sum_out[idx_sub[s0:s1], :r_dim] = np.asarray(chunk_np[: s1 - s0], dtype=np.float64)
 
-    grad_c_slices = [dev_grad_c_accs[ci][: c_chunks[ci][0]] for ci in range(len(c_chunks))]
-    all_grc_j = grad_c_slices[0] if len(grad_c_slices) == 1 else jnp.concatenate(grad_c_slices, axis=0)
-    return r_sum_out, np.asarray(all_grc_j, dtype=np.float64)
+    host_grad_c = jax.device_get(dev_grad_c_accs)
+    grad_rc_out = np.empty((n_c, 3), dtype=np.float64)
+    c_off = 0
+    for grc_np, (cur_c, _, _) in zip(host_grad_c, c_chunks):
+        grad_rc_out[c_off : c_off + cur_c] = np.asarray(grc_np[:cur_c], dtype=np.float64)
+        c_off += cur_c
+    return r_sum_out, grad_rc_out
 
 
 def _extract_shell_pair_weights(
@@ -1095,15 +1103,18 @@ def compute_ri_k_forces(
                         gb_acc = gb_acc + gb_j
                         dev_grc_accs[ci] = dev_grc_accs[ci] + gc_j
 
-                ga_out[s0:s1] = np.asarray(ga_acc[:cur_b], dtype=np.float64)
-                gb_out[s0:s1] = np.asarray(gb_acc[:cur_b], dtype=np.float64)
+                ga_out[s0:s1] = np.asarray(ga_acc, dtype=np.float64)[:cur_b]
+                gb_out[s0:s1] = np.asarray(gb_acc, dtype=np.float64)[:cur_b]
 
             np.add.at(grad, at_a_s, ga_out)
             np.add.at(grad, at_b_s, gb_out)
 
-    grc_slices = [dev_grc_accs[ci][: aux_chunks[ci][1]] for ci in range(len(aux_chunks))]
-    all_grc_j = grc_slices[0] if len(grc_slices) == 1 else jnp.concatenate(grc_slices, axis=0)
-    np.add.at(grad, atc_all_aux, np.asarray(all_grc_j, dtype=np.float64))
+    host_grc = jax.device_get(dev_grc_accs)
+    all_grc_np = np.concatenate(
+        [np.asarray(host_grc[ci], dtype=np.float64)[: aux_chunks[ci][1]] for ci in range(len(aux_chunks))],
+        axis=0,
+    )
+    np.add.at(grad, atc_all_aux, all_grc_np)
     return grad
 
 
@@ -1137,6 +1148,9 @@ def compute_all_forces(
     need_pe_mm_grad: bool = True,
     dft_groups_final: Any = None,
     exact_xc_grid_grad: bool = False,
+    prefer_gpu_3c: bool = False,
+    mo_occ_a: np.ndarray | None = None,
+    mo_occ_b: np.ndarray | None = None,
     timer: HierarchicalTimer | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute analytical gradients `(dxyzqm (natom, 3), dxyzcl (nsol, 3))` in Hartree/Bohr."""
@@ -1157,477 +1171,110 @@ def compute_all_forces(
         neg_w = neg_w + compute_dftu_pulay_matrix(hubbard_u_spec, rho_a, rho_b)
     z_f64 = iz.astype(np.float64)
 
-    # 1. QM Nuclear-Nuclear & QM-MM Nuclear Repulsion Gradients
-    if natom > 1:
-        diff = rqm[:, None, :] - rqm[None, :, :]
-        dist2 = np.sum(diff * diff, axis=-1)
-        np.fill_diagonal(dist2, 1.0)
-        inv_r3 = 1.0 / (dist2 * np.sqrt(dist2))
-        np.fill_diagonal(inv_r3, 0.0)
-        zz = z_f64[:, None] * z_f64[None, :]
-        dxyzqm += -np.sum((zz * inv_r3)[:, :, None] * diff, axis=1)
+    # Fast fused pure-GPU path for persistent MD/AMBER trajectories & zero-compile CUDA FFI (`s, p, 6d`)
+    use_fused_gpu = False
+    if polarizable_mm is None and (ao_basis.num_functions * coulomb.md > 4_000):
+        from .cuda_ffi import cuda_ffi_available
 
-    if has_mm:
-        assert rmm is not None and pc_mm is not None
-        for m0 in range(0, nsol, 4096):
-            m1 = min(m0 + 4096, nsol)
-            diff_qm_mm = rqm[:, None, :] - rmm[None, m0:m1, :]
-            d2_qm_mm = np.sum(diff_qm_mm * diff_qm_mm, axis=-1)
-            inv_r3_mm = 1.0 / (d2_qm_mm * np.sqrt(d2_qm_mm))
-            zq = z_f64[:, None] * pc_mm[None, m0:m1]
-            f_pair = (zq * inv_r3_mm)[:, :, None] * diff_qm_mm
-            dxyzqm += -np.sum(f_pair, axis=1)
-            dxyzcl[m0:m1] += np.sum(f_pair, axis=0)
+        if prefer_gpu_3c or (cuda_ffi_available() and not exact_xc_grid_grad):
+            from .gpu_integrals import can_use_gpu_integrals, eval_nonxc_forces_fused_gpu
 
-    # 2. 1e Overlap Pulay (`intSG`), Kinetic + QM Nuclear Attraction (`int1G`), & QM/MM (`intsolG`)
-    ao_grps = _shell_prims_by_l(ao_basis, rqm)
-    nuc_pos_parts: list[np.ndarray] = []
-    nuc_exp_parts: list[np.ndarray] = []
-    nuc_q35_parts: list[np.ndarray] = []
-    nuc_qx56_parts: list[np.ndarray] = []
-    nuc_qy56_parts: list[np.ndarray] = []
-    nuc_qz56_parts: list[np.ndarray] = []
-    nuc_ata_parts: list[np.ndarray] = []
-    nuc_atb_parts: list[np.ndarray] = []
-    nuc_mud2_parts: list[np.ndarray] = []
-    nuc_lab_parts: list[np.ndarray] = []
+            use_fused_gpu = can_use_gpu_integrals(ao_basis, aux_basis)
 
-    def _eval_pc_grad_hi_np(
-        l_ab: int,
-        p_pos_h: np.ndarray,
-        p_exp_h: np.ndarray,
-        q_e0_d: dict[tuple[int, int, int], np.ndarray],
-        q_dx_d: dict[tuple[int, int, int], np.ndarray],
-        q_dy_d: dict[tuple[int, int, int], np.ndarray],
-        q_dz_d: dict[tuple[int, int, int], np.ndarray],
-        r_chg: np.ndarray,
-        q_chg: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        gra_h = np.zeros((len(p_exp_h), 3), dtype=np.float64)
-        grc_per_b_h = np.zeros((len(p_exp_h), 3), dtype=np.float64)
-        grc_h = np.zeros((len(q_chg), 3), dtype=np.float64)
-        for c0 in range(0, len(q_chg), 128):
-            c1 = min(c0 + 128, len(q_chg))
-            rx = p_pos_h[:, None, 0] - r_chg[None, c0:c1, 0]
-            ry = p_pos_h[:, None, 1] - r_chg[None, c0:c1, 1]
-            rz = p_pos_h[:, None, 2] - r_chg[None, c0:c1, 2]
-            r_tab = hermite_r_3d_np(l_ab + 1, p_exp_h[:, None], rx, ry, rz)
-            qc = -q_chg[c0:c1]
-            for tuv, qx in q_dx_d.items():
-                gra_h[:, 0] += qx * (r_tab[tuv] @ qc)
-            for tuv, qy in q_dy_d.items():
-                gra_h[:, 1] += qy * (r_tab[tuv] @ qc)
-            for tuv, qz in q_dz_d.items():
-                gra_h[:, 2] += qz * (r_tab[tuv] @ qc)
-            for (t, u, v), q0 in q_e0_d.items():
-                rx_s = r_tab[(t + 1, u, v)]
-                ry_s = r_tab[(t, u + 1, v)]
-                rz_s = r_tab[(t, u, v + 1)]
-                grc_per_b_h[:, 0] -= q0 * (rx_s @ qc)
-                grc_per_b_h[:, 1] -= q0 * (ry_s @ qc)
-                grc_per_b_h[:, 2] -= q0 * (rz_s @ qc)
-                grc_h[c0:c1, 0] -= qc * (q0 @ rx_s)
-                grc_h[c0:c1, 1] -= qc * (q0 @ ry_s)
-                grc_h[c0:c1, 2] -= qc * (q0 @ rz_s)
-        grb_h = -(gra_h + grc_per_b_h)
-        return gra_h, grb_h, grc_h
-
-    for l_a in range(ao_basis.max_l + 1):
-        for l_b in range(l_a + 1):
-            ga, gb = ao_grps[l_a], ao_grps[l_b]
-            if ga["num_shells"] == 0 or gb["num_shells"] == 0:
-                continue
-            same_l = l_a == l_b
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
-            if len(pa_idx) == 0:
-                continue
-
-            ra_all = ga["prim_pos"][pa_idx]
-            rb_all = gb["prim_pos"][pb_idx]
-            al_all = ga["prim_exp"][pa_idx]
-            be_all = gb["prim_exp"][pb_idx]
-            p_all = al_all + be_all
-            inv_p_all = 1.0 / p_all
-            mu_d2_all = (al_all * be_all * inv_p_all) * np.sum((ra_all - rb_all) ** 2, axis=-1)
-            keep_45 = np.where(mu_d2_all < 45.0)[0]
-            num_p = len(keep_45)
-            if num_p == 0:
-                continue
-
-            deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
-            fa_starts = ga["shell_func_start"][sh_a]
-            fb_starts = gb["shell_func_start"][sh_b]
-            p_sp_all = _extract_shell_pair_weights(rho_tot, sh_a, sh_b, fa_starts, fb_starts, deg_a, deg_b, same_l)
-            w_sp_all = _extract_shell_pair_weights(neg_w, sh_a, sh_b, fa_starts, fb_starts, deg_a, deg_b, same_l)
-
-            sp_k = sp_id[keep_45]
-            pa_k = pa_idx[keep_45]
-            pb_k = pb_idx[keep_45]
-            ra = ra_all[keep_45]
-            rb = rb_all[keep_45]
-            al = al_all[keep_45]
-            be = be_all[keep_45]
-            ca = ga["prim_coef"][pa_k]
-            cb = gb["prim_coef"][pb_k]
-            at_a = ga["shell_atom"][sh_a][sp_k]
-            at_b = gb["shell_atom"][sh_b][sp_k]
-            p_prim = p_sp_all[sp_k]
-            w_prim = w_sp_all[sp_k]
-
-            p = p_all[keep_45]
-            inv_p = inv_p_all[keep_45]
-            inv_2p = 0.5 * inv_p
-            mu_d2 = mu_d2_all[keep_45]
-            kab = np.exp(-mu_d2)
-            p_pos = (al[:, None] * ra + be[:, None] * rb) * inv_p[:, None]
-
-            ex = hermite_e_1d_np(l_a + 1, l_b + 2, p_pos[:, 0] - ra[:, 0], p_pos[:, 0] - rb[:, 0], inv_2p)
-            ey = hermite_e_1d_np(l_a + 1, l_b + 2, p_pos[:, 1] - ra[:, 1], p_pos[:, 1] - rb[:, 1], inv_2p)
-            ez = hermite_e_1d_np(l_a + 1, l_b + 2, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], inv_2p)
-
-            zeros = np.zeros_like(p)
-            pref_st = ca * cb * kab * (PI32 / (p * np.sqrt(p)))
-            pref_v = ca * cb * kab * (2.0 * PI * inv_p)
-            scales_a = np.asarray(_comp_axial_scales(l_a, normalize), dtype=np.float64)
-            scales_b = np.asarray(_comp_axial_scales(l_b, normalize), dtype=np.float64)
-
-            def _da_1d(e_tab, ip: int, jp: int, t: int) -> np.ndarray:
-                res = 2.0 * al * e_tab.get((ip + 1, jp, t), zeros)
-                if ip >= 1:
-                    res = res - float(ip) * e_tab.get((ip - 1, jp, t), zeros)
-                return res
-
-            # 2a. Overlap Pulay + Kinetic Gradient (`dB = -dA`)
-            if timer is not None:
-                timer.start("Overlap gradients")
-            gra_st = np.zeros((num_p, 3), dtype=np.float64)
-            is_hi_1e = (l_a + l_b) > 4
-            q_mult35 = np.zeros((num_p, 35), dtype=np.float64) if not is_hi_1e else None
-            q_dax56 = np.zeros((num_p, 56), dtype=np.float64) if not is_hi_1e else None
-            q_day56 = np.zeros((num_p, 56), dtype=np.float64) if not is_hi_1e else None
-            q_daz56 = np.zeros((num_p, 56), dtype=np.float64) if not is_hi_1e else None
-            q_e0_hi: dict[tuple[int, int, int], np.ndarray] = {}
-            q_dx_hi: dict[tuple[int, int, int], np.ndarray] = {}
-            q_dy_hi: dict[tuple[int, int, int], np.ndarray] = {}
-            q_dz_hi: dict[tuple[int, int, int], np.ndarray] = {}
-
-            for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
-                sa = scales_a[idx_a]
-                for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
-                    sab = sa * scales_b[idx_b]
-                    w_s = w_prim[:, idx_a, idx_b] * pref_st * sab
-                    w_t = p_prim[:, idx_a, idx_b] * pref_st * sab
-                    w_v = p_prim[:, idx_a, idx_b] * pref_v * sab
-
-                    sx = ex.get((ix, jx, 0), zeros)
-                    sy = ey.get((iy, jy, 0), zeros)
-                    sz = ez.get((iz_p, jz, 0), zeros)
-                    dsx = _da_1d(ex, ix, jx, 0)
-                    dsy = _da_1d(ey, iy, jy, 0)
-                    dsz = _da_1d(ez, iz_p, jz, 0)
-
-                    sx_p2 = ex.get((ix, jx + 2, 0), zeros)
-                    sy_p2 = ey.get((iy, jy + 2, 0), zeros)
-                    sz_p2 = ez.get((iz_p, jz + 2, 0), zeros)
-                    sx_m2 = ex.get((ix, jx - 2, 0), zeros) if jx >= 2 else zeros
-                    sy_m2 = ey.get((iy, jy - 2, 0), zeros) if jy >= 2 else zeros
-                    sz_m2 = ez.get((iz_p, jz - 2, 0), zeros) if jz >= 2 else zeros
-
-                    dsx_p2 = _da_1d(ex, ix, jx + 2, 0)
-                    dsy_p2 = _da_1d(ey, iy, jy + 2, 0)
-                    dsz_p2 = _da_1d(ez, iz_p, jz + 2, 0)
-                    dsx_m2 = _da_1d(ex, ix, jx - 2, 0) if jx >= 2 else zeros
-                    dsy_m2 = _da_1d(ey, iy, jy - 2, 0) if jy >= 2 else zeros
-                    dsz_m2 = _da_1d(ez, iz_p, jz - 2, 0) if jz >= 2 else zeros
-
-                    tx = be * float(2 * jx + 1) * sx - 2.0 * (be * be) * sx_p2 - 0.5 * float(jx * (jx - 1)) * sx_m2
-                    ty = be * float(2 * jy + 1) * sy - 2.0 * (be * be) * sy_p2 - 0.5 * float(jy * (jy - 1)) * sy_m2
-                    tz = be * float(2 * jz + 1) * sz - 2.0 * (be * be) * sz_p2 - 0.5 * float(jz * (jz - 1)) * sz_m2
-
-                    dtx = be * float(2 * jx + 1) * dsx - 2.0 * (be * be) * dsx_p2 - 0.5 * float(jx * (jx - 1)) * dsx_m2
-                    dty = be * float(2 * jy + 1) * dsy - 2.0 * (be * be) * dsy_p2 - 0.5 * float(jy * (jy - 1)) * dsy_m2
-                    dtz = be * float(2 * jz + 1) * dsz - 2.0 * (be * be) * dsz_p2 - 0.5 * float(jz * (jz - 1)) * dsz_m2
-
-                    gra_st[:, 0] += w_s * (dsx * sy * sz) + w_t * (dtx * sy * sz + dsx * ty * sz + dsx * sy * tz)
-                    gra_st[:, 1] += w_s * (sx * dsy * sz) + w_t * (tx * dsy * sz + sx * dty * sz + sx * dsy * tz)
-                    gra_st[:, 2] += w_s * (sx * sy * dsz) + w_t * (tx * sy * dsz + sx * ty * dsz + sx * sy * dtz)
-
-                    # Accumulate Hermite moments for V_nuc & V_mm!
-                    if not is_hi_1e:
-                        assert q_mult35 is not None and q_dax56 is not None and q_day56 is not None and q_daz56 is not None
-                        for t in range(ix + jx + 2):
-                            ex0 = ex.get((ix, jx, t), zeros)
-                            dax = _da_1d(ex, ix, jx, t)
-                            for u in range(iy + jy + 2):
-                                if t + u > 5:
-                                    break
-                                ey0 = ey.get((iy, jy, u), zeros)
-                                day = _da_1d(ey, iy, jy, u)
-                                for v in range(iz_p + jz + 2):
-                                    if t + u + v > 5:
-                                        break
-                                    ez0 = ez.get((iz_p, jz, v), zeros)
-                                    daz = _da_1d(ez, iz_p, jz, v)
-                                    idx5 = TUV_INDEX_L5[(t, u, v)]
-                                    if t <= ix + jx and u <= iy + jy and v <= iz_p + jz:
-                                        q_mult35[:, TUV_INDEX_L4[(t, u, v)]] += w_v * ex0 * ey0 * ez0
-                                    if u <= iy + jy and v <= iz_p + jz:
-                                        q_dax56[:, idx5] += w_v * dax * ey0 * ez0
-                                    if t <= ix + jx and v <= iz_p + jz:
-                                        q_day56[:, idx5] += w_v * ex0 * day * ez0
-                                    if t <= ix + jx and u <= iy + jy:
-                                        q_daz56[:, idx5] += w_v * ex0 * ey0 * daz
-                    else:
-                        for t in range(ix + jx + 2):
-                            ex0 = ex.get((ix, jx, t), zeros)
-                            dax = _da_1d(ex, ix, jx, t)
-                            for u in range(iy + jy + 2):
-                                ey0 = ey.get((iy, jy, u), zeros)
-                                day = _da_1d(ey, iy, jy, u)
-                                for v in range(iz_p + jz + 2):
-                                    ez0 = ez.get((iz_p, jz, v), zeros)
-                                    daz = _da_1d(ez, iz_p, jz, v)
-                                    key = (t, u, v)
-                                    if t <= ix + jx and u <= iy + jy and v <= iz_p + jz:
-                                        val = w_v * ex0 * ey0 * ez0
-                                        q_e0_hi[key] = val if key not in q_e0_hi else (q_e0_hi[key] + val)
-                                    if u <= iy + jy and v <= iz_p + jz:
-                                        val = w_v * dax * ey0 * ez0
-                                        q_dx_hi[key] = val if key not in q_dx_hi else (q_dx_hi[key] + val)
-                                    if t <= ix + jx and v <= iz_p + jz:
-                                        val = w_v * ex0 * day * ez0
-                                        q_dy_hi[key] = val if key not in q_dy_hi else (q_dy_hi[key] + val)
-                                    if t <= ix + jx and u <= iy + jy:
-                                        val = w_v * ex0 * ey0 * daz
-                                        q_dz_hi[key] = val if key not in q_dz_hi else (q_dz_hi[key] + val)
-
-            np.add.at(dxyzqm, at_a, gra_st)
-            np.add.at(dxyzqm, at_b, -gra_st)
-            if timer is not None:
-                timer.pause("Overlap gradients")
-
-            if not is_hi_1e:
-                assert q_mult35 is not None and q_dax56 is not None and q_day56 is not None and q_daz56 is not None
-                nuc_pos_parts.append(p_pos)
-                nuc_exp_parts.append(p)
-                nuc_q35_parts.append(q_mult35)
-                nuc_qx56_parts.append(q_dax56)
-                nuc_qy56_parts.append(q_day56)
-                nuc_qz56_parts.append(q_daz56)
-                nuc_ata_parts.append(at_a)
-                nuc_atb_parts.append(at_b)
-                nuc_mud2_parts.append(mu_d2)
-                nuc_lab_parts.append(np.full(len(p), l_a + l_b, dtype=np.int32))
-            else:
-                gra_n, grb_n, grc_n = _eval_pc_grad_hi_np(
-                    l_a + l_b, p_pos, p, q_e0_hi, q_dx_hi, q_dy_hi, q_dz_hi, rqm, z_f64
-                )
-                np.add.at(dxyzqm, at_a, gra_n)
-                np.add.at(dxyzqm, at_b, grb_n)
-                dxyzqm += grc_n
-                if has_mm:
-                    assert rmm is not None and pc_mm is not None
-                    keep_mm = np.where(mu_d2 < rmax)[0]
-                    if len(keep_mm) > 0:
-                        gra_m, grb_m, grc_m = _eval_pc_grad_hi_np(
-                            l_a + l_b,
-                            p_pos[keep_mm],
-                            p[keep_mm],
-                            {k: v[keep_mm] for k, v in q_e0_hi.items()},
-                            {k: v[keep_mm] for k, v in q_dx_hi.items()},
-                            {k: v[keep_mm] for k, v in q_dy_hi.items()},
-                            {k: v[keep_mm] for k, v in q_dz_hi.items()},
-                            rmm,
-                            pc_mm,
-                        )
-                        np.add.at(dxyzqm, at_a[keep_mm], gra_m)
-                        np.add.at(dxyzqm, at_b[keep_mm], grb_m)
-                        dxyzcl += grc_m
-
-    if nuc_exp_parts:
-        all_p_pos = np.concatenate(nuc_pos_parts, axis=0)
-        all_p_exp = np.concatenate(nuc_exp_parts, axis=0)
-        all_q35 = np.concatenate(nuc_q35_parts, axis=0)
-        all_qx56 = np.concatenate(nuc_qx56_parts, axis=0)
-        all_qy56 = np.concatenate(nuc_qy56_parts, axis=0)
-        all_qz56 = np.concatenate(nuc_qz56_parts, axis=0)
-        all_ata_1e = np.concatenate(nuc_ata_parts, axis=0)
-        all_atb_1e = np.concatenate(nuc_atb_parts, axis=0)
-        all_mud2 = np.concatenate(nuc_mud2_parts, axis=0)
-        all_lab_1e = np.concatenate(nuc_lab_parts, axis=0)
-
-        # 2b. Batched QM Nuclear Attraction Gradients across all (l_a, l_b)
+    if use_fused_gpu:
         if timer is not None:
-            timer.start("Nuclear attraction gradients")
-        r56_nuc, grc_nuc = _eval_point_charge_moments_and_grad_c(
-            all_p_pos, all_p_exp, all_q35, rqm, z_f64, l_ab_np=all_lab_1e
+            timer.start("Coulomb+Exchange-correlation")
+            timer.start("Coulomb gradients")
+        p_packed_j = jnp.asarray(pack_lower_density(rho_tot), dtype=jnp.float64)
+        af_j = solve_g_metric(coulomb, compute_coulomb_rc(coulomb, p_packed_j))
+        dxyzqm, dxyzcl = eval_nonxc_forces_fused_gpu(
+            ao_basis,
+            aux_basis,
+            iz,
+            rqm,
+            rho_tot,
+            neg_w,
+            af_j,
+            rmm=rmm if has_mm else None,
+            pc_mm=pc_mm if has_mm else None,
+            rmax=rmax,
+            normalize=normalize,
         )
-        gra_vn = np.stack(
-            [
-                np.sum(all_qx56 * r56_nuc, axis=-1),
-                np.sum(all_qy56 * r56_nuc, axis=-1),
-                np.sum(all_qz56 * r56_nuc, axis=-1),
-            ],
-            axis=-1,
-        )
-        neg_grc_per_pair = np.stack(
-            [
-                np.sum(all_q35 * r56_nuc[:, SHIFT_X_L4_TO_L5], axis=-1),
-                np.sum(all_q35 * r56_nuc[:, SHIFT_Y_L4_TO_L5], axis=-1),
-                np.sum(all_q35 * r56_nuc[:, SHIFT_Z_L4_TO_L5], axis=-1),
-            ],
-            axis=-1,
-        )
-        grb_vn = -gra_vn + neg_grc_per_pair
-        np.add.at(dxyzqm, all_ata_1e, gra_vn)
-        np.add.at(dxyzqm, all_atb_1e, grb_vn)
-        dxyzqm += grc_nuc
-        if timer is not None:
-            timer.pause("Nuclear attraction gradients")
+    else:
+        # 1. QM Nuclear-Nuclear & QM-MM Nuclear Repulsion Gradients
+        if natom > 1:
+            diff = rqm[:, None, :] - rqm[None, :, :]
+            dist2 = np.sum(diff * diff, axis=-1)
+            np.fill_diagonal(dist2, 1.0)
+            inv_r3 = 1.0 / (dist2 * np.sqrt(dist2))
+            np.fill_diagonal(inv_r3, 0.0)
+            zz = z_f64[:, None] * z_f64[None, :]
+            dxyzqm += -np.sum((zz * inv_r3)[:, :, None] * diff, axis=1)
 
-        # 2c. Batched QM/MM Point-Charge Attraction Gradients across all (l_a, l_b)
         if has_mm:
             assert rmm is not None and pc_mm is not None
-            if timer is not None:
-                timer.start("QM/MM gradients")
-            keep = np.where(all_mud2 < rmax)[0]
-            if len(keep) > 0:
-                r56_mm, grc_mm = _eval_point_charge_moments_and_grad_c(
-                    all_p_pos[keep], all_p_exp[keep], all_q35[keep], rmm, pc_mm, l_ab_np=all_lab_1e[keep]
-                )
-                gra_mm = np.stack(
-                    [
-                        np.sum(all_qx56[keep] * r56_mm, axis=-1),
-                        np.sum(all_qy56[keep] * r56_mm, axis=-1),
-                        np.sum(all_qz56[keep] * r56_mm, axis=-1),
-                    ],
-                    axis=-1,
-                )
-                neg_grc_mm_pair = np.stack(
-                    [
-                        np.sum(all_q35[keep] * r56_mm[:, SHIFT_X_L4_TO_L5], axis=-1),
-                        np.sum(all_q35[keep] * r56_mm[:, SHIFT_Y_L4_TO_L5], axis=-1),
-                        np.sum(all_q35[keep] * r56_mm[:, SHIFT_Z_L4_TO_L5], axis=-1),
-                    ],
-                    axis=-1,
-                )
-                grb_mm = -gra_mm + neg_grc_mm_pair
-                np.add.at(dxyzqm, all_ata_1e[keep], gra_mm)
-                np.add.at(dxyzqm, all_atb_1e[keep], grb_mm)
-                dxyzcl += grc_mm
-            if timer is not None:
-                timer.pause("QM/MM gradients")
+            for m0 in range(0, nsol, 4096):
+                m1 = min(m0 + 4096, nsol)
+                diff_qm_mm = rqm[:, None, :] - rmm[None, m0:m1, :]
+                d2_qm_mm = np.sum(diff_qm_mm * diff_qm_mm, axis=-1)
+                inv_r3_mm = 1.0 / (d2_qm_mm * np.sqrt(d2_qm_mm))
+                zq = z_f64[:, None] * pc_mm[None, m0:m1]
+                f_pair = (zq * inv_r3_mm)[:, :, None] * diff_qm_mm
+                dxyzqm += -np.sum(f_pair, axis=1)
+                dxyzcl[m0:m1] += np.sum(f_pair, axis=0)
 
-    # 3. Auxiliary RI-J Coulomb Forces (`int2G` + `int3G_cou`)
-    if timer is not None:
-        timer.start("Coulomb+Exchange-correlation")
-        timer.start("Coulomb gradients")
+        # 2. 1e Overlap Pulay (`intSG`), Kinetic + QM Nuclear Attraction (`int1G`), & QM/MM (`intsolG`)
+        ao_grps = _shell_prims_by_l(ao_basis, rqm)
+        nuc_pos_parts: list[np.ndarray] = []
+        nuc_exp_parts: list[np.ndarray] = []
+        nuc_q35_parts: list[np.ndarray] = []
+        nuc_qx56_parts: list[np.ndarray] = []
+        nuc_qy56_parts: list[np.ndarray] = []
+        nuc_qz56_parts: list[np.ndarray] = []
+        nuc_ata_parts: list[np.ndarray] = []
+        nuc_atb_parts: list[np.ndarray] = []
+        nuc_mud2_parts: list[np.ndarray] = []
+        nuc_lab_parts: list[np.ndarray] = []
 
-    p_packed_j = jnp.asarray(pack_lower_density(rho_tot), dtype=jnp.float64)
-    rc_vec = compute_coulomb_rc(coulomb, p_packed_j)
-    af_np = np.asarray(solve_g_metric(coulomb, rc_vec), dtype=np.float64)
-
-    # 3a. 2-Center Metric Gradient (`int2G`: fast C/NumPy analytical Hermite shift, `< 8 ms`!)
-    m2c_sym = -0.5 * np.outer(af_np, af_np)
-    aux_grps = _shell_prims_by_l(aux_basis, rqm)
-    for l_a in range(aux_basis.max_l + 1):
-        for l_b in range(l_a + 1):
-            ga, gb = aux_grps[l_a], aux_grps[l_b]
-            if ga["num_shells"] == 0 or gb["num_shells"] == 0:
-                continue
-            same_l = l_a == l_b
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
-            if len(pa_idx) == 0:
-                continue
-            deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
-            fa_starts = ga["shell_func_start"][sh_a]
-            fb_starts = gb["shell_func_start"][sh_b]
-            m2c_sp = _extract_shell_pair_weights(m2c_sym, sh_a, sh_b, fa_starts, fb_starts, deg_a, deg_b, same_l)
-            m2c_prim = m2c_sp[sp_id]
-
-            ra = ga["prim_pos"][pa_idx]
-            rb = gb["prim_pos"][pb_idx]
-            al = ga["prim_exp"][pa_idx]
-            be = gb["prim_exp"][pb_idx]
-            ca = ga["prim_coef"][pa_idx]
-            cb = gb["prim_coef"][pb_idx]
-            at_a = ga["shell_atom"][sh_a][sp_id]
-            at_b = gb["shell_atom"][sh_b][sp_id]
-
-            ea = hermite_e_single_center_1d_np(l_a, 0.5 / al)
-            eb = hermite_e_single_center_1d_np(l_b, 0.5 / be)
-            apb = al + be
-            eta = (al * be) / apb
-            rab = ra - rb
-            r_tab = hermite_r_3d_np(l_a + l_b + 1, eta, rab[:, 0], rab[:, 1], rab[:, 2])
-            pref = ca * cb * (PI5 / (al * be * np.sqrt(apb)))
-            scales_a = np.asarray(_comp_axial_scales(l_a, normalize), dtype=np.float64)
-            scales_b = np.asarray(_comp_axial_scales(l_b, normalize), dtype=np.float64)
-
-            gra_2c = np.zeros((len(pa_idx), 3), dtype=np.float64)
-            for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
-                sa = scales_a[idx_a]
-                for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
-                    w_ab = m2c_prim[:, idx_a, idx_b] * pref * (sa * scales_b[idx_b])
-                    for t in range(ix + 1):
-                        eat = ea.get((ix, t))
-                        if eat is None:
-                            continue
-                        for u in range(iy + 1):
-                            eau = ea.get((iy, u))
-                            if eau is None:
-                                continue
-                            for v in range(iz_p + 1):
-                                eav = ea.get((iz_p, v))
-                                if eav is None:
-                                    continue
-                                ea_tuv = eat * eau * eav
-                                for tp in range(jx + 1):
-                                    ebtp = eb.get((jx, tp))
-                                    if ebtp is None:
-                                        continue
-                                    for up in range(jy + 1):
-                                        ebup = eb.get((jy, up))
-                                        if ebup is None:
-                                            continue
-                                        for vp in range(jz + 1):
-                                            ebvp = eb.get((jz, vp))
-                                            if ebvp is None:
-                                                continue
-                                            sign = -1.0 if ((tp + up + vp) & 1) else 1.0
-                                            w_term = w_ab * sign * ea_tuv * ebtp * ebup * ebvp
-                                            tt, uu, vv = t + tp, u + up, v + vp
-                                            gra_2c[:, 0] += w_term * r_tab[(tt + 1, uu, vv)]
-                                            gra_2c[:, 1] += w_term * r_tab[(tt, uu + 1, vv)]
-                                            gra_2c[:, 2] += w_term * r_tab[(tt, uu, vv + 1)]
-
-            np.add.at(dxyzqm, at_a, gra_2c)
-            np.add.at(dxyzqm, at_b, -gra_2c)
-
-    # 3b. 3-Center RI-J Gradient (`int3G_cou`: CPU fast-path for small systems, ONE unified GPU kernel for large!)
-    diff_at = rqm[:, None, :] - rqm[None, :, :]
-    d2_at = np.sum(diff_at * diff_at, axis=-1)
-    atmin = ao_basis.atmin
-    mu_at = (atmin[:, None] * atmin[None, :]) / (atmin[:, None] + atmin[None, :])
-    neighbor_atoms = (mu_at * d2_at) < rmax
-
-    use_cpu_3c_g = ((ao_basis.num_functions * coulomb.md) <= 25_000) or (ao_basis.max_l > 2) or (aux_basis.max_l > 2)
-
-    if use_cpu_3c_g:
-        aux_c_np = {}
-        for l_c in range(aux_basis.max_l + 1):
-            gc = aux_grps[l_c]
-            if gc["num_shells"] > 0:
-                deg_c = ANG_DEG[l_c]
-                c0 = int(gc["shell_func_start"][0])
-                af_sh = af_np[c0 : c0 + gc["num_shells"] * deg_c].reshape(gc["num_shells"], deg_c)
-                aux_c_np[l_c] = (
-                    gc["shell_atom"][gc["prim_local_sh"]],
-                    gc["prim_pos"],
-                    gc["prim_exp"],
-                    gc["prim_coef"],
-                    af_sh[gc["prim_local_sh"]],
-                )
+        def _eval_pc_grad_hi_np(
+            l_ab: int,
+            p_pos_h: np.ndarray,
+            p_exp_h: np.ndarray,
+            q_e0_d: dict[tuple[int, int, int], np.ndarray],
+            q_dx_d: dict[tuple[int, int, int], np.ndarray],
+            q_dy_d: dict[tuple[int, int, int], np.ndarray],
+            q_dz_d: dict[tuple[int, int, int], np.ndarray],
+            r_chg: np.ndarray,
+            q_chg: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            gra_h = np.zeros((len(p_exp_h), 3), dtype=np.float64)
+            grc_per_b_h = np.zeros((len(p_exp_h), 3), dtype=np.float64)
+            grc_h = np.zeros((len(q_chg), 3), dtype=np.float64)
+            for c0 in range(0, len(q_chg), 128):
+                c1 = min(c0 + 128, len(q_chg))
+                rx = p_pos_h[:, None, 0] - r_chg[None, c0:c1, 0]
+                ry = p_pos_h[:, None, 1] - r_chg[None, c0:c1, 1]
+                rz = p_pos_h[:, None, 2] - r_chg[None, c0:c1, 2]
+                r_tab = hermite_r_3d_np(l_ab + 1, p_exp_h[:, None], rx, ry, rz)
+                qc = -q_chg[c0:c1]
+                for tuv, qx in q_dx_d.items():
+                    gra_h[:, 0] += qx * (r_tab[tuv] @ qc)
+                for tuv, qy in q_dy_d.items():
+                    gra_h[:, 1] += qy * (r_tab[tuv] @ qc)
+                for tuv, qz in q_dz_d.items():
+                    gra_h[:, 2] += qz * (r_tab[tuv] @ qc)
+                for (t, u, v), q0 in q_e0_d.items():
+                    rx_s = r_tab[(t + 1, u, v)]
+                    ry_s = r_tab[(t, u + 1, v)]
+                    rz_s = r_tab[(t, u, v + 1)]
+                    grc_per_b_h[:, 0] -= q0 * (rx_s @ qc)
+                    grc_per_b_h[:, 1] -= q0 * (ry_s @ qc)
+                    grc_per_b_h[:, 2] -= q0 * (rz_s @ qc)
+                    grc_h[c0:c1, 0] -= qc * (q0 @ rx_s)
+                    grc_h[c0:c1, 1] -= qc * (q0 @ ry_s)
+                    grc_h[c0:c1, 2] -= qc * (q0 @ rz_s)
+            grb_h = -(gra_h + grc_per_b_h)
+            return gra_h, grb_h, grc_h
 
         for l_a in range(ao_basis.max_l + 1):
             for l_b in range(l_a + 1):
@@ -1635,311 +1282,722 @@ def compute_all_forces(
                 if ga["num_shells"] == 0 or gb["num_shells"] == 0:
                     continue
                 same_l = l_a == l_b
-                na, nb = ga["num_shells"], gb["num_shells"]
-                ia, ib = np.tril_indices(na) if same_l else tuple(x.ravel() for x in np.meshgrid(np.arange(na), np.arange(nb), indexing="ij"))
-                keep_sp = neighbor_atoms[ga["shell_atom"][ia], gb["shell_atom"][ib]]
-                allowed_sp = np.stack([ia[keep_sp], ib[keep_sp]], axis=-1).astype(np.int32)
-                if len(allowed_sp) == 0:
+                pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
+                if len(pa_idx) == 0:
                     continue
-                pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l, allowed_shell_pairs=allowed_sp)
-                ra_all, rb_all = ga["prim_pos"][pa_idx], gb["prim_pos"][pb_idx]
-                al_all, be_all = ga["prim_exp"][pa_idx], gb["prim_exp"][pb_idx]
-                ca_all, cb_all = ga["prim_coef"][pa_idx], gb["prim_coef"][pb_idx]
-                rab = ra_all - rb_all
-                rexp = (al_all * be_all / (al_all + be_all)) * np.sum(rab * rab, axis=-1)
-                sel = np.where(rexp < rmax)[0]
-                if len(sel) == 0:
-                    continue
-                deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
-                p_sp = _extract_shell_pair_weights(
-                    rho_tot, sh_a, sh_b, ga["shell_func_start"][sh_a], gb["shell_func_start"][sh_b], deg_a, deg_b, same_l
-                )
-                at_a_s = ga["shell_atom"][sh_a][sp_id[sel]]
-                at_b_s = gb["shell_atom"][sh_b][sp_id[sel]]
-                p_s = p_sp[sp_id[sel]]
 
-                for _, (at_c, rc_c, gam_c, cc_c, af_c) in aux_c_np.items():
-                    pass
-                for l_c, (at_c, rc_c, gam_c, cc_c, af_c) in aux_c_np.items():
-                    gra_3, grb_3, grc_3 = _grad_3c_analytic_np(
-                        l_a, l_b, l_c, normalize,
-                        ra_all[sel], rb_all[sel], al_all[sel], be_all[sel], ca_all[sel], cb_all[sel],
-                        p_s, rc_c, gam_c, cc_c, af_c,
-                    )
-                    np.add.at(dxyzqm, at_a_s, gra_3)
-                    np.add.at(dxyzqm, at_b_s, grb_3)
-                    np.add.at(dxyzqm, at_c, grc_3)
-    else:
-        # Large system (`03_fosfatoQMMM`, `13_Heme`): pack ALL aux primitives into `(K_tot, 10)`
-        # and ALL AO primitive pairs into `(N_tot, 35/56)` and run ONE SINGLE UNIFIED GPU KERNEL!
-        tuv_c_idx = {
-            (tp, up, tot - tp - up): idx
-            for idx, (tot, tp, up) in enumerate(
-                (tot, tp, up) for tot in range(3) for tp in range(tot + 1) for up in range(tot - tp + 1)
-            )
-        }
-        # Pack aux primitives separately for l_c == 0 (1 Hermite term!) vs l_c in (1, 2) (10 terms)
-        aux_by_bucket: dict[int, tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray]]] = {
-            0: ([], [], [], [], []),
-            2: ([], [], [], [], []),
-        }
-        for l_c in (0, 1, 2):
-            gc = aux_grps[l_c]
-            if gc["num_shells"] == 0:
-                continue
-            deg_c = ANG_DEG[l_c]
-            c0 = int(gc["shell_func_start"][0])
-            af_sh = af_np[c0 : c0 + gc["num_shells"] * deg_c].reshape(gc["num_shells"], deg_c)
-            af_p = af_sh[gc["prim_local_sh"]]
-            gam_p = gc["prim_exp"]
-            ec_p = hermite_e_single_center_1d_np(l_c, 0.5 / gam_p)
-            scales_c = _comp_axial_scales(l_c, normalize)
-            b_key = 0 if l_c == 0 else 2
-            q_dim_c = 1 if b_key == 0 else 10
-            q_ec = np.zeros((len(gam_p), q_dim_c), dtype=np.float64)
-            for idx_c, (kx, ky, kz) in enumerate(CARTESIAN_POWERS[l_c]):
-                w_c = af_p[:, idx_c] * scales_c[idx_c]
-                for tp in range(kx + 1):
-                    ectp = ec_p.get((kx, tp))
-                    if ectp is None:
-                        continue
-                    for up in range(ky + 1):
-                        ecup = ec_p.get((ky, up))
-                        if ecup is None:
-                            continue
-                        for vp in range(kz + 1):
-                            ecvp = ec_p.get((kz, vp))
-                            if ecvp is None:
-                                continue
-                            sign = -1.0 if ((tp + up + vp) & 1) else 1.0
-                            q_ec[:, tuv_c_idx[(tp, up, vp)]] += sign * w_c * ectp * ecup * ecvp
-            rl, gl, cl, al_c, ql = aux_by_bucket[b_key]
-            rl.append(gc["prim_pos"])
-            gl.append(gam_p)
-            cl.append(gc["prim_coef"])
-            al_c.append(gc["shell_atom"][gc["prim_local_sh"]])
-            ql.append(q_ec)
-
-        # Pad each aux bucket to multiple of 512 so GPU kernels compile ONCE per (l_ab_max, l_c_max)!
-        k_blk = 512
-        aux_chunks = []
-        atc_ordered_parts: list[np.ndarray] = []
-        for l_c_max in (0, 2):
-            rl, gl, cl, al_c, ql = aux_by_bucket[l_c_max]
-            if not rl:
-                continue
-            rc_b = np.concatenate(rl, axis=0)
-            gam_b = np.concatenate(gl, axis=0)
-            cc_b = np.concatenate(cl, axis=0)
-            atc_b = np.concatenate(al_c, axis=0)
-            qec_b = np.concatenate(ql, axis=0)
-            atc_ordered_parts.append(atc_b)
-            q_dim_c = 1 if l_c_max == 0 else 10
-            k_tot_b = len(gam_b)
-            for k0 in range(0, k_tot_b, k_blk):
-                k1 = min(k0 + k_blk, k_tot_b)
-                cur_k = k1 - k0
-                rc_p = np.zeros((k_blk, 3), dtype=np.float64)
-                rc_p[:cur_k] = rc_b[k0:k1]
-                gm_p = np.ones(k_blk, dtype=np.float64)
-                gm_p[:cur_k] = gam_b[k0:k1]
-                cc_p = np.zeros(k_blk, dtype=np.float64)
-                cc_p[:cur_k] = cc_b[k0:k1]
-                qe_p = np.zeros((k_blk, q_dim_c), dtype=np.float64)
-                qe_p[:cur_k] = qec_b[k0:k1]
-                aux_chunks.append((l_c_max, cur_k, jnp.asarray(rc_p), jnp.asarray(gm_p), jnp.asarray(cc_p), jnp.asarray(qe_p)))
-        atc_all_aux = np.concatenate(atc_ordered_parts, axis=0)
-
-        p_pos_parts, p_exp_parts, prefb_parts = [], [], []
-        qe0_parts, qdx_parts, qdy_parts, qdz_parts = [], [], [], []
-        ata_parts, atb_parts, rexp_parts, lab_parts = [], [], [], []
-
-        for l_a in (0, 1, 2):
-            for l_b in range(l_a + 1):
-                ga, gb = ao_grps[l_a], ao_grps[l_b]
-                if ga["num_shells"] == 0 or gb["num_shells"] == 0:
-                    continue
-                same_l = l_a == l_b
-                na, nb = ga["num_shells"], gb["num_shells"]
-                ia, ib = np.tril_indices(na) if same_l else tuple(x.ravel() for x in np.meshgrid(np.arange(na), np.arange(nb), indexing="ij"))
-                keep_sp = neighbor_atoms[ga["shell_atom"][ia], gb["shell_atom"][ib]]
-                allowed_sp = np.stack([ia[keep_sp], ib[keep_sp]], axis=-1).astype(np.int32)
-                if len(allowed_sp) == 0:
-                    continue
-                pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l, allowed_shell_pairs=allowed_sp)
-                ra_all, rb_all = ga["prim_pos"][pa_idx], gb["prim_pos"][pb_idx]
-                al_all, be_all = ga["prim_exp"][pa_idx], gb["prim_exp"][pb_idx]
-                ca_all, cb_all = ga["prim_coef"][pa_idx], gb["prim_coef"][pb_idx]
-                rab = ra_all - rb_all
-                rexp = (al_all * be_all / (al_all + be_all)) * np.sum(rab * rab, axis=-1)
-                sel = np.where(rexp < rmax)[0]
-                if len(sel) == 0:
+                ra_all = ga["prim_pos"][pa_idx]
+                rb_all = gb["prim_pos"][pb_idx]
+                al_all = ga["prim_exp"][pa_idx]
+                be_all = gb["prim_exp"][pb_idx]
+                p_all = al_all + be_all
+                inv_p_all = 1.0 / p_all
+                mu_d2_all = (al_all * be_all * inv_p_all) * np.sum((ra_all - rb_all) ** 2, axis=-1)
+                keep_45 = np.where(mu_d2_all < 45.0)[0]
+                num_p = len(keep_45)
+                if num_p == 0:
                     continue
 
                 deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
-                p_sp = _extract_shell_pair_weights(
-                    rho_tot, sh_a, sh_b, ga["shell_func_start"][sh_a], gb["shell_func_start"][sh_b], deg_a, deg_b, same_l
-                )
-                ra, rb = ra_all[sel], rb_all[sel]
-                al, be = al_all[sel], be_all[sel]
-                ca, cb = ca_all[sel], cb_all[sel]
-                p_s = p_sp[sp_id[sel]]
+                fa_starts = ga["shell_func_start"][sh_a]
+                fb_starts = gb["shell_func_start"][sh_b]
+                p_sp_all = _extract_shell_pair_weights(rho_tot, sh_a, sh_b, fa_starts, fb_starts, deg_a, deg_b, same_l)
+                w_sp_all = _extract_shell_pair_weights(neg_w, sh_a, sh_b, fa_starts, fb_starts, deg_a, deg_b, same_l)
 
-                p = al + be
-                inv_p = 1.0 / p
+                sp_k = sp_id[keep_45]
+                pa_k = pa_idx[keep_45]
+                pb_k = pb_idx[keep_45]
+                ra = ra_all[keep_45]
+                rb = rb_all[keep_45]
+                al = al_all[keep_45]
+                be = be_all[keep_45]
+                ca = ga["prim_coef"][pa_k]
+                cb = gb["prim_coef"][pb_k]
+                at_a = ga["shell_atom"][sh_a][sp_k]
+                at_b = gb["shell_atom"][sh_b][sp_k]
+                p_prim = p_sp_all[sp_k]
+                w_prim = w_sp_all[sp_k]
+
+                p = p_all[keep_45]
+                inv_p = inv_p_all[keep_45]
                 inv_2p = 0.5 * inv_p
-                kab = np.exp(-(al * be * inv_p) * np.sum((ra - rb) ** 2, axis=-1))
+                mu_d2 = mu_d2_all[keep_45]
+                kab = np.exp(-mu_d2)
                 p_pos = (al[:, None] * ra + be[:, None] * rb) * inv_p[:, None]
 
-                ex = hermite_e_1d_np(l_a + 1, l_b, p_pos[:, 0] - ra[:, 0], p_pos[:, 0] - rb[:, 0], inv_2p)
-                ey = hermite_e_1d_np(l_a + 1, l_b, p_pos[:, 1] - ra[:, 1], p_pos[:, 1] - rb[:, 1], inv_2p)
-                ez = hermite_e_1d_np(l_a + 1, l_b, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], inv_2p)
-                zeros = np.zeros_like(p)
-                scales_a = _comp_axial_scales(l_a, normalize)
-                scales_b = _comp_axial_scales(l_b, normalize)
+                ex = hermite_e_1d_np(l_a + 1, l_b + 2, p_pos[:, 0] - ra[:, 0], p_pos[:, 0] - rb[:, 0], inv_2p)
+                ey = hermite_e_1d_np(l_a + 1, l_b + 2, p_pos[:, 1] - ra[:, 1], p_pos[:, 1] - rb[:, 1], inv_2p)
+                ez = hermite_e_1d_np(l_a + 1, l_b + 2, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], inv_2p)
 
-                def _da_s(e_tab, ip: int, jp: int, t: int) -> np.ndarray:
+                zeros = np.zeros_like(p)
+                pref_st = ca * cb * kab * (PI32 / (p * np.sqrt(p)))
+                pref_v = ca * cb * kab * (2.0 * PI * inv_p)
+                scales_a = np.asarray(_comp_axial_scales(l_a, normalize), dtype=np.float64)
+                scales_b = np.asarray(_comp_axial_scales(l_b, normalize), dtype=np.float64)
+
+                def _da_1d(e_tab, ip: int, jp: int, t: int) -> np.ndarray:
                     res = 2.0 * al * e_tab.get((ip + 1, jp, t), zeros)
                     if ip >= 1:
                         res = res - float(ip) * e_tab.get((ip - 1, jp, t), zeros)
                     return res
 
-                qe0 = np.zeros((len(sel), 35), dtype=np.float64)
-                qdx = np.zeros((len(sel), 56), dtype=np.float64)
-                qdy = np.zeros((len(sel), 56), dtype=np.float64)
-                qdz = np.zeros((len(sel), 56), dtype=np.float64)
+                # 2a. Overlap Pulay + Kinetic Gradient (`dB = -dA`)
+                if timer is not None:
+                    timer.start("Overlap gradients")
+                gra_st = np.zeros((num_p, 3), dtype=np.float64)
+                is_hi_1e = (l_a + l_b) > 4
+                q_mult35 = np.zeros((num_p, 35), dtype=np.float64) if not is_hi_1e else None
+                q_dax56 = np.zeros((num_p, 56), dtype=np.float64) if not is_hi_1e else None
+                q_day56 = np.zeros((num_p, 56), dtype=np.float64) if not is_hi_1e else None
+                q_daz56 = np.zeros((num_p, 56), dtype=np.float64) if not is_hi_1e else None
+                q_e0_hi: dict[tuple[int, int, int], np.ndarray] = {}
+                q_dx_hi: dict[tuple[int, int, int], np.ndarray] = {}
+                q_dy_hi: dict[tuple[int, int, int], np.ndarray] = {}
+                q_dz_hi: dict[tuple[int, int, int], np.ndarray] = {}
+
                 for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
                     sa = scales_a[idx_a]
                     for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
-                        w_ab = p_s[:, idx_a, idx_b] * (sa * scales_b[idx_b])
-                        for t in range(ix + jx + 2):
-                            ex0 = ex.get((ix, jx, t), zeros)
-                            dax = _da_s(ex, ix, jx, t)
-                            for u in range(iy + jy + 2):
-                                if t + u > 5:
-                                    break
-                                ey0 = ey.get((iy, jy, u), zeros)
-                                day = _da_s(ey, iy, jy, u)
-                                for v in range(iz_p + jz + 2):
-                                    if t + u + v > 5:
+                        sab = sa * scales_b[idx_b]
+                        w_s = w_prim[:, idx_a, idx_b] * pref_st * sab
+                        w_t = p_prim[:, idx_a, idx_b] * pref_st * sab
+                        w_v = p_prim[:, idx_a, idx_b] * pref_v * sab
+
+                        sx = ex.get((ix, jx, 0), zeros)
+                        sy = ey.get((iy, jy, 0), zeros)
+                        sz = ez.get((iz_p, jz, 0), zeros)
+                        dsx = _da_1d(ex, ix, jx, 0)
+                        dsy = _da_1d(ey, iy, jy, 0)
+                        dsz = _da_1d(ez, iz_p, jz, 0)
+
+                        sx_p2 = ex.get((ix, jx + 2, 0), zeros)
+                        sy_p2 = ey.get((iy, jy + 2, 0), zeros)
+                        sz_p2 = ez.get((iz_p, jz + 2, 0), zeros)
+                        sx_m2 = ex.get((ix, jx - 2, 0), zeros) if jx >= 2 else zeros
+                        sy_m2 = ey.get((iy, jy - 2, 0), zeros) if jy >= 2 else zeros
+                        sz_m2 = ez.get((iz_p, jz - 2, 0), zeros) if jz >= 2 else zeros
+
+                        dsx_p2 = _da_1d(ex, ix, jx + 2, 0)
+                        dsy_p2 = _da_1d(ey, iy, jy + 2, 0)
+                        dsz_p2 = _da_1d(ez, iz_p, jz + 2, 0)
+                        dsx_m2 = _da_1d(ex, ix, jx - 2, 0) if jx >= 2 else zeros
+                        dsy_m2 = _da_1d(ey, iy, jy - 2, 0) if jy >= 2 else zeros
+                        dsz_m2 = _da_1d(ez, iz_p, jz - 2, 0) if jz >= 2 else zeros
+
+                        tx = be * float(2 * jx + 1) * sx - 2.0 * (be * be) * sx_p2 - 0.5 * float(jx * (jx - 1)) * sx_m2
+                        ty = be * float(2 * jy + 1) * sy - 2.0 * (be * be) * sy_p2 - 0.5 * float(jy * (jy - 1)) * sy_m2
+                        tz = be * float(2 * jz + 1) * sz - 2.0 * (be * be) * sz_p2 - 0.5 * float(jz * (jz - 1)) * sz_m2
+
+                        dtx = be * float(2 * jx + 1) * dsx - 2.0 * (be * be) * dsx_p2 - 0.5 * float(jx * (jx - 1)) * dsx_m2
+                        dty = be * float(2 * jy + 1) * dsy - 2.0 * (be * be) * dsy_p2 - 0.5 * float(jy * (jy - 1)) * dsy_m2
+                        dtz = be * float(2 * jz + 1) * dsz - 2.0 * (be * be) * dsz_p2 - 0.5 * float(jz * (jz - 1)) * dsz_m2
+
+                        gra_st[:, 0] += w_s * (dsx * sy * sz) + w_t * (dtx * sy * sz + dsx * ty * sz + dsx * sy * tz)
+                        gra_st[:, 1] += w_s * (sx * dsy * sz) + w_t * (tx * dsy * sz + sx * dty * sz + sx * dsy * tz)
+                        gra_st[:, 2] += w_s * (sx * sy * dsz) + w_t * (tx * sy * dsz + sx * ty * dsz + sx * sy * dtz)
+
+                        # Accumulate Hermite moments for V_nuc & V_mm!
+                        if not is_hi_1e:
+                            assert q_mult35 is not None and q_dax56 is not None and q_day56 is not None and q_daz56 is not None
+                            for t in range(ix + jx + 2):
+                                ex0 = ex.get((ix, jx, t), zeros)
+                                dax = _da_1d(ex, ix, jx, t)
+                                for u in range(iy + jy + 2):
+                                    if t + u > 5:
                                         break
-                                    ez0 = ez.get((iz_p, jz, v), zeros)
-                                    daz = _da_s(ez, iz_p, jz, v)
-                                    idx5 = TUV_INDEX_L5[(t, u, v)]
-                                    if t <= ix + jx and u <= iy + jy and v <= iz_p + jz:
-                                        qe0[:, TUV_INDEX_L4[(t, u, v)]] += w_ab * ex0 * ey0 * ez0
-                                    if u <= iy + jy and v <= iz_p + jz:
-                                        qdx[:, idx5] += w_ab * dax * ey0 * ez0
-                                    if t <= ix + jx and v <= iz_p + jz:
-                                        qdy[:, idx5] += w_ab * ex0 * day * ez0
-                                    if t <= ix + jx and u <= iy + jy:
-                                        qdz[:, idx5] += w_ab * ex0 * ey0 * daz
+                                    ey0 = ey.get((iy, jy, u), zeros)
+                                    day = _da_1d(ey, iy, jy, u)
+                                    for v in range(iz_p + jz + 2):
+                                        if t + u + v > 5:
+                                            break
+                                        ez0 = ez.get((iz_p, jz, v), zeros)
+                                        daz = _da_1d(ez, iz_p, jz, v)
+                                        idx5 = TUV_INDEX_L5[(t, u, v)]
+                                        if t <= ix + jx and u <= iy + jy and v <= iz_p + jz:
+                                            q_mult35[:, TUV_INDEX_L4[(t, u, v)]] += w_v * ex0 * ey0 * ez0
+                                        if u <= iy + jy and v <= iz_p + jz:
+                                            q_dax56[:, idx5] += w_v * dax * ey0 * ez0
+                                        if t <= ix + jx and v <= iz_p + jz:
+                                            q_day56[:, idx5] += w_v * ex0 * day * ez0
+                                        if t <= ix + jx and u <= iy + jy:
+                                            q_daz56[:, idx5] += w_v * ex0 * ey0 * daz
+                        else:
+                            for t in range(ix + jx + 2):
+                                ex0 = ex.get((ix, jx, t), zeros)
+                                dax = _da_1d(ex, ix, jx, t)
+                                for u in range(iy + jy + 2):
+                                    ey0 = ey.get((iy, jy, u), zeros)
+                                    day = _da_1d(ey, iy, jy, u)
+                                    for v in range(iz_p + jz + 2):
+                                        ez0 = ez.get((iz_p, jz, v), zeros)
+                                        daz = _da_1d(ez, iz_p, jz, v)
+                                        key = (t, u, v)
+                                        if t <= ix + jx and u <= iy + jy and v <= iz_p + jz:
+                                            val = w_v * ex0 * ey0 * ez0
+                                            q_e0_hi[key] = val if key not in q_e0_hi else (q_e0_hi[key] + val)
+                                        if u <= iy + jy and v <= iz_p + jz:
+                                            val = w_v * dax * ey0 * ez0
+                                            q_dx_hi[key] = val if key not in q_dx_hi else (q_dx_hi[key] + val)
+                                        if t <= ix + jx and v <= iz_p + jz:
+                                            val = w_v * ex0 * day * ez0
+                                            q_dy_hi[key] = val if key not in q_dy_hi else (q_dy_hi[key] + val)
+                                        if t <= ix + jx and u <= iy + jy:
+                                            val = w_v * ex0 * ey0 * daz
+                                            q_dz_hi[key] = val if key not in q_dz_hi else (q_dz_hi[key] + val)
 
-                p_pos_parts.append(p_pos)
-                p_exp_parts.append(p)
-                prefb_parts.append(ca * cb * kab * PI5 * inv_p)
-                qe0_parts.append(qe0)
-                qdx_parts.append(qdx)
-                qdy_parts.append(qdy)
-                qdz_parts.append(qdz)
-                ata_parts.append(ga["shell_atom"][sh_a][sp_id[sel]])
-                atb_parts.append(gb["shell_atom"][sh_b][sp_id[sel]])
-                rexp_parts.append(rexp[sel])
-                lab_parts.append(np.full(len(sel), l_a + l_b, dtype=np.int32))
+                np.add.at(dxyzqm, at_a, gra_st)
+                np.add.at(dxyzqm, at_b, -gra_st)
+                if timer is not None:
+                    timer.pause("Overlap gradients")
 
-        if p_exp_parts:
-            all_pos = np.concatenate(p_pos_parts, axis=0)
-            all_exp = np.concatenate(p_exp_parts, axis=0)
-            all_prb = np.concatenate(prefb_parts, axis=0)
-            all_qe0 = np.concatenate(qe0_parts, axis=0)
-            all_qdx = np.concatenate(qdx_parts, axis=0)
-            all_qdy = np.concatenate(qdy_parts, axis=0)
-            all_qdz = np.concatenate(qdz_parts, axis=0)
-            all_ata = np.concatenate(ata_parts, axis=0)
-            all_atb = np.concatenate(atb_parts, axis=0)
-            all_rexp = np.concatenate(rexp_parts, axis=0)
-            all_lab = np.concatenate(lab_parts, axis=0)
+                if not is_hi_1e:
+                    assert q_mult35 is not None and q_dax56 is not None and q_day56 is not None and q_daz56 is not None
+                    nuc_pos_parts.append(p_pos)
+                    nuc_exp_parts.append(p)
+                    nuc_q35_parts.append(q_mult35)
+                    nuc_qx56_parts.append(q_dax56)
+                    nuc_qy56_parts.append(q_day56)
+                    nuc_qz56_parts.append(q_daz56)
+                    nuc_ata_parts.append(at_a)
+                    nuc_atb_parts.append(at_b)
+                    nuc_mud2_parts.append(mu_d2)
+                    nuc_lab_parts.append(np.full(len(p), l_a + l_b, dtype=np.int32))
+                else:
+                    gra_n, grb_n, grc_n = _eval_pc_grad_hi_np(
+                        l_a + l_b, p_pos, p, q_e0_hi, q_dx_hi, q_dy_hi, q_dz_hi, rqm, z_f64
+                    )
+                    np.add.at(dxyzqm, at_a, gra_n)
+                    np.add.at(dxyzqm, at_b, grb_n)
+                    dxyzqm += grc_n
+                    if has_mm:
+                        assert rmm is not None and pc_mm is not None
+                        keep_mm = np.where(mu_d2 < rmax)[0]
+                        if len(keep_mm) > 0:
+                            gra_m, grb_m, grc_m = _eval_pc_grad_hi_np(
+                                l_a + l_b,
+                                p_pos[keep_mm],
+                                p[keep_mm],
+                                {k: v[keep_mm] for k, v in q_e0_hi.items()},
+                                {k: v[keep_mm] for k, v in q_dx_hi.items()},
+                                {k: v[keep_mm] for k, v in q_dy_hi.items()},
+                                {k: v[keep_mm] for k, v in q_dz_hi.items()},
+                                rmm,
+                                pc_mm,
+                            )
+                            np.add.at(dxyzqm, at_a[keep_mm], gra_m)
+                            np.add.at(dxyzqm, at_b[keep_mm], grb_m)
+                            dxyzcl += grc_m
 
-            aux_chunks_f32 = [
-                (
-                    l_c_max, ck,
-                    rc_j.astype(jnp.float32),
-                    gm_j.astype(jnp.float32),
-                    cc_j.astype(jnp.float32),
-                    qec_j.astype(jnp.float32),
-                )
-                for (l_c_max, ck, rc_j, gm_j, cc_j, qec_j) in aux_chunks
-            ]
+        if nuc_exp_parts:
+            all_p_pos = np.concatenate(nuc_pos_parts, axis=0)
+            all_p_exp = np.concatenate(nuc_exp_parts, axis=0)
+            all_q35 = np.concatenate(nuc_q35_parts, axis=0)
+            all_qx56 = np.concatenate(nuc_qx56_parts, axis=0)
+            all_qy56 = np.concatenate(nuc_qy56_parts, axis=0)
+            all_qz56 = np.concatenate(nuc_qz56_parts, axis=0)
+            all_ata_1e = np.concatenate(nuc_ata_parts, axis=0)
+            all_atb_1e = np.concatenate(nuc_atb_parts, axis=0)
+            all_mud2 = np.concatenate(nuc_mud2_parts, axis=0)
+            all_lab_1e = np.concatenate(nuc_lab_parts, axis=0)
 
-            dev_grc_accs = [jnp.zeros((k_blk, 3), dtype=jnp.float64) for _ in aux_chunks]
+            # 2b. Batched QM Nuclear Attraction Gradients across all (l_a, l_b)
+            if timer is not None:
+                timer.start("Nuclear attraction gradients")
+            r56_nuc, grc_nuc = _eval_point_charge_moments_and_grad_c(
+                all_p_pos, all_p_exp, all_q35, rqm, z_f64, l_ab_np=all_lab_1e
+            )
+            gra_vn = np.stack(
+                [
+                    np.sum(all_qx56 * r56_nuc, axis=-1),
+                    np.sum(all_qy56 * r56_nuc, axis=-1),
+                    np.sum(all_qz56 * r56_nuc, axis=-1),
+                ],
+                axis=-1,
+            )
+            neg_grc_per_pair = np.stack(
+                [
+                    np.sum(all_q35 * r56_nuc[:, SHIFT_X_L4_TO_L5], axis=-1),
+                    np.sum(all_q35 * r56_nuc[:, SHIFT_Y_L4_TO_L5], axis=-1),
+                    np.sum(all_q35 * r56_nuc[:, SHIFT_Z_L4_TO_L5], axis=-1),
+                ],
+                axis=-1,
+            )
+            grb_vn = -gra_vn + neg_grc_per_pair
+            np.add.at(dxyzqm, all_ata_1e, gra_vn)
+            np.add.at(dxyzqm, all_atb_1e, grb_vn)
+            dxyzqm += grc_nuc
+            if timer is not None:
+                timer.pause("Nuclear attraction gradients")
 
-            def _eval_3c_grad_subset(mask_sub: np.ndarray, l_ab_max: int, use_f32: bool) -> None:
-                idx_sub = np.where(mask_sub)[0]
-                if len(idx_sub) == 0:
-                    return
-                np_dt = np.float32 if use_f32 else np.float64
-                j_dt = jnp.float32 if use_f32 else jnp.float64
-                chunks_aux = aux_chunks_f32 if use_f32 else aux_chunks
-                q0_dim = 10 if l_ab_max == 2 else 35
-                qd_dim = 20 if l_ab_max == 2 else 56
-                sub_pos = all_pos[idx_sub]
-                sub_exp = all_exp[idx_sub]
-                sub_prb = all_prb[idx_sub]
-                sub_qe0 = all_qe0[idx_sub, :q0_dim]
-                sub_qdx = all_qdx[idx_sub, :qd_dim]
-                sub_qdy = all_qdy[idx_sub, :qd_dim]
-                sub_qdz = all_qdz[idx_sub, :qd_dim]
-                sub_ata = all_ata[idx_sub]
-                sub_atb = all_atb[idx_sub]
+            # 2c. Batched QM/MM Point-Charge Attraction Gradients across all (l_a, l_b)
+            if has_mm:
+                assert rmm is not None and pc_mm is not None
+                if timer is not None:
+                    timer.start("QM/MM gradients")
+                keep = np.where(all_mud2 < rmax)[0]
+                if len(keep) > 0:
+                    r56_mm, grc_mm = _eval_point_charge_moments_and_grad_c(
+                        all_p_pos[keep], all_p_exp[keep], all_q35[keep], rmm, pc_mm, l_ab_np=all_lab_1e[keep]
+                    )
+                    gra_mm = np.stack(
+                        [
+                            np.sum(all_qx56[keep] * r56_mm, axis=-1),
+                            np.sum(all_qy56[keep] * r56_mm, axis=-1),
+                            np.sum(all_qz56[keep] * r56_mm, axis=-1),
+                        ],
+                        axis=-1,
+                    )
+                    neg_grc_mm_pair = np.stack(
+                        [
+                            np.sum(all_q35[keep] * r56_mm[:, SHIFT_X_L4_TO_L5], axis=-1),
+                            np.sum(all_q35[keep] * r56_mm[:, SHIFT_Y_L4_TO_L5], axis=-1),
+                            np.sum(all_q35[keep] * r56_mm[:, SHIFT_Z_L4_TO_L5], axis=-1),
+                        ],
+                        axis=-1,
+                    )
+                    grb_mm = -gra_mm + neg_grc_mm_pair
+                    np.add.at(dxyzqm, all_ata_1e[keep], gra_mm)
+                    np.add.at(dxyzqm, all_atb_1e[keep], grb_mm)
+                    dxyzcl += grc_mm
+                if timer is not None:
+                    timer.pause("QM/MM gradients")
 
-                b_blk = 1024
-                n_tot_b = len(idx_sub)
-                dev_ga_chunks: list[jax.Array] = []
-                dev_gb_chunks: list[jax.Array] = []
-                for s0 in range(0, n_tot_b, b_blk):
-                    s1 = min(s0 + b_blk, n_tot_b)
-                    cur_b = s1 - s0
-                    pos_p = np.zeros((b_blk, 3), dtype=np_dt); pos_p[:cur_b] = sub_pos[s0:s1]
-                    exp_p = np.ones(b_blk, dtype=np_dt); exp_p[:cur_b] = sub_exp[s0:s1]
-                    prb_p = np.zeros(b_blk, dtype=np_dt); prb_p[:cur_b] = sub_prb[s0:s1]
-                    qe0_p = np.zeros((b_blk, q0_dim), dtype=np_dt); qe0_p[:cur_b] = sub_qe0[s0:s1]
-                    qdx_p = np.zeros((b_blk, qd_dim), dtype=np_dt); qdx_p[:cur_b] = sub_qdx[s0:s1]
-                    qdy_p = np.zeros((b_blk, qd_dim), dtype=np_dt); qdy_p[:cur_b] = sub_qdy[s0:s1]
-                    qdz_p = np.zeros((b_blk, qd_dim), dtype=np_dt); qdz_p[:cur_b] = sub_qdz[s0:s1]
+        # 3. Auxiliary RI-J Coulomb Forces (`int2G` + `int3G_cou`)
+        if timer is not None:
+            timer.start("Coulomb+Exchange-correlation")
+            timer.start("Coulomb gradients")
 
-                    pos_j = jnp.asarray(pos_p, dtype=j_dt)
-                    exp_j = jnp.asarray(exp_p, dtype=j_dt)
-                    prb_j = jnp.asarray(prb_p, dtype=j_dt)
-                    qe0_j = jnp.asarray(qe0_p, dtype=j_dt)
-                    qdx_j = jnp.asarray(qdx_p, dtype=j_dt)
-                    qdy_j = jnp.asarray(qdy_p, dtype=j_dt)
-                    qdz_j = jnp.asarray(qdz_p, dtype=j_dt)
+        p_packed_j = jnp.asarray(pack_lower_density(rho_tot), dtype=jnp.float64)
+        rc_vec = compute_coulomb_rc(coulomb, p_packed_j)
+        af_np = np.asarray(solve_g_metric(coulomb, rc_vec), dtype=np.float64)
 
-                    ga_acc = jnp.zeros((b_blk, 3), dtype=jnp.float64)
-                    gb_acc = jnp.zeros((b_blk, 3), dtype=jnp.float64)
-                    for ci, (l_c_max, _, rc_j, gm_j, cc_j, qec_j) in enumerate(chunks_aux):
-                        ga_j, gb_j, gc_j = _grad_3c_unified_hermite_gpu(
-                            l_ab_max, l_c_max, pos_j, exp_j, prb_j, qe0_j, qdx_j, qdy_j, qdz_j, rc_j, gm_j, cc_j, qec_j
+        # 3a. 2-Center Metric Gradient (`int2G`: fast C/NumPy analytical Hermite shift, `< 8 ms`!)
+        m2c_sym = -0.5 * np.outer(af_np, af_np)
+        aux_grps = _shell_prims_by_l(aux_basis, rqm)
+        for l_a in range(aux_basis.max_l + 1):
+            for l_b in range(l_a + 1):
+                ga, gb = aux_grps[l_a], aux_grps[l_b]
+                if ga["num_shells"] == 0 or gb["num_shells"] == 0:
+                    continue
+                same_l = l_a == l_b
+                pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
+                if len(pa_idx) == 0:
+                    continue
+                deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
+                fa_starts = ga["shell_func_start"][sh_a]
+                fb_starts = gb["shell_func_start"][sh_b]
+                m2c_sp = _extract_shell_pair_weights(m2c_sym, sh_a, sh_b, fa_starts, fb_starts, deg_a, deg_b, same_l)
+                m2c_prim = m2c_sp[sp_id]
+
+                ra = ga["prim_pos"][pa_idx]
+                rb = gb["prim_pos"][pb_idx]
+                al = ga["prim_exp"][pa_idx]
+                be = gb["prim_exp"][pb_idx]
+                ca = ga["prim_coef"][pa_idx]
+                cb = gb["prim_coef"][pb_idx]
+                at_a = ga["shell_atom"][sh_a][sp_id]
+                at_b = gb["shell_atom"][sh_b][sp_id]
+
+                ea = hermite_e_single_center_1d_np(l_a, 0.5 / al)
+                eb = hermite_e_single_center_1d_np(l_b, 0.5 / be)
+                apb = al + be
+                eta = (al * be) / apb
+                rab = ra - rb
+                r_tab = hermite_r_3d_np(l_a + l_b + 1, eta, rab[:, 0], rab[:, 1], rab[:, 2])
+                pref = ca * cb * (PI5 / (al * be * np.sqrt(apb)))
+                scales_a = np.asarray(_comp_axial_scales(l_a, normalize), dtype=np.float64)
+                scales_b = np.asarray(_comp_axial_scales(l_b, normalize), dtype=np.float64)
+
+                gra_2c = np.zeros((len(pa_idx), 3), dtype=np.float64)
+                for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
+                    sa = scales_a[idx_a]
+                    for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
+                        w_ab = m2c_prim[:, idx_a, idx_b] * pref * (sa * scales_b[idx_b])
+                        for t in range(ix + 1):
+                            eat = ea.get((ix, t))
+                            if eat is None:
+                                continue
+                            for u in range(iy + 1):
+                                eau = ea.get((iy, u))
+                                if eau is None:
+                                    continue
+                                for v in range(iz_p + 1):
+                                    eav = ea.get((iz_p, v))
+                                    if eav is None:
+                                        continue
+                                    ea_tuv = eat * eau * eav
+                                    for tp in range(jx + 1):
+                                        ebtp = eb.get((jx, tp))
+                                        if ebtp is None:
+                                            continue
+                                        for up in range(jy + 1):
+                                            ebup = eb.get((jy, up))
+                                            if ebup is None:
+                                                continue
+                                            for vp in range(jz + 1):
+                                                ebvp = eb.get((jz, vp))
+                                                if ebvp is None:
+                                                    continue
+                                                sign = -1.0 if ((tp + up + vp) & 1) else 1.0
+                                                w_term = w_ab * sign * ea_tuv * ebtp * ebup * ebvp
+                                                tt, uu, vv = t + tp, u + up, v + vp
+                                                gra_2c[:, 0] += w_term * r_tab[(tt + 1, uu, vv)]
+                                                gra_2c[:, 1] += w_term * r_tab[(tt, uu + 1, vv)]
+                                                gra_2c[:, 2] += w_term * r_tab[(tt, uu, vv + 1)]
+
+                np.add.at(dxyzqm, at_a, gra_2c)
+                np.add.at(dxyzqm, at_b, -gra_2c)
+
+        # 3b. 3-Center RI-J Gradient (`int3G_cou`: CPU fast-path for small systems, ONE unified GPU kernel for large!)
+        diff_at = rqm[:, None, :] - rqm[None, :, :]
+        d2_at = np.sum(diff_at * diff_at, axis=-1)
+        atmin = ao_basis.atmin
+        mu_at = (atmin[:, None] * atmin[None, :]) / (atmin[:, None] + atmin[None, :])
+        neighbor_atoms = (mu_at * d2_at) < rmax
+
+        use_cpu_3c_g = (
+            ((ao_basis.num_functions * coulomb.md) <= (4_000 if prefer_gpu_3c else 25_000))
+            or (ao_basis.max_l > 2)
+            or (aux_basis.max_l > 2)
+        )
+
+        if use_cpu_3c_g:
+            aux_c_np = {}
+            for l_c in range(aux_basis.max_l + 1):
+                gc = aux_grps[l_c]
+                if gc["num_shells"] > 0:
+                    deg_c = ANG_DEG[l_c]
+                    c0 = int(gc["shell_func_start"][0])
+                    af_sh = af_np[c0 : c0 + gc["num_shells"] * deg_c].reshape(gc["num_shells"], deg_c)
+                    aux_c_np[l_c] = (
+                        gc["shell_atom"][gc["prim_local_sh"]],
+                        gc["prim_pos"],
+                        gc["prim_exp"],
+                        gc["prim_coef"],
+                        af_sh[gc["prim_local_sh"]],
+                    )
+
+            for l_a in range(ao_basis.max_l + 1):
+                for l_b in range(l_a + 1):
+                    ga, gb = ao_grps[l_a], ao_grps[l_b]
+                    if ga["num_shells"] == 0 or gb["num_shells"] == 0:
+                        continue
+                    same_l = l_a == l_b
+                    na, nb = ga["num_shells"], gb["num_shells"]
+                    ia, ib = np.tril_indices(na) if same_l else tuple(x.ravel() for x in np.meshgrid(np.arange(na), np.arange(nb), indexing="ij"))
+                    keep_sp = neighbor_atoms[ga["shell_atom"][ia], gb["shell_atom"][ib]]
+                    allowed_sp = np.stack([ia[keep_sp], ib[keep_sp]], axis=-1).astype(np.int32)
+                    if len(allowed_sp) == 0:
+                        continue
+                    pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l, allowed_shell_pairs=allowed_sp)
+                    ra_all, rb_all = ga["prim_pos"][pa_idx], gb["prim_pos"][pb_idx]
+                    al_all, be_all = ga["prim_exp"][pa_idx], gb["prim_exp"][pb_idx]
+                    ca_all, cb_all = ga["prim_coef"][pa_idx], gb["prim_coef"][pb_idx]
+                    rab = ra_all - rb_all
+                    rexp = (al_all * be_all / (al_all + be_all)) * np.sum(rab * rab, axis=-1)
+                    sel = np.where(rexp < rmax)[0]
+                    if len(sel) == 0:
+                        continue
+                    deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
+                    p_sp = _extract_shell_pair_weights(
+                        rho_tot, sh_a, sh_b, ga["shell_func_start"][sh_a], gb["shell_func_start"][sh_b], deg_a, deg_b, same_l
+                    )
+                    at_a_s = ga["shell_atom"][sh_a][sp_id[sel]]
+                    at_b_s = gb["shell_atom"][sh_b][sp_id[sel]]
+                    p_s = p_sp[sp_id[sel]]
+
+                    for _, (at_c, rc_c, gam_c, cc_c, af_c) in aux_c_np.items():
+                        pass
+                    for l_c, (at_c, rc_c, gam_c, cc_c, af_c) in aux_c_np.items():
+                        gra_3, grb_3, grc_3 = _grad_3c_analytic_np(
+                            l_a, l_b, l_c, normalize,
+                            ra_all[sel], rb_all[sel], al_all[sel], be_all[sel], ca_all[sel], cb_all[sel],
+                            p_s, rc_c, gam_c, cc_c, af_c,
                         )
-                        ga_acc = ga_acc + ga_j
-                        gb_acc = gb_acc + gb_j
-                        dev_grc_accs[ci] = dev_grc_accs[ci] + gc_j
-                    dev_ga_chunks.append(ga_acc[:cur_b])
-                    dev_gb_chunks.append(gb_acc[:cur_b])
+                        np.add.at(dxyzqm, at_a_s, gra_3)
+                        np.add.at(dxyzqm, at_b_s, grb_3)
+                        np.add.at(dxyzqm, at_c, grc_3)
+        else:
+            # Large system (`03_fosfatoQMMM`, `13_Heme`): pack ALL aux primitives into `(K_tot, 10)`
+            # and ALL AO primitive pairs into `(N_tot, 35/56)` and run ONE SINGLE UNIFIED GPU KERNEL!
+            tuv_c_idx = {
+                (tp, up, tot - tp - up): idx
+                for idx, (tot, tp, up) in enumerate(
+                    (tot, tp, up) for tot in range(3) for tp in range(tot + 1) for up in range(tot - tp + 1)
+                )
+            }
+            # Pack aux primitives separately for l_c == 0 (1 Hermite term!) vs l_c in (1, 2) (10 terms)
+            aux_by_bucket: dict[int, tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray]]] = {
+                0: ([], [], [], [], []),
+                2: ([], [], [], [], []),
+            }
+            for l_c in (0, 1, 2):
+                gc = aux_grps[l_c]
+                if gc["num_shells"] == 0:
+                    continue
+                deg_c = ANG_DEG[l_c]
+                c0 = int(gc["shell_func_start"][0])
+                af_sh = af_np[c0 : c0 + gc["num_shells"] * deg_c].reshape(gc["num_shells"], deg_c)
+                af_p = af_sh[gc["prim_local_sh"]]
+                gam_p = gc["prim_exp"]
+                ec_p = hermite_e_single_center_1d_np(l_c, 0.5 / gam_p)
+                scales_c = _comp_axial_scales(l_c, normalize)
+                b_key = 0 if l_c == 0 else 2
+                q_dim_c = 1 if b_key == 0 else 10
+                q_ec = np.zeros((len(gam_p), q_dim_c), dtype=np.float64)
+                for idx_c, (kx, ky, kz) in enumerate(CARTESIAN_POWERS[l_c]):
+                    w_c = af_p[:, idx_c] * scales_c[idx_c]
+                    for tp in range(kx + 1):
+                        ectp = ec_p.get((kx, tp))
+                        if ectp is None:
+                            continue
+                        for up in range(ky + 1):
+                            ecup = ec_p.get((ky, up))
+                            if ecup is None:
+                                continue
+                            for vp in range(kz + 1):
+                                ecvp = ec_p.get((kz, vp))
+                                if ecvp is None:
+                                    continue
+                                sign = -1.0 if ((tp + up + vp) & 1) else 1.0
+                                q_ec[:, tuv_c_idx[(tp, up, vp)]] += sign * w_c * ectp * ecup * ecvp
+                rl, gl, cl, al_c, ql = aux_by_bucket[b_key]
+                rl.append(gc["prim_pos"])
+                gl.append(gam_p)
+                cl.append(gc["prim_coef"])
+                al_c.append(gc["shell_atom"][gc["prim_local_sh"]])
+                ql.append(q_ec)
 
-                all_ga_j = dev_ga_chunks[0] if len(dev_ga_chunks) == 1 else jnp.concatenate(dev_ga_chunks, axis=0)
-                all_gb_j = dev_gb_chunks[0] if len(dev_gb_chunks) == 1 else jnp.concatenate(dev_gb_chunks, axis=0)
-                np.add.at(dxyzqm, sub_ata, np.asarray(all_ga_j, dtype=np.float64))
-                np.add.at(dxyzqm, sub_atb, np.asarray(all_gb_j, dtype=np.float64))
+            # Pad each aux bucket to multiple of 512 so GPU kernels compile ONCE per (l_ab_max, l_c_max)!
+            k_blk = 512
+            aux_chunks = []
+            atc_ordered_parts: list[np.ndarray] = []
+            for l_c_max in (0, 2):
+                rl, gl, cl, al_c, ql = aux_by_bucket[l_c_max]
+                if not rl:
+                    continue
+                rc_b = np.concatenate(rl, axis=0)
+                gam_b = np.concatenate(gl, axis=0)
+                cc_b = np.concatenate(cl, axis=0)
+                atc_b = np.concatenate(al_c, axis=0)
+                qec_b = np.concatenate(ql, axis=0)
+                atc_ordered_parts.append(atc_b)
+                q_dim_c = 1 if l_c_max == 0 else 10
+                k_tot_b = len(gam_b)
+                for k0 in range(0, k_tot_b, k_blk):
+                    k1 = min(k0 + k_blk, k_tot_b)
+                    cur_k = k1 - k0
+                    rc_p = np.zeros((k_blk, 3), dtype=np.float64)
+                    rc_p[:cur_k] = rc_b[k0:k1]
+                    gm_p = np.ones(k_blk, dtype=np.float64)
+                    gm_p[:cur_k] = gam_b[k0:k1]
+                    cc_p = np.zeros(k_blk, dtype=np.float64)
+                    cc_p[:cur_k] = cc_b[k0:k1]
+                    qe_p = np.zeros((k_blk, q_dim_c), dtype=np.float64)
+                    qe_p[:cur_k] = qec_b[k0:k1]
+                    aux_chunks.append((l_c_max, cur_k, jnp.asarray(rc_p), jnp.asarray(gm_p), jnp.asarray(cc_p), jnp.asarray(qe_p)))
+            atc_all_aux = np.concatenate(atc_ordered_parts, axis=0)
 
-            # Bucketed by l_ab <= 2 (500 GEMVs, l_max=5) vs > 2 (1610 GEMVs, l_max=7) + l_c=0/2, exact FP32 + FP64 acc!
-            is_low = all_lab <= 2
-            _eval_3c_grad_subset(is_low, l_ab_max=2, use_f32=True)
-            _eval_3c_grad_subset(~is_low, l_ab_max=4, use_f32=True)
+            p_pos_parts, p_exp_parts, prefb_parts = [], [], []
+            qe0_parts, qdx_parts, qdy_parts, qdz_parts = [], [], [], []
+            ata_parts, atb_parts, rexp_parts, lab_parts = [], [], [], []
 
-            grc_slices = [dev_grc_accs[ci][: aux_chunks[ci][1]] for ci in range(len(aux_chunks))]
-            all_grc_j = grc_slices[0] if len(grc_slices) == 1 else jnp.concatenate(grc_slices, axis=0)
-            np.add.at(dxyzqm, atc_all_aux, np.asarray(all_grc_j, dtype=np.float64))
+            for l_a in (0, 1, 2):
+                for l_b in range(l_a + 1):
+                    ga, gb = ao_grps[l_a], ao_grps[l_b]
+                    if ga["num_shells"] == 0 or gb["num_shells"] == 0:
+                        continue
+                    same_l = l_a == l_b
+                    na, nb = ga["num_shells"], gb["num_shells"]
+                    ia, ib = np.tril_indices(na) if same_l else tuple(x.ravel() for x in np.meshgrid(np.arange(na), np.arange(nb), indexing="ij"))
+                    keep_sp = neighbor_atoms[ga["shell_atom"][ia], gb["shell_atom"][ib]]
+                    allowed_sp = np.stack([ia[keep_sp], ib[keep_sp]], axis=-1).astype(np.int32)
+                    if len(allowed_sp) == 0:
+                        continue
+                    pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l, allowed_shell_pairs=allowed_sp)
+                    ra_all, rb_all = ga["prim_pos"][pa_idx], gb["prim_pos"][pb_idx]
+                    al_all, be_all = ga["prim_exp"][pa_idx], gb["prim_exp"][pb_idx]
+                    ca_all, cb_all = ga["prim_coef"][pa_idx], gb["prim_coef"][pb_idx]
+                    rab = ra_all - rb_all
+                    rexp = (al_all * be_all / (al_all + be_all)) * np.sum(rab * rab, axis=-1)
+                    sel = np.where(rexp < rmax)[0]
+                    if len(sel) == 0:
+                        continue
+
+                    deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
+                    p_sp = _extract_shell_pair_weights(
+                        rho_tot, sh_a, sh_b, ga["shell_func_start"][sh_a], gb["shell_func_start"][sh_b], deg_a, deg_b, same_l
+                    )
+                    ra, rb = ra_all[sel], rb_all[sel]
+                    al, be = al_all[sel], be_all[sel]
+                    ca, cb = ca_all[sel], cb_all[sel]
+                    p_s = p_sp[sp_id[sel]]
+
+                    p = al + be
+                    inv_p = 1.0 / p
+                    inv_2p = 0.5 * inv_p
+                    kab = np.exp(-(al * be * inv_p) * np.sum((ra - rb) ** 2, axis=-1))
+                    p_pos = (al[:, None] * ra + be[:, None] * rb) * inv_p[:, None]
+
+                    ex = hermite_e_1d_np(l_a + 1, l_b, p_pos[:, 0] - ra[:, 0], p_pos[:, 0] - rb[:, 0], inv_2p)
+                    ey = hermite_e_1d_np(l_a + 1, l_b, p_pos[:, 1] - ra[:, 1], p_pos[:, 1] - rb[:, 1], inv_2p)
+                    ez = hermite_e_1d_np(l_a + 1, l_b, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], inv_2p)
+                    zeros = np.zeros_like(p)
+                    scales_a = _comp_axial_scales(l_a, normalize)
+                    scales_b = _comp_axial_scales(l_b, normalize)
+
+                    def _da_s(e_tab, ip: int, jp: int, t: int) -> np.ndarray:
+                        res = 2.0 * al * e_tab.get((ip + 1, jp, t), zeros)
+                        if ip >= 1:
+                            res = res - float(ip) * e_tab.get((ip - 1, jp, t), zeros)
+                        return res
+
+                    qe0 = np.zeros((len(sel), 35), dtype=np.float64)
+                    qdx = np.zeros((len(sel), 56), dtype=np.float64)
+                    qdy = np.zeros((len(sel), 56), dtype=np.float64)
+                    qdz = np.zeros((len(sel), 56), dtype=np.float64)
+                    for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
+                        sa = scales_a[idx_a]
+                        for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
+                            w_ab = p_s[:, idx_a, idx_b] * (sa * scales_b[idx_b])
+                            for t in range(ix + jx + 2):
+                                ex0 = ex.get((ix, jx, t), zeros)
+                                dax = _da_s(ex, ix, jx, t)
+                                for u in range(iy + jy + 2):
+                                    if t + u > 5:
+                                        break
+                                    ey0 = ey.get((iy, jy, u), zeros)
+                                    day = _da_s(ey, iy, jy, u)
+                                    for v in range(iz_p + jz + 2):
+                                        if t + u + v > 5:
+                                            break
+                                        ez0 = ez.get((iz_p, jz, v), zeros)
+                                        daz = _da_s(ez, iz_p, jz, v)
+                                        idx5 = TUV_INDEX_L5[(t, u, v)]
+                                        if t <= ix + jx and u <= iy + jy and v <= iz_p + jz:
+                                            qe0[:, TUV_INDEX_L4[(t, u, v)]] += w_ab * ex0 * ey0 * ez0
+                                        if u <= iy + jy and v <= iz_p + jz:
+                                            qdx[:, idx5] += w_ab * dax * ey0 * ez0
+                                        if t <= ix + jx and v <= iz_p + jz:
+                                            qdy[:, idx5] += w_ab * ex0 * day * ez0
+                                        if t <= ix + jx and u <= iy + jy:
+                                            qdz[:, idx5] += w_ab * ex0 * ey0 * daz
+
+                    p_pos_parts.append(p_pos)
+                    p_exp_parts.append(p)
+                    prefb_parts.append(ca * cb * kab * PI5 * inv_p)
+                    qe0_parts.append(qe0)
+                    qdx_parts.append(qdx)
+                    qdy_parts.append(qdy)
+                    qdz_parts.append(qdz)
+                    ata_parts.append(ga["shell_atom"][sh_a][sp_id[sel]])
+                    atb_parts.append(gb["shell_atom"][sh_b][sp_id[sel]])
+                    rexp_parts.append(rexp[sel])
+                    lab_parts.append(np.full(len(sel), l_a + l_b, dtype=np.int32))
+
+            if p_exp_parts:
+                all_pos = np.concatenate(p_pos_parts, axis=0)
+                all_exp = np.concatenate(p_exp_parts, axis=0)
+                all_prb = np.concatenate(prefb_parts, axis=0)
+                all_qe0 = np.concatenate(qe0_parts, axis=0)
+                all_qdx = np.concatenate(qdx_parts, axis=0)
+                all_qdy = np.concatenate(qdy_parts, axis=0)
+                all_qdz = np.concatenate(qdz_parts, axis=0)
+                all_ata = np.concatenate(ata_parts, axis=0)
+                all_atb = np.concatenate(atb_parts, axis=0)
+                all_rexp = np.concatenate(rexp_parts, axis=0)
+                all_lab = np.concatenate(lab_parts, axis=0)
+
+                aux_chunks_f32 = [
+                    (
+                        l_c_max, ck,
+                        rc_j.astype(jnp.float32),
+                        gm_j.astype(jnp.float32),
+                        cc_j.astype(jnp.float32),
+                        qec_j.astype(jnp.float32),
+                    )
+                    for (l_c_max, ck, rc_j, gm_j, cc_j, qec_j) in aux_chunks
+                ]
+
+                dev_grc_accs = [jnp.zeros((k_blk, 3), dtype=jnp.float64) for _ in aux_chunks]
+
+                def _eval_3c_grad_subset(mask_sub: np.ndarray, l_ab_max: int, use_f32: bool) -> None:
+                    idx_sub = np.where(mask_sub)[0]
+                    if len(idx_sub) == 0:
+                        return
+                    np_dt = np.float32 if use_f32 else np.float64
+                    j_dt = jnp.float32 if use_f32 else jnp.float64
+                    chunks_aux = aux_chunks_f32 if use_f32 else aux_chunks
+                    q0_dim = 10 if l_ab_max == 2 else 35
+                    qd_dim = 20 if l_ab_max == 2 else 56
+                    sub_pos = all_pos[idx_sub]
+                    sub_exp = all_exp[idx_sub]
+                    sub_prb = all_prb[idx_sub]
+                    sub_qe0 = all_qe0[idx_sub, :q0_dim]
+                    sub_qdx = all_qdx[idx_sub, :qd_dim]
+                    sub_qdy = all_qdy[idx_sub, :qd_dim]
+                    sub_qdz = all_qdz[idx_sub, :qd_dim]
+                    sub_ata = all_ata[idx_sub]
+                    sub_atb = all_atb[idx_sub]
+
+                    b_blk = 1024
+                    n_tot_b = len(idx_sub)
+                    dev_ga_chunks: list[jax.Array] = []
+                    dev_gb_chunks: list[jax.Array] = []
+                    for s0 in range(0, n_tot_b, b_blk):
+                        s1 = min(s0 + b_blk, n_tot_b)
+                        cur_b = s1 - s0
+                        pos_p = np.zeros((b_blk, 3), dtype=np_dt); pos_p[:cur_b] = sub_pos[s0:s1]
+                        exp_p = np.ones(b_blk, dtype=np_dt); exp_p[:cur_b] = sub_exp[s0:s1]
+                        prb_p = np.zeros(b_blk, dtype=np_dt); prb_p[:cur_b] = sub_prb[s0:s1]
+                        qe0_p = np.zeros((b_blk, q0_dim), dtype=np_dt); qe0_p[:cur_b] = sub_qe0[s0:s1]
+                        qdx_p = np.zeros((b_blk, qd_dim), dtype=np_dt); qdx_p[:cur_b] = sub_qdx[s0:s1]
+                        qdy_p = np.zeros((b_blk, qd_dim), dtype=np_dt); qdy_p[:cur_b] = sub_qdy[s0:s1]
+                        qdz_p = np.zeros((b_blk, qd_dim), dtype=np_dt); qdz_p[:cur_b] = sub_qdz[s0:s1]
+
+                        pos_j = jnp.asarray(pos_p, dtype=j_dt)
+                        exp_j = jnp.asarray(exp_p, dtype=j_dt)
+                        prb_j = jnp.asarray(prb_p, dtype=j_dt)
+                        qe0_j = jnp.asarray(qe0_p, dtype=j_dt)
+                        qdx_j = jnp.asarray(qdx_p, dtype=j_dt)
+                        qdy_j = jnp.asarray(qdy_p, dtype=j_dt)
+                        qdz_j = jnp.asarray(qdz_p, dtype=j_dt)
+
+                        ga_acc = jnp.zeros((b_blk, 3), dtype=jnp.float64)
+                        gb_acc = jnp.zeros((b_blk, 3), dtype=jnp.float64)
+                        for ci, (l_c_max, _, rc_j, gm_j, cc_j, qec_j) in enumerate(chunks_aux):
+                            ga_j, gb_j, gc_j = _grad_3c_unified_hermite_gpu(
+                                l_ab_max, l_c_max, pos_j, exp_j, prb_j, qe0_j, qdx_j, qdy_j, qdz_j, rc_j, gm_j, cc_j, qec_j
+                            )
+                            ga_acc = ga_acc + ga_j
+                            gb_acc = gb_acc + gb_j
+                            dev_grc_accs[ci] = dev_grc_accs[ci] + gc_j
+                        dev_ga_chunks.append(ga_acc)
+                        dev_gb_chunks.append(gb_acc)
+
+                    host_ga, host_gb = jax.device_get((dev_ga_chunks, dev_gb_chunks))
+                    ga_np = np.concatenate(
+                        [np.asarray(g, dtype=np.float64)[: min(b_blk, n_tot_b - i * b_blk)] for i, g in enumerate(host_ga)],
+                        axis=0,
+                    )
+                    gb_np = np.concatenate(
+                        [np.asarray(g, dtype=np.float64)[: min(b_blk, n_tot_b - i * b_blk)] for i, g in enumerate(host_gb)],
+                        axis=0,
+                    )
+                    np.add.at(dxyzqm, sub_ata, ga_np)
+                    np.add.at(dxyzqm, sub_atb, gb_np)
+
+                # Bucketed by l_ab <= 2 (500 GEMVs, l_max=5) vs > 2 (1610 GEMVs, l_max=7) + l_c=0/2, exact FP32 + FP64 acc!
+                is_low = all_lab <= 2
+                _eval_3c_grad_subset(is_low, l_ab_max=2, use_f32=True)
+                _eval_3c_grad_subset(~is_low, l_ab_max=4, use_f32=True)
+
+                host_grc = jax.device_get(dev_grc_accs)
+                all_grc_np = np.concatenate(
+                    [np.asarray(host_grc[ci], dtype=np.float64)[: aux_chunks[ci][1]] for ci in range(len(aux_chunks))],
+                    axis=0,
+                )
+                np.add.at(dxyzqm, atc_all_aux, all_grc_np)
 
     if timer is not None:
         timer.pause("Coulomb gradients")
@@ -1961,7 +2019,15 @@ def compute_all_forces(
     else:
         rho_a_j = jnp.asarray(rho_a, dtype=jnp.float64)
         rho_b_j = jnp.asarray(rho_b, dtype=jnp.float64) if rho_b is not None else None
-        dxyzqm += evaluate_xc_forces(xc_cache_final, ao_basis.func_atom, natom, rho_a_j, rho_b_j)
+        dxyzqm += evaluate_xc_forces(
+            xc_cache_final,
+            ao_basis.func_atom,
+            natom,
+            rho_a_j,
+            rho_b_j,
+            mo_occ_a=mo_occ_a,
+            mo_occ_b=mo_occ_b,
+        )
 
     # 4b. Optional Exact Hybrid / Range-Separated RI-K Exchange Gradient (`PBE0` / `CAM-PBE` / `LC-wPBE`)
     if xc_cache_final.hf_alpha > 0.0 or xc_cache_final.hf_beta > 0.0:

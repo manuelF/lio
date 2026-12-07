@@ -28,8 +28,16 @@ import jax.numpy as jnp
 import numpy as np
 
 from .basis import BasisSetData, cartesian_axial_scale
-from .constants import ANG_DEG, CARTESIAN_POWERS, INV_SQRT3
-from .grid import GridGroup, compute_becke_weight_gradient
+from .constants import ANG_DEG, BOHR, CARTESIAN_POWERS, INV_SQRT3
+from .cuda_ffi import cuda_ffi_available, flat_grid_basis_cuda
+from .grid import (
+    NR2T_TABLE,
+    NRT_TABLE,
+    RM2T_ANGSTROM,
+    GridGroup,
+    build_lebedev_grid,
+    compute_becke_weight_gradient,
+)
 from .xc_pallas import (
     PallasSparseXCData,
     build_pallas_sparse_data,
@@ -47,7 +55,10 @@ M_SPARSE_CAP: int = 256
 S_SPARSE_CAP: int = 128
 
 MAX_EAGER_BASIS_BYTES: int = 768 * 1024 * 1024        # 768 MiB eager basis cache cap
+MAX_EAGER_SINGLE_BYTES: int = 400 * 1024 * 1024       # 400 MiB single-block (zero-scan) eager cap
 MAX_RADIAL_CACHE_BYTES: int = int(1.5 * 1024 * 1024 * 1024)  # 1.5 GiB radial cache cap
+FLAT_GPU_BECKE_MAX_ATOMS: int = 64
+FLAT_GPU_SUB_BLK: int = 2048
 
 
 @dataclass
@@ -711,7 +722,8 @@ def build_xc_cache(
     else:
         blk_pts = SCAN_BLOCK_PTS
         n_eager_raw = (total_pts + SCAN_BLOCK_PTS - 1) // SCAN_BLOCK_PTS
-        n_eager_blocks = ((n_eager_raw + 7) // 8) * 8
+        blk_step = 2 if n_eager_raw <= 16 else (4 if n_eager_raw <= 32 else 8)
+        n_eager_blocks = ((n_eager_raw + blk_step - 1) // blk_step) * blk_step
 
     eager_bytes = n_eager_blocks * blk_pts * 10 * m * elem_bytes
     if eager_bytes <= MAX_EAGER_BASIS_BYTES:
@@ -886,6 +898,460 @@ def build_xc_cache(
         d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
         rad_s=rad_s, rad_p=rad_p, rad_d=rad_d,
         sparse_tiers=tuple(sparse_tiers_list),
+        **rs_kw,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure-GPU Fused Flat Atomic Grid + Becke + Tier-1 Eager XC Cache (Zero Octree)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _FlatGridTemplate:
+    """Static device-resident radial x Lebedev atomic template cached per `(iz, igrid, ao_basis)`."""
+
+    n_raw: int
+    n_pts_pad: int
+    n_sub: int
+    use_single: bool
+    n_scan_blk: int
+    rel_pts: jax.Array       # (n_sub, 2048, 3)
+    w0_quad: jax.Array       # (n_sub, 2048)
+    home_atom: jax.Array     # (n_sub, 2048) int32
+    a_ij: jax.Array          # (natom, natom)
+    atom_max_rad: jax.Array  # (natom,)
+    sh_atom_s: jax.Array
+    s_exps: jax.Array
+    s_coefs: jax.Array
+    sh_atom_p: jax.Array
+    p_exps: jax.Array
+    p_coefs: jax.Array
+    sh_atom_d: jax.Array
+    d_exps: jax.Array
+    d_coefs: jax.Array
+    # Flat shell/function metadata for single-launch native CUDA FFI kernel
+    rel_pts_flat: jax.Array    # (n_pts_pad, 3)
+    w0_quad_flat: jax.Array    # (n_pts_pad,)
+    home_atom_flat: jax.Array  # (n_pts_pad,) int32
+    sh_atom_all: jax.Array     # (n_shells,) int32
+    sh_nprim_all: jax.Array    # (n_shells,) int32
+    sh_exps_all: jax.Array     # (n_shells, max_prim)
+    sh_coefs_all: jax.Array    # (n_shells, max_prim)
+    fn_shell_all: jax.Array    # (M,) int32
+    fn_l_all: jax.Array        # (M,) int32
+    fn_comp_all: jax.Array     # (M,) int32
+
+
+_FLAT_GRID_CACHE: dict[tuple[tuple[int, ...], int, int, int, bool], tuple[BasisSetData, _FlatGridTemplate]] = {}
+
+
+def _flat_grid_raw_count(iz: np.ndarray, igrid: int) -> int:
+    if igrid == 0:
+        n_ang = 50
+        shells = [NRT_TABLE[int(z)] for z in iz]
+    elif igrid == 1:
+        n_ang = 116
+        shells = [NR2T_TABLE[int(z)] for z in iz]
+    elif igrid == 2:
+        n_ang = 194
+        shells = [NR2T_TABLE[int(z)] for z in iz]
+    elif igrid == 3:
+        n_ang = 194
+        shells = [2 * NR2T_TABLE[int(z)] for z in iz]
+    elif igrid == 4:
+        n_ang = 194
+        shells = [4 * NR2T_TABLE[int(z)] for z in iz]
+    else:
+        return 0
+    return int(sum(shells) * n_ang)
+
+
+def can_use_flat_gpu_xc_cache(
+    iz: np.ndarray,
+    ao_basis: BasisSetData,
+    igrid: int,
+    use_float32: bool,
+    *,
+    exact_xc_grid_grad: bool = False,
+) -> bool:
+    """Return True when the pure-GPU fused flat grid + Becke + Tier-1 Eager XC builder applies."""
+    if exact_xc_grid_grad or ao_basis.max_l > 2 or igrid not in (0, 1, 2, 3, 4):
+        return False
+    natom = len(iz)
+    if natom == 0 or natom > FLAT_GPU_BECKE_MAX_ATOMS:
+        return False
+    devs = jax.devices()
+    if not (devs and devs[0].platform == "gpu"):
+        return False
+    n_raw = _flat_grid_raw_count(iz, igrid)
+    if n_raw <= 0:
+        return False
+    n_pts_pad = ((n_raw + FLAT_GPU_SUB_BLK - 1) // FLAT_GPU_SUB_BLK) * FLAT_GPU_SUB_BLK
+    elem_bytes = 4 if use_float32 else 8
+    eager_bytes = n_pts_pad * 10 * ao_basis.num_functions * elem_bytes
+    return eager_bytes <= MAX_EAGER_BASIS_BYTES
+
+
+def _get_flat_grid_template(
+    iz: np.ndarray,
+    ao_basis: BasisSetData,
+    igrid: int,
+    max_function_exponent: int,
+    use_float32: bool,
+) -> _FlatGridTemplate:
+    key = (tuple(int(z) for z in iz), int(igrid), int(max_function_exponent), id(ao_basis), bool(use_float32))
+    cached = _FLAT_GRID_CACHE.get(key)
+    if cached is not None and cached[0] is ao_basis:
+        return cached[1]
+
+    dtype = jnp.float32 if use_float32 else jnp.float64
+    np_dtype = np.float32 if use_float32 else np.float64
+    elem_bytes = 4 if use_float32 else 8
+
+    if igrid == 0:
+        n_ang = 50
+        shells_per_atom = np.array([NRT_TABLE[int(z)] for z in iz], dtype=np.int32)
+        rm_scale = 1.0
+    elif igrid == 1:
+        n_ang = 116
+        shells_per_atom = np.array([NR2T_TABLE[int(z)] for z in iz], dtype=np.int32)
+        rm_scale = 1.0
+    elif igrid == 2:
+        n_ang = 194
+        shells_per_atom = np.array([NR2T_TABLE[int(z)] for z in iz], dtype=np.int32)
+        rm_scale = 1.0
+    elif igrid == 3:
+        n_ang = 194
+        shells_per_atom = np.array([2 * NR2T_TABLE[int(z)] for z in iz], dtype=np.int32)
+        rm_scale = 0.5
+    elif igrid == 4:
+        n_ang = 194
+        shells_per_atom = np.array([4 * NR2T_TABLE[int(z)] for z in iz], dtype=np.int32)
+        rm_scale = 0.25
+    else:
+        raise ValueError(f"Unsupported igrid={igrid}")
+
+    rm_atom = np.array([RM2T_ANGSTROM[int(z)] / (2.0 * BOHR) for z in iz], dtype=np.float64) * rm_scale
+    e_ang, w_ang = build_lebedev_grid(n_ang)
+
+    elem_min_exp: dict[int, float] = {}
+    for s in range(ao_basis.num_shells):
+        z_s = int(iz[ao_basis.shell_atom[s]])
+        s_min = float(np.min(ao_basis.shell_exps[s, : ao_basis.shell_nprim[s]]))
+        elem_min_exp[z_s] = min(elem_min_exp.get(z_s, float("inf")), s_min)
+    atom_max_rad = np.array(
+        [2.0 * math.sqrt(max_function_exponent / elem_min_exp[int(z)]) for z in iz],
+        dtype=np_dtype,
+    )
+
+    rel_parts: list[np.ndarray] = []
+    w0_parts: list[np.ndarray] = []
+    home_parts: list[np.ndarray] = []
+    for a in range(len(iz)):
+        nr = int(shells_per_atom[a])
+        rm = float(rm_atom[a])
+        idx = np.arange(nr, dtype=np.int32)
+        t0 = math.pi / (nr + 1)
+        t1 = t0 * (idx + 1)
+        x_r = np.cos(t1)
+        w_r = t0 * np.abs(np.sin(t1))
+        r1 = rm * (1.0 + x_r) / (1.0 - x_r)
+        wrad = w_r * (r1 * r1) * rm * 2.0 / ((1.0 - x_r) ** 2)
+        rel_parts.append((r1[:, None, None] * e_ang[None, :, :]).reshape(-1, 3))
+        w0_parts.append((wrad[:, None] * w_ang[None, :]).reshape(-1))
+        home_parts.append(np.full(nr * n_ang, a, dtype=np.int32))
+
+    rel_all = np.concatenate(rel_parts, axis=0)
+    w0_all = np.concatenate(w0_parts, axis=0)
+    home_all = np.concatenate(home_parts, axis=0)
+    n_raw = len(rel_all)
+
+    n_pts_sub = ((n_raw + FLAT_GPU_SUB_BLK - 1) // FLAT_GPU_SUB_BLK) * FLAT_GPU_SUB_BLK
+    eager_bytes_single = n_pts_sub * 10 * ao_basis.num_functions * elem_bytes
+    use_single = eager_bytes_single <= MAX_EAGER_SINGLE_BYTES
+    if use_single:
+        n_pts_pad = n_pts_sub
+        n_scan_blk = 1
+    else:
+        n_scan_blk = (n_raw + SCAN_BLOCK_PTS - 1) // SCAN_BLOCK_PTS
+        n_pts_pad = n_scan_blk * SCAN_BLOCK_PTS
+    n_sub = n_pts_pad // FLAT_GPU_SUB_BLK
+
+    pad = n_pts_pad - n_raw
+    if pad > 0:
+        rel_all = np.pad(rel_all, ((0, pad), (0, 0)), constant_values=0.0)
+        w0_all = np.pad(w0_all, (0, pad), constant_values=0.0)
+        home_all = np.pad(home_all, (0, pad), constant_values=0)
+
+    rm_dt = rm_atom.astype(np_dtype)
+    chi = rm_dt[:, None] / rm_dt[None, :]
+    u_ij = (chi - np_dtype(1.0)) / (chi + np_dtype(1.0))
+    a_ij = u_ij / (u_ij * u_ij - np_dtype(1.0))
+
+    def _slice_meta(lv: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+        idx = np.where(ao_basis.shell_l == lv)[0]
+        return (
+            jnp.asarray(ao_basis.shell_atom[idx], dtype=jnp.int32),
+            jnp.asarray(ao_basis.shell_exps[idx].astype(np_dtype), dtype=dtype),
+            jnp.asarray(ao_basis.shell_coefs[idx].astype(np_dtype), dtype=dtype),
+        )
+
+    sh_s, s_exp, s_cof = _slice_meta(0)
+    sh_p, p_exp, p_cof = _slice_meta(1)
+    sh_d, d_exp, d_cof = _slice_meta(2)
+
+    fn_comp_np = np.zeros(ao_basis.num_functions, dtype=np.int32)
+    for s_idx in range(ao_basis.num_shells):
+        f0 = int(ao_basis.shell_func_start[s_idx])
+        deg = ANG_DEG[int(ao_basis.shell_l[s_idx])]
+        for comp_i in range(deg):
+            fn_comp_np[f0 + comp_i] = comp_i
+
+    rel_flat_j = jnp.asarray(rel_all.astype(np_dtype), dtype=dtype)
+    w0_flat_j = jnp.asarray(w0_all.astype(np_dtype), dtype=dtype)
+    home_flat_j = jnp.asarray(home_all, dtype=jnp.int32)
+
+    tmpl = _FlatGridTemplate(
+        n_raw=n_raw,
+        n_pts_pad=n_pts_pad,
+        n_sub=n_sub,
+        use_single=use_single,
+        n_scan_blk=n_scan_blk,
+        rel_pts=rel_flat_j.reshape(n_sub, FLAT_GPU_SUB_BLK, 3),
+        w0_quad=w0_flat_j.reshape(n_sub, FLAT_GPU_SUB_BLK),
+        home_atom=home_flat_j.reshape(n_sub, FLAT_GPU_SUB_BLK),
+        a_ij=jnp.asarray(a_ij, dtype=dtype),
+        atom_max_rad=jnp.asarray(atom_max_rad, dtype=dtype),
+        sh_atom_s=sh_s, s_exps=s_exp, s_coefs=s_cof,
+        sh_atom_p=sh_p, p_exps=p_exp, p_coefs=p_cof,
+        sh_atom_d=sh_d, d_exps=d_exp, d_coefs=d_cof,
+        rel_pts_flat=rel_flat_j,
+        w0_quad_flat=w0_flat_j,
+        home_atom_flat=home_flat_j,
+        sh_atom_all=jnp.asarray(ao_basis.shell_atom.astype(np.int32)),
+        sh_nprim_all=jnp.asarray(ao_basis.shell_nprim.astype(np.int32)),
+        sh_exps_all=jnp.asarray(ao_basis.shell_exps.astype(np_dtype), dtype=dtype),
+        sh_coefs_all=jnp.asarray(ao_basis.shell_coefs.astype(np_dtype), dtype=dtype),
+        fn_shell_all=jnp.asarray(ao_basis.func_shell.astype(np.int32)),
+        fn_l_all=jnp.asarray(ao_basis.shell_l[ao_basis.func_shell].astype(np.int32)),
+        fn_comp_all=jnp.asarray(fn_comp_np, dtype=jnp.int32),
+    )
+    if len(_FLAT_GRID_CACHE) >= 16:
+        _FLAT_GRID_CACHE.clear()
+    _FLAT_GRID_CACHE[key] = (ao_basis, tmpl)
+    return tmpl
+
+
+@partial(jax.jit, static_argnames=("normalize", "dtype", "use_single", "n_scan_blk"))
+def _build_flat_gpu_eager_jit(
+    normalize: bool,
+    dtype: jnp.dtype,
+    use_single: bool,
+    n_scan_blk: int,
+    rqm: jax.Array,           # (natom, 3) dtype
+    rel_pts: jax.Array,       # (n_sub, 2048, 3) dtype
+    w0_quad: jax.Array,       # (n_sub, 2048) dtype
+    home_atom: jax.Array,     # (n_sub, 2048) int32
+    a_ij: jax.Array,          # (natom, natom) dtype
+    atom_max_rad: jax.Array,  # (natom,) dtype
+    sh_atom_s: jax.Array, s_exp: jax.Array, s_cof: jax.Array,
+    sh_atom_p: jax.Array, p_exp: jax.Array, p_cof: jax.Array,
+    sh_atom_d: jax.Array, d_exp: jax.Array, d_cof: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Single fused GPU kernel: atomic points + Becke weights + eager `(phi4, hess1, hess2)`."""
+    n_all = rqm.shape[0]
+    x0 = jnp.min(rqm - atom_max_rad[:, None], axis=0)
+    x1 = jnp.max(rqm + atom_max_rad[:, None], axis=0)
+
+    diff_aa = rqm[:, None, :] - rqm[None, :, :]
+    dist_aa = jnp.linalg.norm(diff_aa, axis=-1)
+    eye_m = jnp.eye(n_all, dtype=bool)
+    safe_aa = jnp.where(eye_m | (dist_aa == 0.0), jnp.ones_like(dist_aa), dist_aa)
+
+    s_ctr = rqm[sh_atom_s]
+    p_ctr = rqm[sh_atom_p]
+    d_ctr = rqm[sh_atom_d]
+
+    def _poly3(x: jax.Array) -> jax.Array:
+        half = jnp.asarray(0.5, dtype=dtype)
+        one5 = jnp.asarray(1.5, dtype=dtype)
+        one = jnp.asarray(1.0, dtype=dtype)
+        x = one5 * x - half * x * x * x
+        x = one5 * x - half * x * x * x
+        x = one5 * x - half * x * x * x
+        return half * (one - x)
+
+    def _sub_chunk(xs):
+        rel_s, w0_s, h_s = xs  # (2048, 3), (2048,), (2048,)
+        pts_s = rqm[h_s] + rel_s
+        in_prism = jnp.all((pts_s >= x0[None, :]) & (pts_s <= x1[None, :]), axis=-1)
+
+        d_pa = jnp.linalg.norm(pts_s[:, None, :] - rqm[None, :, :], axis=-1)
+        mu = (d_pa[:, :, None] - d_pa[:, None, :]) / safe_aa[None, :, :]
+        nu = mu + a_ij[None, :, :] * (jnp.asarray(1.0, dtype=dtype) - mu * mu)
+        s_ij = jnp.where(eye_m[None, :, :], jnp.asarray(1.0, dtype=dtype), _poly3(nu))
+        p_all = jnp.prod(s_ij, axis=-1)
+        p_tot = jnp.sum(p_all, axis=-1)
+        p_own = jnp.take_along_axis(p_all, h_s[:, None], axis=-1)[:, 0]
+        bw = jnp.where(p_tot == 0.0, jnp.asarray(0.0, dtype=dtype), p_own / p_tot)
+        w_s = jnp.where(in_prism, w0_s * bw, jnp.asarray(0.0, dtype=dtype))
+
+        rs = _compute_radial_block(dtype, pts_s, s_ctr, s_exp, s_cof) if s_ctr.shape[0] > 0 else jnp.zeros((3, pts_s.shape[0], 0), dtype=dtype)
+        rp = _compute_radial_block(dtype, pts_s, p_ctr, p_exp, p_cof) if p_ctr.shape[0] > 0 else jnp.zeros((3, pts_s.shape[0], 0), dtype=dtype)
+        rd = _compute_radial_block(dtype, pts_s, d_ctr, d_exp, d_cof) if d_ctr.shape[0] > 0 else jnp.zeros((3, pts_s.shape[0], 0), dtype=dtype)
+        p4_s, h1_s, h2_s = _reconstruct_all_basis_block(normalize, dtype, pts_s, s_ctr, rs, p_ctr, rp, d_ctr, rd)
+        return pts_s, w_s, p4_s, h1_s, h2_s
+
+    pts_sub, w_sub, p4_sub, h1_sub, h2_sub = jax.lax.map(_sub_chunk, (rel_pts, w0_quad, home_atom))
+    n_pts_pad = rel_pts.shape[0] * rel_pts.shape[1]
+    m_len = p4_sub.shape[-1]
+
+    if use_single:
+        pts_out = pts_sub.reshape(1, n_pts_pad, 3)
+        w_out = w_sub.reshape(n_pts_pad)
+        p4_out = jnp.transpose(p4_sub, (1, 0, 2, 3)).reshape(4, n_pts_pad, m_len)
+        h1_out = jnp.transpose(h1_sub, (1, 0, 2, 3)).reshape(3, n_pts_pad, m_len)
+        h2_out = jnp.transpose(h2_sub, (1, 0, 2, 3)).reshape(3, n_pts_pad, m_len)
+    else:
+        blk_p = n_pts_pad // n_scan_blk
+        sub_per_blk = blk_p // rel_pts.shape[1]
+        pts_out = pts_sub.reshape(n_scan_blk, blk_p, 3)
+        w_out = w_sub.reshape(n_scan_blk, blk_p)
+        p4_out = jnp.transpose(p4_sub.reshape(n_scan_blk, sub_per_blk, 4, -1, m_len), (0, 2, 1, 3, 4)).reshape(n_scan_blk, 4, blk_p, m_len)
+        h1_out = jnp.transpose(h1_sub.reshape(n_scan_blk, sub_per_blk, 3, -1, m_len), (0, 2, 1, 3, 4)).reshape(n_scan_blk, 3, blk_p, m_len)
+        h2_out = jnp.transpose(h2_sub.reshape(n_scan_blk, sub_per_blk, 3, -1, m_len), (0, 2, 1, 3, 4)).reshape(n_scan_blk, 3, blk_p, m_len)
+    return pts_out, w_out, p4_out, h1_out, h2_out, s_ctr, p_ctr, d_ctr
+
+
+@partial(jax.jit, static_argnames=("normalize", "use_single", "n_scan_blk"))
+def _build_flat_gpu_eager_cuda_jit(
+    normalize: bool,
+    use_single: bool,
+    n_scan_blk: int,
+    rqm: jax.Array,
+    rel_pts_flat: jax.Array,
+    w0_quad_flat: jax.Array,
+    home_atom_flat: jax.Array,
+    a_ij: jax.Array,
+    atom_max_rad: jax.Array,
+    sh_atom_all: jax.Array,
+    sh_nprim_all: jax.Array,
+    sh_exps_all: jax.Array,
+    sh_coefs_all: jax.Array,
+    fn_shell_all: jax.Array,
+    fn_l_all: jax.Array,
+    fn_comp_all: jax.Array,
+    sh_atom_s: jax.Array,
+    sh_atom_p: jax.Array,
+    sh_atom_d: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Single-launch fused native CUDA flat atomic grid + Becke + eager `(phi4, hess1, hess2)`."""
+    pts_f, w_f, p4_f, h1_f, h2_f = flat_grid_basis_cuda(
+        rqm,
+        rel_pts_flat,
+        w0_quad_flat,
+        home_atom_flat,
+        a_ij,
+        atom_max_rad,
+        sh_atom_all,
+        sh_nprim_all,
+        sh_exps_all,
+        sh_coefs_all,
+        fn_shell_all,
+        fn_l_all,
+        fn_comp_all,
+        normalize=normalize,
+    )
+    s_ctr = rqm[sh_atom_s] if sh_atom_s.shape[0] > 0 else jnp.zeros((0, 3), dtype=rqm.dtype)
+    p_ctr = rqm[sh_atom_p] if sh_atom_p.shape[0] > 0 else jnp.zeros((0, 3), dtype=rqm.dtype)
+    d_ctr = rqm[sh_atom_d] if sh_atom_d.shape[0] > 0 else jnp.zeros((0, 3), dtype=rqm.dtype)
+
+    n_pts_pad = rel_pts_flat.shape[0]
+    m_len = fn_shell_all.shape[0]
+    if use_single:
+        return pts_f[None, :, :], w_f, p4_f, h1_f, h2_f, s_ctr, p_ctr, d_ctr
+
+    blk_p = n_pts_pad // n_scan_blk
+    pts_out = pts_f.reshape(n_scan_blk, blk_p, 3)
+    w_out = w_f.reshape(n_scan_blk, blk_p)
+    p4_out = jnp.transpose(p4_f.reshape(4, n_scan_blk, blk_p, m_len), (1, 0, 2, 3))
+    h1_out = jnp.transpose(h1_f.reshape(3, n_scan_blk, blk_p, m_len), (1, 0, 2, 3))
+    h2_out = jnp.transpose(h2_f.reshape(3, n_scan_blk, blk_p, m_len), (1, 0, 2, 3))
+    return pts_out, w_out, p4_out, h1_out, h2_out, s_ctr, p_ctr, d_ctr
+
+
+def build_flat_gpu_xc_cache(
+    iz: np.ndarray,
+    rqm: np.ndarray,
+    ao_basis: BasisSetData,
+    *,
+    igrid: int = 2,
+    max_function_exponent: int = 10,
+    iexch: int = 9,
+    normalize: bool = True,
+    use_float32: bool = True,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> XCCache:
+    """Build Tier-1 Eager `XCCache` directly on GPU from cached atomic radial x Lebedev template."""
+    dtype = jnp.float32 if use_float32 else jnp.float64
+    tmpl = _get_flat_grid_template(iz, ao_basis, igrid, max_function_exponent, use_float32)
+    rqm_j = jnp.asarray(rqm, dtype=dtype)
+    if cuda_ffi_available():
+        pts_out, w_out, p4_out, h1_out, h2_out, s_ctr, p_ctr, d_ctr = _build_flat_gpu_eager_cuda_jit(
+            normalize,
+            tmpl.use_single,
+            tmpl.n_scan_blk,
+            rqm_j,
+            tmpl.rel_pts_flat,
+            tmpl.w0_quad_flat,
+            tmpl.home_atom_flat,
+            tmpl.a_ij,
+            tmpl.atom_max_rad,
+            tmpl.sh_atom_all,
+            tmpl.sh_nprim_all,
+            tmpl.sh_exps_all,
+            tmpl.sh_coefs_all,
+            tmpl.fn_shell_all,
+            tmpl.fn_l_all,
+            tmpl.fn_comp_all,
+            tmpl.sh_atom_s,
+            tmpl.sh_atom_p,
+            tmpl.sh_atom_d,
+        )
+    else:
+        pts_out, w_out, p4_out, h1_out, h2_out, s_ctr, p_ctr, d_ctr = _build_flat_gpu_eager_jit(
+            normalize,
+            dtype,
+            tmpl.use_single,
+            tmpl.n_scan_blk,
+            rqm_j,
+            tmpl.rel_pts,
+            tmpl.w0_quad,
+            tmpl.home_atom,
+            tmpl.a_ij,
+            tmpl.atom_max_rad,
+            tmpl.sh_atom_s, tmpl.s_exps, tmpl.s_coefs,
+            tmpl.sh_atom_p, tmpl.p_exps, tmpl.p_coefs,
+            tmpl.sh_atom_d, tmpl.d_exps, tmpl.d_coefs,
+        )
+    rs_kw = dict(omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta))
+    return XCCache(
+        m=ao_basis.num_functions,
+        iexch=iexch,
+        normalize=normalize,
+        dtype=dtype,
+        mode="eager_single" if tmpl.use_single else "eager_scan",
+        points=pts_out,
+        weights=w_out[None, :] if tmpl.use_single else w_out,
+        s_centers=s_ctr, s_exps=tmpl.s_exps, s_coefs=tmpl.s_coefs,
+        p_centers=p_ctr, p_exps=tmpl.p_exps, p_coefs=tmpl.p_coefs,
+        d_centers=d_ctr, d_exps=tmpl.d_exps, d_coefs=tmpl.d_coefs,
+        eager_phi4=p4_out,
+        eager_hess1=h1_out,
+        eager_hess2=h2_out,
+        eager_weights=w_out,
         **rs_kw,
     )
 
@@ -2718,6 +3184,154 @@ def _forces_block_open(
     return jnp.einsum("pm,cpm->mc", wv, phi4[1:4], precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
 
 
+def _forces_block_closed_mo(
+    c_occ: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    w_c: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    """Occupied-MO-factorized closed-shell XC forces (`nco` cols, zero `(P, M)` gradient transpose)."""
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
+    psi4 = _xc_matmul(phi4.reshape(4 * p_len, m_len), c_occ, "highest").reshape(4, p_len, c_occ.shape[1])
+    chans = _scalars_from_psi4(psi4, c_occ, hess1, hess2, "highest")
+    _, v_xc = _pbe_closed_scalars(*chans, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta)
+    w_psi = (jnp.asarray(-2.0, dtype=phi4.dtype) * (w_c * v_xc))[:, None] * psi4[0]
+    mx = _xc_matmul(w_psi.T, phi4[1], "highest")
+    my = _xc_matmul(w_psi.T, phi4[2], "highest")
+    mz = _xc_matmul(w_psi.T, phi4[3], "highest")
+    c_t = c_occ.T
+    return jnp.stack(
+        [jnp.sum(c_t * mx, axis=0), jnp.sum(c_t * my, axis=0), jnp.sum(c_t * mz, axis=0)],
+        axis=-1,
+    ).astype(jnp.float64)
+
+
+def _forces_block_open_mo(
+    ca_occ: jax.Array,
+    cb_occ: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    w_c: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    """Occupied-MO-factorized open-shell XC forces (`na + nb` cols, zero `(P, M)` gradient transpose)."""
+    p_len, m_len = phi4.shape[1], phi4.shape[2]
+    na = ca_occ.shape[1]
+    c_ab = jnp.concatenate([ca_occ, cb_occ], axis=1)
+    psi4 = _xc_matmul(phi4.reshape(4 * p_len, m_len), c_ab, "highest").reshape(4, p_len, na + cb_occ.shape[1])
+    chans_a = _scalars_from_psi4(psi4[:, :, :na], ca_occ, hess1, hess2, "highest")
+    chans_b = _scalars_from_psi4(psi4[:, :, na:], cb_occ, hess1, hess2, "highest")
+    _, vx_a, vx_b = _pbe_open_scalars(*chans_a, *chans_b, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta)
+    neg2 = jnp.asarray(-2.0, dtype=phi4.dtype)
+    w_psi_ab = jnp.concatenate(
+        [
+            (neg2 * (w_c * vx_a))[:, None] * psi4[0, :, :na],
+            (neg2 * (w_c * vx_b))[:, None] * psi4[0, :, na:],
+        ],
+        axis=1,
+    )
+    mx = _xc_matmul(w_psi_ab.T, phi4[1], "highest")
+    my = _xc_matmul(w_psi_ab.T, phi4[2], "highest")
+    mz = _xc_matmul(w_psi_ab.T, phi4[3], "highest")
+    c_t = c_ab.T
+    return jnp.stack(
+        [jnp.sum(c_t * mx, axis=0), jnp.sum(c_t * my, axis=0), jnp.sum(c_t * mz, axis=0)],
+        axis=-1,
+    ).astype(jnp.float64)
+
+
+@partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
+def _forces_closed_eager_single_mo(
+    c_occ: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    w_c: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    return _forces_block_closed_mo(
+        c_occ, phi4, hess1, hess2, w_c, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
+
+
+@partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
+def _forces_open_eager_single_mo(
+    ca_occ: jax.Array,
+    cb_occ: jax.Array,
+    phi4: jax.Array,
+    hess1: jax.Array,
+    hess2: jax.Array,
+    w_c: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    return _forces_block_open_mo(
+        ca_occ, cb_occ, phi4, hess1, hess2, w_c, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+    )
+
+
+@partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
+def _scan_forces_closed_eager_mo(
+    c_occ: jax.Array,
+    p4_b: jax.Array,
+    h1_b: jax.Array,
+    h2_b: jax.Array,
+    w_b: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    f0 = jnp.zeros((c_occ.shape[0], 3), dtype=jnp.float64)
+    f_out, _ = jax.lax.scan(
+        lambda acc, xs: (
+            acc
+            + _forces_block_closed_mo(
+                c_occ, xs[0], xs[1], xs[2], xs[3], omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+            ),
+            None,
+        ),
+        f0, (p4_b, h1_b, h2_b, w_b),
+    )
+    return f_out
+
+
+@partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
+def _scan_forces_open_eager_mo(
+    ca_occ: jax.Array,
+    cb_occ: jax.Array,
+    p4_b: jax.Array,
+    h1_b: jax.Array,
+    h2_b: jax.Array,
+    w_b: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    f0 = jnp.zeros((ca_occ.shape[0], 3), dtype=jnp.float64)
+    f_out, _ = jax.lax.scan(
+        lambda acc, xs: (
+            acc
+            + _forces_block_open_mo(
+                ca_occ, cb_occ, xs[0], xs[1], xs[2], xs[3],
+                omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
+            ),
+            None,
+        ),
+        f0, (p4_b, h1_b, h2_b, w_b),
+    )
+    return f_out
+
+
 @partial(jax.jit, static_argnames=("omega_rs", "hf_alpha", "hf_beta"))
 def _forces_closed_eager_single(
     p_ao: jax.Array,
@@ -3003,6 +3617,8 @@ def evaluate_xc_forces(
     natom: int,
     rho_a: jax.Array | np.ndarray,
     rho_b: jax.Array | np.ndarray | None = None,
+    mo_occ_a: jax.Array | np.ndarray | None = None,
+    mo_occ_b: jax.Array | np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate fixed-grid XC energy gradient `(natom, 3)` in Hartree/Bohr (`g2g` mode 2)."""
     if cache.mode == "empty":
@@ -3015,23 +3631,49 @@ def evaluate_xc_forces(
     if cache.mode == "eager_single":
         assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
         if rb_j is None:
-            f_mu_j = _forces_closed_eager_single(
-                ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
-            )
+            if mo_occ_a is not None and mo_occ_a.shape[1] > 0:
+                f_mu_j = _forces_closed_eager_single_mo(
+                    jnp.asarray(mo_occ_a, dtype=cache.dtype),
+                    cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw,
+                )
+            else:
+                f_mu_j = _forces_closed_eager_single(
+                    ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
+                )
         else:
-            f_mu_j = _forces_open_eager_single(
-                ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
-            )
+            if mo_occ_a is not None and mo_occ_b is not None and mo_occ_a.shape[1] > 0 and mo_occ_b.shape[1] > 0:
+                f_mu_j = _forces_open_eager_single_mo(
+                    jnp.asarray(mo_occ_a, dtype=cache.dtype),
+                    jnp.asarray(mo_occ_b, dtype=cache.dtype),
+                    cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw,
+                )
+            else:
+                f_mu_j = _forces_open_eager_single(
+                    ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
+                )
     elif cache.mode == "eager_scan":
         assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
         if rb_j is None:
-            f_mu_j = _scan_forces_closed_eager(
-                ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
-            )
+            if mo_occ_a is not None and mo_occ_a.shape[1] > 0:
+                f_mu_j = _scan_forces_closed_eager_mo(
+                    jnp.asarray(mo_occ_a, dtype=cache.dtype),
+                    cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw,
+                )
+            else:
+                f_mu_j = _scan_forces_closed_eager(
+                    ra_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
+                )
         else:
-            f_mu_j = _scan_forces_open_eager(
-                ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
-            )
+            if mo_occ_a is not None and mo_occ_b is not None and mo_occ_a.shape[1] > 0 and mo_occ_b.shape[1] > 0:
+                f_mu_j = _scan_forces_open_eager_mo(
+                    jnp.asarray(mo_occ_a, dtype=cache.dtype),
+                    jnp.asarray(mo_occ_b, dtype=cache.dtype),
+                    cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw,
+                )
+            else:
+                f_mu_j = _scan_forces_open_eager(
+                    ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
+                )
     elif cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
         pbe_fn = _get_pbe_pointwise_fn(rb_j is not None, cache.omega_rs, cache.hf_alpha, cache.hf_beta)

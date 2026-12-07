@@ -649,28 +649,51 @@ def build_dft_grid(
         pts_chunks: list[np.ndarray] = []
         home_chunks: list[np.ndarray] = []
         lmask_chunks: list[np.ndarray] = []
-        grp_slices: list[tuple[int, int, int]] = []  # (grp_idx, chunk_start, n_pts)
-
-        for g_idx, (pts_g, _, home_g, _, _, nuc_g) in enumerate(raw_groups):
-            n_pts = len(pts_g)
-            if n_pts <= split_points:
+        # Pack ALL groups (including small groups <= split_points) grouped by exact local nuclei mask
+        # into contiguous p_blk=2048 chunks so zero groups fall back to slow CPU Becke!
+        by_nuc: dict[tuple[int, ...], list[int]] = {}
+        for g_idx, (pts_g, _, _, _, _, nuc_g) in enumerate(raw_groups):
+            if len(pts_g) == 0:
                 continue
+            by_nuc.setdefault(tuple(nuc_g.tolist()), []).append(g_idx)
+
+        grp_slices: list[tuple[int, int, int, int]] = []  # (grp_idx, chunk_start, offset_in_flat, n_pts)
+        for nuc_key, g_indices in by_nuc.items():
             lmask = np.zeros(natom, dtype=bool)
-            lmask[nuc_g] = True
+            lmask[list(nuc_key)] = True
+            cat_pts = np.concatenate([raw_groups[gi][0] for gi in g_indices], axis=0).astype(np.float32, copy=False)
+            cat_home = np.concatenate([raw_groups[gi][2] for gi in g_indices], axis=0).astype(np.int32, copy=False)
+            tot_n = len(cat_pts)
             c_start = len(pts_chunks)
-            for s0 in range(0, n_pts, p_blk):
-                s1 = min(s0 + p_blk, n_pts)
+            for s0 in range(0, tot_n, p_blk):
+                s1 = min(s0 + p_blk, tot_n)
                 cur = s1 - s0
                 p_pad = np.zeros((p_blk, 3), dtype=np.float32)
-                p_pad[:cur] = pts_g[s0:s1].astype(np.float32)
+                p_pad[:cur] = cat_pts[s0:s1]
                 h_pad = np.zeros(p_blk, dtype=np.int32)
-                h_pad[:cur] = home_g[s0:s1]
+                h_pad[:cur] = cat_home[s0:s1]
                 pts_chunks.append(p_pad)
                 home_chunks.append(h_pad)
                 lmask_chunks.append(lmask)
-            grp_slices.append((g_idx, c_start, n_pts))
+            off = 0
+            for gi in g_indices:
+                n_g = len(raw_groups[gi][0])
+                grp_slices.append((gi, c_start, off, n_g))
+                off += n_g
 
         if pts_chunks:
+            # Bucket-pad batch count to a multiple of 8 so MD/NEB grid jitter avoids XLA recompilation!
+            n_ch_raw = len(pts_chunks)
+            n_ch_pad = ((n_ch_raw + 7) // 8) * 8
+            if n_ch_pad > n_ch_raw:
+                dummy_pts = np.zeros((p_blk, 3), dtype=np.float32)
+                dummy_home = np.zeros(p_blk, dtype=np.int32)
+                dummy_mask = np.zeros(natom, dtype=bool)
+                dummy_mask[0] = True
+                for _ in range(n_ch_pad - n_ch_raw):
+                    pts_chunks.append(dummy_pts)
+                    home_chunks.append(dummy_home)
+                    lmask_chunks.append(dummy_mask)
             bw_batched = np.asarray(
                 _compute_becke_weights_unified_gpu(
                     jnp.asarray(np.stack(pts_chunks, axis=0), dtype=jnp.float32),
@@ -681,9 +704,10 @@ def build_dft_grid(
                 ),
                 dtype=np.float64,
             )
-            for g_idx, c_start, n_pts in grp_slices:
-                n_ch = (n_pts + p_blk - 1) // p_blk
-                gpu_bw_by_group[g_idx] = bw_batched[c_start : c_start + n_ch].reshape(-1)[:n_pts]
+            flat_bw = bw_batched.reshape(-1)
+            for g_idx, c_start, off, n_pts in grp_slices:
+                base = c_start * p_blk + off
+                gpu_bw_by_group[g_idx] = flat_bw[base : base + n_pts]
     elif use_batched_gpu:
         # Large systems (`natom > 160`): bucket by local-nuclei count so `(P_blk, K_loc, K_loc)` stays <= 64 MiB!
         rqm_j = jnp.asarray(rqm, dtype=jnp.float32)
