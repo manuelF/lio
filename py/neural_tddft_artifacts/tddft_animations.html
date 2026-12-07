@@ -878,7 +878,7 @@
           <video id="vid-heme" autoplay loop muted playsinline controls poster="anim_heme_ehrenfest_tddft_coherent_ringing.png">
             <source id="src-heme" src="anim_heme_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-heme" class="gif-view hidden" src="anim_heme_ehrenfest_tddft.gif" alt="Heme Ehrenfest TDDFT GIF animation" />
+          <img id="gif-heme" class="gif-view hidden" data-src="anim_heme_ehrenfest_tddft.gif" alt="Heme Ehrenfest TDDFT GIF animation" />
         </div>
 
         <div class="controls">
@@ -933,7 +933,7 @@
           <video id="vid-gfp77" autoplay loop muted playsinline controls poster="anim_gfp77_ehrenfest_tddft_coherent_ringing.png">
             <source id="src-gfp77" src="anim_gfp77_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-gfp77" class="gif-view hidden" src="anim_gfp77_ehrenfest_tddft.gif" alt="GFP77 Ehrenfest TDDFT GIF animation" />
+          <img id="gif-gfp77" class="gif-view hidden" data-src="anim_gfp77_ehrenfest_tddft.gif" alt="GFP77 Ehrenfest TDDFT GIF animation" />
         </div>
 
         <div class="controls">
@@ -988,7 +988,7 @@
           <video id="vid-hcl" autoplay loop muted playsinline controls poster="anim_hcl_ehrenfest_tddft_coherent_ringing.png">
             <source id="src-hcl" src="anim_hcl_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-hcl" class="gif-view hidden" src="anim_hcl_ehrenfest_tddft.gif" alt="HCl Ehrenfest TDDFT GIF animation" />
+          <img id="gif-hcl" class="gif-view hidden" data-src="anim_hcl_ehrenfest_tddft.gif" alt="HCl Ehrenfest TDDFT GIF animation" />
         </div>
 
         <div class="controls">
@@ -1044,7 +1044,7 @@
           <video id="vid-crambin" autoplay loop muted playsinline controls poster="anim_crambin_ehrenfest_tddft_coherent_ringing.png">
             <source id="src-crambin" src="anim_crambin_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-crambin" class="gif-view hidden" src="anim_crambin_ehrenfest_tddft.gif" alt="Crambin 642-atom Ehrenfest TDDFT GIF animation" />
+          <img id="gif-crambin" class="gif-view hidden" data-src="anim_crambin_ehrenfest_tddft.gif" alt="Crambin 642-atom Ehrenfest TDDFT GIF animation" />
         </div>
 
         <div class="controls">
@@ -1097,7 +1097,7 @@
           <video id="vid-chlorophyll" autoplay loop muted playsinline controls poster="anim_chlorophyll_ehrenfest_tddft_coherent_ringing.png">
             <source id="src-chlorophyll" src="anim_chlorophyll_ehrenfest_tddft.mp4" type="video/mp4" />
           </video>
-          <img id="gif-chlorophyll" class="gif-view hidden" src="anim_chlorophyll_ehrenfest_tddft.gif" alt="Chlorophyll a Ehrenfest TDDFT GIF animation" />
+          <img id="gif-chlorophyll" class="gif-view hidden" data-src="anim_chlorophyll_ehrenfest_tddft.gif" alt="Chlorophyll a Ehrenfest TDDFT GIF animation" />
         </div>
 
         <div class="controls">
@@ -2117,6 +2117,26 @@
     renderCard("hcl", "ehrenfest", true);
     renderCard("crambin", "ehrenfest", true);
     renderCard("chlorophyll", "ehrenfest", true);
-  </script>
+  
+    /* LIO_SOCKET_GUARD */
+    (function() {
+      // Lazily populate data-src on hidden GIFs whenever their 'hidden' class is toggled off
+      const mo = new MutationObserver(muts => {
+        for (const m of muts) {
+          const el = m.target;
+          if (el && el.tagName === 'IMG' && el.dataset && el.dataset.src && !el.classList.contains('hidden') && !el.getAttribute('src')) {
+            el.src = el.dataset.src;
+          }
+        }
+      });
+      document.querySelectorAll('img[data-src]').forEach(img => mo.observe(img, { attributes: true, attributeFilter: ['class'] }));
+      // Pause & free HTTP/1.x video sockets when backgrounding or leaving the tab so localhost:8000 never starves new tabs!
+      function pauseAll() {
+        document.querySelectorAll('video').forEach(v => { try { v.pause(); } catch (_) {} });
+      }
+      document.addEventListener('visibilitychange', () => { if (document.hidden) pauseAll(); });
+      window.addEventListener('pagehide', pauseAll);
+    })();
+</script>
 </body>
 </html>

@@ -227,8 +227,8 @@
         <div class="card">
           <h3>3D Cinema — Dual 3WU2.pdb Protein Superexchange Bridges</h3>
           <div class="media-box">
-            <video id="vid-m7" autoplay loop muted playsinline controls src="anim_psii_superexchange.mp4"></video>
-            <img id="gif-m7" class="hidden" src="anim_psii_superexchange.gif" alt="PSII superexchange animation GIF" />
+            <video id="vid-m7" loop muted playsinline controls preload="none" data-src="anim_psii_superexchange.mp4"></video>
+            <img id="gif-m7" class="hidden" data-src="anim_psii_superexchange.gif" alt="PSII superexchange animation GIF" />
             <div class="media-toolbar">
               <span style="font-family:var(--mono); font-size:0.77rem; color:var(--muted);">Pheo_D1 ↔ Trp253/Ile213 ↔ Q_A &amp; Tyr_Z ↔ Phe186/Ile290 ↔ P_D1</span>
               <div>
@@ -295,8 +295,8 @@
         <div class="card">
           <h3>3D Cinema — 8RUC.pdb Mg²⁺ Active-Site CO₂ Nucleophilic Attack</h3>
           <div class="media-box">
-            <video id="vid-m8" autoplay loop muted playsinline controls src="anim_rubisco_co2_irc.mp4"></video>
-            <img id="gif-m8" class="hidden" src="anim_rubisco_co2_irc.gif" alt="RuBisCO CO2 carboxylation animation GIF" />
+            <video id="vid-m8" loop muted playsinline controls preload="none" data-src="anim_rubisco_co2_irc.mp4"></video>
+            <img id="gif-m8" class="hidden" data-src="anim_rubisco_co2_irc.gif" alt="RuBisCO CO2 carboxylation animation GIF" />
             <div class="media-toolbar">
               <span style="font-family:var(--mono); font-size:0.77rem; color:var(--muted);">Mg²⁺(KCX201)(Asp203)(Glu204) + RuBP Enediolate + CO₂</span>
               <div>
@@ -368,8 +368,8 @@
         <div class="card">
           <h3>3D Cinema — Real 300 K Ab Initio XL-BOMD WT-MetaD Trajectory</h3>
           <div class="media-box">
-            <video id="vid-m9" autoplay loop muted playsinline controls src="anim_ca2_bomd_pmf.mp4"></video>
-            <img id="gif-m9" class="hidden" src="anim_ca2_bomd_pmf.gif" alt="Carbonic Anhydrase II 300 K XL-BOMD animation GIF" />
+            <video id="vid-m9" loop muted playsinline controls preload="none" data-src="anim_ca2_bomd_pmf.mp4"></video>
+            <img id="gif-m9" class="hidden" data-src="anim_ca2_bomd_pmf.gif" alt="Carbonic Anhydrase II 300 K XL-BOMD animation GIF" />
             <div class="media-toolbar">
               <span style="font-family:var(--mono); font-size:0.77rem; color:var(--muted);">2CBA.pdb Zn²⁺(His)₃(OH⁻) + CO₂ · Real DFT Forces @ 300 K</span>
               <div>
@@ -414,11 +414,28 @@
   </div>
 
   <script>
+    function releaseVids(root) {
+      if (!root) return;
+      root.querySelectorAll('video').forEach(v => {
+        try { v.pause(); } catch (_) {}
+        if (v.getAttribute('src')) { v.removeAttribute('src'); v.load(); }
+      });
+    }
+    function activateVids(root) {
+      if (!root) return;
+      root.querySelectorAll('video[data-src]').forEach(v => {
+        if (v.classList.contains('hidden')) return;
+        if (!v.getAttribute('src')) { v.src = v.dataset.src; v.load(); }
+        const p = v.play(); if (p && typeof p.catch === 'function') p.catch(() => {});
+      });
+    }
     function switchTab(id) {
-      document.querySelectorAll('.tab-panel').forEach(el => el.classList.add('hidden'));
+      document.querySelectorAll('.tab-panel').forEach(el => {
+        if (el.id !== id) { releaseVids(el); el.classList.add('hidden'); }
+      });
       document.querySelectorAll('.main-tab-btn').forEach(b => b.classList.remove('tab-active'));
       const panel = document.getElementById(id);
-      if (panel) panel.classList.remove('hidden');
+      if (panel) { panel.classList.remove('hidden'); activateVids(panel); }
       const btn = document.querySelector(`.main-tab-btn[data-tab="${id}"]`);
       if (btn) btn.classList.add('tab-active');
     }
@@ -427,9 +444,23 @@
       const g = document.getElementById('gif-' + key);
       if (!v || !g) return;
       const showGif = !v.classList.contains('hidden');
+      if (showGif) {
+        try { v.pause(); } catch (_) {}
+        v.removeAttribute('src'); v.load();
+        if (!g.getAttribute('src') && g.dataset.src) g.src = g.dataset.src;
+      } else {
+        if (!v.getAttribute('src') && v.dataset.src) { v.src = v.dataset.src; v.load(); }
+        const p = v.play(); if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
       v.classList.toggle('hidden', showGif);
       g.classList.toggle('hidden', !showGif);
     }
+    document.addEventListener('DOMContentLoaded', () => activateVids(document.querySelector('.tab-panel:not(.hidden)')));
+    document.addEventListener('visibilitychange', () => {
+      const active = document.querySelector('.tab-panel:not(.hidden)');
+      if (document.hidden) releaseVids(document); else if (active) activateVids(active);
+    });
+    window.addEventListener('pagehide', () => releaseVids(document));
     function openLightbox(src, cap) {
       document.getElementById('lb-img').src = src;
       document.getElementById('lb-cap').textContent = cap || '';
