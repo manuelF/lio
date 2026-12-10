@@ -21,6 +21,30 @@ import numpy as np
 
 from lio_jax.properties.eckart import build_eckart_tr_basis
 
+__all__ = [
+    "AMU_TO_ME",
+    "AMU_TO_KG",
+    "HA_TO_J",
+    "BOHR_TO_M",
+    "H_PLANCK",
+    "KB_J",
+    "KB_HA",
+    "C_CM_S",
+    "NA_AVOGADRO",
+    "HA_TO_KCAL_MOL",
+    "HA_TO_CM1",
+    "FREQ_AU_AMU_TO_CM1",
+    "ATOMIC_MASSES_AMU",
+    "get_atomic_masses",
+    "HessianResult",
+    "ThermochemResult",
+    "analyze_vibrational_modes",
+    "compute_harmonic_hessian",
+    "compute_thermochemistry",
+    "eckart_tunneling_factor",
+    "compute_eyring_rate",
+]
+
 
 # CODATA 2018 physical constants
 AMU_TO_ME: float = 1822.888486209

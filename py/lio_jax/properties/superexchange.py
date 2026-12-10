@@ -25,6 +25,13 @@ from scipy import linalg as sp_linalg
 
 from lio_jax.core.basis import BasisSetData
 
+__all__ = [
+    "HARTREE_TO_EV",
+    "EV_TO_CM1",
+    "SuperexchangeResult",
+    "compute_superexchange_coupling",
+]
+
 HARTREE_TO_EV = 27.211386245988
 EV_TO_CM1 = 8065.54429
 

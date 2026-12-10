@@ -693,7 +693,28 @@ def build_xc_cache(
     hf_beta: float = 0.0,
     force_ibp: bool = False,
 ) -> XCCache:
-    """Build hardware-optimal Tier-1 (Eager L2/VRAM) or Tier-2 (Sparse+Core) `XCCache`."""
+    """Builds the hardware-optimal Tier-1 (eager) or Tier-2 (sparse) ``XCCache``.
+
+    Selects ``eager_single`` / ``eager_scan`` when precomputed AO values and
+    derivatives fit within ``MAX_EAGER_BASIS_BYTES`` (400 MiB), eliminating
+    per-SCF basis reconstruction; otherwise builds block-sparse + core tiles
+    (or IBP Pallas-compatible sparse tiles for large GGA systems).
+
+    Args:
+        groups: Partitioned DFT quadrature groups from ``build_dft_grid``.
+        ao_basis: Orbital basis set (``M`` functions).
+        rqm: QM nuclear coordinates, shape ``(natom, 3)`` in Bohr.
+        iexch: LIO XC functional code (e.g. ``9`` = PBE, ``2`` = BLYP, ``1`` = LDA).
+        normalize: Apply Cartesian axial normalization scales when True.
+        use_float32: Store grid basis tensors in FP32 (accumulators stay FP64).
+        omega_rs: Range-separation parameter in ``Bohr^-1`` for hybrid/RSH XC.
+        hf_alpha: Global exact-exchange fraction.
+        hf_beta: Long-range exact-exchange fraction.
+        force_ibp: Force integration-by-parts sparse GGA layout (skipping Hessians).
+
+    Returns:
+        Populated ``XCCache`` ready for ``evaluate_xc_closed`` / ``evaluate_xc_open``.
+    """
     rs_kw = {"omega_rs": float(omega_rs), "hf_alpha": float(hf_alpha), "hf_beta": float(hf_beta)}
     m = ao_basis.num_functions
     dtype = jnp.float32 if use_float32 else jnp.float64
@@ -1309,7 +1330,28 @@ def build_flat_gpu_xc_cache(
     hf_alpha: float = 0.0,
     hf_beta: float = 0.0,
 ) -> XCCache:
-    """Build Tier-1 Eager `XCCache` directly on GPU from cached atomic radial x Lebedev template."""
+    """Builds a Tier-1 eager ``XCCache`` directly on GPU with zero CPU grid setup.
+
+    Reuses a geometry-independent atomic radial × Lebedev template cached by
+    ``(iz, ao_basis, igrid, max_function_exponent, use_float32)`` and evaluates
+    Becke weights plus AO values/gradients/Hessians in a fused GPU pass.
+
+    Args:
+        iz: QM atomic numbers, shape ``(natom,)``.
+        rqm: QM nuclear coordinates, shape ``(natom, 3)`` in Bohr.
+        ao_basis: Orbital basis set (``max_l <= 2`` required by flat template).
+        igrid: LIO grid quality level ``0..4``.
+        max_function_exponent: Exponent screening cutoff.
+        iexch: LIO XC functional code.
+        normalize: Apply Cartesian axial normalization scales when True.
+        use_float32: Build eager basis buffers in FP32 when True.
+        omega_rs: Range-separation parameter in ``Bohr^-1``.
+        hf_alpha: Global exact-exchange fraction.
+        hf_beta: Long-range exact-exchange fraction.
+
+    Returns:
+        Tier-1 ``XCCache`` in ``eager_single`` or ``eager_scan`` mode.
+    """
     dtype = jnp.float32 if use_float32 else jnp.float64
     tmpl = _get_flat_grid_template(iz, ao_basis, igrid, max_function_exponent, use_float32)
     rqm_j = jnp.asarray(rqm, dtype=dtype)

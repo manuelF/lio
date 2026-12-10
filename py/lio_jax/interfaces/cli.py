@@ -27,6 +27,10 @@ from lio_jax.properties import (
 )
 from lio_jax.scf import SCFStepLog, get_electron_counts, run_scf
 
+__all__ = [
+    "main",
+]
+
 
 def _fmt_f12_6(val: float) -> str:
     """Format floating-point value identically to Fortran `(F12.6)` (asterisks on width overflow)."""

@@ -36,6 +36,23 @@ import numpy as np
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import ANG_DEG
 
+__all__ = [
+    "EV_PER_HARTREE",
+    "HubbardAtomBlock",
+    "HubbardUSpec",
+    "compute_symmetric_s_half",
+    "build_hubbard_u_spec",
+    "eval_dftu_closed",
+    "eval_dftu_open",
+    "eval_dftu_closed_gpu",
+    "eval_dftu_open_gpu",
+    "compute_dftu_pulay_matrix",
+    "build_broken_symmetry_zeeman_bias",
+    "compute_lowdin_spin_and_s2",
+    "compute_yamaguchi_j_cm1",
+    "flip_spin_density",
+]
+
 EV_PER_HARTREE = 27.211386245988
 
 

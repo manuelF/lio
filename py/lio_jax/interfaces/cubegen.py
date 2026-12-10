@@ -15,6 +15,11 @@ from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import ANG_DEG, Z_TO_SYMBOL
 from lio_jax.core.symmetry import unpack_lower_density
 
+__all__ = [
+    "MovieWriter",
+    "write_density_cube",
+]
+
 
 @dataclass
 class MovieWriter:

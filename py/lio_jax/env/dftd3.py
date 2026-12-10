@@ -21,6 +21,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+__all__ = [
+    "compute_dftd3",
+]
+
 
 # Exact 94-element rescaled covalent radii in Bohr (`dftd3_read_params.f90:115-134`)
 _RCOV_94 = np.array([

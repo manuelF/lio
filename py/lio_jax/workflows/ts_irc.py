@@ -28,6 +28,13 @@ from lio_jax.properties.thermochem import (
     get_atomic_masses,
 )
 
+__all__ = [
+    "PRFOResult",
+    "IRCResult",
+    "optimize_transition_state_prfo",
+    "run_irc",
+]
+
 
 @dataclass
 class PRFOResult:

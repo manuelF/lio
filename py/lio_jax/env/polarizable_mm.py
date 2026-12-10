@@ -52,6 +52,30 @@ from lio_jax.integrals.shell_pairs import (
     shell_prims_by_l,
 )
 
+__all__ = [
+    "THOLE_ALPHA_BOHR3",
+    "TUV_LIST_L3",
+    "TUV_INDEX_L3",
+    "TUV_LIST_L2",
+    "TUV_INDEX_L2",
+    "SHIFT_X_L2_TO_L3",
+    "SHIFT_Y_L2_TO_L3",
+    "SHIFT_Z_L2_TO_L3",
+    "SHIFT_X_L5_TO_L6",
+    "SHIFT_Y_L5_TO_L6",
+    "SHIFT_Z_L5_TO_L6",
+    "default_thole_alphas_from_z",
+    "PolarizableMMData",
+    "build_polarizable_mm",
+    "update_polarizable_mm_qm_coords",
+    "eval_qm_electronic_field",
+    "solve_induced_dipoles",
+    "eval_polarizable_mm_scf",
+    "eval_pe_td_response",
+    "eval_pe_clr_correction",
+    "compute_polarizable_mm_forces",
+]
+
 # Standard van Duijnen & Swart (JPCA 1998) exponential Thole isotropic atomic polarizabilities (Bohr^3)
 THOLE_ALPHA_BOHR3: dict[int, float] = {
     1: 2.7927,   # H  (0.414 A^3)

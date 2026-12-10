@@ -50,7 +50,17 @@ def compute_nuclear_repulsion(
     rmm: np.ndarray | None = None,
     pc_mm: np.ndarray | None = None,
 ) -> tuple[float, float]:
-    """Compute QM nuclear-nuclear repulsion E_nuc and QM-MM nuclear interaction E_ns."""
+    """Compute QM nuclear-nuclear and QM-MM nuclear repulsion energies.
+
+    Args:
+        iz: QM atomic numbers ``(natom,)`` (``int32``).
+        rqm: QM Cartesian coordinates ``(natom, 3)`` in Bohr (``float64``).
+        rmm: Optional MM point-charge coordinates ``(nsol, 3)`` in Bohr.
+        pc_mm: Optional MM partial charges ``(nsol,)`` in elementary charge ``e``.
+
+    Returns:
+        Tuple ``(e_nuc, e_ns)`` in Hartree (``float``).
+    """
     natom = len(iz)
     if natom <= 1:
         enuc = 0.0
@@ -82,7 +92,29 @@ def compute_one_electron_integrals(
     normalize: bool = True,
     timer: HierarchicalTimer | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute overlap S (M, M), gas-phase core H_core_packed (MM,), and total H_packed (MM,) including QM/MM."""
+    """Compute AO overlap ``S`` and packed lower-triangle 1e core Hamiltonians.
+
+    Uses native CUDA ``LioEval1eF64`` (with L=8 FMM far-field splitting for
+    large MM environments) when ``M >= 128`` and ``max_l <= 2``, falling back
+    to vectorized CPU/GPU McMurchie-Davidson Hermite evaluation otherwise.
+
+    Args:
+        ao_basis: Contracted Cartesian AO basis metadata (``M`` functions).
+        iz: QM atomic numbers ``(natom,)``.
+        rqm: QM Cartesian coordinates ``(natom, 3)`` in Bohr.
+        rmm: Optional MM coordinates ``(nsol, 3)`` in Bohr.
+        pc_mm: Optional MM partial charges ``(nsol,)`` in elementary charge ``e``.
+        rmax: Gaussian pair exponential screening threshold ``mu * d^2 < rmax``.
+        normalize: Apply LIO Cartesian axial normalization (``1/sqrt(3)`` for ``d_xy``).
+        timer: Optional hierarchical profiler.
+
+    Returns:
+        Tuple ``(s_mat, h_gas_packed, h_tot_packed)`` in atomic units (Hartree):
+          - ``s_mat``: Symmetric overlap ``(M, M)``, ``float64``.
+          - ``h_gas_packed``: Packed lower-triangle ``T + V_nuc`` ``(MM,)``, ``float64``.
+          - ``h_tot_packed``: Packed lower-triangle ``T + V_nuc + V_mm`` ``(MM,)``, ``float64``.
+            Packing follows ``core.symmetry.pack_lower_operator`` (no 2x factor).
+    """
     if timer is not None:
         timer.start("1-e Fock")
     m = ao_basis.num_functions
@@ -90,6 +122,8 @@ def compute_one_electron_integrals(
     if m >= 128 and ao_basis.max_l <= 2:
         if cuda_ffi.cuda_ffi_available():
             mm = (m * (m + 1)) // 2
+            # rmax=45.0 matches k_frc_ao_st_vnuc (exp(-45) ~ 2.9e-20 < FP64 eps)
+            # so 1e energy and nuclear gradient pair screening stay variationally consistent.
             ao_pairs = build_screened_ao_pairs_cuda(ao_basis, rqm, rmax=45.0)
             rqm_j = jnp.asarray(np.ascontiguousarray(rqm, dtype=np.float64), dtype=jnp.float64)
             iz_j = jnp.asarray(np.ascontiguousarray(iz, dtype=np.float64), dtype=jnp.float64)
@@ -430,7 +464,19 @@ def compute_dipole_integrals(
     rqm: np.ndarray,
     normalize: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fast vectorized CPU C/NumPy AO position integrals `<mu | r | nu>` (`< 3 ms`, zero XLA load!)."""
+    """Evaluate AO Cartesian dipole operator integrals ``<mu | r | nu>`` on CPU.
+
+    Args:
+        ao_basis: Contracted Cartesian AO basis (``M`` functions).
+        rqm: QM coordinates ``(natom, 3)`` in Bohr.
+        normalize: Apply LIO Cartesian axial normalization.
+
+    Returns:
+        Tuple ``(dip_dense, dip_packed)`` in Bohr (``float64``):
+          - ``dip_dense``: Shape ``(3, M, M)`` symmetric per Cartesian axis.
+          - ``dip_packed``: Shape ``(3, MM)`` lower-triangle packed (for direct
+            dot product with ``pack_lower_density`` where off-diagonals carry 2x).
+    """
     m = ao_basis.num_functions
     dip_dense = np.zeros((3, m, m), dtype=np.float64)
     grps = _shell_prims_by_l(ao_basis, rqm)

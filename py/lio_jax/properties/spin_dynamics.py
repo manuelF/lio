@@ -33,6 +33,20 @@ import numpy as np
 
 from lio_jax.properties.epr_nmr import MHZ_PER_MT
 
+__all__ = [
+    "TWO_PI",
+    "GAMMA_E_MHZ_PER_UT",
+    "GAMMA_E_RAD_PER_US_UT",
+    "HyperfineNucleusSpec",
+    "RadicalPairSiteSpec",
+    "spin_matrices",
+    "build_radical_pair_operators",
+    "fibonacci_sphere",
+    "solve_haberkorn_yield",
+    "solve_multisite_sle",
+    "compute_compass_metrics",
+]
+
 TWO_PI: float = 2.0 * math.pi
 # Electron Larmor frequency per microtesla: gamma_e / (2 pi) in MHz / uT (= 0.0280249514 MHz/uT)
 GAMMA_E_MHZ_PER_UT: float = MHZ_PER_MT * 1.0e-3

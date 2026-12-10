@@ -55,6 +55,17 @@ from lio_jax.integrals.shell_pairs import (
 )
 from lio_jax.xc.lebedev import build_lebedev_grid
 
+__all__ = [
+    "VDW_RADII_ANG",
+    "PCMCavityData",
+    "build_pcm_cavity",
+    "solve_pcm_charges",
+    "eval_pcm_scf",
+    "eval_pcm_td_response",
+    "eval_pcm_clr_correction",
+    "compute_pcm_forces",
+]
+
 # Standard Bondi / UFF van der Waals radii (Angstrom) for Z = 1..54 (fallback 2.0 A for heavier Z)
 VDW_RADII_ANG: dict[int, float] = {
     1: 1.20, 2: 1.40,

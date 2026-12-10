@@ -792,6 +792,25 @@ def evaluate_xc_closed(
     mo_occ: jax.Array | np.ndarray | None = None,
     dot_prec: str = "highest",
 ) -> tuple[jax.Array, jax.Array | None]:
+    """Evaluate closed-shell DFT exchange-correlation energy and symmetric AO potential.
+
+    Dispatches across Pallas block-sparse, L2-resident eager, hybrid sparse, and
+    streaming grid tiers. When ``mo_occ`` is provided (scaled by ``sqrt(2)`` so
+    ``rho_ao = mo_occ @ mo_occ.T``), uses occupied-MO contraction for lower FLOPs.
+
+    Args:
+        cache: Prebuilt :class:`XCCache` carrying grid weights, basis values, and
+            functional/range-separation metadata.
+        rho_ao: Symmetric closed-shell total AO density ``(M, M)`` (``Tr(P S) = N_elec``).
+        need_fock: Whether to assemble and return ``V_xc`` ``(M, M)``.
+        need_energy: Whether to compute scalar ``E_xc`` in Hartree.
+        mo_occ: Optional scaled occupied MOs ``(M, n_occ)`` satisfying ``rho_ao = C C^T``.
+        dot_prec: JAX matmul precision tag (``"highest"`` enforces true IEEE FP32).
+
+    Returns:
+        Tuple ``(e_xc, v_xc)`` in Hartree (``float64``), where ``v_xc`` is
+        symmetric ``(M, M)`` or ``None`` when ``need_fock=False``.
+    """
     if cache.mode == "empty":
         z0 = jnp.asarray(0.0, dtype=jnp.float64)
         return z0, (jnp.zeros((cache.m, cache.m), dtype=jnp.float64) if need_fock else None)
@@ -886,6 +905,22 @@ def evaluate_xc_open(
     mo_occ_b: jax.Array | np.ndarray | None = None,
     dot_prec: str = "highest",
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    """Evaluate unrestricted open-shell XC energy and ``(V_xc_a, V_xc_b)`` potentials.
+
+    Args:
+        cache: Prebuilt :class:`XCCache`.
+        rho_a: Alpha spin AO density ``(M, M)`` (``Tr(P_a S) = N_alpha``).
+        rho_b: Beta spin AO density ``(M, M)`` (``Tr(P_b S) = N_beta``).
+        need_fock: Whether to assemble ``(V_xc_a, V_xc_b)``.
+        need_energy: Whether to evaluate scalar ``E_xc`` in Hartree.
+        mo_occ_a: Optional occupied alpha MOs ``(M, n_alpha)`` (``rho_a = C_a C_a^T``).
+        mo_occ_b: Optional occupied beta MOs ``(M, n_beta)`` (``rho_b = C_b C_b^T``).
+        dot_prec: JAX matmul precision tag (``"highest"`` enforces IEEE FP32).
+
+    Returns:
+        Tuple ``(e_xc, v_xc_a, v_xc_b)`` in Hartree (``float64``); potentials are
+        symmetric ``(M, M)`` or ``None`` when ``need_fock=False``.
+    """
     if cache.mode == "empty":
         z0 = jnp.asarray(0.0, dtype=jnp.float64)
         zm = jnp.zeros((cache.m, cache.m), dtype=jnp.float64) if need_fock else None
@@ -1773,7 +1808,21 @@ def evaluate_xc_forces(
     mo_occ_a: jax.Array | np.ndarray | None = None,
     mo_occ_b: jax.Array | np.ndarray | None = None,
 ) -> np.ndarray:
-    """Evaluate fixed-grid XC energy gradient `(natom, 3)` in Hartree/Bohr (`g2g` mode 2)."""
+    """Evaluate fixed-grid XC energy gradient ``+dE_xc/dR`` in Hartree/Bohr (`g2g` mode 2).
+
+    Args:
+        cache: Prebuilt :class:`XCCache`.
+        func_atom: Parent QM atom index ``(M,)`` for each AO basis function.
+        natom: Number of QM atoms.
+        rho_a: Closed-shell total density or open-shell alpha density ``(M, M)``.
+        rho_b: Optional beta spin density ``(M, M)`` for UKS runs.
+        mo_occ_a: Optional occupied MOs (scaled by ``sqrt(2)`` for closed-shell).
+        mo_occ_b: Optional occupied beta MOs for UKS runs.
+
+    Returns:
+        Energy gradient array ``+dE_xc/dR`` of shape ``(natom, 3)`` (``float64``)
+        in Hartree/Bohr (atomic force is ``-grad``).
+    """
     if cache.mode == "empty":
         return np.zeros((natom, 3), dtype=np.float64)
 
@@ -1998,7 +2047,29 @@ def compute_exact_xc_grid_forces(
     hf_alpha: float = 0.0,
     hf_beta: float = 0.0,
 ) -> np.ndarray:
-    """Exact discrete analytical XC gradient `(natom, 3)` including JGP basis, grid-origin shift & Becke `dw/dR`."""
+    """Computes the exact discrete FP64 XC nuclear gradient including grid terms.
+
+    Sums all three exact derivatives of the discrete quadrature ``E_xc``:
+    Johnson-Gill-Pople (JGP) AO basis-center derivatives, atomic grid-origin
+    translation terms, and exact Becke partition-weight derivatives ``dw/dR``.
+
+    Args:
+        dft_groups: ``GridGroup`` list built with FP64 Becke metadata.
+        ao_basis: Orbital basis set (``M`` functions).
+        rqm: QM nuclear coordinates, shape ``(natom, 3)`` in Bohr.
+        rho_a: Total closed-shell density ``(M, M)`` when ``rho_b is None``, or
+            alpha spin density ``(M, M)`` when ``rho_b`` is supplied (standard
+            AO convention, NOT off-diagonal doubled).
+        rho_b: Optional beta spin density ``(M, M)`` for open-shell UKS.
+        normalize: Apply Cartesian axial normalization scales when True.
+        omega_rs: Range-separation parameter in ``Bohr^-1``.
+        hf_alpha: Global exact-exchange fraction.
+        hf_beta: Long-range exact-exchange fraction.
+
+    Returns:
+        Nuclear gradient array of shape ``(natom, 3)`` ``float64`` in ``Ha/Bohr``
+        using the ``+dE/dR`` sign convention.
+    """
     natom = len(rqm)
     if not dft_groups:
         return np.zeros((natom, 3), dtype=np.float64)

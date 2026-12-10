@@ -551,7 +551,21 @@ def compute_two_center_metric_np(
     normalize: bool = True,
     omega: float = 0.0,
 ) -> np.ndarray:
-    """Compute exact FP64 2-center auxiliary metric `(P | w | Q)` for `1/r` (`omega=0`) or `erf(omega*r)/r`."""
+    """Computes the exact FP64 2-center auxiliary metric ``(P | w | Q)``.
+
+    Dispatches to the CUDA FFI strip kernel when ``Md >= 256`` and ``max_l <= 2``,
+    falling back to vectorized CPU McMurchie-Davidson recursion otherwise.
+
+    Args:
+        aux_basis: Auxiliary density-fitting basis set (``Md`` functions).
+        rqm: QM nuclear coordinates, shape ``(natom, 3)`` in Bohr.
+        normalize: Apply Cartesian axial normalization scales when True.
+        omega: Range-separation parameter in ``Bohr^-1``; ``0.0`` selects the
+            full ``1/r`` Coulomb kernel and ``> 0`` selects ``erf(omega*r)/r``.
+
+    Returns:
+        Symmetric ``float64`` matrix of shape ``(Md, Md)`` in atomic units.
+    """
     md = aux_basis.num_functions
     if md >= 256 and aux_basis.max_l <= 2:
         if cuda_ffi.cuda_ffi_available():
@@ -684,7 +698,29 @@ def build_coulomb_fit_data(
     omega: float = 0.0,
     prefer_gpu_3c: bool = False,
 ) -> CoulombFitData:
-    """Precompute 2-center metric G, Cholesky G^-1, and mixed-precision 3c-2e tensors (hybrid CPU/GPU)."""
+    """Builds 2-center metric factors and 3-center RI-J data for Coulomb evaluation.
+
+    Automatically selects the Cholesky/inverse path by auxiliary dimension ``Md``
+    (explicit ``G^-1`` for ``Md < 2000``; direct GPU, Tensor-Core Ozaki-II blocked
+    GPU, or host-paged Cholesky for ``Md >= 2000``; skips Cholesky when
+    ``omega > 0`` since attenuated metrics can have near-zero tight eigenvalues)
+    and selects CPU, in-core mixed-precision GPU, or matrix-free direct-3c CUDA
+    for the 3-center integrals ``(mu nu | k)``.
+
+    Args:
+        ao_basis: Orbital basis set (``M`` functions).
+        aux_basis: Auxiliary basis set (``Md`` functions).
+        rqm: QM nuclear coordinates, shape ``(natom, 3)`` in Bohr.
+        rmax: Gaussian exponent-weighted pair screening cutoff (dimensionless).
+        rmaxs: Tight-pair threshold separating FP64 vs FP32 3-center storage.
+        normalize: Apply Cartesian axial normalization scales when True.
+        timer: Optional hierarchical profiler.
+        omega: Range-separation parameter in ``Bohr^-1`` (``0.0`` for ``1/r``).
+        prefer_gpu_3c: Lower the GPU 3-center dispatch crossover for warm GPU runs.
+
+    Returns:
+        ``CoulombFitData`` ready for ``solve_coulomb_ri_j`` and nuclear forces.
+    """
     m = ao_basis.num_functions
     md = aux_basis.num_functions
 
@@ -1842,7 +1878,20 @@ def solve_coulomb_ri_j(
     *,
     force_f64_tight: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
-    """Dunlap variational Coulomb fit (precomputed GPU tensors or matrix-free direct 3c)."""
+    """Evaluate Dunlap variational RI-J Coulomb energy and packed ``H + J`` matrix.
+
+    Args:
+        coulomb: Precomputed or matrix-free direct-3c :class:`CoulombFitData`.
+        p_packed: Packed lower-triangle total density ``(MM,)`` (``float64``;
+            off-diagonals MUST carry the 2x symmetry factor from ``pack_lower_density``).
+        h_packed: Packed lower-triangle 1e core Hamiltonian ``(MM,)`` in Hartree.
+        energy_only: If ``True``, skip ``J`` Fock contraction and return ``h_packed``.
+        force_f64_tight: In direct-3c mode, evaluate tight AO pairs in FP64
+            (required for tight SCF polish / final energy; ``False`` uses FP32).
+
+    Returns:
+        Tuple ``(e_coulomb, f_hj_packed)`` in Hartree (``float64`` JAX arrays).
+    """
     if coulomb.direct is None:
         return _solve_coulomb_ri_j_precomputed(coulomb, p_packed, h_packed, energy_only=energy_only)
 
@@ -1890,7 +1939,20 @@ def solve_coulomb_ri_j_incremental(
     force_f64_tight: bool = True,
     inc_state: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array, tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None]:
-    """Incremental direct-3c Dunlap RI-J using `ΔP` and `Δaf` with automatic full-build fallback."""
+    """Evaluate direct-3c RI-J incrementally via ``ΔP`` / ``Δaf`` with full fallback.
+
+    Args:
+        coulomb: Direct-3c :class:`CoulombFitData` (falls back to full
+            :func:`solve_coulomb_ri_j` if precomputed tensors are resident).
+        p_packed: Current packed lower-triangle total density ``(MM,)`` (off-diag 2x).
+        h_packed: Packed lower-triangle 1e Hamiltonian ``(MM,)`` in Hartree.
+        force_f64_tight: Use FP64 on tight direct-3c AO pairs.
+        inc_state: Previous ``(p_prev, rc_prev, af_prev, j_prev)`` cache tuple,
+            or ``None`` to seed a fresh reference build.
+
+    Returns:
+        Tuple ``(e_coulomb, f_hj_packed, new_inc_state)`` in Hartree.
+    """
     if (coulomb.direct is None) or (coulomb.direct.cuda_aux is None):
         e2, f_hj = solve_coulomb_ri_j(
             coulomb, p_packed, h_packed, energy_only=False, force_f64_tight=force_f64_tight

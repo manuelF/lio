@@ -27,6 +27,20 @@ from lio_jax.forces import build_energy_weighted_density, compute_all_forces
 from lio_jax.integrals import compute_one_electron_integrals
 from lio_jax.scf import SCFResult, run_broken_symmetry_scf, run_scf
 
+__all__ = [
+    "KCAL_PER_HARTREE",
+    "EV_PER_HARTREE",
+    "OptResult",
+    "NEBResult",
+    "project_density_lowdin",
+    "evaluate_lio_energy_and_forces",
+    "make_lio_evaluator",
+    "optimize_geometry",
+    "idpp_interpolate_path",
+    "interpolate_neb_spline",
+    "run_ci_neb",
+]
+
 KCAL_PER_HARTREE = 627.5094740631
 EV_PER_HARTREE = 27.211386245988
 

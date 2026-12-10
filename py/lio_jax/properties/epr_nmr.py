@@ -23,6 +23,29 @@ from lio_jax.core.basis import BasisSetData, build_cart_to_sph_matrix
 from lio_jax.core.constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI
 from lio_jax.integrals.hermite import hermite_e_1d_np, hermite_r_3d_np
 
+__all__ = [
+    "G_FREE_ELECTRON",
+    "MU_B_J_PER_T",
+    "MU_N_J_PER_T",
+    "PLANCK_H_J_S",
+    "BOHR_M",
+    "MU0_OVER_4PI",
+    "MHZ_PER_MT",
+    "MT_PER_MHZ",
+    "EPR_PREFACTOR_MHZ",
+    "EE_DIPOLAR_MHZ_BOHR3",
+    "ISOTOPE_DATA",
+    "DEFAULT_ISOTOPE_BY_Z",
+    "HyperfineTensorResult",
+    "DipolarCouplingResult",
+    "compute_ao_values_at_points",
+    "compute_efg_traceless_contraction",
+    "compute_hyperfine_tensors",
+    "compute_lowdin_spin_populations",
+    "compute_radical_pair_dipolar_tensor",
+    "compute_anderson_exchange_mhz",
+]
+
 # Exact CODATA 2018 fundamental physical constants
 G_FREE_ELECTRON: float = 2.00231930436256
 MU_B_J_PER_T: float = 9.2740100783e-24

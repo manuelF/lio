@@ -194,7 +194,34 @@ def compute_ri_k_forces(
     use_gpu: bool | None = None,
     exch_full_fit: Any = None,
 ) -> np.ndarray:
-    """Exact analytical nuclear gradient `dE_x^{RI-K}/dR` `(natom, 3)` for Coulomb-metric RI-K (`PBE0/CAM-PBE/LC-wPBE`)."""
+    """Computes the exact analytical RI-K exchange nuclear gradient in FP64.
+
+    Handles global hybrids (``hf_alpha > 0``) and range-separated hybrids
+    (``hf_beta > 0, omega_rs > 0``) in the Coulomb metric, including both 3-center
+    and 2-center metric derivative terms. Dispatches automatically between
+    in-core 3c, matrix-free aux-blocked CUDA, and ``b_packed`` fallback paths.
+
+    Args:
+        ao_basis: Orbital basis set (``M`` functions).
+        aux_basis: Auxiliary basis set (``Md`` functions).
+        coulomb: Prebuilt ``CoulombFitData`` supplying ``G_J`` and 3c source.
+        rqm: QM nuclear coordinates, shape ``(natom, 3)`` in Bohr.
+        rho_a: Total closed-shell density ``(M, M)`` when ``rho_b is None``, or
+            alpha spin density ``(M, M)`` when ``rho_b`` is supplied (standard
+            AO convention, NOT off-diagonal doubled).
+        rho_b: Optional beta spin density ``(M, M)`` for open-shell UKS.
+        omega_rs: Range-separation parameter in ``Bohr^-1``.
+        hf_alpha: Global exact-exchange fraction.
+        hf_beta: Long-range exact-exchange fraction.
+        rmax: Gaussian pair screening cutoff.
+        normalize: Apply Cartesian axial normalization scales when True.
+        use_gpu: Force GPU (True), CPU (False), or auto-select (None).
+        exch_full_fit: Optional prebuilt ``ExchangeLRFitData`` to reuse GPU buffers.
+
+    Returns:
+        Nuclear gradient ``dE_x^{RI-K}/dR`` of shape ``(natom, 3)`` ``float64``
+        in ``Ha/Bohr`` using the ``+dE/dR`` sign convention.
+    """
     natom = rqm.shape[0]
     if hf_alpha == 0.0 and hf_beta == 0.0:
         return np.zeros((natom, 3), dtype=np.float64)

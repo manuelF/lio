@@ -35,6 +35,22 @@ from lio_jax.scf import (
     run_scf,
 )
 
+__all__ = [
+    "BECKE_SLATER_BRAGG_BOHR",
+    "CDFTConfig",
+    "BeckeGridCache",
+    "build_becke_grid_cache",
+    "compute_becke_populations",
+    "write_becke_files",
+    "parse_cdft_block",
+    "build_cdft_region_operators",
+    "run_cdft",
+    "CDFTStateResult",
+    "CDFTCIResult",
+    "run_cdft_state",
+    "compute_cdft_ci_coupling",
+]
+
 
 # Exact 97-element Slater-Bragg radii in Bohr (`g2g/regenerate_partition.cpp:63,100-131`)
 BECKE_SLATER_BRAGG_BOHR = np.array([

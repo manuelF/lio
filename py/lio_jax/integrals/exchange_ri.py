@@ -85,7 +85,31 @@ def build_lr_exchange_fit_data(
     iz: np.ndarray | None = None,
     s_mat: np.ndarray | None = None,
 ) -> ExchangeLRFitData:
-    """Build variationally-safe Coulomb-metric RI-K tensor `B = Lambda^{1/2} U^T L_J^{-1} J_3c`."""
+    """Builds variationally bounded RI-K or seminumerical COSX exchange data.
+
+    Factorizes ``W_tilde = L_J^{-1} W L_J^{-T}`` in the strictly SPD ``1/r``
+    Coulomb metric so all eigenvalues lie in ``[0, 1]`` (preventing variational
+    collapse for attenuated ``erf(omega*r)/r`` operators). Large direct-3c hybrid
+    systems (``M >= 512``, ``max_l <= 2``, with ``iz`` and ``s_mat`` supplied)
+    dispatch to ``O(N)`` native CUDA COSX instead of ``O(N^4)`` RI-K.
+
+    Args:
+        ao_basis: Orbital basis set (``M`` functions).
+        aux_basis: Auxiliary basis set (``Md`` functions).
+        rqm: QM nuclear coordinates, shape ``(natom, 3)`` in Bohr.
+        omega: Range-separation parameter in ``Bohr^-1`` (``0.0`` for full ``1/r``).
+        coulomb_reuse: Optional prebuilt ``CoulombFitData`` to reuse ``G_J``/3c data.
+        rmax: Gaussian pair screening cutoff.
+        rmaxs: Tight-pair threshold if ``coulomb_reuse`` is built internally.
+        normalize: Apply Cartesian axial normalization scales when True.
+        eig_tol: Eigenvalue cutoff for ``W_tilde`` truncation.
+        gpu_budget_bytes: VRAM cap for keeping in-core ``b_packed`` on GPU.
+        iz: Optional atomic numbers ``(natom,)`` enabling COSX dispatch.
+        s_mat: Optional AO overlap ``(M, M)`` enabling COSX overlap fitting.
+
+    Returns:
+        ``ExchangeLRFitData`` in in-core, direct aux-blocked, or COSX mode.
+    """
     m = ao_basis.num_functions
     md = aux_basis.num_functions
     mm = (m * (m + 1)) // 2
@@ -107,7 +131,7 @@ def build_lr_exchange_fit_data(
         and (ao_basis.max_l <= 2)
     ):
         iu_np, ju_np = np.triu_indices(m)
-        cosx = cosx.build_cosx_data(
+        cosx_data = cosx.build_cosx_data(
             ao_basis, iz, rqm, s_mat, omega=omega, rmax=rmax, normalize=normalize
         )
         return ExchangeLRFitData(
@@ -122,7 +146,7 @@ def build_lr_exchange_fit_data(
             direct_mode=True,
             md=md,
             direct_normalize=normalize,
-            cosx_data=cosx,
+            cosx_data=cosx_data,
         )
 
     # Extract exact Cholesky factor L_J (L_J L_J^T = G_J) of the strictly SPD 1/r Coulomb metric

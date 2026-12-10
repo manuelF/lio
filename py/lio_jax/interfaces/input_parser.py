@@ -11,6 +11,11 @@ import numpy as np
 from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.constants import BOHR, SYMBOL_TO_Z
 
+__all__ = [
+    "read_namelist_file",
+    "read_xyz_coords",
+]
+
 
 _BOOL_TRUE = {"t", ".true.", "true", ".t."}
 _BOOL_FALSE = {"f", ".false.", "false", ".f."}

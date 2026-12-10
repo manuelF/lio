@@ -35,6 +35,22 @@ from lio_jax.properties import (
 from lio_jax.interfaces.restart import write_restart
 from lio_jax.scf import SCFResult, get_electron_counts, run_scf
 
+__all__ = [
+    "OP_OK",
+    "OP_INIT",
+    "OP_SCF",
+    "OP_QM_FORCES",
+    "OP_MM_FORCES",
+    "OP_FINALIZE",
+    "OP_ERR",
+    "AMBER_LIO_BOHR",
+    "MD_DENSITY_EXTRAP_WEIGHTS",
+    "KOLAFA_ASPC_WEIGHTS",
+    "AmberLioServer",
+    "run_server",
+    "main",
+]
+
 # Binary IPC opcodes (must match py/amber_bridge/lio_jax_ipc.c)
 OP_OK = 0
 OP_INIT = 1

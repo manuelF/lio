@@ -77,7 +77,34 @@ def compute_all_forces(
     extra_force_terms: Sequence[ForceContributor] = (),
     timer: HierarchicalTimer | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute analytical gradients `(dxyzqm (natom, 3), dxyzcl (nsol, 3))` in Hartree/Bohr."""
+    """Compute analytical energy gradients ``(+dE/dR_QM, +dE/dR_MM)`` in Hartree/Bohr.
+
+    Combines 1e (Pulay overlap, kinetic, nuclear attraction, QM/MM), 2c/3c RI-J
+    Coulomb, XC grid, optional hybrid/RS exchange (COSX or RI-K), and pluggable
+    :class:`ForceContributor` terms (ECP, DFT-D3, C-PCM, PE-QM/MM, plus any
+    custom ``extra_force_terms``).
+
+    Sign convention: returns **energy gradients** ``dE/dR`` (matching LIO Fortran
+    ``dxyzqm`` / ``dxyzcl``); classical Newtonian forces are ``F = -dE/dR``.
+
+    Args:
+        ao_basis: Contracted Cartesian AO basis (``M`` functions).
+        aux_basis: Auxiliary RI-J/RI-K fitting basis (``Md`` functions).
+        coulomb: Precomputed or direct-3c :class:`CoulombFitData`.
+        xc_cache_final: Final-grid :class:`XCCache`.
+        iz: QM atomic numbers ``(natom,)`` (effective valence charges when ECP active).
+        rqm: QM coordinates ``(natom, 3)`` in Bohr.
+        rho_a: Closed-shell total AO density or open-shell alpha density ``(M, M)``.
+        rho_b: Open-shell beta AO density ``(M, M)``, or ``None`` for RKS.
+        w_energy_mat: Pulay energy-weighted density ``W`` ``(M, M)`` in Hartree.
+        rmm: Optional MM coordinates ``(nsol, 3)`` in Bohr.
+        pc_mm: Optional MM partial charges ``(nsol,)`` in elementary charge ``e``.
+        extra_force_terms: Optional sequence of :class:`ForceContributor` plug-ins.
+
+    Returns:
+        Tuple ``(dxyzqm, dxyzcl)`` of ``float64`` gradients in Hartree/Bohr with
+        shapes ``(natom, 3)`` and ``(nsol, 3)`` (empty ``(0, 3)`` if no MM atoms).
+    """
     if timer is not None:
         timer.start("Forces")
     natom = len(iz)
@@ -88,6 +115,7 @@ def compute_all_forces(
     dxyzcl = np.zeros((nsol, 3), dtype=np.float64)
 
     rho_tot = rho_a if rho_b is None else (rho_a + rho_b)
+    # Pulay overlap term enters +dE/dR as -Tr(W * dS/dR); DFT+U and COSX dS terms add directly here.
     neg_w = -w_energy_mat
     if hubbard_u_spec is not None:
         neg_w = neg_w + compute_dftu_pulay_matrix(hubbard_u_spec, rho_a, rho_b)

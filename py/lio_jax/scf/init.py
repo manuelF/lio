@@ -50,7 +50,27 @@ def build_scf_shared_init(
     allow_coarse_grid: bool = False,
     timer: HierarchicalTimer | None = None,
 ) -> SCFSharedInit:
-    """Compute reusable 1e/2c/3c integrals, `(X, Y)` orthogonalizer, and `XCCache` concurrently."""
+    """Builds reusable 1e/2c/3c integrals, ``(X, Y)`` orthogonalizer, and XC cache.
+
+    Overlaps GPU 1e/Coulomb/XC kernels with CPU LAPACK/overlap diagonalization
+    where supported, and optionally configures hybrid/RSH exchange data, DFT+U
+    projectors, and C-PCM cavity operators.
+
+    Args:
+        cfg: Parsed LIO calculation configuration.
+        geom: QM (and optional MM) coordinates in Bohr and atomic numbers.
+        ao_basis: Orbital basis set (``M`` functions).
+        aux_basis: Auxiliary density-fitting basis set (``Md`` functions).
+        v_ecp_packed: Optional packed upper-triangular ECP matrix ``(MM,)`` in
+            Hartree to fold into ``h_gas_packed`` and ``h_tot_packed``.
+        prefer_gpu_3c: Prefer fused GPU 3c and flat GPU XC setup when eligible.
+        allow_coarse_grid: Allow two-level multigrid (coarse ``igrid=0`` initial
+            SCF followed by fine ``cfg.igrid2`` polish) on large systems.
+        timer: Optional hierarchical profiler.
+
+    Returns:
+        ``SCFSharedInit`` bundle consumable by ``run_scf`` and force evaluation.
+    """
     tmr = timer if timer is not None else HierarchicalTimer(level=cfg.timers)
     m = ao_basis.num_functions
     use_cpu_linalg = (m <= CPU_LINALG_M_CUTOFF) and (cfg.rho_ls <= 1)

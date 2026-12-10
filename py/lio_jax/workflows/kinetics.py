@@ -32,6 +32,22 @@ from lio_jax.properties.thermochem import (
     compute_eyring_rate,
 )
 
+__all__ = [
+    "EV_TO_J",
+    "HBAR_J_S",
+    "KB_EV_PER_K",
+    "CM1_TO_EV",
+    "marcus_et_rate",
+    "marcus_levich_jortner_rate",
+    "shs_pcet_rate",
+    "eyring_tst_rate",
+    "ReactionNetwork",
+    "solve_master_equation_bdf",
+    "run_gillespie_kmc",
+    "solve_catalytic_cycle",
+    "compute_michaelis_menten",
+]
+
 
 EV_TO_J: float = 1.602176634e-19
 HBAR_J_S: float = H_PLANCK / (2.0 * math.pi)

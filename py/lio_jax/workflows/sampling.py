@@ -28,6 +28,22 @@ from scipy.special import logsumexp
 from lio_jax.core.constants import BOHR
 from lio_jax.properties.thermochem import AMU_TO_ME, HA_TO_KCAL_MOL, KB_HA, get_atomic_masses
 
+__all__ = [
+    "AU_TIME_FS",
+    "CVSpec",
+    "eval_cv_and_grad",
+    "HarmonicUmbrellaBias",
+    "HarmonicWallBias",
+    "WellTemperedMetadynamics",
+    "CompositeBias",
+    "XLDensityPropagator",
+    "init_velocities_maxwell_boltzmann",
+    "BOMDResult",
+    "run_bomd",
+    "solve_wham",
+    "solve_mbar",
+]
+
 AU_TIME_FS: float = 0.024188843265857  # 1 atomic time unit (hbar / E_h) in femtoseconds
 
 

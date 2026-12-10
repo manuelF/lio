@@ -75,7 +75,36 @@ def run_scf(
     polarizable_mm: Any = None,
     prefer_gpu_3c: bool = False,
 ) -> SCFResult:
-    """Execute full Kohn-Sham SCF calculation with hybrid CPU + GPU acceleration & timing."""
+    """Run a Kohn-Sham DFT Self-Consistent Field (SCF) calculation.
+
+    Dispatches ``M <= CPU_LINALG_M_CUTOFF`` (96) to the low-overhead CPU-linalg /
+    GPU-resident while-loop path and larger bases to the hybrid GPU loop
+    (multigrid coarse→fine XC, Pulay DIIS / GDM SOSCF, incremental direct-3c
+    RI-J & COSX v2, and Ozaki-II INT8 Tensor-Core occupied-subspace polish).
+
+    Convergence invariant: FP32 XC is only used when ``cfg.told >= 1e-7`` and
+    exact grid gradients are not requested; true IEEE FP32 (no silent TF32) is
+    enforced globally to prevent ~260 uHa shifts in chaotic transition-metal SCF.
+
+    Args:
+        cfg: Reconciled :class:`LioConfig` controlling functional, grid, DIIS/GDM,
+            and convergence thresholds (``told`` RMS density, ``etold`` energy).
+        geom: :class:`SystemGeometry` with QM/MM coordinates in Bohr.
+        ao_basis: Contracted Cartesian AO basis (``M`` functions).
+        aux_basis: Auxiliary RI-J/RI-K Coulomb fitting basis (``Md`` functions).
+        workdir: Directory for optional restart/bias/movie I/O.
+        v_ecp_packed: Optional packed lower-triangle ECP matrix ``(MM,)`` in Hartree.
+        init_rho_override: Optional warm-start AO density ``(rho_a, rho_b)``.
+        init_ps_override: Optional covariant density ``(P_a S, P_b S)`` (McWeeny
+            metric-purified automatically for BOMD/MD step extrapolation).
+        shared_init: Optional reusable :class:`SCFSharedInit` (e.g. for BS-DFT/CDFT).
+        prefer_gpu_3c: Prefer fused pure-GPU 1e+2c+3c and flat GPU XC caches.
+
+    Returns:
+        :class:`SCFResult` containing converged energies (Hartree), AO densities
+        (``rho_a`` = total for RKS or alpha for UKS; ``rho_b`` = beta or ``None``),
+        canonical MOs, eigenvalues, reusable integral/XC caches, and timing history.
+    """
     workdir_p = Path(workdir)
     tmr = timer if timer is not None else HierarchicalTimer(level=cfg.timers)
     sync_sections = (tmr.level >= 1) or (cfg.verbose >= 2)

@@ -604,7 +604,27 @@ def build_cosx_data(
     nr_heavy: int = 20,
     ao_pairs_reuse: tuple[jax.Array, ...] | None = None,
 ) -> CosxData:
-    """Build reusable GPU COSX/sn-K data with exact Neese overlap fitting `T = S N^{-1}`."""
+    """Builds reusable GPU COSX/sn-K data with Neese overlap fitting ``T = S N^-1``.
+
+    Constructs the pruned Becke quadrature grid (plus a coarse ``Lebedev-26``
+    GridX1 when ``M >= 512`` for early SCF iterations), exact FP64 overlap
+    correction ``T = S N^-1``, and CSR-screened AO shell pairs on GPU.
+
+    Args:
+        ao_basis: Orbital basis set (``max_l <= 2`` required for native CUDA COSX).
+        iz: QM atomic numbers, shape ``(natom,)``.
+        rqm: QM nuclear coordinates, shape ``(natom, 3)`` in Bohr.
+        s_mat: Analytical AO overlap matrix, shape ``(M, M)``.
+        omega: Range-separation parameter in ``Bohr^-1`` (``0.0`` for ``1/r``).
+        rmax: Gaussian pair screening cutoff.
+        normalize: Apply Cartesian axial normalization scales when True.
+        nr_h: Number of radial shells on hydrogen atoms.
+        nr_heavy: Number of radial shells on heavy atoms.
+        ao_pairs_reuse: Optional prebuilt CSR AO pair tuple from another ``CosxData``.
+
+    Returns:
+        ``CosxData`` ready for ``evaluate_cosx_exchange`` and COSX forces.
+    """
     assert cuda_ffi_available(), "CUDA FFI required for native COSX exchange"
     assert ao_basis.max_l <= 2, "Native CUDA COSX currently supports s/p/6d AO shells"
 
@@ -762,7 +782,20 @@ def evaluate_cosx_exchange(
     *,
     use_coarse: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """Compute symmetric overlap-fitted COSX exchange `K[rho_a]` (or `(K[rho_a], K[rho_b])`) in FP64."""
+    """Evaluates symmetric overlap-fitted COSX exchange ``K[rho]`` in FP64.
+
+    Args:
+        cosx: Prebuilt ``CosxData`` from ``build_cosx_data``.
+        rho_a: Standard (unscaled off-diagonal) AO density matrix ``(M, M)``.
+        rho_b: Optional beta spin density ``(M, M)`` for batched UKS evaluation.
+        use_coarse: Use the coarse GridX1 grid when available (early SCF cycles).
+
+    Returns:
+        Symmetric ``float64`` exchange matrix ``K[rho_a]`` of shape ``(M, M)`` in
+        Hartree (with positive ``K_{mu nu} = sum_{lam sig} P_{lam sig}(mu lam|nu sig)``
+        convention; Fock assembly subtracts ``alpha * K``), or ``(K_a, K_b)`` when
+        ``rho_b`` is provided.
+    """
     ra32 = jnp.asarray(rho_a, dtype=jnp.float32)
     if rho_b is None:
         d_stack = ra32[None, :, :]

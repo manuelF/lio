@@ -290,7 +290,31 @@ def build_dft_grid(
     remove_zero_weights: bool = True,
     gpu_float32_becke: bool = True,
 ) -> list[GridGroup]:
-    """Construct LIO's partitioned numerical integration grid with exact Becke weights."""
+    """Builds LIO's spatially partitioned DFT quadrature grid with Becke weights.
+
+    Combines atomic Euler-Maclaurin radial shells with Lebedev angular grids
+    (``igrid=0..4`` -> 50/116/194 angular points), partitions points into inner
+    spheres and spatial cubes, computes Becke nuclear weights, and screens
+    significant AO basis functions per group.
+
+    Args:
+        iz: QM atomic numbers, shape ``(natom,)``.
+        rqm: QM nuclear coordinates, shape ``(natom, 3)`` in Bohr.
+        ao_basis: Orbital basis set used for spatial AO screening.
+        igrid: LIO grid quality level ``0..4``.
+        little_cube_size: Spatial partition cube edge length in Bohr.
+        sphere_radius: Inner atomic core sphere cutoff radius in Bohr.
+        max_function_exponent: Exponent cutoff ``-ln(tol)`` for shell screening.
+        min_points_per_cube: Minimum retained points per non-empty cube.
+        assign_all_functions: Disable AO screening when True (reference debugging).
+        remove_zero_weights: Drop grid points with zero Becke weight when True.
+        gpu_float32_becke: Evaluate Becke weights on GPU in FP32 when True; set
+            False for FP64 weights needed by exact grid nuclear gradients.
+
+    Returns:
+        List of ``GridGroup`` objects with coordinates in Bohr and combined
+        quadrature × Becke weights.
+    """
     natom = len(iz)
 
     # Grid parameters per atom (g2g/init.cpp:325-382)
@@ -733,7 +757,22 @@ def compute_becke_weight_gradient(
     rqm: np.ndarray,
     eps_xc_per_group: list[np.ndarray],
 ) -> np.ndarray:
-    """Compute exact analytical Becke partition-weight gradient `sum_p w_0 e_xc d(w_Becke)/dR (natom, 3)`."""
+    """Computes the exact Becke partition-weight nuclear gradient in FP64.
+
+    Evaluates ``sum_p w_0(p) * e_xc(p) * d(w_Becke(p))/dR`` via JAX reverse-mode
+    AD over capacity-bucketed local-nuclei tiles so VRAM stays bounded.
+
+    Args:
+        groups: ``GridGroup`` list retaining ``raw_quad_weights``, ``point_atom``,
+            ``local_nuclei``, and ``rm_atom`` metadata.
+        rqm: QM nuclear coordinates, shape ``(natom, 3)`` in Bohr.
+        eps_xc_per_group: Per-group XC energy density per unit volume
+            ``e_xc = rho * eps_xc`` in ``Ha/Bohr^3``, matching ``groups``.
+
+    Returns:
+        Nuclear gradient array of shape ``(natom, 3)`` ``float64`` in ``Ha/Bohr``
+        using the ``+dE/dR`` sign convention.
+    """
     natom = len(rqm)
     if natom <= 1 or not groups:
         return np.zeros((natom, 3), dtype=np.float64)
