@@ -420,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
             pcm_charges=result.pcm_charges,
             dft_groups_final=result.dft_groups_final,
             exact_xc_grid_grad=cfg.exact_xc_grid_grad,
+            exch_full_fit=result.exch_full_fit,
             timer=timer,
         )
         write_forces_file(workdir / "forces", dxyzqm, dxyzcl if cfg.nsol > 0 else None)

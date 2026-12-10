@@ -11,7 +11,9 @@ using namespace lio_cuda;
 namespace {
 
 constexpr int kMmFrcTile = 128;
+constexpr int kNucFrcTile = 64;
 constexpr int kAuxFrcTile = 64;
+constexpr int kAux2cFrcTile = 64;
 constexpr int kMpStride = 208;  // [px, py, pz, p, flags, q0(35), qx(56), qy(56), qz(56)] -> 5+35+168 = 208 floats!
 // Exact ratio pref_3c / pref_v = (2 * pi^(5/2) / p) / (2 * pi / p) = pi^(3/2) = kPi32!
 
@@ -175,6 +177,223 @@ __global__ void k_frc_aux_2c(
   atomicAdd(&dxyzqm[3 * ab + 2], -gz);
 }
 
+// 2b. Direct 2D Auxiliary 2-Center Metric Gradient (-sum_{i in A} sum_{j not in A} af_i af_j dG_ij/dR_i) in exact FP64!
+// Requires ZERO g2_* pair lists (scales effortlessly to 642+ atoms / 25,000+ aux prims with < 8 KB shared mem).
+__global__ void __launch_bounds__(128)
+k_frc_aux_2c_direct(
+    int k_aux,
+    int normalize,
+    const double* __restrict__ rqm,
+    const double* __restrict__ af,
+    const int32_t* __restrict__ aux_at_c,
+    const int32_t* __restrict__ aux_lc,
+    const int32_t* __restrict__ aux_fc0,
+    const double* __restrict__ aux_gamma,
+    const double* __restrict__ aux_cc_over_g,
+    double* __restrict__ dxyzqm) {
+  __shared__ double s_rx[kAux2cFrcTile];
+  __shared__ double s_ry[kAux2cFrcTile];
+  __shared__ double s_rz[kAux2cFrcTile];
+  __shared__ double s_gam[kAux2cFrcTile];
+  __shared__ int32_t s_at[kAux2cFrcTile];
+  __shared__ int32_t s_lc[kAux2cFrcTile];
+  __shared__ double s_qec[kAux2cFrcTile][10];
+
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  bool active = false;
+  int aa = 0, la = 0;
+  double al = 1.0, rax = 0.0, ray = 0.0, raz = 0.0;
+  double qa[10];
+  #pragma unroll
+  for (int q = 0; q < 10; ++q) qa[q] = 0.0;
+
+  if (i < k_aux) {
+    aa = aux_at_c[i];
+    la = aux_lc[i];
+    const int fa0 = aux_fc0[i];
+    al = aux_gamma[i];
+    // Include -1.0 (from -0.5 * 2 for ordered pairs) * kPi5 * (ca / al) in bra moments (bra sign +1)!
+    const double fac_a = -kPi5 * aux_cc_over_g[i];
+    const double inv_2a = 0.5 / al;
+    rax = rqm[3 * aa + 0];
+    ray = rqm[3 * aa + 1];
+    raz = rqm[3 * aa + 2];
+
+    if (la == 0) {
+      qa[0] = af[fa0] * fac_a;
+      active = (qa[0] != 0.0);
+    } else if (la == 1) {
+      const double f = inv_2a * fac_a;  // Bra sign is (+1)^1 = +1
+      qa[3] = af[fa0 + 0] * f;
+      qa[2] = af[fa0 + 1] * f;
+      qa[1] = af[fa0 + 2] * f;
+      active = (qa[1] != 0.0 || qa[2] != 0.0 || qa[3] != 0.0);
+    } else {
+      const double i2a2 = inv_2a * inv_2a;
+      const double sc_ax = normalize ? kInvSqrt3 : 1.0;
+      const double w0 = af[fa0 + 0] * sc_ax * fac_a;
+      const double w1 = af[fa0 + 1] * fac_a;
+      const double w2 = af[fa0 + 2] * sc_ax * fac_a;
+      const double w3 = af[fa0 + 3] * fac_a;
+      const double w4 = af[fa0 + 4] * fac_a;
+      const double w5 = af[fa0 + 5] * sc_ax * fac_a;
+      qa[0] = (w0 + w2 + w5) * inv_2a;
+      qa[9] = w0 * i2a2;
+      qa[8] = w1 * i2a2;
+      qa[6] = w2 * i2a2;
+      qa[7] = w3 * i2a2;
+      qa[5] = w4 * i2a2;
+      qa[4] = w5 * i2a2;
+      active = (w0 != 0.0 || w1 != 0.0 || w2 != 0.0 || w3 != 0.0 || w4 != 0.0 || w5 != 0.0);
+    }
+  }
+
+  double gx = 0.0, gy = 0.0, gz = 0.0;
+  const int n_a_hi = active ? tuv_offset(la + 2) : 0;
+
+  for (int j0 = 0; j0 < k_aux; j0 += kAux2cFrcTile) {
+    int tile_n = k_aux - j0;
+    if (tile_n > kAux2cFrcTile) tile_n = kAux2cFrcTile;
+
+    for (int t = threadIdx.x; t < tile_n; t += blockDim.x) {
+      int j = j0 + t;
+      int ab = aux_at_c[j];
+      int lb = aux_lc[j];
+      int fb0 = aux_fc0[j];
+      double be = aux_gamma[j];
+      double cb_g = aux_cc_over_g[j];
+      s_at[t] = ab;
+      s_lc[t] = lb;
+      s_gam[t] = be;
+      s_rx[t] = rqm[3 * ab + 0];
+      s_ry[t] = rqm[3 * ab + 1];
+      s_rz[t] = rqm[3 * ab + 2];
+      #pragma unroll
+      for (int q = 0; q < 10; ++q) s_qec[t][q] = 0.0;
+      const double inv_2b = 0.5 / be;
+      if (lb == 0) {
+        s_qec[t][0] = af[fb0] * cb_g;
+      } else if (lb == 1) {
+        const double f = -inv_2b * cb_g;  // Ket sign is (-1)^1 = -1
+        s_qec[t][3] = af[fb0 + 0] * f;
+        s_qec[t][2] = af[fb0 + 1] * f;
+        s_qec[t][1] = af[fb0 + 2] * f;
+      } else {
+        const double i2b2 = inv_2b * inv_2b;
+        const double sc_ax = normalize ? kInvSqrt3 : 1.0;
+        const double w0 = af[fb0 + 0] * sc_ax * cb_g;
+        const double w1 = af[fb0 + 1] * cb_g;
+        const double w2 = af[fb0 + 2] * sc_ax * cb_g;
+        const double w3 = af[fb0 + 3] * cb_g;
+        const double w4 = af[fb0 + 4] * cb_g;
+        const double w5 = af[fb0 + 5] * sc_ax * cb_g;
+        s_qec[t][0] = (w0 + w2 + w5) * inv_2b;
+        s_qec[t][9] = w0 * i2b2;
+        s_qec[t][8] = w1 * i2b2;
+        s_qec[t][6] = w2 * i2b2;
+        s_qec[t][7] = w3 * i2b2;
+        s_qec[t][5] = w4 * i2b2;
+        s_qec[t][4] = w5 * i2b2;
+      }
+    }
+    __syncthreads();
+
+    if (active) {
+      double r_tab[56];
+      double rb[20];
+      for (int t = 0; t < tile_n; ++t) {
+        if (s_at[t] == aa) continue;
+        const int lb = s_lc[t];
+        if (lb == 0 && s_qec[t][0] == 0.0) continue;
+        const double be = s_gam[t];
+        const double apb = al + be;
+        const double eta = (al * be) / apb;
+        const double inv_sq = rsqrt(apb);
+        hermite_r_3d_f64(
+            la + lb + 1, eta,
+            rax - s_rx[t], ray - s_ry[t], raz - s_rz[t],
+            inv_sq, r_tab);
+
+        if (lb == 0) {
+          const double w0 = s_qec[t][0];
+          for (int k = 0; k < n_a_hi; ++k) rb[k] = w0 * r_tab[k];
+        } else if (lb == 1) {
+          const double w1 = s_qec[t][1], w2 = s_qec[t][2], w3 = s_qec[t][3];
+          int h_i = 0;
+          for (int tot = 0; tot <= la + 1; ++tot) {
+            for (int ti = 0; ti <= tot; ++ti) {
+              for (int ui = 0; ui <= tot - ti; ++ui) {
+                const int vi = tot - ti - ui;
+                rb[h_i++] = w1 * r_tab[tuv_idx(ti, ui, vi + 1)]
+                          + w2 * r_tab[tuv_idx(ti, ui + 1, vi)]
+                          + w3 * r_tab[tuv_idx(ti + 1, ui, vi)];
+              }
+            }
+          }
+        } else {
+          const double w0 = s_qec[t][0], w4 = s_qec[t][4], w5 = s_qec[t][5], w6 = s_qec[t][6];
+          const double w7 = s_qec[t][7], w8 = s_qec[t][8], w9 = s_qec[t][9];
+          int h_i = 0;
+          for (int tot = 0; tot <= la + 1; ++tot) {
+            for (int ti = 0; ti <= tot; ++ti) {
+              for (int ui = 0; ui <= tot - ti; ++ui) {
+                const int vi = tot - ti - ui;
+                rb[h_i++] = w0 * r_tab[tuv_idx(ti, ui, vi)]
+                          + w4 * r_tab[tuv_idx(ti, ui, vi + 2)]
+                          + w5 * r_tab[tuv_idx(ti, ui + 1, vi + 1)]
+                          + w6 * r_tab[tuv_idx(ti, ui + 2, vi)]
+                          + w7 * r_tab[tuv_idx(ti + 1, ui, vi + 1)]
+                          + w8 * r_tab[tuv_idx(ti + 1, ui + 1, vi)]
+                          + w9 * r_tab[tuv_idx(ti + 2, ui, vi)];
+              }
+            }
+          }
+        }
+
+        if (la == 0) {
+          gx += qa[0] * rb[3];
+          gy += qa[0] * rb[2];
+          gz += qa[0] * rb[1];
+        } else if (la == 1) {
+          gx += qa[3] * rb[9] + qa[2] * rb[8] + qa[1] * rb[7];
+          gy += qa[3] * rb[8] + qa[2] * rb[6] + qa[1] * rb[5];
+          gz += qa[3] * rb[7] + qa[2] * rb[5] + qa[1] * rb[4];
+        } else {
+          // 7 nonzero Hermite moments of la == 2: (0,0,0), (0,0,2), (0,1,1), (0,2,0), (1,0,1), (1,1,0), (2,0,0)
+          gx += qa[0] * rb[tuv_idx(1, 0, 0)]
+              + qa[4] * rb[tuv_idx(1, 0, 2)]
+              + qa[5] * rb[tuv_idx(1, 1, 1)]
+              + qa[6] * rb[tuv_idx(1, 2, 0)]
+              + qa[7] * rb[tuv_idx(2, 0, 1)]
+              + qa[8] * rb[tuv_idx(2, 1, 0)]
+              + qa[9] * rb[tuv_idx(3, 0, 0)];
+          gy += qa[0] * rb[tuv_idx(0, 1, 0)]
+              + qa[4] * rb[tuv_idx(0, 1, 2)]
+              + qa[5] * rb[tuv_idx(0, 2, 1)]
+              + qa[6] * rb[tuv_idx(0, 3, 0)]
+              + qa[7] * rb[tuv_idx(1, 1, 1)]
+              + qa[8] * rb[tuv_idx(1, 2, 0)]
+              + qa[9] * rb[tuv_idx(2, 1, 0)];
+          gz += qa[0] * rb[tuv_idx(0, 0, 1)]
+              + qa[4] * rb[tuv_idx(0, 0, 3)]
+              + qa[5] * rb[tuv_idx(0, 1, 2)]
+              + qa[6] * rb[tuv_idx(0, 2, 1)]
+              + qa[7] * rb[tuv_idx(1, 0, 2)]
+              + qa[8] * rb[tuv_idx(1, 1, 1)]
+              + qa[9] * rb[tuv_idx(2, 0, 1)];
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (active) {
+    atomicAdd(&dxyzqm[3 * aa + 0], gx);
+    atomicAdd(&dxyzqm[3 * aa + 1], gy);
+    atomicAdd(&dxyzqm[3 * aa + 2], gz);
+  }
+}
+
 // Helper: build density-contracted Hermite multipoles (Q_e0, Q_dx, Q_dy, Q_dz) for one AO pair!
 __device__ __forceinline__ void build_pair_multipoles(
     int la, int lb, int fa0, int fb0, int m_funcs, int normalize,
@@ -313,141 +532,193 @@ k_frc_ao_st_vnuc(
     double* __restrict__ dxyzqm,
     float* __restrict__ mp_buf) {
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= n_pairs) return;
 
-  float* mp = mp_buf + (size_t)idx * kMpStride;
-  const double cacb = cacb_arr[idx];
-  if (cacb == 0.0) {
-    mp[4] = 0.0f;
-    return;
-  }
+  __shared__ double s_nx[kNucFrcTile];
+  __shared__ double s_ny[kNucFrcTile];
+  __shared__ double s_nz[kNucFrcTile];
+  __shared__ double s_iz[kNucFrcTile];
+  __shared__ double s_gnx[kNucFrcTile];
+  __shared__ double s_gny[kNucFrcTile];
+  __shared__ double s_gnz[kNucFrcTile];
 
-  const int aa = at_a_arr[idx];
-  const int ab = at_b_arr[idx];
-  const double al = al_arr[idx];
-  const double be = be_arr[idx];
-  const double p = al + be;
-  const double inv_p = 1.0 / p;
-  const double inv_2p = 0.5 * inv_p;
-  const double rax = rqm[3 * aa + 0], ray = rqm[3 * aa + 1], raz = rqm[3 * aa + 2];
-  const double rbx = rqm[3 * ab + 0], rby = rqm[3 * ab + 1], rbz = rqm[3 * ab + 2];
-  const double dx = rax - rbx, dy = ray - rby, dz = raz - rbz;
-  const double mu_d2 = (al * be * inv_p) * (dx * dx + dy * dy + dz * dz);
-  const int fl_vmm = (mu_d2 < 45.0) ? 1 : 0;
-  const int fl_3c = (mu_d2 < rmax) ? 2 : 0;
-  const int flags = fl_vmm | fl_3c;
-  if (flags == 0) {
-    mp[4] = 0.0f;
-    return;
-  }
-
-  const int la = la_arr[idx];
-  const int lb = lb_arr[idx];
-  const int l_ab = la + lb;
-  const int fa0 = fa0_arr[idx];
-  const int fb0 = fb0_arr[idx];
-  const double sym_fac = same_sh_arr[idx] ? 1.0 : 2.0;
-  const double kab = exp(-mu_d2);
-  const double px = (al * rax + be * rbx) * inv_p;
-  const double py = (al * ray + be * rby) * inv_p;
-  const double pz = (al * raz + be * rbz) * inv_p;
-  const double pref_st = cacb * kab * (kPi32 / (p * sqrt(p)));
-  const double pref_v = cacb * kab * (2.0 * kPi * inv_p);
-
-  double ex[160], ey[160], ez[160];
-  hermite_e_1d_f64(la + 1, lb + 2, px - rax, px - rbx, inv_2p, ex);
-  hermite_e_1d_f64(la + 1, lb + 2, py - ray, py - rby, inv_2p, ey);
-  hermite_e_1d_f64(la + 1, lb + 2, pz - raz, pz - rbz, inv_2p, ez);
-
+  bool active_vnuc = false;
+  int aa = 0, ab = 0, l_ab = 0, n_hi = 0;
+  double p = 1.0, px = 0.0, py = 0.0, pz = 0.0;
   double q0_v[35], qx_v[56], qy_v[56], qz_v[56];
-  double gx_st, gy_st, gz_st;
-  build_pair_multipoles(
-      la, lb, fa0, fb0, m_funcs, normalize, al, be, sym_fac, pref_st,
-      ex, ey, ez, rho_tot, neg_w, (fl_vmm && (aa != ab)),
-      gx_st, gy_st, gz_st, q0_v, qx_v, qy_v, qz_v);
 
-  if (fl_vmm && (aa != ab)) {
-    atomicAdd(&dxyzqm[3 * aa + 0], gx_st);
-    atomicAdd(&dxyzqm[3 * aa + 1], gy_st);
-    atomicAdd(&dxyzqm[3 * aa + 2], gz_st);
-    atomicAdd(&dxyzqm[3 * ab + 0], -gx_st);
-    atomicAdd(&dxyzqm[3 * ab + 1], -gy_st);
-    atomicAdd(&dxyzqm[3 * ab + 2], -gz_st);
-  }
+  if (idx < n_pairs) {
+    float* mp = mp_buf + (size_t)idx * kMpStride;
+    const double cacb = cacb_arr[idx];
+    if (cacb == 0.0) {
+      mp[4] = 0.0f;
+    } else {
+      aa = at_a_arr[idx];
+      ab = at_b_arr[idx];
+      const double al = al_arr[idx];
+      const double be = be_arr[idx];
+      p = al + be;
+      const double inv_p = 1.0 / p;
+      const double inv_2p = 0.5 * inv_p;
+      const double rax = rqm[3 * aa + 0], ray = rqm[3 * aa + 1], raz = rqm[3 * aa + 2];
+      const double rbx = rqm[3 * ab + 0], rby = rqm[3 * ab + 1], rbz = rqm[3 * ab + 2];
+      const double dx = rax - rbx, dy = ray - rby, dz = raz - rbz;
+      const double mu_d2 = (al * be * inv_p) * (dx * dx + dy * dy + dz * dz);
+      const int fl_vmm = (mu_d2 < 45.0) ? 1 : 0;
+      const int fl_3c = (mu_d2 < rmax) ? 2 : 0;
+      int flags = fl_vmm | fl_3c;
+      if (flags == 0) {
+        mp[4] = 0.0f;
+      } else {
+        const int la = la_arr[idx];
+        const int lb = lb_arr[idx];
+        l_ab = la + lb;
+        const int fa0 = fa0_arr[idx];
+        const int fb0 = fb0_arr[idx];
+        const double sym_fac = same_sh_arr[idx] ? 1.0 : 2.0;
+        const double kab = exp(-mu_d2);
+        px = (al * rax + be * rbx) * inv_p;
+        py = (al * ray + be * rby) * inv_p;
+        pz = (al * raz + be * rbz) * inv_p;
+        const double pref_st = cacb * kab * (kPi32 / (p * sqrt(p)));
+        const double pref_v = cacb * kab * (2.0 * kPi * inv_p);
 
-  const int n_lo = tuv_offset(l_ab + 1);
-  const int n_hi = tuv_offset(l_ab + 2);
-  mp[0] = (float)px;
-  mp[1] = (float)py;
-  mp[2] = (float)pz;
-  mp[3] = (float)p;
-  mp[4] = (float)flags;
-  for (int i = 0; i < n_lo; ++i) {
-    q0_v[i] *= pref_v;
-    mp[5 + i] = (float)q0_v[i];
-  }
-  for (int i = 0; i < n_hi; ++i) {
-    qx_v[i] *= pref_v;
-    qy_v[i] *= pref_v;
-    qz_v[i] *= pref_v;
-    mp[40 + i] = (float)qx_v[i];
-    mp[96 + i] = (float)qy_v[i];
-    mp[152 + i] = (float)qz_v[i];
-  }
+        double ex[160], ey[160], ez[160];
+        hermite_e_1d_f64(la + 1, lb + 2, px - rax, px - rbx, inv_2p, ex);
+        hermite_e_1d_f64(la + 1, lb + 2, py - ray, py - rby, inv_2p, ey);
+        hermite_e_1d_f64(la + 1, lb + 2, pz - raz, pz - rbz, inv_2p, ez);
 
-  if (!fl_vmm) return;
+        double gx_st, gy_st, gz_st;
+        build_pair_multipoles(
+            la, lb, fa0, fb0, m_funcs, normalize, al, be, sym_fac, pref_st,
+            ex, ey, ez, rho_tot, neg_w, (fl_vmm && (aa != ab)),
+            gx_st, gy_st, gz_st, q0_v, qx_v, qy_v, qz_v);
+
+        if (fl_vmm && (aa != ab)) {
+          atomicAdd(&dxyzqm[3 * aa + 0], gx_st);
+          atomicAdd(&dxyzqm[3 * aa + 1], gy_st);
+          atomicAdd(&dxyzqm[3 * aa + 2], gz_st);
+          atomicAdd(&dxyzqm[3 * ab + 0], -gx_st);
+          atomicAdd(&dxyzqm[3 * ab + 1], -gy_st);
+          atomicAdd(&dxyzqm[3 * ab + 2], -gz_st);
+        }
+
+        const int n_lo = tuv_offset(l_ab + 1);
+        n_hi = tuv_offset(l_ab + 2);
+        double qmax = 0.0;
+        for (int i = 0; i < n_lo; ++i) {
+          q0_v[i] *= pref_v;
+          qmax = fmax(qmax, fabs(q0_v[i]));
+          mp[5 + i] = (float)q0_v[i];
+        }
+        for (int i = 0; i < n_hi; ++i) {
+          qx_v[i] *= pref_v;
+          qy_v[i] *= pref_v;
+          qz_v[i] *= pref_v;
+          qmax = fmax(qmax, fmax(fabs(qx_v[i]), fmax(fabs(qy_v[i]), fabs(qz_v[i]))));
+          mp[40 + i] = (float)qx_v[i];
+          mp[96 + i] = (float)qy_v[i];
+          mp[152 + i] = (float)qz_v[i];
+        }
+        if (qmax < 1.0e-14) {
+          flags = 0;
+        }
+        mp[0] = (float)px;
+        mp[1] = (float)py;
+        mp[2] = (float)pz;
+        mp[3] = (float)p;
+        mp[4] = (float)flags;
+        active_vnuc = (flags & 1) != 0;
+      }
+    }
+  }
 
   double rn_sum[56];
-  for (int i = 0; i < n_hi; ++i) rn_sum[i] = 0.0;
-  double r_nuc[56];
-  for (int a = 0; a < natom; ++a) {
-    double z = iz[a];
-    if (z == 0.0) continue;
-    hermite_r_3d_f64(l_ab + 1, p, px - rqm[3 * a + 0], py - rqm[3 * a + 1], pz - rqm[3 * a + 2], 1.0, r_nuc);
-    for (int i = 0; i < n_hi; ++i) rn_sum[i] -= z * r_nuc[i];
-    double gnx = 0.0, gny = 0.0, gnz = 0.0;
+  if (active_vnuc) {
+    for (int i = 0; i < n_hi; ++i) rn_sum[i] = 0.0;
+  }
+
+  // Shared-memory tiled nuclear loop: eliminates global FP64 atomic contention on large natom (642+ atoms)!
+  for (int a0 = 0; a0 < natom; a0 += kNucFrcTile) {
+    int tile_n = natom - a0;
+    if (tile_n > kNucFrcTile) tile_n = kNucFrcTile;
+    for (int t = threadIdx.x; t < tile_n; t += blockDim.x) {
+      int a = a0 + t;
+      s_nx[t] = rqm[3 * a + 0];
+      s_ny[t] = rqm[3 * a + 1];
+      s_nz[t] = rqm[3 * a + 2];
+      s_iz[t] = iz[a];
+      s_gnx[t] = 0.0;
+      s_gny[t] = 0.0;
+      s_gnz[t] = 0.0;
+    }
+    __syncthreads();
+
+    if (active_vnuc) {
+      double r_nuc[56];
+      const int start_off = threadIdx.x % tile_n;
+      for (int step = 0; step < tile_n; ++step) {
+        int tl = start_off + step;
+        if (tl >= tile_n) tl -= tile_n;
+        double z = s_iz[tl];
+        if (z == 0.0) continue;
+        hermite_r_3d_f64(l_ab + 1, p, px - s_nx[tl], py - s_ny[tl], pz - s_nz[tl], 1.0, r_nuc);
+        for (int i = 0; i < n_hi; ++i) rn_sum[i] -= z * r_nuc[i];
+        double gnx = 0.0, gny = 0.0, gnz = 0.0;
+        int m_i = 0;
+        for (int tot = 0; tot <= l_ab; ++tot) {
+          for (int t = 0; t <= tot; ++t) {
+            for (int u = 0; u <= tot - t; ++u) {
+              int v = tot - t - u;
+              double qm = q0_v[m_i++];
+              gnx += qm * r_nuc[tuv_idx(t + 1, u, v)];
+              gny += qm * r_nuc[tuv_idx(t, u + 1, v)];
+              gnz += qm * r_nuc[tuv_idx(t, u, v + 1)];
+            }
+          }
+        }
+        atomicAdd(&s_gnx[tl], z * gnx);
+        atomicAdd(&s_gny[tl], z * gny);
+        atomicAdd(&s_gnz[tl], z * gnz);
+      }
+    }
+    __syncthreads();
+
+    for (int t = threadIdx.x; t < tile_n; t += blockDim.x) {
+      int a = a0 + t;
+      if (s_gnx[t] != 0.0) atomicAdd(&dxyzqm[3 * a + 0], s_gnx[t]);
+      if (s_gny[t] != 0.0) atomicAdd(&dxyzqm[3 * a + 1], s_gny[t]);
+      if (s_gnz[t] != 0.0) atomicAdd(&dxyzqm[3 * a + 2], s_gnz[t]);
+    }
+    __syncthreads();
+  }
+
+  if (active_vnuc) {
+    double gax = 0.0, gay = 0.0, gaz = 0.0;
+    for (int i = 0; i < n_hi; ++i) {
+      gax += qx_v[i] * rn_sum[i];
+      gay += qy_v[i] * rn_sum[i];
+      gaz += qz_v[i] * rn_sum[i];
+    }
+    double ngcx = 0.0, ngcy = 0.0, ngcz = 0.0;
     int m_i = 0;
     for (int tot = 0; tot <= l_ab; ++tot) {
       for (int t = 0; t <= tot; ++t) {
         for (int u = 0; u <= tot - t; ++u) {
           int v = tot - t - u;
           double qm = q0_v[m_i++];
-          gnx += qm * r_nuc[tuv_idx(t + 1, u, v)];
-          gny += qm * r_nuc[tuv_idx(t, u + 1, v)];
-          gnz += qm * r_nuc[tuv_idx(t, u, v + 1)];
+          ngcx += qm * rn_sum[tuv_idx(t + 1, u, v)];
+          ngcy += qm * rn_sum[tuv_idx(t, u + 1, v)];
+          ngcz += qm * rn_sum[tuv_idx(t, u, v + 1)];
         }
       }
     }
-    atomicAdd(&dxyzqm[3 * a + 0], z * gnx);
-    atomicAdd(&dxyzqm[3 * a + 1], z * gny);
-    atomicAdd(&dxyzqm[3 * a + 2], z * gnz);
+    atomicAdd(&dxyzqm[3 * aa + 0], gax);
+    atomicAdd(&dxyzqm[3 * aa + 1], gay);
+    atomicAdd(&dxyzqm[3 * aa + 2], gaz);
+    atomicAdd(&dxyzqm[3 * ab + 0], -gax + ngcx);
+    atomicAdd(&dxyzqm[3 * ab + 1], -gay + ngcy);
+    atomicAdd(&dxyzqm[3 * ab + 2], -gaz + ngcz);
   }
-
-  double gax = 0.0, gay = 0.0, gaz = 0.0;
-  for (int i = 0; i < n_hi; ++i) {
-    gax += qx_v[i] * rn_sum[i];
-    gay += qy_v[i] * rn_sum[i];
-    gaz += qz_v[i] * rn_sum[i];
-  }
-  double ngcx = 0.0, ngcy = 0.0, ngcz = 0.0;
-  int m_i = 0;
-  for (int tot = 0; tot <= l_ab; ++tot) {
-    for (int t = 0; t <= tot; ++t) {
-      for (int u = 0; u <= tot - t; ++u) {
-        int v = tot - t - u;
-        double qm = q0_v[m_i++];
-        ngcx += qm * rn_sum[tuv_idx(t + 1, u, v)];
-        ngcy += qm * rn_sum[tuv_idx(t, u + 1, v)];
-        ngcz += qm * rn_sum[tuv_idx(t, u, v + 1)];
-      }
-    }
-  }
-  atomicAdd(&dxyzqm[3 * aa + 0], gax);
-  atomicAdd(&dxyzqm[3 * aa + 1], gay);
-  atomicAdd(&dxyzqm[3 * aa + 2], gaz);
-  atomicAdd(&dxyzqm[3 * ab + 0], -gax + ngcx);
-  atomicAdd(&dxyzqm[3 * ab + 1], -gay + ngcy);
-  atomicAdd(&dxyzqm[3 * ab + 2], -gaz + ngcz);
 }
 
 // Compile-time register-only helper for dV_mm across one shared-memory MM tile!
@@ -746,6 +1017,7 @@ k_frc_ao_3c(
         int t = start_off + step;
         if (t >= tile_n) t -= tile_n;
         const int lc = s_lc[t];
+        if (lc == 0 && s_qec[t][0] == 0.0f) continue;
         const float gam = s_gam[t];
         const float p_plus_g = pf + gam;
         const float eta = (pf * gam) / p_plus_g;
@@ -756,66 +1028,90 @@ k_frc_ao_3c(
 
         hermite_r_3d_f32(l_ab + lc + 1, eta, rx, ry, rz, scale, r_3c);
 
-        float r_hi[56];
-        if (lc == 0) {
-          float w0 = s_qec[t][0];
-          for (int i = 0; i < n_hi; ++i) r_hi[i] = w0 * r_3c[i];
-        } else if (lc == 1) {
-          float w1 = s_qec[t][1], w2 = s_qec[t][2], w3 = s_qec[t][3];
-          int h_i = 0;
-          for (int tot = 0; tot <= l_ab + 1; ++tot) {
-            for (int ti = 0; ti <= tot; ++ti) {
-              for (int ui = 0; ui <= tot - ti; ++ui) {
-                int vi = tot - ti - ui;
-                r_hi[h_i++] = w1 * r_3c[tuv_idx(ti, ui, vi + 1)]
-                            + w2 * r_3c[tuv_idx(ti, ui + 1, vi)]
-                            + w3 * r_3c[tuv_idx(ti + 1, ui, vi)];
-              }
-            }
-          }
-        } else {
-          float w0 = s_qec[t][0], w4 = s_qec[t][4], w5 = s_qec[t][5], w6 = s_qec[t][6];
-          float w7 = s_qec[t][7], w8 = s_qec[t][8], w9 = s_qec[t][9];
-          int h_i = 0;
-          for (int tot = 0; tot <= l_ab + 1; ++tot) {
-            for (int ti = 0; ti <= tot; ++ti) {
-              for (int ui = 0; ui <= tot - ti; ++ui) {
-                int vi = tot - ti - ui;
-                r_hi[h_i++] = w0 * r_3c[tuv_idx(ti, ui, vi)]
-                            + w4 * r_3c[tuv_idx(ti, ui, vi + 2)]
-                            + w5 * r_3c[tuv_idx(ti, ui + 1, vi + 1)]
-                            + w6 * r_3c[tuv_idx(ti, ui + 2, vi)]
-                            + w7 * r_3c[tuv_idx(ti + 1, ui, vi + 1)]
-                            + w8 * r_3c[tuv_idx(ti + 1, ui + 1, vi)]
-                            + w9 * r_3c[tuv_idx(ti + 2, ui, vi)];
-              }
-            }
-          }
-        }
-
         float gx = 0.0f, gy = 0.0f, gz = 0.0f;
-        for (int i = 0; i < n_hi; ++i) {
-          gx = fmaf(qx_3[i], r_hi[i], gx);
-          gy = fmaf(qy_3[i], r_hi[i], gy);
-          gz = fmaf(qz_3[i], r_hi[i], gz);
+        float gcx = 0.0f, gcy = 0.0f, gcz = 0.0f;
+        if (lc == 0) {
+          // Fast path (50%+ of aux prims): skip r_hi[56] temporary completely!
+          const float w0 = s_qec[t][0];
+          for (int i = 0; i < n_hi; ++i) {
+            float rv = r_3c[i];
+            gx = fmaf(qx_3[i], rv, gx);
+            gy = fmaf(qy_3[i], rv, gy);
+            gz = fmaf(qz_3[i], rv, gz);
+          }
+          gx *= w0;
+          gy *= w0;
+          gz *= w0;
+          int m_i = 0;
+          for (int tot = 0; tot <= l_ab; ++tot) {
+            for (int ti = 0; ti <= tot; ++ti) {
+              for (int ui = 0; ui <= tot - ti; ++ui) {
+                int vi = tot - ti - ui;
+                float qm = q0_3[m_i++];
+                gcx = fmaf(-qm, r_3c[tuv_idx(ti + 1, ui, vi)], gcx);
+                gcy = fmaf(-qm, r_3c[tuv_idx(ti, ui + 1, vi)], gcy);
+                gcz = fmaf(-qm, r_3c[tuv_idx(ti, ui, vi + 1)], gcz);
+              }
+            }
+          }
+          gcx *= w0;
+          gcy *= w0;
+          gcz *= w0;
+        } else {
+          float r_hi[56];
+          if (lc == 1) {
+            float w1 = s_qec[t][1], w2 = s_qec[t][2], w3 = s_qec[t][3];
+            int h_i = 0;
+            for (int tot = 0; tot <= l_ab + 1; ++tot) {
+              for (int ti = 0; ti <= tot; ++ti) {
+                for (int ui = 0; ui <= tot - ti; ++ui) {
+                  int vi = tot - ti - ui;
+                  r_hi[h_i++] = w1 * r_3c[tuv_idx(ti, ui, vi + 1)]
+                              + w2 * r_3c[tuv_idx(ti, ui + 1, vi)]
+                              + w3 * r_3c[tuv_idx(ti + 1, ui, vi)];
+                }
+              }
+            }
+          } else {
+            float w0 = s_qec[t][0], w4 = s_qec[t][4], w5 = s_qec[t][5], w6 = s_qec[t][6];
+            float w7 = s_qec[t][7], w8 = s_qec[t][8], w9 = s_qec[t][9];
+            int h_i = 0;
+            for (int tot = 0; tot <= l_ab + 1; ++tot) {
+              for (int ti = 0; ti <= tot; ++ti) {
+                for (int ui = 0; ui <= tot - ti; ++ui) {
+                  int vi = tot - ti - ui;
+                  r_hi[h_i++] = w0 * r_3c[tuv_idx(ti, ui, vi)]
+                              + w4 * r_3c[tuv_idx(ti, ui, vi + 2)]
+                              + w5 * r_3c[tuv_idx(ti, ui + 1, vi + 1)]
+                              + w6 * r_3c[tuv_idx(ti, ui + 2, vi)]
+                              + w7 * r_3c[tuv_idx(ti + 1, ui, vi + 1)]
+                              + w8 * r_3c[tuv_idx(ti + 1, ui + 1, vi)]
+                              + w9 * r_3c[tuv_idx(ti + 2, ui, vi)];
+                }
+              }
+            }
+          }
+          for (int i = 0; i < n_hi; ++i) {
+            gx = fmaf(qx_3[i], r_hi[i], gx);
+            gy = fmaf(qy_3[i], r_hi[i], gy);
+            gz = fmaf(qz_3[i], r_hi[i], gz);
+          }
+          int m_i = 0;
+          for (int tot = 0; tot <= l_ab; ++tot) {
+            for (int ti = 0; ti <= tot; ++ti) {
+              for (int ui = 0; ui <= tot - ti; ++ui) {
+                int vi = tot - ti - ui;
+                float qm = q0_3[m_i++];
+                gcx = fmaf(-qm, r_hi[tuv_idx(ti + 1, ui, vi)], gcx);
+                gcy = fmaf(-qm, r_hi[tuv_idx(ti, ui + 1, vi)], gcy);
+                gcz = fmaf(-qm, r_hi[tuv_idx(ti, ui, vi + 1)], gcz);
+              }
+            }
+          }
         }
         gra_x += (double)gx;
         gra_y += (double)gy;
         gra_z += (double)gz;
-
-        float gcx = 0.0f, gcy = 0.0f, gcz = 0.0f;
-        int m_i = 0;
-        for (int tot = 0; tot <= l_ab; ++tot) {
-          for (int ti = 0; ti <= tot; ++ti) {
-            for (int ui = 0; ui <= tot - ti; ++ui) {
-              int vi = tot - ti - ui;
-              float qm = q0_3[m_i++];
-              gcx = fmaf(-qm, r_hi[tuv_idx(ti + 1, ui, vi)], gcx);
-              gcy = fmaf(-qm, r_hi[tuv_idx(ti, ui + 1, vi)], gcy);
-              gcz = fmaf(-qm, r_hi[tuv_idx(ti, ui, vi + 1)], gcz);
-            }
-          }
-        }
         grcb_x += (double)gcx;
         grcb_y += (double)gcy;
         grcb_z += (double)gcz;
@@ -916,41 +1212,58 @@ ffi::Error EvalNonxcForcesImpl(
         g2_fa0.typed_data(), g2_fb0.typed_data(), g2_same_sh.typed_data(),
         g2_al.typed_data(), g2_be.typed_data(), g2_pref.typed_data(),
         dxyzqm_out->typed_data());
+  } else if (k_aux > 0) {
+    int blk_g = (k_aux + 127) / 128;
+    k_frc_aux_2c_direct<<<blk_g, 128, 0, stream>>>(
+        k_aux, (int)normalize, rqm.typed_data(), af.typed_data(),
+        aux_at_c.typed_data(), aux_lc.typed_data(), aux_fc0.typed_data(),
+        aux_gamma.typed_data(), aux_cc_over_g.typed_data(),
+        dxyzqm_out->typed_data());
   }
   if (n_pairs > 0) {
-    int blk_1e = (n_pairs + 127) / 128;
-    k_frc_ao_st_vnuc<<<blk_1e, 128, 0, stream>>>(
-        n_pairs, natom, (int)m_funcs, (int)normalize, rmax,
-        rqm.typed_data(), iz.typed_data(), rho_tot.typed_data(), neg_w.typed_data(),
-        ao_at_a.typed_data(), ao_at_b.typed_data(), ao_la.typed_data(), ao_lb.typed_data(),
-        ao_fa0.typed_data(), ao_fb0.typed_data(), ao_same_sh.typed_data(),
-        ao_al.typed_data(), ao_be.typed_data(), ao_cacb.typed_data(),
-        dxyzqm_out->typed_data(), mp_scratch->typed_data());
+    int max_chunk = (int)(mp_scratch->element_count() / kMpStride);
+    if (max_chunk < 1) max_chunk = 1;
+    for (int p0 = 0; p0 < n_pairs; p0 += max_chunk) {
+      int chunk_n = n_pairs - p0;
+      if (chunk_n > max_chunk) chunk_n = max_chunk;
+      int blk_1e = (chunk_n + 127) / 128;
+      k_frc_ao_st_vnuc<<<blk_1e, 128, 0, stream>>>(
+          chunk_n, natom, (int)m_funcs, (int)normalize, rmax,
+          rqm.typed_data(), iz.typed_data(), rho_tot.typed_data(), neg_w.typed_data(),
+          ao_at_a.typed_data() + p0, ao_at_b.typed_data() + p0,
+          ao_la.typed_data() + p0, ao_lb.typed_data() + p0,
+          ao_fa0.typed_data() + p0, ao_fb0.typed_data() + p0,
+          ao_same_sh.typed_data() + p0,
+          ao_al.typed_data() + p0, ao_be.typed_data() + p0, ao_cacb.typed_data() + p0,
+          dxyzqm_out->typed_data(), mp_scratch->typed_data());
 
-    if (nsol > 0) {
-      int n_mm_splits = (nsol + 127) / 128;
-      if (n_mm_splits > 16) n_mm_splits = 16;
-      if (n_mm_splits < 1) n_mm_splits = 1;
-      dim3 grid_vmm(blk_1e, n_mm_splits);
-      k_frc_ao_vmm<<<grid_vmm, 128, 0, stream>>>(
-          n_pairs, nsol, n_mm_splits,
-          rmm.typed_data(), qmm.typed_data(),
-          ao_at_a.typed_data(), ao_at_b.typed_data(), ao_la.typed_data(), ao_lb.typed_data(),
-          mp_scratch->typed_data(),
-          dxyzqm_out->typed_data(), dxyzcl_out->typed_data());
-    }
+      if (nsol > 0) {
+        int n_mm_splits = (nsol + 127) / 128;
+        if (n_mm_splits > 16) n_mm_splits = 16;
+        if (n_mm_splits < 1) n_mm_splits = 1;
+        dim3 grid_vmm(blk_1e, n_mm_splits);
+        k_frc_ao_vmm<<<grid_vmm, 128, 0, stream>>>(
+            chunk_n, nsol, n_mm_splits,
+            rmm.typed_data(), qmm.typed_data(),
+            ao_at_a.typed_data() + p0, ao_at_b.typed_data() + p0,
+            ao_la.typed_data() + p0, ao_lb.typed_data() + p0,
+            mp_scratch->typed_data(),
+            dxyzqm_out->typed_data(), dxyzcl_out->typed_data());
+      }
 
-    if (k_aux > 0) {
-      int n_splits = (n_pairs < 16384 && k_aux >= 64) ? 8 : ((n_pairs < 16384 && k_aux >= 32) ? 4 : 1);
-      dim3 grid_3c(blk_1e, n_splits);
-      k_frc_ao_3c<<<grid_3c, 128, 0, stream>>>(
-          n_pairs, n_splits, k_aux, (int)normalize,
-          rqm.typed_data(), af.typed_data(),
-          ao_at_a.typed_data(), ao_at_b.typed_data(), ao_la.typed_data(), ao_lb.typed_data(),
-          mp_scratch->typed_data(),
-          aux_at_c.typed_data(), aux_lc.typed_data(), aux_fc0.typed_data(),
-          aux_gamma.typed_data(), aux_cc_over_g.typed_data(),
-          dxyzqm_out->typed_data());
+      if (k_aux > 0) {
+        int n_splits = (chunk_n < 16384 && k_aux >= 64) ? 8 : ((chunk_n < 16384 && k_aux >= 32) ? 4 : 1);
+        dim3 grid_3c(blk_1e, n_splits);
+        k_frc_ao_3c<<<grid_3c, 128, 0, stream>>>(
+            chunk_n, n_splits, k_aux, (int)normalize,
+            rqm.typed_data(), af.typed_data(),
+            ao_at_a.typed_data() + p0, ao_at_b.typed_data() + p0,
+            ao_la.typed_data() + p0, ao_lb.typed_data() + p0,
+            mp_scratch->typed_data(),
+            aux_at_c.typed_data(), aux_lc.typed_data(), aux_fc0.typed_data(),
+            aux_gamma.typed_data(), aux_cc_over_g.typed_data(),
+            dxyzqm_out->typed_data());
+      }
     }
   }
 
@@ -961,7 +1274,560 @@ ffi::Error EvalNonxcForcesImpl(
   return ffi::Error::Success();
 }
 
+// 5. Standalone Point-Charge Hermite Moments R_56 + Charge Gradient grad_rc for ANY M & ANY N_mm!
+__global__ void __launch_bounds__(128)
+k_pc_moments_56_grad(
+    int n_pairs,
+    int n_charges,
+    int n_splits,
+    const double* __restrict__ p_pos,     // (N_p, 3)
+    const double* __restrict__ p_exp,     // (N_p,)
+    const double* __restrict__ q_mult35,  // (N_p, 35)
+    const int32_t* __restrict__ l_ab_arr, // (N_p,)
+    const double* __restrict__ rc,        // (N_c, 3)
+    const double* __restrict__ charges,   // (N_c,)
+    double* __restrict__ r_sum_56,        // (N_p, 56)
+    double* __restrict__ grad_rc          // (N_c, 3)
+) {
+  __shared__ float s_mm_x[kMmFrcTile];
+  __shared__ float s_mm_y[kMmFrcTile];
+  __shared__ float s_mm_z[kMmFrcTile];
+  __shared__ float s_mm_q[kMmFrcTile];
+  __shared__ float s_dcl_x[kMmFrcTile];
+  __shared__ float s_dcl_y[kMmFrcTile];
+  __shared__ float s_dcl_z[kMmFrcTile];
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int split = blockIdx.y;
+  const int chunk = (n_charges + n_splits - 1) / n_splits;
+  const int c_begin = split * chunk;
+  int c_end = c_begin + chunk;
+  if (c_end > n_charges) c_end = n_charges;
+  if (c_begin >= c_end) return;
+
+  const bool active = (idx < n_pairs);
+  int l_ab = 0;
+  float pf = 2.0f, pxf = 0.0f, pyf = 0.0f, pzf = 0.0f;
+  float q0_f32[35];
+  if (active) {
+    l_ab = l_ab_arr[idx];
+    if (l_ab < 0) l_ab = 0;
+    if (l_ab > 4) l_ab = 4;
+    pxf = (float)p_pos[3 * idx + 0];
+    pyf = (float)p_pos[3 * idx + 1];
+    pzf = (float)p_pos[3 * idx + 2];
+    pf = (float)p_exp[idx];
+    int n_lo = tuv_offset(l_ab + 1);
+    const double* qsrc = q_mult35 + (size_t)idx * 35;
+    for (int i = 0; i < n_lo; ++i) q0_f32[i] = (float)qsrc[i];
+  }
+
+  const int n_hi = active ? tuv_offset(l_ab + 2) : 0;
+  double rmm_sum[56];
+  for (int i = 0; i < n_hi; ++i) rmm_sum[i] = 0.0;
+
+  for (int c0 = c_begin; c0 < c_end; c0 += kMmFrcTile) {
+    int tile_n = c_end - c0;
+    if (tile_n > kMmFrcTile) tile_n = kMmFrcTile;
+    for (int t = threadIdx.x; t < tile_n; t += blockDim.x) {
+      int c = c0 + t;
+      s_mm_x[t] = (float)rc[3 * c + 0];
+      s_mm_y[t] = (float)rc[3 * c + 1];
+      s_mm_z[t] = (float)rc[3 * c + 2];
+      s_mm_q[t] = (float)charges[c];
+      s_dcl_x[t] = 0.0f;
+      s_dcl_y[t] = 0.0f;
+      s_dcl_z[t] = 0.0f;
+    }
+    __syncthreads();
+
+    if (active) {
+      int start_off = threadIdx.x % tile_n;
+      switch (l_ab) {
+        case 0: accum_frc_vmm_tile_t<0>(tile_n, start_off, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, q0_f32, rmm_sum, s_dcl_x, s_dcl_y, s_dcl_z); break;
+        case 1: accum_frc_vmm_tile_t<1>(tile_n, start_off, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, q0_f32, rmm_sum, s_dcl_x, s_dcl_y, s_dcl_z); break;
+        case 2: accum_frc_vmm_tile_t<2>(tile_n, start_off, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, q0_f32, rmm_sum, s_dcl_x, s_dcl_y, s_dcl_z); break;
+        case 3: accum_frc_vmm_tile_t<3>(tile_n, start_off, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, q0_f32, rmm_sum, s_dcl_x, s_dcl_y, s_dcl_z); break;
+        default: accum_frc_vmm_tile_t<4>(tile_n, start_off, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, q0_f32, rmm_sum, s_dcl_x, s_dcl_y, s_dcl_z); break;
+      }
+    }
+    __syncthreads();
+
+    for (int t = threadIdx.x; t < tile_n; t += blockDim.x) {
+      int c = c0 + t;
+      if (s_dcl_x[t] != 0.0f) atomicAdd(&grad_rc[3 * c + 0], (double)s_dcl_x[t]);
+      if (s_dcl_y[t] != 0.0f) atomicAdd(&grad_rc[3 * c + 1], (double)s_dcl_y[t]);
+      if (s_dcl_z[t] != 0.0f) atomicAdd(&grad_rc[3 * c + 2], (double)s_dcl_z[t]);
+    }
+    __syncthreads();
+  }
+
+  if (!active) return;
+  double* dst = r_sum_56 + (size_t)idx * 56;
+  if (n_splits == 1) {
+    for (int i = 0; i < n_hi; ++i) dst[i] = rmm_sum[i];
+  } else {
+    for (int i = 0; i < n_hi; ++i) {
+      if (rmm_sum[i] != 0.0) atomicAdd(&dst[i], rmm_sum[i]);
+    }
+  }
+}
+
+ffi::Error EvalPcGradImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F64> p_pos,
+    ffi::Buffer<ffi::F64> p_exp,
+    ffi::Buffer<ffi::F64> q_mult35,
+    ffi::Buffer<ffi::S32> l_ab,
+    ffi::Buffer<ffi::F64> rc,
+    ffi::Buffer<ffi::F64> charges,
+    ffi::ResultBuffer<ffi::F64> r_sum_56,
+    ffi::ResultBuffer<ffi::F64> grad_rc) {
+  const int n_pairs = (int)p_exp.dimensions()[0];
+  const int n_charges = (int)charges.dimensions()[0];
+  cudaMemsetAsync(r_sum_56->typed_data(), 0, (size_t)n_pairs * 56 * sizeof(double), stream);
+  cudaMemsetAsync(grad_rc->typed_data(), 0, (size_t)n_charges * 3 * sizeof(double), stream);
+
+  if (n_pairs > 0 && n_charges > 0) {
+    int blk_p = (n_pairs + 127) / 128;
+    int n_splits = (n_charges + 255) / 256;
+    if (n_splits > 32) n_splits = 32;
+    if (n_splits < 1) n_splits = 1;
+    if (blk_p >= 256 && n_splits > 8) n_splits = 8;
+    if (blk_p >= 1024 && n_splits > 4) n_splits = 4;
+    dim3 grid(blk_p, n_splits);
+    k_pc_moments_56_grad<<<grid, 128, 0, stream>>>(
+        n_pairs, n_charges, n_splits,
+        p_pos.typed_data(), p_exp.typed_data(), q_mult35.typed_data(), l_ab.typed_data(),
+        rc.typed_data(), charges.typed_data(),
+        r_sum_56->typed_data(), grad_rc->typed_data());
+  }
+
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return ffi::Error::Internal(cudaGetErrorString(err));
+  }
+  return ffi::Error::Success();
+}
+
+// 6. Native CUDA 3-Center RI-K Exchange Gradient Kernel (Exact FP64, supports in-core & chunked direct-3c!)
+// Contracts pre-formed exact 3-index exchange pair-density `gamma_3c (MM, P_blk)` (FP64) against
+// exact analytical `d(mu nu | 1/r | P)/dR` in a single fused kernel per P-block.
+__global__ void __launch_bounds__(128)
+k_frc_ao_3c_rik(
+    int n_pairs,
+    int n_splits,
+    int k_aux,
+    int m_funcs,
+    int p_blk,
+    int normalize,
+    double rmax,
+    const double* __restrict__ rqm,
+    const int32_t* __restrict__ at_a_arr,
+    const int32_t* __restrict__ at_b_arr,
+    const int32_t* __restrict__ la_arr,
+    const int32_t* __restrict__ lb_arr,
+    const int32_t* __restrict__ fa0_arr,
+    const int32_t* __restrict__ fb0_arr,
+    const int32_t* __restrict__ same_sh_arr,
+    const double* __restrict__ al_arr,
+    const double* __restrict__ be_arr,
+    const double* __restrict__ cacb_arr,
+    const int32_t* __restrict__ aux_at_c,
+    const int32_t* __restrict__ aux_lc,
+    const int32_t* __restrict__ aux_fc_loc,
+    const double* __restrict__ aux_gamma,
+    const double* __restrict__ aux_cc_over_g,
+    const double* __restrict__ gamma_3c,  // (MM, p_blk) row-major FP64
+    double* __restrict__ dxyzqm           // (natom, 3)
+) {
+  __shared__ int s_atc[kAuxFrcTile];
+  __shared__ int s_lc[kAuxFrcTile];
+  __shared__ int s_fcloc[kAuxFrcTile];
+  __shared__ double s_gam[kAuxFrcTile];
+  __shared__ double s_rc_x[kAuxFrcTile];
+  __shared__ double s_rc_y[kAuxFrcTile];
+  __shared__ double s_rc_z[kAuxFrcTile];
+  __shared__ double s_c0[kAuxFrcTile];
+  __shared__ double s_c1[kAuxFrcTile];
+  __shared__ double s_c2[kAuxFrcTile];
+  __shared__ double s_c2_ax[kAuxFrcTile];
+  __shared__ double s_gcx[kAuxFrcTile];
+  __shared__ double s_gcy[kAuxFrcTile];
+  __shared__ double s_gcz[kAuxFrcTile];
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int split = blockIdx.y;
+  const int k_chunk = (k_aux + n_splits - 1) / n_splits;
+  const int k_begin = split * k_chunk;
+  int k_end = k_begin + k_chunk;
+  if (k_end > k_aux) k_end = k_aux;
+  if (k_begin >= k_end) return;
+
+  bool active = false;
+  int aa = 0, ab = 0, la = 0, lb = 0, l_ab = 0, deg_a = 0, deg_b = 0;
+  double pd = 2.0, pxd = 0.0, pyd = 0.0, pzd = 0.0;
+  int kk_ab[36];
+  double scale_ab[36];
+  // Compact 1D Hermite & derivative tables in FP64: (i * 3 + j) * 6 + t -> 54 doubles each
+  double ex_d[54], ey_d[54], ez_d[54];
+  double dax_d[54], day_d[54], daz_d[54];
+
+  if (idx < n_pairs) {
+    const double cacb = cacb_arr[idx];
+    if (cacb != 0.0) {
+      aa = at_a_arr[idx];
+      ab = at_b_arr[idx];
+      const double al = al_arr[idx];
+      const double be = be_arr[idx];
+      const double p = al + be;
+      const double inv_p = 1.0 / p;
+      const double rax = rqm[3 * aa + 0], ray = rqm[3 * aa + 1], raz = rqm[3 * aa + 2];
+      const double rbx = rqm[3 * ab + 0], rby = rqm[3 * ab + 1], rbz = rqm[3 * ab + 2];
+      const double dx = rax - rbx, dy = ray - rby, dz = raz - rbz;
+      const double mu_d2 = (al * be * inv_p) * (dx * dx + dy * dy + dz * dz);
+      if (mu_d2 < rmax) {
+        active = true;
+        la = la_arr[idx];
+        lb = lb_arr[idx];
+        l_ab = la + lb;
+        deg_a = kAngDeg[la];
+        deg_b = kAngDeg[lb];
+        const int fa0 = fa0_arr[idx];
+        const int fb0 = fb0_arr[idx];
+        const int same_sh = same_sh_arr[idx];
+        const double px = (al * rax + be * rbx) * inv_p;
+        const double py = (al * ray + be * rby) * inv_p;
+        const double pz = (al * raz + be * rbz) * inv_p;
+        pd = p;
+        pxd = px;
+        pyd = py;
+        pzd = pz;
+        const double pref_b = cacb * exp(-mu_d2) * (kPi5 * inv_p);
+
+        for (int ia = 0; ia < deg_a; ++ia) {
+          double sa = comp_axial_scale(la, ia, normalize);
+          int fa = fa0 + ia;
+          for (int ib = 0; ib < deg_b; ++ib) {
+            int ab_i = ia * deg_b + ib;
+            if (same_sh && ia < ib) {
+              kk_ab[ab_i] = -1;
+              scale_ab[ab_i] = 0.0;
+              continue;
+            }
+            int fb = fb0 + ib;
+            int hi = (fa >= fb) ? fa : fb;
+            int lo = (fa >= fb) ? fb : fa;
+            kk_ab[ab_i] = (lo * (2 * m_funcs - lo - 1)) / 2 + hi;
+            double sym = (same_sh && ia == ib) ? 1.0 : 2.0;
+            scale_ab[ab_i] = pref_b * sym * sa * comp_axial_scale(lb, ib, normalize);
+          }
+        }
+
+        double ex[160], ey[160], ez[160];
+        const double inv_2p = 0.5 * inv_p;
+        hermite_e_1d_f64(la + 1, lb, px - rax, px - rbx, inv_2p, ex);
+        hermite_e_1d_f64(la + 1, lb, py - ray, py - rby, inv_2p, ey);
+        hermite_e_1d_f64(la + 1, lb, pz - raz, pz - rbz, inv_2p, ez);
+        for (int i = 0; i <= la; ++i) {
+          for (int j = 0; j <= lb; ++j) {
+            int base = (i * 3 + j) * 6;
+            for (int t = 0; t <= i + j + 1; ++t) {
+              ex_d[base + t] = (t <= i + j) ? ex[e1d_idx(i, j, t)] : 0.0;
+              ey_d[base + t] = (t <= i + j) ? ey[e1d_idx(i, j, t)] : 0.0;
+              ez_d[base + t] = (t <= i + j) ? ez[e1d_idx(i, j, t)] : 0.0;
+              dax_d[base + t] = da_e1d(ex, al, i, j, t);
+              day_d[base + t] = da_e1d(ey, al, i, j, t);
+              daz_d[base + t] = da_e1d(ez, al, i, j, t);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  double gra_x = 0.0, gra_y = 0.0, gra_z = 0.0;
+  double grcb_x = 0.0, grcb_y = 0.0, grcb_z = 0.0;
+  const int n_hi = active ? tuv_offset(l_ab + 2) : 0;
+
+  for (int k0 = k_begin; k0 < k_end; k0 += kAuxFrcTile) {
+    int tile_n = k_end - k0;
+    if (tile_n > kAuxFrcTile) tile_n = kAuxFrcTile;
+
+    for (int t = threadIdx.x; t < tile_n; t += blockDim.x) {
+      int k = k0 + t;
+      int ac = aux_at_c[k];
+      int lc = aux_lc[k];
+      double gam = aux_gamma[k];
+      double cc_g = aux_cc_over_g[k];
+      double inv_2g = 0.5 / gam;
+      double sc_ax = normalize ? kInvSqrt3 : 1.0;
+      s_atc[t] = ac;
+      s_lc[t] = lc;
+      s_fcloc[t] = aux_fc_loc[k];
+      s_gam[t] = gam;
+      s_rc_x[t] = rqm[3 * ac + 0];
+      s_rc_y[t] = rqm[3 * ac + 1];
+      s_rc_z[t] = rqm[3 * ac + 2];
+      s_c0[t] = (lc == 0) ? cc_g : (sc_ax * inv_2g * cc_g);
+      s_c1[t] = -inv_2g * cc_g;
+      s_c2[t] = inv_2g * inv_2g * cc_g;
+      s_c2_ax[t] = sc_ax * inv_2g * inv_2g * cc_g;
+      s_gcx[t] = 0.0;
+      s_gcy[t] = 0.0;
+      s_gcz[t] = 0.0;
+    }
+    __syncthreads();
+
+    if (active) {
+      double r_3c[120];
+      double r_hi[56];
+      const int start_off = threadIdx.x % tile_n;
+      for (int step = 0; step < tile_n; ++step) {
+        int t = start_off + step;
+        if (t >= tile_n) t -= tile_n;
+        const int lc = s_lc[t];
+        const int fc0 = s_fcloc[t];
+        const int deg_c = kAngDeg[lc];
+
+        // Quick sparsity check: skip Boys/Hermite entirely if all weights for this (pair, aux_shell) vanish
+        bool any_nz = false;
+        for (int ab_i = 0; ab_i < deg_a * deg_b && !any_nz; ++ab_i) {
+          int kk = kk_ab[ab_i];
+          if (kk < 0) continue;
+          const double* grow = gamma_3c + (size_t)kk * (size_t)p_blk + fc0;
+          for (int ic = 0; ic < deg_c; ++ic) {
+            if (fabs(grow[ic]) > 1.0e-18) {
+              any_nz = true;
+              break;
+            }
+          }
+        }
+        if (!any_nz) continue;
+
+        const double gam = s_gam[t];
+        const double p_plus_g = pd + gam;
+        const double eta = (pd * gam) / p_plus_g;
+        const double scale = rsqrt(p_plus_g);
+        const double rx = pxd - s_rc_x[t];
+        const double ry = pyd - s_rc_y[t];
+        const double rz = pzd - s_rc_z[t];
+
+        hermite_r_3d_f64(l_ab + lc + 1, eta, rx, ry, rz, scale, r_3c);
+
+        double gcx_t = 0.0, gcy_t = 0.0, gcz_t = 0.0;
+        for (int ic = 0; ic < deg_c; ++ic) {
+          if (lc == 0) {
+            double c0 = s_c0[t];
+            for (int h = 0; h < n_hi; ++h) r_hi[h] = c0 * r_3c[h];
+          } else if (lc == 1) {
+            double c1 = s_c1[t];
+            int dx_c = (ic == 0) ? 1 : 0;
+            int dy_c = (ic == 1) ? 1 : 0;
+            int dz_c = (ic == 2) ? 1 : 0;
+            int h = 0;
+            for (int tot = 0; tot <= l_ab + 1; ++tot) {
+              for (int ti = 0; ti <= tot; ++ti) {
+                for (int ui = 0; ui <= tot - ti; ++ui) {
+                  int vi = tot - ti - ui;
+                  r_hi[h++] = c1 * r_3c[tuv_idx(ti + dx_c, ui + dy_c, vi + dz_c)];
+                }
+              }
+            }
+          } else {
+            int dx_c = kCartPx[2][ic], dy_c = kCartPy[2][ic], dz_c = kCartPz[2][ic];
+            bool is_diag = (ic == 0 || ic == 2 || ic == 5);
+            double c0 = is_diag ? s_c0[t] : 0.0;
+            double c2 = is_diag ? s_c2_ax[t] : s_c2[t];
+            int h = 0;
+            for (int tot = 0; tot <= l_ab + 1; ++tot) {
+              for (int ti = 0; ti <= tot; ++ti) {
+                for (int ui = 0; ui <= tot - ti; ++ui) {
+                  int vi = tot - ti - ui;
+                  double v = c2 * r_3c[tuv_idx(ti + dx_c, ui + dy_c, vi + dz_c)];
+                  if (is_diag) v = fma(c0, r_3c[h], v);
+                  r_hi[h++] = v;
+                }
+              }
+            }
+          }
+
+          const int fc = fc0 + ic;
+          for (int ia = 0; ia < deg_a; ++ia) {
+            int ix = kCartPx[la][ia], iy = kCartPy[la][ia], izp = kCartPz[la][ia];
+            for (int ib = 0; ib < deg_b; ++ib) {
+              int ab_i = ia * deg_b + ib;
+              int kk = kk_ab[ab_i];
+              if (kk < 0) continue;
+              double w = scale_ab[ab_i] * gamma_3c[(size_t)kk * (size_t)p_blk + fc];
+              if (fabs(w) < 1.0e-20) continue;
+
+              int jx = kCartPx[lb][ib], jy = kCartPy[lb][ib], jz = kCartPz[lb][ib];
+              int bx = (ix * 3 + jx) * 6;
+              int by = (iy * 3 + jy) * 6;
+              int bz = (izp * 3 + jz) * 6;
+
+              double gx = 0.0, gy = 0.0, gz = 0.0;
+              double cx = 0.0, cy = 0.0, cz = 0.0;
+              for (int ti = 0; ti <= ix + jx + 1; ++ti) {
+                double ex0 = ex_d[bx + ti];
+                double dax = dax_d[bx + ti];
+                for (int ui = 0; ui <= iy + jy + 1; ++ui) {
+                  if (ti + ui > l_ab + 1) break;
+                  double ey0 = ey_d[by + ui];
+                  double day = day_d[by + ui];
+                  double ex0_ey0 = ex0 * ey0;
+                  double dax_ey0 = dax * ey0;
+                  double ex0_day = ex0 * day;
+                  for (int vi = 0; vi <= izp + jz + 1; ++vi) {
+                    if (ti + ui + vi > l_ab + 1) break;
+                    double ez0 = ez_d[bz + vi];
+                    double daz = daz_d[bz + vi];
+                    double rv = r_hi[tuv_idx(ti, ui, vi)];
+                    if (ui <= iy + jy && vi <= izp + jz) gx = fma(dax_ey0 * ez0, rv, gx);
+                    if (ti <= ix + jx && vi <= izp + jz) gy = fma(ex0_day * ez0, rv, gy);
+                    if (ti <= ix + jx && ui <= iy + jy) gz = fma(ex0_ey0 * daz, rv, gz);
+                    if (ti <= ix + jx && ui <= iy + jy && vi <= izp + jz) {
+                      double e3 = ex0_ey0 * ez0;
+                      cx = fma(-e3, r_hi[tuv_idx(ti + 1, ui, vi)], cx);
+                      cy = fma(-e3, r_hi[tuv_idx(ti, ui + 1, vi)], cy);
+                      cz = fma(-e3, r_hi[tuv_idx(ti, ui, vi + 1)], cz);
+                    }
+                  }
+                }
+              }
+              gra_x = fma(w, gx, gra_x);
+              gra_y = fma(w, gy, gra_y);
+              gra_z = fma(w, gz, gra_z);
+              gcx_t = fma(w, cx, gcx_t);
+              gcy_t = fma(w, cy, gcy_t);
+              gcz_t = fma(w, cz, gcz_t);
+            }
+          }
+        }
+        grcb_x += gcx_t;
+        grcb_y += gcy_t;
+        grcb_z += gcz_t;
+        if (gcx_t != 0.0) atomicAdd(&s_gcx[t], gcx_t);
+        if (gcy_t != 0.0) atomicAdd(&s_gcy[t], gcy_t);
+        if (gcz_t != 0.0) atomicAdd(&s_gcz[t], gcz_t);
+      }
+    }
+    __syncthreads();
+
+    for (int t = threadIdx.x; t < tile_n; t += blockDim.x) {
+      int ac = s_atc[t];
+      if (s_gcx[t] != 0.0) atomicAdd(&dxyzqm[3 * ac + 0], s_gcx[t]);
+      if (s_gcy[t] != 0.0) atomicAdd(&dxyzqm[3 * ac + 1], s_gcy[t]);
+      if (s_gcz[t] != 0.0) atomicAdd(&dxyzqm[3 * ac + 2], s_gcz[t]);
+    }
+    __syncthreads();
+  }
+
+  if (active) {
+    atomicAdd(&dxyzqm[3 * aa + 0], gra_x);
+    atomicAdd(&dxyzqm[3 * aa + 1], gra_y);
+    atomicAdd(&dxyzqm[3 * aa + 2], gra_z);
+    atomicAdd(&dxyzqm[3 * ab + 0], -(gra_x + grcb_x));
+    atomicAdd(&dxyzqm[3 * ab + 1], -(gra_y + grcb_y));
+    atomicAdd(&dxyzqm[3 * ab + 2], -(gra_z + grcb_z));
+  }
+}
+
+ffi::Error EvalRik3cForcesImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F64> rqm,
+    ffi::Buffer<ffi::S32> ao_at_a,
+    ffi::Buffer<ffi::S32> ao_at_b,
+    ffi::Buffer<ffi::S32> ao_la,
+    ffi::Buffer<ffi::S32> ao_lb,
+    ffi::Buffer<ffi::S32> ao_fa0,
+    ffi::Buffer<ffi::S32> ao_fb0,
+    ffi::Buffer<ffi::S32> ao_same_sh,
+    ffi::Buffer<ffi::F64> ao_al,
+    ffi::Buffer<ffi::F64> ao_be,
+    ffi::Buffer<ffi::F64> ao_cacb,
+    ffi::Buffer<ffi::S32> aux_at_c,
+    ffi::Buffer<ffi::S32> aux_lc,
+    ffi::Buffer<ffi::S32> aux_fc_loc,
+    ffi::Buffer<ffi::F64> aux_gamma,
+    ffi::Buffer<ffi::F64> aux_cc_over_g,
+    ffi::Buffer<ffi::F64> gamma_3c,
+    ffi::ResultBuffer<ffi::F64> dxyzqm_out,
+    int64_t m_funcs,
+    int64_t normalize,
+    double rmax) {
+  const int natom = (int)rqm.dimensions()[0];
+  const int n_pairs = (int)ao_at_a.dimensions()[0];
+  const int k_aux = (int)aux_at_c.dimensions()[0];
+  const int p_blk = (int)gamma_3c.dimensions()[1];
+
+  cudaMemsetAsync(dxyzqm_out->typed_data(), 0, (size_t)natom * 3 * sizeof(double), stream);
+  if (n_pairs > 0 && k_aux > 0 && p_blk > 0) {
+    int blk_p = (n_pairs + 127) / 128;
+    int n_splits = (n_pairs < 16384 && k_aux >= 64) ? 8 : ((n_pairs < 16384 && k_aux >= 32) ? 4 : 1);
+    dim3 grid(blk_p, n_splits);
+    k_frc_ao_3c_rik<<<grid, 128, 0, stream>>>(
+        n_pairs, n_splits, k_aux, (int)m_funcs, p_blk, (int)normalize, rmax,
+        rqm.typed_data(),
+        ao_at_a.typed_data(), ao_at_b.typed_data(), ao_la.typed_data(), ao_lb.typed_data(),
+        ao_fa0.typed_data(), ao_fb0.typed_data(), ao_same_sh.typed_data(),
+        ao_al.typed_data(), ao_be.typed_data(), ao_cacb.typed_data(),
+        aux_at_c.typed_data(), aux_lc.typed_data(), aux_fc_loc.typed_data(),
+        aux_gamma.typed_data(), aux_cc_over_g.typed_data(),
+        gamma_3c.typed_data(),
+        dxyzqm_out->typed_data());
+  }
+
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return ffi::Error::Internal(cudaGetErrorString(err));
+  }
+  return ffi::Error::Success();
+}
+
 }  // namespace
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    LioEvalPcGradF64,
+    EvalPcGradImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F64>>()   // p_pos
+        .Arg<ffi::Buffer<ffi::F64>>()   // p_exp
+        .Arg<ffi::Buffer<ffi::F64>>()   // q_mult35
+        .Arg<ffi::Buffer<ffi::S32>>()   // l_ab
+        .Arg<ffi::Buffer<ffi::F64>>()   // rc
+        .Arg<ffi::Buffer<ffi::F64>>()   // charges
+        .Ret<ffi::Buffer<ffi::F64>>()   // r_sum_56
+        .Ret<ffi::Buffer<ffi::F64>>()); // grad_rc
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    LioEvalRik3cForcesF64,
+    EvalRik3cForcesImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F64>>()   // rqm
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_at_a
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_at_b
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_la
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_lb
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_fa0
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_fb0
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_same_sh
+        .Arg<ffi::Buffer<ffi::F64>>()   // ao_al
+        .Arg<ffi::Buffer<ffi::F64>>()   // ao_be
+        .Arg<ffi::Buffer<ffi::F64>>()   // ao_cacb
+        .Arg<ffi::Buffer<ffi::S32>>()   // aux_at_c
+        .Arg<ffi::Buffer<ffi::S32>>()   // aux_lc
+        .Arg<ffi::Buffer<ffi::S32>>()   // aux_fc_loc
+        .Arg<ffi::Buffer<ffi::F64>>()   // aux_gamma
+        .Arg<ffi::Buffer<ffi::F64>>()   // aux_cc_over_g
+        .Arg<ffi::Buffer<ffi::F64>>()   // gamma_3c
+        .Ret<ffi::Buffer<ffi::F64>>()   // dxyzqm
+        .Attr<int64_t>("m_funcs")
+        .Attr<int64_t>("normalize")
+        .Attr<double>("rmax"));
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     LioEvalNonxcForcesF64,

@@ -1116,23 +1116,39 @@ def _lift_aux_to_ao_potential(sys: TDDFTSystem, a_vec: np.ndarray) -> np.ndarray
                 jnp.dot(af.astype(jnp.float32), coul.cool_s, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
             )
         d = coul.direct
-        f_acc = jnp.concatenate([v_hj, jnp.zeros((1,), dtype=jnp.float64)], axis=0)
-        for l_ab_max, work_dt, on_gpu, super_chunks in d.buckets:
-            for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
-                if not on_gpu:
-                    p_pos_sc = jnp.asarray(p_pos_sc, dtype=work_dt)
-                    p_exp_sc = jnp.asarray(p_exp_sc, dtype=work_dt)
-                    e_ab_sc = jnp.asarray(e_ab_sc, dtype=work_dt)
-                    kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
-                f_acc = _direct_3c_fock_scan_gpu(
-                    l_ab_max, work_dt, d.normalize,
-                    d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
-                    f_acc, af, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
-                    d.rc_s, d.g_s, d.cc_s, d.psh_s,
-                    d.rc_p, d.g_p, d.cc_p, d.psh_p,
-                    d.rc_d, d.g_d, d.cc_d, d.psh_d,
+        if d.cuda_aux is not None:
+            assert d.cuda_rqm is not None
+            from ..cuda_ffi import direct_3c_fock_cuda
+
+            if d.cuda_tight_pairs is not None:
+                v_hj = v_hj + direct_3c_fock_cuda(
+                    d.cuda_rqm, af, *d.cuda_tight_pairs, *d.cuda_aux,
+                    m_funcs=m, mm=mm, normalize=d.normalize, use_f64=True,
                 )
-        v_pack = np.asarray(f_acc[:-1], dtype=np.float64)
+            if d.cuda_loose_pairs is not None:
+                v_hj = v_hj + direct_3c_fock_cuda(
+                    d.cuda_rqm, af, *d.cuda_loose_pairs, *d.cuda_aux,
+                    m_funcs=m, mm=mm, normalize=d.normalize, use_f64=False,
+                )
+            v_pack = np.asarray(v_hj, dtype=np.float64)
+        else:
+            f_acc = jnp.concatenate([v_hj, jnp.zeros((1,), dtype=jnp.float64)], axis=0)
+            for l_ab_max, work_dt, on_gpu, super_chunks in d.buckets:
+                for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
+                    if not on_gpu:
+                        p_pos_sc = jnp.asarray(p_pos_sc, dtype=work_dt)
+                        p_exp_sc = jnp.asarray(p_exp_sc, dtype=work_dt)
+                        e_ab_sc = jnp.asarray(e_ab_sc, dtype=work_dt)
+                        kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
+                    f_acc = _direct_3c_fock_scan_gpu(
+                        l_ab_max, work_dt, d.normalize,
+                        d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
+                        f_acc, af, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
+                        d.rc_s, d.g_s, d.cc_s, d.psh_s,
+                        d.rc_p, d.g_p, d.cc_p, d.psh_p,
+                        d.rc_d, d.g_d, d.cc_d, d.psh_d,
+                    )
+            v_pack = np.asarray(f_acc[:-1], dtype=np.float64)
 
     v_ao = np.zeros((m, m), dtype=np.float64)
     v_ao[iu, ju] = v_pack

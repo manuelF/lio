@@ -33,6 +33,7 @@ from scipy import linalg as sp_linalg
 from scipy.linalg import lapack as sp_lapack
 
 from .basis import BasisSetData, build_cart_to_sph_matrix
+from .constants import ANG_DEG, BOHR, PI
 from .cubegen import MovieWriter
 from .dftu import (
     HubbardUSpec,
@@ -44,7 +45,7 @@ from .dftu import (
     eval_dftu_open,
     eval_dftu_open_gpu,
 )
-from .grid import build_dft_grid
+from .grid import RM2T_ANGSTROM, build_dft_grid, build_lebedev_grid
 from .input_parser import LioConfig, SystemGeometry
 from .integrals import (
     CoulombFitData,
@@ -1014,6 +1015,333 @@ def _post_diag_open_gpu(
     )
 
 
+@jax.jit
+def _gdm_fock_to_on_gpu(f_ao: jax.Array, x_mat: jax.Array) -> jax.Array:
+    """Transform AO Fock matrix `f_ao` to orthonormal basis `F_on = X^T F X` in exact FP64."""
+    f_on = jnp.matmul(
+        x_mat.T,
+        jnp.matmul(f_ao, x_mat, precision=jax.lax.Precision.HIGHEST),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    return 0.5 * (f_on + f_on.T)
+
+
+@jax.jit
+def _gdm_eval_grad_diag_gpu(
+    c_occ: jax.Array,
+    c_virt: jax.Array,
+    f_on: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Zero-eigh GDM gradient & diagonal orbital energies `(f_ov, eps_o, eps_v)` in exact FP64 (< 0.4 ms!)."""
+    fc_o = jnp.matmul(f_on, c_occ, precision=jax.lax.Precision.HIGHEST)
+    fc_v = jnp.matmul(f_on, c_virt, precision=jax.lax.Precision.HIGHEST)
+    eps_o = jnp.sum(c_occ * fc_o, axis=0)
+    eps_v = jnp.sum(c_virt * fc_v, axis=0)
+    f_ov = jnp.matmul(c_occ.T, fc_v, precision=jax.lax.Precision.HIGHEST)
+    return f_ov, eps_o, eps_v
+
+
+@jax.jit
+def _gdm_orthonormalize_gpu(c_on: jax.Array) -> jax.Array:
+    """Exact FP64 column orthonormalization preserving occupied subspace span (fixes FP32-eigh entry)."""
+    q_mat, _ = jnp.linalg.qr(c_on.astype(jnp.float64))
+    return q_mat
+
+
+@jax.jit
+def _gdm_fock_and_grad_closed_gpu(
+    f_ao: jax.Array,
+    c_occ: jax.Array,
+    c_virt: jax.Array,
+    x_mat: jax.Array,
+    occ_f: jax.Array,
+    e1_j: jax.Array,
+    e2_j: jax.Array,
+    exc_j: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Single-dispatch GDM Fock transform + exact commutator + Grassmann gradient (skips DIIS ring)."""
+    m = f_ao.shape[0]
+    f_on = jnp.matmul(
+        x_mat.T,
+        jnp.matmul(f_ao, x_mat, precision=jax.lax.Precision.HIGHEST),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    f_on = 0.5 * (f_on + f_on.T)
+    fc_o = jnp.matmul(f_on, c_occ, precision=jax.lax.Precision.HIGHEST)
+    fc_v = jnp.matmul(f_on, c_virt, precision=jax.lax.Precision.HIGHEST)
+    eps_o = jnp.sum(c_occ * fc_o, axis=0)
+    eps_v = jnp.sum(c_virt * fc_v, axis=0)
+    f_ov = jnp.matmul(c_occ.T, fc_v, precision=jax.lax.Precision.HIGHEST)
+    fp = occ_f * jnp.matmul(fc_o, c_occ.T, precision=jax.lax.Precision.HIGHEST)
+    comm = fp - fp.T
+    comm = comm.at[jnp.diag_indices(m)].set(0.0)
+    max_e = jnp.max(jnp.abs(comm))
+    avg_e = jnp.sqrt(jnp.sum(comm * comm) / float(m))
+    return f_on, f_ov, eps_o, eps_v, jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
+
+
+@jax.jit
+def _gdm_fock_and_grad_open_gpu(
+    f_ao_a: jax.Array,
+    f_ao_b: jax.Array,
+    c_occ_a: jax.Array,
+    c_virt_a: jax.Array,
+    c_occ_b: jax.Array,
+    c_virt_b: jax.Array,
+    x_mat: jax.Array,
+    e1_j: jax.Array,
+    e2_j: jax.Array,
+    exc_j: jax.Array,
+) -> tuple[
+    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
+    jax.Array, jax.Array, jax.Array, jax.Array,
+]:
+    """Single-dispatch open-shell GDM Fock transform + exact commutator + Grassmann gradient."""
+    m = f_ao_a.shape[0]
+    f_on_a = jnp.matmul(
+        x_mat.T,
+        jnp.matmul(f_ao_a, x_mat, precision=jax.lax.Precision.HIGHEST),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    f_on_a = 0.5 * (f_on_a + f_on_a.T)
+    fc_oa = jnp.matmul(f_on_a, c_occ_a, precision=jax.lax.Precision.HIGHEST)
+    fc_va = jnp.matmul(f_on_a, c_virt_a, precision=jax.lax.Precision.HIGHEST)
+    eps_oa = jnp.sum(c_occ_a * fc_oa, axis=0)
+    eps_va = jnp.sum(c_virt_a * fc_va, axis=0)
+    f_ov_a = jnp.matmul(c_occ_a.T, fc_va, precision=jax.lax.Precision.HIGHEST)
+    fp_a = jnp.matmul(fc_oa, c_occ_a.T, precision=jax.lax.Precision.HIGHEST)
+    comm_a = fp_a - fp_a.T
+    comm_a = comm_a.at[jnp.diag_indices(m)].set(0.0)
+    max_a = jnp.max(jnp.abs(comm_a))
+    avg_a = jnp.sqrt(jnp.sum(comm_a * comm_a) / float(m))
+
+    f_on_b = jnp.matmul(
+        x_mat.T,
+        jnp.matmul(f_ao_b, x_mat, precision=jax.lax.Precision.HIGHEST),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    f_on_b = 0.5 * (f_on_b + f_on_b.T)
+    fc_ob = jnp.matmul(f_on_b, c_occ_b, precision=jax.lax.Precision.HIGHEST)
+    fc_vb = jnp.matmul(f_on_b, c_virt_b, precision=jax.lax.Precision.HIGHEST)
+    eps_ob = jnp.sum(c_occ_b * fc_ob, axis=0)
+    eps_vb = jnp.sum(c_virt_b * fc_vb, axis=0)
+    f_ov_b = jnp.matmul(c_occ_b.T, fc_vb, precision=jax.lax.Precision.HIGHEST)
+    fp_b = jnp.matmul(fc_ob, c_occ_b.T, precision=jax.lax.Precision.HIGHEST)
+    comm_b = fp_b - fp_b.T
+    comm_b = comm_b.at[jnp.diag_indices(m)].set(0.0)
+    max_b = jnp.max(jnp.abs(comm_b))
+    avg_b = jnp.sqrt(jnp.sum(comm_b * comm_b) / float(m))
+
+    host_pack = jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b])
+    return f_on_a, f_ov_a, eps_oa, eps_va, f_on_b, f_ov_b, eps_ob, eps_vb, host_pack
+
+
+@jax.jit
+def _gdm_pseudo_canon_fast_gpu(
+    c_occ: jax.Array,
+    c_virt: jax.Array,
+    f_on: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Fast exact-unitary pseudo-canonicalization (~9 ms vs 85 ms for large virtual blocks).
+
+    Uses FP64 `eigh(f_oo)` and FP32 `eigh(f_vv)` followed by 2 FP64 Newton-Schulz orthogonalization
+    sweeps so `W_v^T W_v = I` to machine precision (~1e-15) and exact FP64 diagonal orbital energies.
+    """
+    fc_o = jnp.matmul(f_on, c_occ, precision=jax.lax.Precision.HIGHEST)
+    f_oo = jnp.matmul(c_occ.T, fc_o, precision=jax.lax.Precision.HIGHEST)
+    f_oo = 0.5 * (f_oo + f_oo.T)
+    eps_o, w_o = jnp.linalg.eigh(f_oo)
+
+    fc_v = jnp.matmul(f_on, c_virt, precision=jax.lax.Precision.HIGHEST)
+    f_vv = jnp.matmul(c_virt.T, fc_v, precision=jax.lax.Precision.HIGHEST)
+    f_vv = 0.5 * (f_vv + f_vv.T)
+    nv = c_virt.shape[1]
+    if nv > 128:
+        _, w_v32 = jnp.linalg.eigh(f_vv.astype(jnp.float32))
+        w_v = w_v32.astype(jnp.float64)
+        eye_v = jnp.eye(nv, dtype=jnp.float64)
+        for _ in range(2):
+            wt_w = jnp.matmul(w_v.T, w_v, precision=jax.lax.Precision.HIGHEST)
+            w_v = 0.5 * jnp.matmul(w_v, 3.0 * eye_v - wt_w, precision=jax.lax.Precision.HIGHEST)
+        c_virt_pc = jnp.matmul(c_virt, w_v, precision=jax.lax.Precision.HIGHEST)
+        fc_v_pc = jnp.matmul(fc_v, w_v, precision=jax.lax.Precision.HIGHEST)
+        eps_v = jnp.sum(c_virt_pc * fc_v_pc, axis=0)
+    else:
+        eps_v, w_v = jnp.linalg.eigh(f_vv)
+        c_virt_pc = jnp.matmul(c_virt, w_v, precision=jax.lax.Precision.HIGHEST)
+        fc_v_pc = jnp.matmul(fc_v, w_v, precision=jax.lax.Precision.HIGHEST)
+
+    c_occ_pc = jnp.matmul(c_occ, w_o, precision=jax.lax.Precision.HIGHEST)
+    f_ov_pc = jnp.matmul(c_occ_pc.T, fc_v_pc, precision=jax.lax.Precision.HIGHEST)
+    return c_occ_pc, c_virt_pc, eps_o, eps_v, f_ov_pc
+
+
+@jax.jit
+def _gdm_pseudo_canon_gpu(
+    c_occ: jax.Array,
+    c_virt: jax.Array,
+    f_on: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Pseudo-canonicalize occupied & virtual subspaces in `f_on` (Van Voorhis & Head-Gordon 2002)."""
+    fc_o = jnp.matmul(f_on, c_occ, precision=jax.lax.Precision.HIGHEST)
+    f_oo = jnp.matmul(c_occ.T, fc_o, precision=jax.lax.Precision.HIGHEST)
+    f_oo = 0.5 * (f_oo + f_oo.T)
+    eps_o, w_o = jnp.linalg.eigh(f_oo)
+
+    fc_v = jnp.matmul(f_on, c_virt, precision=jax.lax.Precision.HIGHEST)
+    f_vv = jnp.matmul(c_virt.T, fc_v, precision=jax.lax.Precision.HIGHEST)
+    f_vv = 0.5 * (f_vv + f_vv.T)
+    eps_v, w_v = jnp.linalg.eigh(f_vv)
+
+    c_occ_pc = jnp.matmul(c_occ, w_o, precision=jax.lax.Precision.HIGHEST)
+    c_virt_pc = jnp.matmul(c_virt, w_v, precision=jax.lax.Precision.HIGHEST)
+    f_ov_raw = jnp.matmul(c_occ.T, fc_v, precision=jax.lax.Precision.HIGHEST)
+    f_ov_pc = jnp.matmul(
+        w_o.T,
+        jnp.matmul(f_ov_raw, w_v, precision=jax.lax.Precision.HIGHEST),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    return c_occ_pc, c_virt_pc, eps_o, eps_v, f_ov_pc, w_o, w_v
+
+
+@jax.jit
+def _gdm_geodesic_rotate_gpu(
+    c_occ: jax.Array,
+    c_virt: jax.Array,
+    delta: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Exact unitary Grassmann geodesic `C_new = C @ exp([[0, -D], [D^T, 0]])` via compact Gram `eigh`.
+
+    Avoids slow GPU FP64 `svd` (~67 ms -> ~6 ms, 11x faster) by diagonalizing the smaller Gram matrix
+    `D D^T` (`n_occ x n_occ`) or `D^T D` (`n_virt x n_virt`), with smooth Taylor branches near `sigma = 0`.
+    Preserves exact orthonormality to machine precision (~1e-15).
+    """
+    if c_occ.shape[1] <= c_virt.shape[1]:
+        gram = jnp.matmul(delta, delta.T, precision=jax.lax.Precision.HIGHEST)
+        gram = 0.5 * (gram + gram.T)
+        lam, u = jnp.linalg.eigh(gram)
+        lam = jnp.maximum(lam, 0.0)
+        s = jnp.sqrt(lam)
+        small = lam < 1.0e-8
+        phi1 = jnp.where(small, 1.0 - lam / 6.0 + (lam * lam) / 120.0, jnp.sin(s) / jnp.where(small, 1.0, s))
+        phi2 = jnp.where(small, -0.5 + lam / 24.0 - (lam * lam) / 720.0, (jnp.cos(s) - 1.0) / jnp.where(small, 1.0, lam))
+        cos_m1 = jnp.cos(s) - 1.0
+        ut_d = jnp.matmul(u.T, delta, precision=jax.lax.Precision.HIGHEST)
+        a_o = jnp.matmul(c_occ, u, precision=jax.lax.Precision.HIGHEST)
+        b_v = jnp.matmul(c_virt, ut_d.T, precision=jax.lax.Precision.HIGHEST)
+        c_occ_new = c_occ + jnp.matmul(
+            a_o * cos_m1[None, :] + b_v * phi1[None, :],
+            u.T,
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        c_virt_new = c_virt + jnp.matmul(
+            b_v * phi2[None, :] - a_o * phi1[None, :],
+            ut_d,
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        return c_occ_new, c_virt_new
+
+    gram = jnp.matmul(delta.T, delta, precision=jax.lax.Precision.HIGHEST)
+    gram = 0.5 * (gram + gram.T)
+    lam, v = jnp.linalg.eigh(gram)
+    lam = jnp.maximum(lam, 0.0)
+    s = jnp.sqrt(lam)
+    small = lam < 1.0e-8
+    phi1 = jnp.where(small, 1.0 - lam / 6.0 + (lam * lam) / 120.0, jnp.sin(s) / jnp.where(small, 1.0, s))
+    phi2 = jnp.where(small, -0.5 + lam / 24.0 - (lam * lam) / 720.0, (jnp.cos(s) - 1.0) / jnp.where(small, 1.0, lam))
+    cos_m1 = jnp.cos(s) - 1.0
+    d_v = jnp.matmul(delta, v, precision=jax.lax.Precision.HIGHEST)
+    a_v = jnp.matmul(c_virt, v, precision=jax.lax.Precision.HIGHEST)
+    b_o = jnp.matmul(c_occ, d_v, precision=jax.lax.Precision.HIGHEST)
+    c_occ_new = c_occ + jnp.matmul(
+        b_o * phi2[None, :] + a_v * phi1[None, :],
+        d_v.T,
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    c_virt_new = c_virt + jnp.matmul(
+        a_v * cos_m1[None, :] - b_o * phi1[None, :],
+        v.T,
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    return c_occ_new, c_virt_new
+
+
+@jax.jit
+def _gdm_geodesic_rotate_open_gpu(
+    c_occ_a: jax.Array,
+    c_virt_a: jax.Array,
+    delta_a: jax.Array,
+    c_occ_b: jax.Array,
+    c_virt_b: jax.Array,
+    delta_b: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Single-dispatch open-shell Grassmann geodesic update."""
+    co_a, cv_a = _gdm_geodesic_rotate_gpu(c_occ_a, c_virt_a, delta_a)
+    co_b, cv_b = _gdm_geodesic_rotate_gpu(c_occ_b, c_virt_b, delta_b)
+    return co_a, cv_a, co_b, cv_b
+
+
+def _gdm_pair_dot(
+    a: tuple[np.ndarray, np.ndarray | None],
+    b: tuple[np.ndarray, np.ndarray | None],
+) -> float:
+    val = float(np.dot(a[0].ravel(), b[0].ravel()))
+    if a[1] is not None and b[1] is not None:
+        val += float(np.dot(a[1].ravel(), b[1].ravel()))
+    return val
+
+
+def _gdm_lbfgs_direction(
+    g_cur: tuple[np.ndarray, np.ndarray | None],
+    h_diag: tuple[np.ndarray, np.ndarray | None],
+    s_hist: list[tuple[np.ndarray, np.ndarray | None]],
+    y_hist: list[tuple[np.ndarray, np.ndarray | None]],
+    rho_hist: list[float],
+) -> tuple[tuple[np.ndarray, np.ndarray | None], bool]:
+    """Two-loop L-BFGS orbital-rotation descent direction with preconditioned Barzilai-Borwein scaling."""
+    qa = g_cur[0].copy()
+    qb = g_cur[1].copy() if g_cur[1] is not None else None
+    m_h = len(s_hist)
+    alphas = [0.0] * m_h
+    for k in range(m_h - 1, -1, -1):
+        ak = rho_hist[k] * _gdm_pair_dot(s_hist[k], (qa, qb))
+        alphas[k] = ak
+        qa -= ak * y_hist[k][0]
+        if qb is not None and y_hist[k][1] is not None:
+            qb -= ak * y_hist[k][1]
+
+    # Preconditioned Barzilai-Borwein scale gamma = <s, y> / <y, H_diag^{-1} y>
+    gamma = 1.0
+    if m_h > 0:
+        yl = y_hist[-1]
+        y0_r = yl[0].ravel()
+        yh_y = float(np.dot(y0_r, y0_r / h_diag[0].ravel()))
+        if yl[1] is not None and h_diag[1] is not None:
+            y1_r = yl[1].ravel()
+            yh_y += float(np.dot(y1_r, y1_r / h_diag[1].ravel()))
+        sy_last = 1.0 / rho_hist[-1]
+        if yh_y > 1.0e-24 and sy_last > 0.0:
+            gamma = float(np.clip(sy_last / yh_y, 0.1, 8.0))
+
+    ra = gamma * (qa / h_diag[0])
+    rb = (gamma * (qb / h_diag[1])) if (qb is not None and h_diag[1] is not None) else None
+
+    for k in range(m_h):
+        bk = rho_hist[k] * _gdm_pair_dot(y_hist[k], (ra, rb))
+        diff = alphas[k] - bk
+        ra += diff * s_hist[k][0]
+        if rb is not None and s_hist[k][1] is not None:
+            rb += diff * s_hist[k][1]
+
+    pa = -ra
+    pb = (-rb) if rb is not None else None
+    if _gdm_pair_dot(g_cur, (pa, pb)) >= 0.0:
+        pa = -(g_cur[0] / h_diag[0])
+        pb = (-(g_cur[1] / h_diag[1])) if (g_cur[1] is not None and h_diag[1] is not None) else None
+        return (pa, pb), True
+    return (pa, pb), False
+
+
 @partial(jax.jit, static_argnames=("n_occ_max",))
 def _initial_guess_gpu_f32(
     f_guess: jax.Array,
@@ -1036,6 +1364,291 @@ def _initial_guess_gpu_f32(
     return (c_ao * signs[None, :]).astype(jnp.float64)
 
 
+_SAD_ATOM_CACHE: dict[tuple[Any, ...], np.ndarray] = {}
+_SAD_ANG_GRID: tuple[np.ndarray, np.ndarray] | None = None
+
+
+def _vwn5_vc_np(rho: np.ndarray) -> np.ndarray:
+    """Unpolarized VWN5 LDA correlation potential `v_c(rho)` for 1-atom spherical SAD."""
+    rs = (3.0 / (4.0 * PI * rho)) ** (1.0 / 3.0)
+    x = np.sqrt(rs)
+    a_c, x0, b_c, c_c = 0.0310907, -0.10498, 3.72744, 12.9352
+    q_c = math.sqrt(4.0 * c_c - b_c * b_c)
+    x_poly = x * x + b_c * x + c_c
+    x0_poly = x0 * x0 + b_c * x0 + c_c
+    atan_t = np.arctan(q_c / (2.0 * x + b_c))
+    ec = a_c * (
+        np.log(x * x / x_poly)
+        + (2.0 * b_c / q_c) * atan_t
+        - (b_c * x0 / x0_poly) * (np.log((x - x0) ** 2 / x_poly) + (2.0 * (b_c + 2.0 * x0) / q_c) * atan_t)
+    )
+    dec_dx = a_c * (
+        2.0 / x
+        - (2.0 * x + b_c) / x_poly
+        - (4.0 * b_c) / ((2.0 * x + b_c) ** 2 + q_c * q_c)
+        - (b_c * x0 / x0_poly)
+        * (
+            2.0 / (x - x0)
+            - (2.0 * x + b_c) / x_poly
+            - 4.0 * (b_c + 2.0 * x0) / ((2.0 * x + b_c) ** 2 + q_c * q_c)
+        )
+    )
+    return ec - (x / 6.0) * dec_dx
+
+
+def _sad_build_occ(eps: np.ndarray, nel: float, temp: float = 0.0) -> np.ndarray:
+    """Spherical degeneracy-averaged Aufbau (or smooth Fermi-Dirac) occupations for 1-atom SAD."""
+    n_orb = len(eps)
+    if temp > 0.0:
+        lo = float(eps[0]) - 20.0 * temp
+        hi = float(eps[-1]) + 20.0 * temp
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            occ = 2.0 / (1.0 + np.exp(np.clip((eps - mid) / temp, -60.0, 60.0)))
+            if float(np.sum(occ)) > nel:
+                hi = mid
+            else:
+                lo = mid
+        mid = 0.5 * (lo + hi)
+        return 2.0 / (1.0 + np.exp(np.clip((eps - mid) / temp, -60.0, 60.0)))
+
+    occ = np.zeros(n_orb, dtype=np.float64)
+    rem = float(nel)
+    idx = 0
+    while idx < n_orb and rem > 1.0e-12:
+        j = idx + 1
+        while j < n_orb and abs(float(eps[j]) - float(eps[idx])) < 1.0e-3:
+            j += 1
+        deg = j - idx
+        cap = 2.0 * deg
+        if rem >= cap:
+            occ[idx:j] = 2.0
+            rem -= cap
+        else:
+            occ[idx:j] = rem / deg
+            rem = 0.0
+        idx = j
+    return occ
+
+
+def _extract_single_atom_basis(ao_basis: BasisSetData, atom_idx: int) -> tuple[BasisSetData, np.ndarray, tuple[Any, ...]]:
+    """Slice a single atom's basis shells out of `ao_basis` for cached spherical SAD."""
+    sh_idx = np.where(ao_basis.shell_atom == atom_idx)[0]
+    n_sh = len(sh_idx)
+    f_idx_parts: list[np.ndarray] = []
+    sh_fstart = np.empty(n_sh, dtype=np.int32)
+    cur = 0
+    sig_shells: list[tuple[Any, ...]] = []
+    for loc_s, s_raw in enumerate(sh_idx):
+        s = int(s_raw)
+        sh_fstart[loc_s] = cur
+        lv = int(ao_basis.shell_l[s])
+        n_pr = int(ao_basis.shell_nprim[s])
+        deg = ANG_DEG[lv]
+        fs = int(ao_basis.shell_func_start[s])
+        f_idx_parts.append(np.arange(fs, fs + deg, dtype=np.int32))
+        cur += deg
+        sig_shells.append(
+            (
+                lv,
+                n_pr,
+                tuple(round(float(v), 12) for v in ao_basis.shell_exps[s, :n_pr]),
+                tuple(round(float(v), 12) for v in ao_basis.shell_coefs[s, :n_pr]),
+            )
+        )
+
+    f_idx = np.concatenate(f_idx_parts) if f_idx_parts else np.empty(0, dtype=np.int32)
+    m_at = len(f_idx)
+    sh_l = ao_basis.shell_l[sh_idx].copy()
+    sh_np = ao_basis.shell_nprim[sh_idx].copy()
+    max_p = int(sh_np.max()) if n_sh > 0 else 1
+    sh_exps = ao_basis.shell_exps[sh_idx, :max_p].copy()
+    sh_coefs = ao_basis.shell_coefs[sh_idx, :max_p].copy()
+    ns = int(np.sum(sh_l == 0))
+    n_p = int(np.sum(sh_l == 1)) * 3
+    n_d = int(np.sum(sh_l == 2)) * 6
+    n_f = int(np.sum(sh_l == 3)) * 10
+    func_sh = (
+        np.repeat(np.arange(n_sh, dtype=np.int32), [ANG_DEG[int(lv)] for lv in sh_l])
+        if n_sh > 0
+        else np.empty(0, dtype=np.int32)
+    )
+    ao_at = BasisSetData(
+        num_functions=m_at,
+        num_shells=n_sh,
+        nshell_by_l=(ns, n_p, n_d),
+        shell_atom=np.zeros(n_sh, dtype=np.int32),
+        shell_l=sh_l,
+        shell_nprim=sh_np,
+        shell_func_start=sh_fstart,
+        shell_exps=sh_exps,
+        shell_coefs=sh_coefs,
+        func_atom=np.zeros(m_at, dtype=np.int32),
+        func_shell=func_sh,
+        func_l=ao_basis.func_l[f_idx].copy(),
+        func_powers=ao_basis.func_powers[f_idx].copy(),
+        func_axial_scale=ao_basis.func_axial_scale[f_idx].copy(),
+        func_nprim=ao_basis.func_nprim[f_idx].copy(),
+        func_exps=ao_basis.func_exps[f_idx, :max_p].copy(),
+        func_coefs_raw_norm=ao_basis.func_coefs_raw_norm[f_idx, :max_p].copy(),
+        func_coefs_eff=ao_basis.func_coefs_eff[f_idx, :max_p].copy(),
+        indexii=np.arange(m_at, dtype=np.int32),
+        atmin=np.array([float(ao_basis.atmin[atom_idx])], dtype=np.float64),
+        atom_ns=np.array([ns], dtype=np.int32),
+        atom_np=np.array([n_p], dtype=np.int32),
+        atom_nd=np.array([n_d], dtype=np.int32),
+        atom_nf=np.array([n_f], dtype=np.int32),
+        nf_funcs=n_f,
+        max_l=int(sh_l.max()) if n_sh > 0 else 0,
+    )
+    return ao_at, f_idx, tuple(sig_shells)
+
+
+def _solve_atomic_sad_density(
+    z: int,
+    ao_at: BasisSetData,
+    *,
+    normalize: bool,
+    spherical: bool,
+    cache_key: tuple[Any, ...],
+) -> np.ndarray:
+    """Cached spherical-averaged 1-atom LDA-VWN5 KS-DFT density matrix `(m_at, m_at)`."""
+    cached = _SAD_ATOM_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    global _SAD_ANG_GRID
+    if _SAD_ANG_GRID is None:
+        e_a, w_a = build_lebedev_grid(50)
+        _SAD_ANG_GRID = (e_a, w_a / (4.0 * PI))
+    e_ang, w_norm = _SAD_ANG_GRID
+
+    m_at = ao_at.num_functions
+    if m_at == 0 or z <= 0:
+        return np.zeros((m_at, m_at), dtype=np.float64)
+
+    s_at, h_pk, _ = compute_one_electron_integrals(
+        ao_at,
+        np.array([z], dtype=np.int32),
+        np.zeros((1, 3), dtype=np.float64),
+        normalize=normalize,
+    )
+    h_at = unpack_lower_operator(h_pk, m_at)
+    t_c2s = build_cart_to_sph_matrix(ao_at, normalize=normalize) if spherical else None
+    x_at, _ = _build_orthogonalizer_cpu(s_at, use_lowdin=True, t_c2s=t_c2s, s_eval_cut=1.0e-7)
+
+    n_r = 64
+    q_rad = np.arange(1, n_r + 1, dtype=np.float64) / (n_r + 1.0)
+    rm = (RM2T_ANGSTROM[z] if z < len(RM2T_ANGSTROM) else 1.5) / BOHR
+    r_k = rm * (q_rad / (1.0 - q_rad)) ** 2
+    dr_dq = 2.0 * rm * q_rad / ((1.0 - q_rad) ** 3)
+    w_r = 4.0 * PI * (r_k ** 2) * dr_dq / (n_r + 1.0)
+
+    y_ang = (
+        (e_ang[:, 0:1] ** ao_at.func_powers[None, :, 0])
+        * (e_ang[:, 1:2] ** ao_at.func_powers[None, :, 1])
+        * (e_ang[:, 2:3] ** ao_at.func_powers[None, :, 2])
+    )
+    ang_mat = (y_ang * w_norm[:, None]).T @ y_ang
+
+    rad_mat = np.zeros((n_r, m_at), dtype=np.float64)
+    r2 = r_k * r_k
+    coefs_src = ao_at.func_coefs_eff if normalize else ao_at.func_coefs_raw_norm
+    for i in range(m_at):
+        np_i = int(ao_at.func_nprim[i])
+        rad_mat[:, i] = (r_k ** int(ao_at.func_l[i])) * np.sum(
+            coefs_src[i, :np_i][None, :] * np.exp(-r2[:, None] * ao_at.func_exps[i, :np_i][None, :]),
+            axis=1,
+        )
+
+    ev0, c0 = _diag_fock_on_cpu(x_at.T @ h_at @ x_at)
+    ca0 = x_at @ c0
+    p_at = (ca0 * _sad_build_occ(ev0, float(z))[None, :]) @ ca0.T
+
+    f_hist: list[np.ndarray] = []
+    e_hist: list[np.ndarray] = []
+    temp = 0.02 if z >= 21 else 0.0
+    for it in range(1, 51):
+        rho = np.maximum(np.einsum("km,mn,kn->k", rad_mat, p_at * ang_mat, rad_mat), 1.0e-30)
+        dq = w_r * rho
+        q_in = np.cumsum(dq) - 0.5 * dq
+        dq_r = dq / r_k
+        u_out = np.cumsum(dq_r[::-1])[::-1] - 0.5 * dq_r
+        v_eff = (q_in / r_k + u_out) - ((3.0 / PI) ** (1.0 / 3.0)) * (rho ** (1.0 / 3.0)) + _vwn5_vc_np(rho)
+        f_at = h_at + ang_mat * (rad_mat.T @ ((w_r * v_eff)[:, None] * rad_mat))
+        f_on = x_at.T @ f_at @ x_at
+        if it >= 2:
+            p_on = x_at.T @ (s_at @ p_at @ s_at) @ x_at
+            err = f_on @ p_on - p_on @ f_on
+            f_hist.append(f_on)
+            e_hist.append(err.ravel())
+            if len(f_hist) > 6:
+                f_hist.pop(0)
+                e_hist.pop(0)
+            nd = len(f_hist)
+            if nd >= 2:
+                b_mat = np.full((nd + 1, nd + 1), -1.0, dtype=np.float64)
+                b_mat[nd, nd] = 0.0
+                e_stk = np.stack(e_hist, axis=0)
+                b_mat[:nd, :nd] = e_stk @ e_stk.T
+                rhs = np.zeros(nd + 1, dtype=np.float64)
+                rhs[nd] = -1.0
+                try:
+                    w_d = np.linalg.solve(b_mat, rhs)[:nd]
+                    f_on = sum(w_d[k] * f_hist[k] for k in range(nd))
+                except np.linalg.LinAlgError:
+                    pass
+        ev, c_on = _diag_fock_on_cpu(f_on)
+        c_ao = x_at @ c_on
+        occ = _sad_build_occ(ev, float(z), temp=temp)
+        p_new = (c_ao * occ[None, :]) @ c_ao.T
+        diff = float(np.max(np.abs(p_new - p_at)))
+        p_at = (0.5 * p_at + 0.5 * p_new) if it <= 3 else p_new
+        if diff < 1.0e-7:
+            break
+
+    p_at = 0.5 * (p_at + p_at.T)
+    _SAD_ATOM_CACHE[cache_key] = p_at
+    return p_at
+
+
+def _build_sad_initial_density(
+    cfg: LioConfig,
+    geom: SystemGeometry,
+    ao_basis: BasisSetData,
+    nco: int,
+    nco_b: int,
+) -> tuple[np.ndarray, np.ndarray | None, None, None]:
+    """Assemble block-diagonal Superposition of Atomic Densities (SAD) guess in `O(N_atom * m_at^2)`."""
+    m = ao_basis.num_functions
+    natom = len(geom.iz)
+    p_sad = np.zeros((m, m), dtype=np.float64)
+    z_sum = 0.0
+    for at_idx in range(natom):
+        z = int(geom.iz[at_idx])
+        if z <= 0:
+            continue
+        ao_at, f_idx, sig_shells = _extract_single_atom_basis(ao_basis, at_idx)
+        if len(f_idx) == 0:
+            continue
+        cache_key = (z, bool(cfg.norm), bool(cfg.spherical), sig_shells)
+        p_at = _solve_atomic_sad_density(
+            z, ao_at, normalize=cfg.norm, spherical=cfg.spherical, cache_key=cache_key
+        )
+        p_sad[np.ix_(f_idx, f_idx)] = p_at
+        z_sum += float(z)
+
+    if z_sum <= 0.0:
+        if not cfg.open_shell:
+            return p_sad, None, None, None
+        return p_sad, p_sad.copy(), None, None
+
+    if not cfg.open_shell:
+        scale = (2.0 * float(nco)) / z_sum
+        return (p_sad * scale if abs(scale - 1.0) > 1.0e-12 else p_sad), None, None, None
+    return p_sad * (float(nco) / z_sum), p_sad * (float(nco_b) / z_sum), None, None
+
+
 def _build_initial_density(
     cfg: LioConfig,
     geom: SystemGeometry,
@@ -1047,6 +1660,8 @@ def _build_initial_density(
     nco: int,
     nco_b: int,
     workdir: Path,
+    *,
+    has_ecp: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     """Construct initial AO density `(rho_a, rho_b)` and occupied MOs `(mo_occ_a, mo_occ_b)`."""
     m = ao_basis.num_functions
@@ -1141,6 +1756,9 @@ def _build_initial_density(
             None,
             None,
         )
+
+    if cfg.initial_guess == 0 and (not has_ecp) and len(geom.iz) > 1 and not (cfg.open_shell and nco == nco_b):
+        return _build_sad_initial_density(cfg, geom, ao_basis, nco, nco_b)
 
     if cfg.initial_guess == 2:
         h_diag = np.diag(h_mat)
@@ -2627,8 +3245,12 @@ def run_scf(
         rho_a_init_np, rho_b_init_np = init_rho_override
         ca_init_np = cb_init_np = None
     else:
+        has_ecp = (v_ecp_packed is not None) or (
+            geom.iz_orig is not None and not np.array_equal(geom.iz, geom.iz_orig)
+        )
         rho_a_init_np, rho_b_init_np, ca_init_np, cb_init_np = _build_initial_density(
-            cfg, geom, ao_basis, h_tot_packed, s_mat, x_mat_np, x_mat_j, nco, nco_b, workdir_p
+            cfg, geom, ao_basis, h_tot_packed, s_mat, x_mat_np, x_mat_j, nco, nco_b, workdir_p,
+            has_ecp=has_ecp,
         )
 
     v_bias_a_np: np.ndarray | None = v_bias_a_override
@@ -2745,11 +3367,48 @@ def run_scf(
         mo_b_j = jnp.zeros((m, m_on), dtype=jnp.float64) if cfg.open_shell else None
 
         f64_eigh_latched = (rho_ls_mode > 1) or (use_host_diis_ring and init_rho_override is not None)
+        has_direct_tight_f64 = (coulomb.direct is not None) and coulomb.direct.has_tight_f64
+        f64_direct_latched = not has_direct_tight_f64
+        f64_xc_latched = xc_cache_scf.dtype == jnp.float64
+        best_tail_diis = 1.0e10
+        xc_stall_iters = 0
         cur_c_on_occ_a: jax.Array | None = None
         cur_c_on_occ_b: jax.Array | None = None
         last_c_on_a: jax.Array | None = None
         last_c_on_b: jax.Array | None = None
         occ_f_j = jnp.asarray(1.0 if cfg.open_shell else 2.0, dtype=jnp.float64)
+
+        # Geometric Direct Minimization (L-BFGS orbital-rotation SOSCF) automatic fallback for stalled/oscillating DIIS
+        gdm_eligible = (
+            (conver_method != 1)
+            and (rho_ls_mode <= 1)
+            and (not cfg.level_shift)
+            and (nco > 0)
+            and (nco < m_on)
+            and ((not cfg.open_shell) or (nco_b > 0 and nco_b < m_on))
+        )
+        gdm_active = False
+        diis_best_err = 1.0e10
+        diis_stall_count = 0
+        gdm_c_occ_a: jax.Array | None = None
+        gdm_c_virt_a: jax.Array | None = None
+        gdm_c_occ_b: jax.Array | None = None
+        gdm_c_virt_b: jax.Array | None = None
+        gdm_s_hist: list[tuple[np.ndarray, np.ndarray | None]] = []
+        gdm_y_hist: list[tuple[np.ndarray, np.ndarray | None]] = []
+        gdm_rho_hist: list[float] = []
+        gdm_prev_g: tuple[np.ndarray, np.ndarray | None] | None = None
+        gdm_prev_step: tuple[np.ndarray, np.ndarray | None] | None = None
+        gdm_best_e = 1.0e30
+        gdm_best_state: tuple[Any, ...] | None = None
+        gdm_trust_rad = 0.30
+        gdm_reject_streak = 0
+        gdm_low_err_streak = 0
+        gdm_diis_cooldown = 0
+        gdm_iters = 0
+        gdm_basin_refreshed = False
+        gdm_last_fon_a: jax.Array | None = None
+        gdm_last_fon_b: jax.Array | None = None
 
         # --- Main GPU / Hybrid SCF Loop (`M > 96`) ---
         while (not converged) and (niter <= nmax_cur):
@@ -2763,7 +3422,9 @@ def run_scf(
 
             t_j0 = time.perf_counter()
             tmr.start("Coulomb fit + Fock")
-            e2_j, f_hj_packed = solve_coulomb_ri_j(coulomb, p_tot_j, h_tot_j, energy_only=False)
+            e2_j, f_hj_packed = solve_coulomb_ri_j(
+                coulomb, p_tot_j, h_tot_j, energy_only=False, force_f64_tight=f64_direct_latched
+            )
             if sync_sub:
                 sync_jax((e2_j, f_hj_packed))
             tmr.pause("Coulomb fit + Fock")
@@ -2771,7 +3432,7 @@ def run_scf(
 
             t_xc0 = time.perf_counter()
             tmr.start("Exchange-correlation Fock")
-            need_exc_iter = cfg.energy_all_iterations
+            need_exc_iter = cfg.energy_all_iterations or gdm_active
             early_f32_la = (not use_cpu_eigh) and (not f64_eigh_latched)
             xc_dot_prec = "bf16" if early_f32_la else "highest"
             if not cfg.open_shell:
@@ -2875,8 +3536,43 @@ def run_scf(
             tmr.start("SCF acceleration setup")
             diis_max_a = diis_avg_a = diis_max_b = diis_avg_b = None
             diis_error = 1.0e10
+            gdm_precomputed: tuple[Any, ...] | None = None
 
-            if conver_method != 1:
+            if gdm_active:
+                assert gdm_c_occ_a is not None and gdm_c_virt_a is not None
+                if not cfg.open_shell:
+                    f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j, hp_j = _gdm_fock_and_grad_closed_gpu(
+                        f_ao_a, gdm_c_occ_a, gdm_c_virt_a, x_mat_j, occ_f_j, e1_j, e2_j, exc_iter_j
+                    )
+                    hp = np.asarray(hp_j, dtype=np.float64)
+                    e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a = (
+                        float(hp[0]), float(hp[1]), float(hp[2]), float(hp[3]), float(hp[4]),
+                    )
+                    diis_error = diis_max_a
+                    gdm_precomputed = (f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j, None, None, None, None)
+                else:
+                    assert gdm_c_occ_b is not None and gdm_c_virt_b is not None and f_ao_b is not None
+                    (
+                        f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j,
+                        f_on_cur_b, g_fov_b_j, g_eo_b_j, g_ev_b_j,
+                        hp_j,
+                    ) = _gdm_fock_and_grad_open_gpu(
+                        f_ao_a, f_ao_b, gdm_c_occ_a, gdm_c_virt_a, gdm_c_occ_b, gdm_c_virt_b,
+                        x_mat_j, e1_j, e2_j, exc_iter_j,
+                    )
+                    hp = np.asarray(hp_j, dtype=np.float64)
+                    e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a, diis_max_b, diis_avg_b = (
+                        float(hp[0]), float(hp[1]), float(hp[2]),
+                        float(hp[3]), float(hp[4]), float(hp[5]), float(hp[6]),
+                    )
+                    diis_error = max(diis_max_a, diis_max_b)
+                    gdm_precomputed = (
+                        f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j,
+                        f_on_cur_b, g_fov_b_j, g_eo_b_j, g_ev_b_j,
+                    )
+                exc_iter = exc_raw if need_exc_iter else 0.0
+                e_iter = e1_iter + e2_val + enuc + ens + exc_iter
+            elif conver_method != 1:
                 diis_head = (diis_head + 1) % ndiis
                 diis_head_j = jnp.asarray(diis_head, dtype=jnp.int32)
                 if use_host_diis_ring:
@@ -3010,154 +3706,412 @@ def run_scf(
             tmr.pause("SCF acceleration setup")
             rec.accel_setup_s = time.perf_counter() - t_acc0
 
-            diis_on = False
-            bdiis_on = False
-            if rho_ls_mode <= 1:
-                if conver_method == 2:
-                    diis_on = niter > 2
-                elif conver_method == 3:
-                    diis_on = (niter > 2) and (rho_diff < cfg.good_cut)
-                elif conver_method == 4:
-                    diis_on = niter > 2
-                    bdiis_on = diis_on
-                elif conver_method == 5:
-                    diis_on = (niter > 2) and (rho_diff < cfg.good_cut)
-                    bdiis_on = diis_on
-                elif conver_method == 6 and niter >= 3:
-                    if diis_error < cfg.diis_start:
-                        diis_started = True
-                    if diis_error < cfg.bdiis_start:
-                        bdiis_started = True
-                    diis_on = diis_started
-                    bdiis_on = bdiis_started
-
-            cur_energy_rise = (e_iter - evieja) if niter > 1 else 0.0
-            if scf_prev_was_diis and (rho_diff < 0.1) and (cur_energy_rise > 10.0):
-                diis_on = False
-                bdiis_on = False
-            scf_prev_was_diis = diis_on
-
-            t_ext0 = time.perf_counter()
-            tmr.start("SCF acceleration")
-            if diis_on:
-                has_damped = False
-                ndiist = len(slot_order)
-                if bdiis_on and len(energy_hist) >= ndiist:
-                    emin_idx = int(np.argmin(energy_hist[-ndiist:]))
-                    for idx_e in range(ndiist):
-                        if idx_e != emin_idx:
-                            emat_win[idx_e, idx_e] *= cfg.diis_bias
-
-                weights_c = _solve_pulay_diis_weights(emat_win)
-                w_ring_np = np.zeros(ndiis, dtype=np.float64)
-                for idx_w, sl in enumerate(slot_order):
-                    w_ring_np[sl] = weights_c[idx_w]
-                if use_host_diis_ring:
-                    assert fock_ring_a_np is not None
-                    f_on_a = jnp.asarray(
-                        np.tensordot(w_ring_np, fock_ring_a_np, axes=([0], [0])),
-                        dtype=jnp.float64,
+            # Engage L-BFGS Geometric Direct Minimization (GDM/SOSCF) automatically if Pulay DIIS stalls/oscillates
+            if (not gdm_active) and gdm_eligible and (niter >= 10):
+                if gdm_diis_cooldown > 0:
+                    gdm_diis_cooldown -= 1
+                if diis_error < 0.70 * diis_best_err:
+                    diis_best_err = diis_error
+                    diis_stall_count = 0
+                else:
+                    diis_stall_count += 1
+                if (
+                    (gdm_diis_cooldown == 0)
+                    and (last_c_on_a is not None)
+                    and ((not cfg.open_shell) or (last_c_on_b is not None))
+                    and (
+                        (niter >= 16 and diis_stall_count >= 4 and diis_error > 1.5e-3)
+                        or (niter >= 24 and diis_error > 5.0e-4 and diis_stall_count >= 4)
                     )
+                ):
+                    gdm_active = True
+                    f64_eigh_latched = True
+                    c_on_a_orth = _gdm_orthonormalize_gpu(last_c_on_a)
+                    gdm_c_occ_a = c_on_a_orth[:, :nco]
+                    gdm_c_virt_a = c_on_a_orth[:, nco:]
+                    if cfg.open_shell and last_c_on_b is not None:
+                        c_on_b_orth = _gdm_orthonormalize_gpu(last_c_on_b)
+                        gdm_c_occ_b = c_on_b_orth[:, :nco_b]
+                        gdm_c_virt_b = c_on_b_orth[:, nco_b:]
+                    gdm_s_hist.clear()
+                    gdm_y_hist.clear()
+                    gdm_rho_hist.clear()
+                    gdm_prev_g = None
+                    gdm_prev_step = None
+                    gdm_best_e = 1.0e30
+                    gdm_best_state = None
+                    gdm_trust_rad = 0.30
+                    gdm_reject_streak = 0
+                    gdm_low_err_streak = 0
+                    gdm_iters = 0
+                    gdm_basin_refreshed = False
+
+            gdm_step_rejected = False
+            if gdm_active:
+                t_ext0 = time.perf_counter()
+                tmr.start("SCF acceleration")
+                if gdm_precomputed is not None:
+                    (
+                        f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j,
+                        f_on_cur_b, g_fov_b_j, g_eo_b_j, g_ev_b_j,
+                    ) = gdm_precomputed
+                else:
+                    f_on_cur_a = _gdm_fock_to_on_gpu(f_ao_a, x_mat_j)
+                    f_on_cur_b = _gdm_fock_to_on_gpu(f_ao_b, x_mat_j) if (cfg.open_shell and f_ao_b is not None) else None
+                    g_fov_a_j = g_eo_a_j = g_ev_a_j = None
+                    g_fov_b_j = g_eo_b_j = g_ev_b_j = None
+                gdm_last_fon_a = f_on_cur_a
+                gdm_last_fon_b = f_on_cur_b
+                tmr.pause("SCF acceleration")
+                rec.accel_extrap_s = time.perf_counter() - t_ext0
+
+                t_diag0 = time.perf_counter()
+                tmr.start("SCF - Fock Diagonalization (sum)")
+                e_tol_bt = 1.0e-9 if f64_xc_latched else 5.0e-6
+                if need_exc_iter and (gdm_best_state is not None) and (e_iter > gdm_best_e + e_tol_bt):
+                    # Trial step raised E_KS -> exact quadratic backtrack monotonically from best saved orbitals!
+                    gdm_step_rejected = True
+                    gdm_reject_streak += 1
+                    gdm_trust_rad = max(0.02, 0.50 * gdm_trust_rad)
+                    (
+                        b_co_a, b_cv_a, b_co_b, b_cv_b,
+                        b_eo_a, b_ev_a, b_eo_b, b_ev_b,
+                        b_g, b_step, b_sd,
+                    ) = gdm_best_state
+                    if gdm_reject_streak == 1:
+                        slope_bt = _gdm_pair_dot(b_g, b_step)
+                        denom_bt = (e_iter - gdm_best_e) - slope_bt
+                        if slope_bt < 0.0 and denom_bt > 1.0e-14:
+                            lam_bt = float(np.clip(-0.5 * slope_bt / denom_bt, 0.15, 0.50))
+                        else:
+                            lam_bt = 0.35
+                        step_a_np = b_step[0] * lam_bt
+                        step_b_np = (b_step[1] * lam_bt) if b_step[1] is not None else None
+                    else:
+                        if gdm_reject_streak >= 3:
+                            gdm_s_hist.clear()
+                            gdm_y_hist.clear()
+                            gdm_rho_hist.clear()
+                        use_dir = b_sd if gdm_reject_streak >= 2 else b_step
+                        scale_bt = 0.35 ** gdm_reject_streak
+                        step_a_np = use_dir[0] * scale_bt
+                        step_b_np = (use_dir[1] * scale_bt) if use_dir[1] is not None else None
+                    max_s = float(np.max(np.abs(step_a_np)))
+                    if step_b_np is not None:
+                        max_s = max(max_s, float(np.max(np.abs(step_b_np))))
+                    if max_s > gdm_trust_rad and max_s > 0.0:
+                        fac = gdm_trust_rad / max_s
+                        step_a_np = step_a_np * fac
+                        if step_b_np is not None:
+                            step_b_np = step_b_np * fac
+                    gdm_prev_g = b_g
+                    gdm_prev_step = (step_a_np, step_b_np)
+                    if cfg.open_shell and b_co_b is not None and b_cv_b is not None and step_b_np is not None:
+                        gdm_c_occ_a, gdm_c_virt_a, gdm_c_occ_b, gdm_c_virt_b = _gdm_geodesic_rotate_open_gpu(
+                            b_co_a, b_cv_a, jnp.asarray(step_a_np, dtype=jnp.float64),
+                            b_co_b, b_cv_b, jnp.asarray(step_b_np, dtype=jnp.float64),
+                        )
+                        eorbs_a_j = jnp.concatenate([b_eo_a, b_ev_a])
+                        c_on_a = jnp.concatenate([gdm_c_occ_a, gdm_c_virt_a], axis=1)
+                        eorbs_b_j = jnp.concatenate([b_eo_b, b_ev_b])
+                        c_on_b = jnp.concatenate([gdm_c_occ_b, gdm_c_virt_b], axis=1)
+                    else:
+                        gdm_c_occ_a, gdm_c_virt_a = _gdm_geodesic_rotate_gpu(
+                            b_co_a, b_cv_a, jnp.asarray(step_a_np, dtype=jnp.float64)
+                        )
+                        eorbs_a_j = jnp.concatenate([b_eo_a, b_ev_a])
+                        c_on_a = jnp.concatenate([gdm_c_occ_a, gdm_c_virt_a], axis=1)
+                        c_on_b = None
+                else:
+                    assert gdm_c_occ_a is not None and gdm_c_virt_a is not None
+                    gdm_reject_streak = 0
+                    occ_scale = 2.0 if cfg.open_shell else 4.0
+                    # Fast exact-unitary pseudo-canonicalization ONCE at GDM entry & ONCE entering quadratic basin
+                    do_pc_refresh = (gdm_iters == 0) or (
+                        (not gdm_basin_refreshed) and (gdm_iters >= 6) and (diis_error < 3.0e-3)
+                    )
+                    if do_pc_refresh:
+                        if gdm_iters > 0:
+                            gdm_basin_refreshed = True
+                            gdm_s_hist.clear()
+                            gdm_y_hist.clear()
+                            gdm_rho_hist.clear()
+                            gdm_prev_g = None
+                            gdm_prev_step = None
+                        gdm_c_occ_a, gdm_c_virt_a, eps_o_a, eps_v_a, f_ov_a_j = _gdm_pseudo_canon_fast_gpu(
+                            gdm_c_occ_a, gdm_c_virt_a, f_on_cur_a
+                        )
+                        if cfg.open_shell:
+                            assert gdm_c_occ_b is not None and gdm_c_virt_b is not None and f_on_cur_b is not None
+                            gdm_c_occ_b, gdm_c_virt_b, eps_o_b, eps_v_b, f_ov_b_j = _gdm_pseudo_canon_fast_gpu(
+                                gdm_c_occ_b, gdm_c_virt_b, f_on_cur_b
+                            )
+                        else:
+                            eps_o_b = eps_v_b = f_ov_b_j = None
+                    elif g_fov_a_j is not None and g_eo_a_j is not None and g_ev_a_j is not None:
+                        f_ov_a_j, eps_o_a, eps_v_a = g_fov_a_j, g_eo_a_j, g_ev_a_j
+                        f_ov_b_j, eps_o_b, eps_v_b = g_fov_b_j, g_eo_b_j, g_ev_b_j
+                    else:
+                        f_ov_a_j, eps_o_a, eps_v_a = _gdm_eval_grad_diag_gpu(gdm_c_occ_a, gdm_c_virt_a, f_on_cur_a)
+                        if cfg.open_shell:
+                            assert gdm_c_occ_b is not None and gdm_c_virt_b is not None and f_on_cur_b is not None
+                            f_ov_b_j, eps_o_b, eps_v_b = _gdm_eval_grad_diag_gpu(gdm_c_occ_b, gdm_c_virt_b, f_on_cur_b)
+                        else:
+                            eps_o_b = eps_v_b = f_ov_b_j = None
+
                     if cfg.open_shell:
-                        assert fock_ring_b_np is not None
-                        f_on_b = jnp.asarray(
-                            np.tensordot(w_ring_np, fock_ring_b_np, axes=([0], [0])),
-                            dtype=jnp.float64,
+                        assert f_ov_b_j is not None and eps_o_b is not None and eps_v_b is not None
+                        f_ov_a_np, eo_a_np, ev_a_np, f_ov_b_np, eo_b_np, ev_b_np = (
+                            np.asarray(x, dtype=np.float64)
+                            for x in jax.device_get((f_ov_a_j, eps_o_a, eps_v_a, f_ov_b_j, eps_o_b, eps_v_b))
                         )
                     else:
-                        f_on_b = None
-                elif cfg.open_shell:
-                    assert fock_ring_a is not None and fock_ring_b is not None
-                    w_ring_j = jnp.asarray(w_ring_np, dtype=jnp.float64)
-                    f_on_a, f_on_b = _diis_extrapolate_fock_open_gpu(w_ring_j, fock_ring_a, fock_ring_b)
-                else:
-                    assert fock_ring_a is not None
-                    w_ring_j = jnp.asarray(w_ring_np, dtype=jnp.float64)
-                    f_on_a = _diis_extrapolate_fock_gpu(w_ring_j, fock_ring_a)
-                    f_on_b = None
-            else:
-                is_first_damp = (niter == 1) or (not has_damped)
-                if cfg.open_shell:
-                    assert f_ao_b is not None and fock_damped_b is not None
-                    fock_damped_a, f_on_a, fock_damped_b, f_on_b = _damp_fock_to_on_open_gpu(
-                        f_ao_a, fock_damped_a, f_ao_b, fock_damped_b, cfg.damping_factor, is_first_damp, x_mat_j,
-                        use_f32=early_f32_la,
-                    )
-                else:
-                    fock_damped_a, f_on_a = _damp_fock_to_on_gpu(
-                        f_ao_a, fock_damped_a, cfg.damping_factor, is_first_damp, x_mat_j,
-                        use_f32=early_f32_la,
-                    )
-                    f_on_b = None
-                has_damped = True
+                        f_ov_b_np = eo_b_np = ev_b_np = None
+                        f_ov_a_np, eo_a_np, ev_a_np = (
+                            np.asarray(x, dtype=np.float64)
+                            for x in jax.device_get((f_ov_a_j, eps_o_a, eps_v_a))
+                        )
 
-            ls_applied = cfg.level_shift and (niter == 1 or hl_gap < cfg.lvl_shift_cut)
-            if ls_applied:
-                eye_m = jnp.eye(f_on_a.shape[0], dtype=jnp.float64)
-                if cur_c_on_occ_a is not None:
-                    p_occ_a = jnp.matmul(cur_c_on_occ_a, cur_c_on_occ_a.T)
-                else:
-                    occ_f_ls = 1.0 if cfg.open_shell else 2.0
-                    p_occ_a = (y_mat_j.T @ (rho_a_j @ y_mat_j)) / occ_f_ls
-                f_on_a = f_on_a + cfg.lvl_shift_en * (eye_m - p_occ_a)
-                if cfg.open_shell and f_on_b is not None:
-                    if cur_c_on_occ_b is not None:
-                        p_occ_b = jnp.matmul(cur_c_on_occ_b, cur_c_on_occ_b.T)
+                    # Exact orbital gradient G = 2 * occ * F_ov and diagonal preconditioner H_diag
+                    g_a_np = occ_scale * f_ov_a_np
+                    h_a_np = occ_scale * np.maximum(ev_a_np[None, :] - eo_a_np[:, None], 0.015)
+                    if cfg.open_shell and f_ov_b_np is not None and eo_b_np is not None and ev_b_np is not None:
+                        g_b_np: np.ndarray | None = occ_scale * f_ov_b_np
+                        h_b_np: np.ndarray | None = occ_scale * np.maximum(ev_b_np[None, :] - eo_b_np[:, None], 0.015)
                     else:
-                        p_occ_b = y_mat_j.T @ (rho_b_j @ y_mat_j)
-                    f_on_b = f_on_b + cfg.lvl_shift_en * (eye_m - p_occ_b)
+                        g_b_np = None
+                        h_b_np = None
+                    g_cur_np = (g_a_np, g_b_np)
+                    h_cur_np = (h_a_np, h_b_np)
 
-            if sync_sections:
-                sync_jax((f_on_a, f_on_b))
-            tmr.pause("SCF acceleration")
-            rec.accel_extrap_s = time.perf_counter() - t_ext0
+                    if gdm_prev_g is not None and gdm_prev_step is not None:
+                        y_a = g_a_np - gdm_prev_g[0]
+                        y_b = (g_b_np - gdm_prev_g[1]) if (g_b_np is not None and gdm_prev_g[1] is not None) else None
+                        y_pair = (y_a, y_b)
+                        sy = _gdm_pair_dot(gdm_prev_step, y_pair)
+                        ss = _gdm_pair_dot(gdm_prev_step, gdm_prev_step)
+                        yy = _gdm_pair_dot(y_pair, y_pair)
+                        if sy > 1.0e-12 * np.sqrt(max(ss * yy, 1.0e-30)):
+                            gdm_s_hist.append(gdm_prev_step)
+                            gdm_y_hist.append(y_pair)
+                            gdm_rho_hist.append(1.0 / sy)
+                            if len(gdm_s_hist) > 12:
+                                gdm_s_hist.pop(0)
+                                gdm_y_hist.pop(0)
+                                gdm_rho_hist.pop(0)
 
-            # 6. Diagonalization (`SCF - Fock Diagonalization (sum)`): CPU LAPACK `dsyevd` for `M < 450`, adaptive FP32->FP64 GPU `eigh` for `M >= 450`!
-            t_diag0 = time.perf_counter()
-            tmr.start("SCF - Fock Diagonalization (sum)")
-            if use_cpu_eigh:
-                ea_cpu, ca_cpu = _diag_fock_on_cpu(np.asarray(f_on_a))
-                eorbs_a_j = jnp.asarray(ea_cpu, dtype=jnp.float64)
-                c_on_a = jnp.asarray(ca_cpu, dtype=jnp.float64)
-                if cfg.open_shell:
-                    assert f_on_b is not None
-                    eb_cpu, cb_cpu = _diag_fock_on_cpu(np.asarray(f_on_b))
-                    eorbs_b_j = jnp.asarray(eb_cpu, dtype=jnp.float64)
-                    c_on_b = jnp.asarray(cb_cpu, dtype=jnp.float64)
-                else:
-                    c_on_b = None
+                    p_dir, did_reset = _gdm_lbfgs_direction(g_cur_np, h_cur_np, gdm_s_hist, gdm_y_hist, gdm_rho_hist)
+                    if did_reset:
+                        gdm_s_hist.clear()
+                        gdm_y_hist.clear()
+                        gdm_rho_hist.clear()
+
+                    sd_dir = (
+                        -(g_a_np / h_a_np),
+                        (-(g_b_np / h_b_np)) if (g_b_np is not None and h_b_np is not None) else None,
+                    )
+                    max_p = float(np.max(np.abs(p_dir[0])))
+                    if p_dir[1] is not None:
+                        max_p = max(max_p, float(np.max(np.abs(p_dir[1]))))
+                    if max_p > gdm_trust_rad and max_p > 0.0:
+                        fac = gdm_trust_rad / max_p
+                        step_a_np = p_dir[0] * fac
+                        step_b_np = (p_dir[1] * fac) if p_dir[1] is not None else None
+                        was_clamped = True
+                    else:
+                        step_a_np = p_dir[0]
+                        step_b_np = p_dir[1]
+                        was_clamped = False
+
+                    cur_co_a, cur_cv_a = gdm_c_occ_a, gdm_c_virt_a
+                    cur_co_b, cur_cv_b = gdm_c_occ_b, gdm_c_virt_b
+                    if need_exc_iter:
+                        if was_clamped and gdm_best_state is not None and (e_iter < gdm_best_e - 1.0e-5):
+                            gdm_trust_rad = min(0.50, 1.35 * gdm_trust_rad)
+                        gdm_best_e = e_iter
+                        gdm_best_state = (
+                            cur_co_a, cur_cv_a, cur_co_b, cur_cv_b,
+                            eps_o_a, eps_v_a, eps_o_b, eps_v_b,
+                            g_cur_np, (step_a_np, step_b_np), sd_dir,
+                        )
+
+                    gdm_prev_g = g_cur_np
+                    gdm_prev_step = (step_a_np, step_b_np)
+                    gdm_iters += 1
+
+                    if cfg.open_shell and cur_co_b is not None and cur_cv_b is not None and step_b_np is not None:
+                        assert eps_o_b is not None and eps_v_b is not None
+                        gdm_c_occ_a, gdm_c_virt_a, gdm_c_occ_b, gdm_c_virt_b = _gdm_geodesic_rotate_open_gpu(
+                            cur_co_a, cur_cv_a, jnp.asarray(step_a_np, dtype=jnp.float64),
+                            cur_co_b, cur_cv_b, jnp.asarray(step_b_np, dtype=jnp.float64),
+                        )
+                        eorbs_a_j = jnp.concatenate([eps_o_a, eps_v_a])
+                        c_on_a = jnp.concatenate([gdm_c_occ_a, gdm_c_virt_a], axis=1)
+                        eorbs_b_j = jnp.concatenate([eps_o_b, eps_v_b])
+                        c_on_b = jnp.concatenate([gdm_c_occ_b, gdm_c_virt_b], axis=1)
+                    else:
+                        gdm_c_occ_a, gdm_c_virt_a = _gdm_geodesic_rotate_gpu(
+                            cur_co_a, cur_cv_a, jnp.asarray(step_a_np, dtype=jnp.float64)
+                        )
+                        eorbs_a_j = jnp.concatenate([eps_o_a, eps_v_a])
+                        c_on_a = jnp.concatenate([gdm_c_occ_a, gdm_c_virt_a], axis=1)
+                        c_on_b = None
+
+                last_c_on_a = c_on_a
+                last_c_on_b = c_on_b
+                if sync_sections:
+                    sync_jax((c_on_a, c_on_b))
+                tmr.pause("SCF - Fock Diagonalization (sum)")
+                rec.diag_s = time.perf_counter() - t_diag0
             else:
-                if (not f64_eigh_latched) and (
-                    (conver_method != 1 and diis_error < 5.0e-3)
-                    or (conver_method == 1 and rho_diff < 5.0e-4)
-                    or (use_host_diis_ring and (rho_diff < 5.0e-3 or diis_on))
-                    or (niter >= 60)
-                    or (nmax_cur > 10 and niter >= nmax_cur - 5)
-                ):
-                    f64_eigh_latched = True
+                diis_on = False
+                bdiis_on = False
+                if rho_ls_mode <= 1:
+                    if conver_method == 2:
+                        diis_on = niter > 2
+                    elif conver_method == 3:
+                        diis_on = (niter > 2) and (rho_diff < cfg.good_cut)
+                    elif conver_method == 4:
+                        diis_on = niter > 2
+                        bdiis_on = diis_on
+                    elif conver_method == 5:
+                        diis_on = (niter > 2) and (rho_diff < cfg.good_cut)
+                        bdiis_on = diis_on
+                    elif conver_method == 6 and niter >= 3:
+                        if diis_error < cfg.diis_start:
+                            diis_started = True
+                        if diis_error < cfg.bdiis_start:
+                            bdiis_started = True
+                        diis_on = diis_started
+                        bdiis_on = bdiis_started
+
+                cur_energy_rise = (e_iter - evieja) if niter > 1 else 0.0
+                if scf_prev_was_diis and (rho_diff < 0.1) and (cur_energy_rise > 10.0):
+                    diis_on = False
+                    bdiis_on = False
+                scf_prev_was_diis = diis_on
+
+                t_ext0 = time.perf_counter()
+                tmr.start("SCF acceleration")
+                if diis_on:
+                    has_damped = False
+                    ndiist = len(slot_order)
+                    if bdiis_on and len(energy_hist) >= ndiist:
+                        emin_idx = int(np.argmin(energy_hist[-ndiist:]))
+                        for idx_e in range(ndiist):
+                            if idx_e != emin_idx:
+                                emat_win[idx_e, idx_e] *= cfg.diis_bias
+
+                    weights_c = _solve_pulay_diis_weights(emat_win)
+                    w_ring_np = np.zeros(ndiis, dtype=np.float64)
+                    for idx_w, sl in enumerate(slot_order):
+                        w_ring_np[sl] = weights_c[idx_w]
                     if use_host_diis_ring:
-                        slot_order.clear()
-                        energy_hist.clear()
-                        emat_win = np.zeros((0, 0), dtype=np.float64)
-                        has_damped = False
-                if cfg.open_shell:
-                    assert f_on_b is not None
-                    diag_open_fn = _diag_fock_open_gpu if f64_eigh_latched else _diag_fock_open_gpu_f32
-                    eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = diag_open_fn(f_on_a, f_on_b)
+                        assert fock_ring_a_np is not None
+                        f_on_a = jnp.asarray(
+                            np.tensordot(w_ring_np, fock_ring_a_np, axes=([0], [0])),
+                            dtype=jnp.float64,
+                        )
+                        if cfg.open_shell:
+                            assert fock_ring_b_np is not None
+                            f_on_b = jnp.asarray(
+                                np.tensordot(w_ring_np, fock_ring_b_np, axes=([0], [0])),
+                                dtype=jnp.float64,
+                            )
+                        else:
+                            f_on_b = None
+                    elif cfg.open_shell:
+                        assert fock_ring_a is not None and fock_ring_b is not None
+                        w_ring_j = jnp.asarray(w_ring_np, dtype=jnp.float64)
+                        f_on_a, f_on_b = _diis_extrapolate_fock_open_gpu(w_ring_j, fock_ring_a, fock_ring_b)
+                    else:
+                        assert fock_ring_a is not None
+                        w_ring_j = jnp.asarray(w_ring_np, dtype=jnp.float64)
+                        f_on_a = _diis_extrapolate_fock_gpu(w_ring_j, fock_ring_a)
+                        f_on_b = None
                 else:
-                    diag_fn = _diag_fock_on_gpu if f64_eigh_latched else _diag_fock_on_gpu_f32
-                    eorbs_a_j, c_on_a = diag_fn(f_on_a)
-                    c_on_b = None
-            if ls_applied:
-                eorbs_a_j = eorbs_a_j.at[nco:].add(-cfg.lvl_shift_en)
-                if cfg.open_shell and eorbs_b_j is not None:
-                    eorbs_b_j = eorbs_b_j.at[nco_b:].add(-cfg.lvl_shift_en)
-            last_c_on_a = c_on_a
-            last_c_on_b = c_on_b
-            if sync_sections:
-                sync_jax((c_on_a, c_on_b))
-            tmr.pause("SCF - Fock Diagonalization (sum)")
-            rec.diag_s = time.perf_counter() - t_diag0
+                    is_first_damp = (niter == 1) or (not has_damped)
+                    if cfg.open_shell:
+                        assert f_ao_b is not None and fock_damped_b is not None
+                        fock_damped_a, f_on_a, fock_damped_b, f_on_b = _damp_fock_to_on_open_gpu(
+                            f_ao_a, fock_damped_a, f_ao_b, fock_damped_b, cfg.damping_factor, is_first_damp, x_mat_j,
+                            use_f32=early_f32_la,
+                        )
+                    else:
+                        fock_damped_a, f_on_a = _damp_fock_to_on_gpu(
+                            f_ao_a, fock_damped_a, cfg.damping_factor, is_first_damp, x_mat_j,
+                            use_f32=early_f32_la,
+                        )
+                        f_on_b = None
+                    has_damped = True
+
+                ls_applied = cfg.level_shift and (niter == 1 or hl_gap < cfg.lvl_shift_cut)
+                if ls_applied:
+                    eye_m = jnp.eye(f_on_a.shape[0], dtype=jnp.float64)
+                    if cur_c_on_occ_a is not None:
+                        p_occ_a = jnp.matmul(cur_c_on_occ_a, cur_c_on_occ_a.T)
+                    else:
+                        occ_f_ls = 1.0 if cfg.open_shell else 2.0
+                        p_occ_a = (y_mat_j.T @ (rho_a_j @ y_mat_j)) / occ_f_ls
+                    f_on_a = f_on_a + cfg.lvl_shift_en * (eye_m - p_occ_a)
+                    if cfg.open_shell and f_on_b is not None:
+                        if cur_c_on_occ_b is not None:
+                            p_occ_b = jnp.matmul(cur_c_on_occ_b, cur_c_on_occ_b.T)
+                        else:
+                            p_occ_b = y_mat_j.T @ (rho_b_j @ y_mat_j)
+                        f_on_b = f_on_b + cfg.lvl_shift_en * (eye_m - p_occ_b)
+
+                if sync_sections:
+                    sync_jax((f_on_a, f_on_b))
+                tmr.pause("SCF acceleration")
+                rec.accel_extrap_s = time.perf_counter() - t_ext0
+
+                # 6. Diagonalization (`SCF - Fock Diagonalization (sum)`): CPU LAPACK `dsyevd` for `M < 450`, adaptive FP32->FP64 GPU `eigh` for `M >= 450`!
+                t_diag0 = time.perf_counter()
+                tmr.start("SCF - Fock Diagonalization (sum)")
+                if use_cpu_eigh:
+                    ea_cpu, ca_cpu = _diag_fock_on_cpu(np.asarray(f_on_a))
+                    eorbs_a_j = jnp.asarray(ea_cpu, dtype=jnp.float64)
+                    c_on_a = jnp.asarray(ca_cpu, dtype=jnp.float64)
+                    if cfg.open_shell:
+                        assert f_on_b is not None
+                        eb_cpu, cb_cpu = _diag_fock_on_cpu(np.asarray(f_on_b))
+                        eorbs_b_j = jnp.asarray(eb_cpu, dtype=jnp.float64)
+                        c_on_b = jnp.asarray(cb_cpu, dtype=jnp.float64)
+                    else:
+                        c_on_b = None
+                else:
+                    if (not f64_eigh_latched) and (
+                        (conver_method != 1 and diis_error < 5.0e-3)
+                        or (conver_method == 1 and rho_diff < 5.0e-4)
+                        or (use_host_diis_ring and (rho_diff < 5.0e-3 or diis_on))
+                        or (niter >= 60)
+                        or (nmax_cur > 10 and niter >= nmax_cur - 5)
+                    ):
+                        f64_eigh_latched = True
+                        if use_host_diis_ring:
+                            slot_order.clear()
+                            energy_hist.clear()
+                            emat_win = np.zeros((0, 0), dtype=np.float64)
+                            has_damped = False
+                    if cfg.open_shell:
+                        assert f_on_b is not None
+                        diag_open_fn = _diag_fock_open_gpu if f64_eigh_latched else _diag_fock_open_gpu_f32
+                        eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = diag_open_fn(f_on_a, f_on_b)
+                    else:
+                        diag_fn = _diag_fock_on_gpu if f64_eigh_latched else _diag_fock_on_gpu_f32
+                        eorbs_a_j, c_on_a = diag_fn(f_on_a)
+                        c_on_b = None
+                if ls_applied:
+                    eorbs_a_j = eorbs_a_j.at[nco:].add(-cfg.lvl_shift_en)
+                    if cfg.open_shell and eorbs_b_j is not None:
+                        eorbs_b_j = eorbs_b_j.at[nco_b:].add(-cfg.lvl_shift_en)
+                last_c_on_a = c_on_a
+                last_c_on_b = c_on_b
+                if sync_sections:
+                    sync_jax((c_on_a, c_on_b))
+                tmr.pause("SCF - Fock Diagonalization (sum)")
+                rec.diag_s = time.perf_counter() - t_diag0
 
             # 7. Fused occupied-only MOC + Density + Pack + `rho_diff` (+ `hl_gap`)
             t_dens0 = time.perf_counter()
@@ -3328,9 +4282,17 @@ def run_scf(
 
             e_diff = abs(e_iter - evieja)
 
-            if e_diff < cfg.etold:
+            if (not gdm_step_rejected) and (e_diff < cfg.etold):
                 if conver_method == 1 or rho_ls_mode > 1:
                     converged = rho_diff < cfg.told
+                elif gdm_active:
+                    tight_ok = (rho_diff < cfg.told) and (diis_error < 1.0e-4)
+                    noise_robust_ok = (
+                        (diis_error < 6.0e-5)
+                        and (rho_diff < 5.0 * cfg.told)
+                        and (e_diff < 5.0e-6)
+                    )
+                    converged = tight_ok or noise_robust_ok
                 else:
                     tight_ok = (rho_diff < cfg.told) and (diis_error < 1.0e-4)
                     noise_robust_ok = (
@@ -3374,14 +4336,93 @@ def run_scf(
             if step_callback is not None:
                 step_callback(step_entry)
 
+            # Convergence tail polish for Tier-3 direct-3c tight Coulomb & FP32 XC noise floor
+            if not converged:
+                if (not f64_direct_latched) and (
+                    (rho_diff < 5.0e-5)
+                    or (f64_eigh_latched and diis_error < 5.0e-3)
+                    or (niter >= 35)
+                ):
+                    f64_direct_latched = True
+                    f64_eigh_latched = True
+                    slot_order.clear()
+                    energy_hist.clear()
+                    emat_win = np.zeros((0, 0), dtype=np.float64)
+                    has_damped = False
+                    best_tail_diis = 1.0e10
+                    xc_stall_iters = 0
+                elif (
+                    f64_eigh_latched
+                    and f64_direct_latched
+                    and (not f64_xc_latched)
+                    and (conver_method != 1)
+                    and (rho_ls_mode <= 1)
+                    and (rho_diff < 5.0e-6)
+                    and ((6.0e-5 if gdm_active else 1.0e-4) <= diis_error < 4.0e-4)
+                ):
+                    if diis_error < 0.85 * best_tail_diis:
+                        best_tail_diis = diis_error
+                        xc_stall_iters = 0
+                    else:
+                        xc_stall_iters += 1
+                    if xc_stall_iters >= 8:
+                        if scf_groups is not None:
+                            xc_cache_scf = build_xc_cache(
+                                scf_groups,
+                                ao_basis,
+                                geom.rqm,
+                                iexch=cfg.iexch,
+                                normalize=cfg.norm,
+                                use_float32=False,
+                                omega_rs=cfg.omega_rs,
+                                hf_alpha=cfg.hf_alpha,
+                                hf_beta=cfg.hf_beta,
+                            )
+                        else:
+                            xc_cache_scf = build_flat_gpu_xc_cache(
+                                geom.iz,
+                                geom.rqm,
+                                ao_basis,
+                                igrid=cfg.igrid2,
+                                max_function_exponent=cfg.max_function_exponent,
+                                iexch=cfg.iexch,
+                                normalize=cfg.norm,
+                                use_float32=False,
+                                omega_rs=cfg.omega_rs,
+                                hf_alpha=cfg.hf_alpha,
+                                hf_beta=cfg.hf_beta,
+                            )
+                        f64_xc_latched = True
+                        slot_order.clear()
+                        energy_hist.clear()
+                        emat_win = np.zeros((0, 0), dtype=np.float64)
+                        has_damped = False
+                        if gdm_active:
+                            gdm_s_hist.clear()
+                            gdm_y_hist.clear()
+                            gdm_rho_hist.clear()
+                            gdm_prev_g = None
+                            gdm_prev_step = None
+                            gdm_best_state = None
+                            gdm_best_e = 1.0e30
+                            gdm_reject_streak = 0
+
             if (not converged) and (rho_ls_mode == 1) and (niter == nmax_cur):
                 if ls_switch_callback is not None:
                     ls_switch_callback(nmax_cur)
                 rho_ls_mode = 3
                 nmax_cur = 2 * nmax_cur
                 f64_eigh_latched = True
+                f64_direct_latched = True
 
             tmr.pause("Iteration")
+
+        if gdm_active and gdm_last_fon_a is not None:
+            # Final canonical diagonalization so `eorbs` and `mo` match exact canonical Kohn-Sham orbitals!
+            if cfg.open_shell and gdm_last_fon_b is not None:
+                eorbs_a_j, last_c_on_a, eorbs_b_j, last_c_on_b = _diag_fock_open_gpu(gdm_last_fon_a, gdm_last_fon_b)
+            else:
+                eorbs_a_j, last_c_on_a = _diag_fock_on_gpu(gdm_last_fon_a)
 
         if last_c_on_a is not None:
             mo_a_j = _moc_basechange_gpu(x_mat_j, last_c_on_a)

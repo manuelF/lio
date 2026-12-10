@@ -326,6 +326,64 @@ def _build_active_q_rij(
             kk_d_np = np.asarray(coul.kkind_d, dtype=np.int32) if coul.kkind_d.shape[0] > 0 else None
             kk_s_np = np.asarray(coul.kkind_s, dtype=np.int32) if coul.kkind_s.shape[0] > 0 else None
 
+            if d.cuda_aux is not None:
+                assert d.cuda_rqm is not None
+                from ..cuda_ffi import eval_3c_aux_block_cuda
+                from ..forces import _proj_3c_vbv_chunk_gpu
+                from ..integrals import build_aux_shell_blocks_cuda
+
+                m = sys.ao_basis.num_functions
+                mm = (m * (m + 1)) // 2
+                max_p = max(16, min(64, (256 * 1024 * 1024) // max(m * m * 4, 1)))
+                aux_blocks, p_blk_fixed = build_aux_shell_blocks_cuda(sys.aux_basis, max_p)
+                c_act_j = jnp.asarray(c_act, dtype=jnp.float64)
+                pi_all_j = jnp.asarray(iu_r, dtype=jnp.int32)
+                pj_all_j = jnp.asarray(ju_r, dtype=jnp.int32)
+                b_full_np = np.zeros((md, p_triu), dtype=q_dtype)
+                pair_sets = [ps for ps in (d.cuda_tight_pairs, d.cuda_loose_pairs) if ps is not None]
+                for p0, p1, aux_blk_arrs in aux_blocks:
+                    ck = p1 - p0
+                    j_blk = jnp.zeros((p_blk_fixed, mm), dtype=jnp.float32)
+                    for ps in pair_sets:
+                        j_blk = j_blk + eval_3c_aux_block_cuda(
+                            d.cuda_rqm, *ps, *aux_blk_arrs,
+                            m_funcs=m, mm=mm, p_blk=p_blk_fixed, normalize=d.normalize,
+                        )
+                    proj_blk = np.asarray(
+                        jax.device_get(_proj_3c_vbv_chunk_gpu(j_blk, c_act_j, iu_j, ju_j, pi_all_j, pj_all_j, m)),
+                        dtype=q_dtype,
+                    )
+                    b_full_np[p0:p1] = proj_blk[:ck]
+                for p0 in range(0, p_triu, k_bs):
+                    p1 = min(p_triu, p0 + k_bs)
+                    b_cur = b_full_np[:, p0:p1]
+                    if kk_d_np is not None:
+                        mu_d, nu_d = iu[kk_d_np], ju[kk_d_np]
+                        sc_d = np.where(mu_d == nu_d, 0.5, 1.0).astype(q_dtype)
+                        c_w = c_act.astype(q_dtype)
+                        p_d = sc_d[:, None] * (
+                            c_w[mu_d][:, iu_r[p0:p1]] * c_w[nu_d][:, ju_r[p0:p1]]
+                            + c_w[nu_d][:, iu_r[p0:p1]] * c_w[mu_d][:, ju_r[p0:p1]]
+                        )
+                        b_cur = b_cur + np.asarray(coul.cool_d, dtype=q_dtype) @ p_d
+                    if kk_s_np is not None:
+                        mu_s, nu_s = iu[kk_s_np], ju[kk_s_np]
+                        sc_s = np.where(mu_s == nu_s, 0.5, 1.0).astype(q_dtype)
+                        c_w = c_act.astype(q_dtype)
+                        p_s = sc_s[:, None] * (
+                            c_w[mu_s][:, iu_r[p0:p1]] * c_w[nu_s][:, ju_r[p0:p1]]
+                            + c_w[nu_s][:, iu_r[p0:p1]] * c_w[mu_s][:, ju_r[p0:p1]]
+                        )
+                        b_cur = b_cur + np.asarray(coul.cool_s, dtype=q_dtype) @ p_s
+                    if use_cho:
+                        q_triu_np[:, p0:p1] = sp_solve_triangular(
+                            l_cho_w, b_cur, lower=g_cho_lower, trans=cho_trans, check_finite=False
+                        ).astype(q_dtype, copy=False)
+                    else:
+                        q_triu_np[:, p0:p1] = (l_mat_t @ b_cur).astype(q_dtype, copy=False)
+                q_spins_d.append(q_triu_np)
+                continue
+
             for p0 in range(0, p_triu, k_bs):
                 p1 = min(p_triu, p0 + k_bs)
                 n_cur = p1 - p0

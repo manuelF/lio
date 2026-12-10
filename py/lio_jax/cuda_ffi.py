@@ -39,6 +39,12 @@ def cuda_ffi_available() -> bool:
                 ("lio_flat_grid_basis_f64", "LioFlatGridBasisF64"),
                 ("lio_eval_1e_2c_3c_f64", "LioEval1e2c3cF64"),
                 ("lio_eval_nonxc_forces_f64", "LioEvalNonxcForcesF64"),
+                ("lio_eval_pc_moments_f64", "LioEvalPcMomentsF64"),
+                ("lio_eval_pc_grad_f64", "LioEvalPcGradF64"),
+                ("lio_eval_rik_3c_forces_f64", "LioEvalRik3cForcesF64"),
+                ("lio_direct_3c_rc_f64", "LioDirect3cRcF64"),
+                ("lio_direct_3c_fock_f64", "LioDirect3cFockF64"),
+                ("lio_eval_3c_aux_blk_f32", "LioEval3cAuxBlockF32"),
                 ("lio_sym_eigh_small_f64", "LioSymEighSmallF64"),
                 ("lio_sym_eigh_warm_f64", "LioSymEighWarmF64"),
             ):
@@ -202,12 +208,13 @@ def eval_nonxc_forces_cuda(
     natom = rqm.shape[0]
     nsol = qmm.shape[0]
     n_pairs = ao_at_a.shape[0]
+    mp_rows = min(max(n_pairs, 1), 65_536)
     call = jax.ffi.ffi_call(
         "lio_eval_nonxc_forces_f64",
         (
             jax.ShapeDtypeStruct((natom, 3), jnp.float64),
             jax.ShapeDtypeStruct((nsol, 3), jnp.float64),
-            jax.ShapeDtypeStruct((max(n_pairs, 1), 208), jnp.float32),
+            jax.ShapeDtypeStruct((mp_rows, 208), jnp.float32),
         ),
     )
     dqm, dcl, _ = call(
@@ -253,3 +260,205 @@ def sym_eigh_warm_cuda(a: jax.Array, v_init: jax.Array) -> tuple[jax.Array, jax.
     )
     w, v, _ = call(a, v_init)
     return w, v
+
+
+def eval_pc_moments_cuda(
+    p_pos: jax.Array,
+    p_exp: jax.Array,
+    l_ab: jax.Array,
+    rc: jax.Array,
+    charges: jax.Array,
+) -> jax.Array:
+    """Single-launch native CUDA Hermite moments `(N_p, 35)` for arbitrary MM/nuclear/PCM point charges."""
+    assert cuda_ffi_available()
+    n_p = p_exp.shape[0]
+    call = jax.ffi.ffi_call(
+        "lio_eval_pc_moments_f64",
+        jax.ShapeDtypeStruct((n_p, 35), jnp.float64),
+    )
+    return call(p_pos, p_exp, l_ab, rc, charges)
+
+
+def eval_pc_grad_cuda(
+    p_pos: jax.Array,
+    p_exp: jax.Array,
+    q_mult35: jax.Array,
+    l_ab: jax.Array,
+    rc: jax.Array,
+    charges: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Single-launch native CUDA Hermite moments `(N_p, 56)` + charge gradients `(N_c, 3)`."""
+    assert cuda_ffi_available()
+    n_p = p_exp.shape[0]
+    n_c = charges.shape[0]
+    call = jax.ffi.ffi_call(
+        "lio_eval_pc_grad_f64",
+        (
+            jax.ShapeDtypeStruct((n_p, 56), jnp.float64),
+            jax.ShapeDtypeStruct((n_c, 3), jnp.float64),
+        ),
+    )
+    return call(p_pos, p_exp, q_mult35, l_ab, rc, charges)
+
+
+def eval_rik_3c_forces_cuda(
+    rqm: jax.Array,
+    ao_at_a: jax.Array,
+    ao_at_b: jax.Array,
+    ao_la: jax.Array,
+    ao_lb: jax.Array,
+    ao_fa0: jax.Array,
+    ao_fb0: jax.Array,
+    ao_same_sh: jax.Array,
+    ao_al: jax.Array,
+    ao_be: jax.Array,
+    ao_cacb: jax.Array,
+    aux_at_c: jax.Array,
+    aux_lc: jax.Array,
+    aux_fc_loc: jax.Array,
+    aux_gamma: jax.Array,
+    aux_cc_over_g: jax.Array,
+    gamma_3c: jax.Array,
+    *,
+    m_funcs: int,
+    normalize: bool,
+    rmax: float,
+) -> jax.Array:
+    """Single-launch native CUDA 3-center RI-K exchange nuclear gradient `(natom, 3)` for one aux block."""
+    assert cuda_ffi_available()
+    natom = rqm.shape[0]
+    call = jax.ffi.ffi_call(
+        "lio_eval_rik_3c_forces_f64",
+        jax.ShapeDtypeStruct((natom, 3), jnp.float64),
+    )
+    return call(
+        rqm,
+        ao_at_a, ao_at_b, ao_la, ao_lb, ao_fa0, ao_fb0, ao_same_sh, ao_al, ao_be, ao_cacb,
+        aux_at_c, aux_lc, aux_fc_loc, aux_gamma, aux_cc_over_g,
+        gamma_3c,
+        m_funcs=int(m_funcs),
+        normalize=1 if normalize else 0,
+        rmax=float(rmax),
+    )
+
+
+def direct_3c_rc_cuda(
+    rqm: jax.Array,
+    p_packed: jax.Array,
+    ao_at_a: jax.Array,
+    ao_at_b: jax.Array,
+    ao_la: jax.Array,
+    ao_lb: jax.Array,
+    ao_fa0: jax.Array,
+    ao_fb0: jax.Array,
+    ao_same_sh: jax.Array,
+    ao_al: jax.Array,
+    ao_be: jax.Array,
+    ao_cacb: jax.Array,
+    aux_at_c: jax.Array,
+    aux_lc: jax.Array,
+    aux_fc0: jax.Array,
+    aux_gamma: jax.Array,
+    aux_cc_over_g: jax.Array,
+    *,
+    m_funcs: int,
+    md: int,
+    normalize: bool,
+    use_f64: bool,
+) -> jax.Array:
+    """Single-launch native CUDA direct 3c forward contraction `rc[k] = sum_{ab} (ab|k) p_packed[ab]`."""
+    assert cuda_ffi_available()
+    call = jax.ffi.ffi_call(
+        "lio_direct_3c_rc_f64",
+        jax.ShapeDtypeStruct((md,), jnp.float64),
+    )
+    return call(
+        rqm, p_packed,
+        ao_at_a, ao_at_b, ao_la, ao_lb, ao_fa0, ao_fb0, ao_same_sh, ao_al, ao_be, ao_cacb,
+        aux_at_c, aux_lc, aux_fc0, aux_gamma, aux_cc_over_g,
+        m_funcs=int(m_funcs),
+        md=int(md),
+        normalize=1 if normalize else 0,
+        use_f64=1 if use_f64 else 0,
+    )
+
+
+def direct_3c_fock_cuda(
+    rqm: jax.Array,
+    af: jax.Array,
+    ao_at_a: jax.Array,
+    ao_at_b: jax.Array,
+    ao_la: jax.Array,
+    ao_lb: jax.Array,
+    ao_fa0: jax.Array,
+    ao_fb0: jax.Array,
+    ao_same_sh: jax.Array,
+    ao_al: jax.Array,
+    ao_be: jax.Array,
+    ao_cacb: jax.Array,
+    aux_at_c: jax.Array,
+    aux_lc: jax.Array,
+    aux_fc0: jax.Array,
+    aux_gamma: jax.Array,
+    aux_cc_over_g: jax.Array,
+    *,
+    m_funcs: int,
+    mm: int,
+    normalize: bool,
+    use_f64: bool,
+) -> jax.Array:
+    """Single-launch native CUDA direct 3c backward contraction `j_packed[ab] = sum_k (ab|k) af[k]`."""
+    assert cuda_ffi_available()
+    call = jax.ffi.ffi_call(
+        "lio_direct_3c_fock_f64",
+        jax.ShapeDtypeStruct((mm,), jnp.float64),
+    )
+    return call(
+        rqm, af,
+        ao_at_a, ao_at_b, ao_la, ao_lb, ao_fa0, ao_fb0, ao_same_sh, ao_al, ao_be, ao_cacb,
+        aux_at_c, aux_lc, aux_fc0, aux_gamma, aux_cc_over_g,
+        m_funcs=int(m_funcs),
+        mm=int(mm),
+        normalize=1 if normalize else 0,
+        use_f64=1 if use_f64 else 0,
+    )
+
+
+def eval_3c_aux_block_cuda(
+    rqm: jax.Array,
+    ao_at_a: jax.Array,
+    ao_at_b: jax.Array,
+    ao_la: jax.Array,
+    ao_lb: jax.Array,
+    ao_fa0: jax.Array,
+    ao_fb0: jax.Array,
+    ao_same_sh: jax.Array,
+    ao_al: jax.Array,
+    ao_be: jax.Array,
+    ao_cacb: jax.Array,
+    aux_at_c: jax.Array,
+    aux_lc: jax.Array,
+    aux_fc_loc: jax.Array,
+    aux_gamma: jax.Array,
+    aux_cc_over_g: jax.Array,
+    *,
+    m_funcs: int,
+    mm: int,
+    p_blk: int,
+    normalize: bool,
+) -> jax.Array:
+    """Single-launch native CUDA FP32 3c integral block `(p_blk, MM)` for one whole-shell aux block."""
+    assert cuda_ffi_available()
+    call = jax.ffi.ffi_call(
+        "lio_eval_3c_aux_blk_f32",
+        jax.ShapeDtypeStruct((p_blk, mm), jnp.float32),
+    )
+    return call(
+        rqm,
+        ao_at_a, ao_at_b, ao_la, ao_lb, ao_fa0, ao_fb0, ao_same_sh, ao_al, ao_be, ao_cacb,
+        aux_at_c, aux_lc, aux_fc_loc, aux_gamma, aux_cc_over_g,
+        m_funcs=int(m_funcs),
+        mm=int(mm),
+        p_blk=int(p_blk),
+        normalize=1 if normalize else 0,
+    )

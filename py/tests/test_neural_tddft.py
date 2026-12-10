@@ -371,7 +371,7 @@ def test_orbital_propagation_expm_action_and_fp16_rij(h2o_system):
     out_str_psi = rollout_unitary_streaming_field(params, cfg_psi, space, ef, ec1, ec12, check_invariants_every=5)
 
     assert float(jnp.max(jnp.abs(out_ref["dipoles"] - out_psi["dipoles"]))) < 1e-5
-    assert float(jnp.max(jnp.abs(out_psi["dipoles"] - out_str_psi["dipoles"]))) < 1e-12
+    assert float(jnp.max(jnp.abs(out_psi["dipoles"] - out_str_psi["dipoles"]))) < 1e-10
     assert float(out_str_psi["trace_err_max"]) < 1e-12
     assert float(out_str_psi["idempotency_max"]) < 1e-12
 

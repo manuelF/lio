@@ -71,6 +71,15 @@ class DirectCoulomb3cData:
     psh_d: jax.Array
     # Each entry: (l_ab_max, work_dtype, on_gpu, [(p_pos_ch, p_exp_ch, e_ab_ch, kk_ch), ...])
     buckets: tuple[tuple[int, jnp.dtype, bool, tuple[tuple[np.ndarray | jax.Array, ...], ...]], ...]
+    # Native CUDA direct-3c flat arrays (52 B/pair, 100% GPU-resident, zero e_ab host RAM!)
+    cuda_rqm: jax.Array | None = None
+    cuda_aux: tuple[jax.Array, ...] | None = None
+    cuda_tight_pairs: tuple[jax.Array, ...] | None = None
+    cuda_loose_pairs: tuple[jax.Array, ...] | None = None
+
+    @property
+    def has_tight_f64(self) -> bool:
+        return (self.cuda_tight_pairs is not None) or any(b[1] == jnp.float64 for b in self.buckets)
 
 
 @partial(
@@ -379,6 +388,7 @@ def _sum_point_charges_hermite_batched(
     rc_np: np.ndarray,
     charges_np: np.ndarray,
     l_ab_np: np.ndarray | None = None,
+    exact_fp64: bool = False,
 ) -> np.ndarray:
     """Evaluate `(N_pairs, 35)` Hermite electrostatic moments bucketed by `l_ab <= 2` vs `> 2`."""
     n_pairs = len(p_exp_np)
@@ -396,6 +406,37 @@ def _sum_point_charges_hermite_batched(
         for idx, tuv in enumerate(TUV_LIST_L4):
             out[:, idx] = -np.dot(r_tab[tuv], charges_np)
         return out
+
+    # Fast single-launch native CUDA FFI path (decoupled from prefer_gpu_3c for ANY M & ANY N_mm!)
+    if not exact_fp64:
+        from .cuda_ffi import cuda_ffi_available, eval_pc_moments_cuda
+
+        if cuda_ffi_available():
+            gran = 1024 if n_pairs >= 1024 else 128
+            n_pad = ((n_pairs + gran - 1) // gran) * gran
+            if n_pad == n_pairs:
+                pos_in = np.ascontiguousarray(p_pos_np, dtype=np.float64)
+                exp_in = np.ascontiguousarray(p_exp_np, dtype=np.float64)
+                lab_in = (
+                    np.ascontiguousarray(l_ab_np, dtype=np.int32)
+                    if l_ab_np is not None
+                    else np.full(n_pairs, 4, dtype=np.int32)
+                )
+            else:
+                pos_in = np.zeros((n_pad, 3), dtype=np.float64)
+                pos_in[:n_pairs] = p_pos_np
+                exp_in = np.ones(n_pad, dtype=np.float64)
+                exp_in[:n_pairs] = p_exp_np
+                lab_in = np.zeros(n_pad, dtype=np.int32)
+                lab_in[:n_pairs] = l_ab_np if l_ab_np is not None else 4
+            out_j = eval_pc_moments_cuda(
+                jnp.asarray(pos_in, dtype=jnp.float64),
+                jnp.asarray(exp_in, dtype=jnp.float64),
+                jnp.asarray(lab_in, dtype=jnp.int32),
+                jnp.asarray(np.ascontiguousarray(rc_np, dtype=np.float64), dtype=jnp.float64),
+                jnp.asarray(np.ascontiguousarray(charges_np, dtype=np.float64), dtype=jnp.float64),
+            )
+            return np.asarray(jax.device_get(out_j), dtype=np.float64)[:n_pairs]
 
     # Large batch: bounded tile sizes keep Hermite workspace < 100 MiB even for 6,000+ MM/PCM charges!
     b_blk = 1024
@@ -801,6 +842,7 @@ def compute_one_electron_integrals(
         r_nuc_all = _sum_point_charges_hermite_batched(
             np.concatenate(nuc_pos_parts, axis=0), np.concatenate(nuc_exp_parts, axis=0), rqm, z_f64,
             l_ab_np=nuc_lab,
+            exact_fp64=True,
         )
         off = 0
         for b in nuc_batches:
@@ -1449,172 +1491,358 @@ def build_coulomb_fit_data(
     _bucket_l_map = {(0, 0): 1, (1, 0): 1, (2, 0): 2, (1, 1): 2, (2, 1): 4, (2, 2): 4}
     _bucket_q_map = {1: 3, 2: 9, 4: 36}
     _bucket_b_map = {1: 256, 2: 256, 4: 128}
+    mm_tot = (m * (m + 1)) // 2
 
-    for l_a in range(ao_basis.max_l + 1):
-        for l_b in range(l_a + 1):
-            ga, gb = ao_grps[l_a], ao_grps[l_b]
-            if ga["num_shells"] == 0 or gb["num_shells"] == 0:
-                continue
-            same_l = l_a == l_b
-            na, nb = ga["num_shells"], gb["num_shells"]
-            if same_l:
-                ia, ib = np.tril_indices(na)
+    from .cuda_ffi import cuda_ffi_available
+
+    can_cuda_direct = (
+        (not use_cpu_3c)
+        and (omega == 0.0)
+        and (ao_basis.max_l <= 2)
+        and (aux_basis.max_l <= 2)
+        and cuda_ffi_available()
+    )
+    cuda_tight_direct = False
+    cuda_loose_direct = False
+    cuda_tight_parts: list[tuple[np.ndarray, ...]] = []
+    cuda_loose_parts: list[tuple[np.ndarray, ...]] = []
+
+    def _mark_unique_kk(
+        used_mask: np.ndarray,
+        ga: dict[str, Any],
+        gb: dict[str, Any],
+        sh_a: np.ndarray,
+        sh_b: np.ndarray,
+        sp_id: np.ndarray,
+        sel: np.ndarray,
+        deg_a: int,
+        deg_b: int,
+        same_l: bool,
+    ) -> None:
+        if len(sel) == 0:
+            return
+        act_sp = np.unique(sp_id[sel])
+        sa = sh_a[act_sp]
+        sb = sh_b[act_sp]
+        fa_s = ga["shell_func_start"][sa]
+        fb_s = gb["shell_func_start"][sb]
+        diff_sh = (sa != sb) if same_l else None
+        for idx_a in range(deg_a):
+            i_fn = fa_s + idx_a
+            for idx_b in range(deg_b):
+                j_fn = fb_s + idx_b
+                if same_l and idx_a < idx_b:
+                    assert diff_sh is not None
+                    im = i_fn[diff_sh]
+                    jm = j_fn[diff_sh]
+                    if len(im) > 0:
+                        used_mask[im + ((2 * m - jm - 1) * jm) // 2] = True
+                else:
+                    used_mask[i_fn + ((2 * m - j_fn - 1) * j_fn) // 2] = True
+
+    def _pack_gpu_bucket_entry(
+        reg_name: str,
+        l_a: int,
+        l_b: int,
+        same_l: bool,
+        ga: dict[str, Any],
+        gb: dict[str, Any],
+        sh_a: np.ndarray,
+        sh_b: np.ndarray,
+        sp_id: np.ndarray,
+        ra_all: np.ndarray,
+        rb_all: np.ndarray,
+        al_all: np.ndarray,
+        be_all: np.ndarray,
+        ca_all: np.ndarray,
+        cb_all: np.ndarray,
+        rexp: np.ndarray,
+        sel: np.ndarray,
+    ) -> None:
+        n_sel = len(sel)
+        if n_sel == 0:
+            return
+        l_ab_max = _bucket_l_map[(l_a, l_b)]
+        q_bucket = _bucket_q_map[l_ab_max]
+        tuv_idx_map = _TUV_INDEX_BY_L[l_ab_max]
+        scales_a = _comp_axial_scales(l_a, normalize)
+        scales_b = _comp_axial_scales(l_b, normalize)
+        sel_sp = sp_id[sel]
+        act_sh_a = sh_a[sel_sp]
+        act_sh_b = sh_b[sel_sp]
+        fa_s = ga["shell_func_start"][act_sh_a]
+        fb_s = gb["shell_func_start"][act_sh_b]
+        ra_s, rb_s = ra_all[sel], rb_all[sel]
+        al_s, be_s = al_all[sel], be_all[sel]
+        p_s = al_s + be_s
+        inv_p = 1.0 / p_s
+        p_pos = (al_s[:, None] * ra_s + be_s[:, None] * rb_s) * inv_p[:, None]
+        pref_base = ca_all[sel] * cb_all[sel] * np.exp(-rexp[sel])
+
+        ex = hermite_e_1d_np(l_a, l_b, p_pos[:, 0] - ra_s[:, 0], p_pos[:, 0] - rb_s[:, 0], 0.5 * inv_p)
+        ey = hermite_e_1d_np(l_a, l_b, p_pos[:, 1] - ra_s[:, 1], p_pos[:, 1] - rb_s[:, 1], 0.5 * inv_p)
+        ez = hermite_e_1d_np(l_a, l_b, p_pos[:, 2] - ra_s[:, 2], p_pos[:, 2] - rb_s[:, 2], 0.5 * inv_p)
+
+        e_ab = np.zeros((n_sel, q_bucket, len(tuv_idx_map)), dtype=np.float64)
+        kk_ab = np.full((n_sel, q_bucket), -1, dtype=np.int32)
+        q_idx = 0
+        diff_sh = (act_sh_a != act_sh_b) if same_l else None
+        for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
+            sa = scales_a[idx_a]
+            for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
+                need_mask = same_l and idx_a < idx_b
+                sab_pref = pref_base * (sa * scales_b[idx_b])
+                i_fn = fa_s + idx_a
+                j_fn = fb_s + idx_b
+                kk_q = i_fn + ((2 * m - j_fn - 1) * j_fn) // 2
+                if need_mask:
+                    assert diff_sh is not None
+                    sab_pref = np.where(diff_sh, sab_pref, 0.0)
+                    kk_ab[:, q_idx] = np.where(diff_sh, kk_q, -1)
+                else:
+                    kk_ab[:, q_idx] = kk_q
+                for t in range(ix + jx + 1):
+                    ext = ex.get((ix, jx, t))
+                    if ext is None:
+                        continue
+                    for u in range(iy + jy + 1):
+                        eyu = ey.get((iy, jy, u))
+                        if eyu is None:
+                            continue
+                        exy = ext * eyu
+                        for v in range(iz_p + jz + 1):
+                            ezv = ez.get((iz_p, jz, v))
+                            if ezv is None:
+                                continue
+                            e_ab[:, q_idx, tuv_idx_map[(t, u, v)]] = sab_pref * exy * ezv
+                q_idx += 1
+
+        gpu_buckets[reg_name][l_ab_max].append((p_pos, p_s, e_ab, kk_ab))
+
+    def _pack_cuda_direct_entry(
+        dst_list: list[tuple[np.ndarray, ...]],
+        l_a: int,
+        l_b: int,
+        same_l: bool,
+        ga: dict[str, Any],
+        gb: dict[str, Any],
+        sh_a: np.ndarray,
+        sh_b: np.ndarray,
+        sp_id: np.ndarray,
+        al_all: np.ndarray,
+        be_all: np.ndarray,
+        ca_all: np.ndarray,
+        cb_all: np.ndarray,
+        sel: np.ndarray,
+    ) -> None:
+        n_sel = len(sel)
+        if n_sel == 0:
+            return
+        sp_s = sp_id[sel]
+        act_sh_a = sh_a[sp_s]
+        act_sh_b = sh_b[sp_s]
+        same_sh = (act_sh_a == act_sh_b) if same_l else np.zeros(n_sel, dtype=bool)
+        dst_list.append((
+            ga["shell_atom"][act_sh_a].astype(np.int32),
+            gb["shell_atom"][act_sh_b].astype(np.int32),
+            np.full(n_sel, l_a, dtype=np.int32),
+            np.full(n_sel, l_b, dtype=np.int32),
+            ga["shell_func_start"][act_sh_a].astype(np.int32),
+            gb["shell_func_start"][act_sh_b].astype(np.int32),
+            same_sh.astype(np.int32),
+            al_all[sel].astype(np.float64),
+            be_all[sel].astype(np.float64),
+            (ca_all[sel] * cb_all[sel]).astype(np.float64),
+        ))
+
+    if can_cuda_direct:
+        # Fast pre-pass: classify Tier 1/2/3 BEFORE building any Hermite E_ab tables!
+        # Saves ~10 GB host RAM and ~5 s setup on Tier-3 molecules (Olestra/Crambin).
+        used_tight = np.zeros(mm_tot, dtype=bool)
+        used_loose = np.zeros(mm_tot, dtype=bool)
+        screened_blocks: list[tuple[Any, ...]] = []
+        for l_a in range(ao_basis.max_l + 1):
+            for l_b in range(l_a + 1):
+                ga, gb = ao_grps[l_a], ao_grps[l_b]
+                if ga["num_shells"] == 0 or gb["num_shells"] == 0:
+                    continue
+                same_l = l_a == l_b
+                na, nb = ga["num_shells"], gb["num_shells"]
+                if same_l:
+                    ia, ib = np.tril_indices(na)
+                else:
+                    ia_m, ib_m = np.meshgrid(np.arange(na), np.arange(nb), indexing="ij")
+                    ia, ib = ia_m.ravel(), ib_m.ravel()
+                keep_sp = neighbor_atoms[ga["shell_atom"][ia], gb["shell_atom"][ib]]
+                allowed_sp = np.stack([ia[keep_sp], ib[keep_sp]], axis=-1).astype(np.int32)
+                if len(allowed_sp) == 0:
+                    continue
+                pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(
+                    ga, gb, same_l, allowed_shell_pairs=allowed_sp
+                )
+                ra_all = ga["prim_pos"][pa_idx]
+                rb_all = gb["prim_pos"][pb_idx]
+                al_all = ga["prim_exp"][pa_idx]
+                be_all = gb["prim_exp"][pb_idx]
+                ca_all = ga["prim_coef"][pa_idx]
+                cb_all = gb["prim_coef"][pb_idx]
+                rab = ra_all - rb_all
+                rexp = (al_all * be_all / (al_all + be_all)) * np.sum(rab * rab, axis=-1)
+                sel_t = np.where(rexp < rmaxs)[0]
+                sel_l = np.where((rexp >= rmaxs) & (rexp < rmax))[0]
+                if len(sel_t) == 0 and len(sel_l) == 0:
+                    continue
+                deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
+                _mark_unique_kk(used_tight, ga, gb, sh_a, sh_b, sp_id, sel_t, deg_a, deg_b, same_l)
+                _mark_unique_kk(used_loose, ga, gb, sh_a, sh_b, sp_id, sel_l, deg_a, deg_b, same_l)
+                screened_blocks.append((
+                    l_a, l_b, same_l, ga, gb, sh_a, sh_b, sp_id,
+                    ra_all, rb_all, al_all, be_all, ca_all, cb_all, rexp, sel_t, sel_l,
+                ))
+
+        n_u_t_est = int(np.count_nonzero(used_tight))
+        n_u_l_est = int(np.count_nonzero(used_loose))
+        est_t_bytes = n_u_t_est * md * 8
+        est_d_bytes = est_t_bytes + n_u_l_est * md * 4
+        cuda_tight_direct = est_t_bytes > GPU_COULOMB_VRAM_BUDGET
+        cuda_loose_direct = est_d_bytes > GPU_COULOMB_VRAM_BUDGET
+
+        for (
+            l_a, l_b, same_l, ga, gb, sh_a, sh_b, sp_id,
+            ra_all, rb_all, al_all, be_all, ca_all, cb_all, rexp, sel_t, sel_l,
+        ) in screened_blocks:
+            if cuda_tight_direct:
+                _pack_cuda_direct_entry(
+                    cuda_tight_parts, l_a, l_b, same_l, ga, gb, sh_a, sh_b, sp_id,
+                    al_all, be_all, ca_all, cb_all, sel_t,
+                )
             else:
-                ia_m, ib_m = np.meshgrid(np.arange(na), np.arange(nb), indexing="ij")
-                ia, ib = ia_m.ravel(), ib_m.ravel()
+                _pack_gpu_bucket_entry(
+                    "tight", l_a, l_b, same_l, ga, gb, sh_a, sh_b, sp_id,
+                    ra_all, rb_all, al_all, be_all, ca_all, cb_all, rexp, sel_t,
+                )
+            if cuda_loose_direct:
+                _pack_cuda_direct_entry(
+                    cuda_loose_parts, l_a, l_b, same_l, ga, gb, sh_a, sh_b, sp_id,
+                    al_all, be_all, ca_all, cb_all, sel_l,
+                )
+            else:
+                _pack_gpu_bucket_entry(
+                    "loose", l_a, l_b, same_l, ga, gb, sh_a, sh_b, sp_id,
+                    ra_all, rb_all, al_all, be_all, ca_all, cb_all, rexp, sel_l,
+                )
+    else:
+        for l_a in range(ao_basis.max_l + 1):
+            for l_b in range(l_a + 1):
+                ga, gb = ao_grps[l_a], ao_grps[l_b]
+                if ga["num_shells"] == 0 or gb["num_shells"] == 0:
+                    continue
+                same_l = l_a == l_b
+                na, nb = ga["num_shells"], gb["num_shells"]
+                if same_l:
+                    ia, ib = np.tril_indices(na)
+                else:
+                    ia_m, ib_m = np.meshgrid(np.arange(na), np.arange(nb), indexing="ij")
+                    ia, ib = ia_m.ravel(), ib_m.ravel()
 
-            keep_sp = neighbor_atoms[ga["shell_atom"][ia], gb["shell_atom"][ib]]
-            allowed_sp = np.stack([ia[keep_sp], ib[keep_sp]], axis=-1).astype(np.int32)
-            if len(allowed_sp) == 0:
-                continue
-
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(
-                ga, gb, same_l, allowed_shell_pairs=allowed_sp
-            )
-            ra_all = ga["prim_pos"][pa_idx]
-            rb_all = gb["prim_pos"][pb_idx]
-            al_all = ga["prim_exp"][pa_idx]
-            be_all = gb["prim_exp"][pb_idx]
-            ca_all = ga["prim_coef"][pa_idx]
-            cb_all = gb["prim_coef"][pb_idx]
-
-            rab = ra_all - rb_all
-            d2 = np.sum(rab * rab, axis=-1)
-            rexp = (al_all * be_all / (al_all + be_all)) * d2
-
-            scales_a = _comp_axial_scales(l_a, normalize)
-            scales_b = _comp_axial_scales(l_b, normalize)
-            use_cpu_pair = use_cpu_3c or (l_a >= 3) or (aux_basis.max_l > 2)
-            if not use_cpu_pair:
-                l_ab_max = _bucket_l_map[(l_a, l_b)]
-                q_bucket = _bucket_q_map[l_ab_max]
-                tuv_idx_map = _TUV_INDEX_BY_L[l_ab_max]
-
-            for reg_name, mask_reg, np_dtype, k_list, c_list in (
-                ("tight", rexp < rmaxs, np.float64, kkind_d_parts, cool_d_parts),
-                ("loose", (rexp >= rmaxs) & (rexp < rmax), np.float32, kkind_s_parts, cool_s_parts),
-            ):
-                sel = np.where(mask_reg)[0]
-                if len(sel) == 0:
+                keep_sp = neighbor_atoms[ga["shell_atom"][ia], gb["shell_atom"][ib]]
+                allowed_sp = np.stack([ia[keep_sp], ib[keep_sp]], axis=-1).astype(np.int32)
+                if len(allowed_sp) == 0:
                     continue
 
-                deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
-                n_sel = len(sel)
+                pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(
+                    ga, gb, same_l, allowed_shell_pairs=allowed_sp
+                )
+                ra_all = ga["prim_pos"][pa_idx]
+                rb_all = gb["prim_pos"][pb_idx]
+                al_all = ga["prim_exp"][pa_idx]
+                be_all = gb["prim_exp"][pb_idx]
+                ca_all = ga["prim_coef"][pa_idx]
+                cb_all = gb["prim_coef"][pb_idx]
 
-                if use_cpu_pair:
-                    active_sp, inv_sp = np.unique(sp_id[sel], return_inverse=True)
-                    n_act_sp = len(active_sp)
-                    sp_3c = np.zeros((n_act_sp, deg_a, deg_b, md), dtype=np_dtype)
-                    cpu_b_blk = 2048
-                    for b0 in range(0, n_sel, cpu_b_blk):
-                        b1 = min(b0 + cpu_b_blk, n_sel)
-                        sel_b = sel[b0:b1]
-                        inv_b = inv_sp[b0:b1]
-                        nb_cur = b1 - b0
-                        for l_c, adev in aux_info.items():
-                            deg_c = ANG_DEG[l_c]
-                            c0 = adev["func_start0"]
-                            blk_np = _eval_3c_prim_chunk_np(
-                                l_a, l_b, l_c, normalize, np_dtype,
-                                ra_all[sel_b], rb_all[sel_b], al_all[sel_b], be_all[sel_b], ca_all[sel_b], cb_all[sel_b],
-                                adev["rc_np"], adev["gamma_np"], adev["cc_np"],
-                                omega=omega,
-                            )
-                            if adev["all_single_prim"]:
-                                flat_c = blk_np.reshape((nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c))
-                            else:
-                                sh_buf = np.zeros((nb_cur, deg_a, deg_b, adev["num_shells"], deg_c), dtype=np_dtype)
-                                np.add.at(sh_buf, (slice(None), slice(None), slice(None), adev["prim_local_sh"], slice(None)), blk_np)
-                                flat_c = sh_buf.reshape((nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c))
-                            np.add.at(sp_3c[:, :, :, c0 : c0 + adev["num_shells"] * deg_c], inv_b, flat_c)
+                rab = ra_all - rb_all
+                d2 = np.sum(rab * rab, axis=-1)
+                rexp = (al_all * be_all / (al_all + be_all)) * d2
 
-                    act_sh_a = sh_a[active_sp]
-                    act_sh_b = sh_b[active_sp]
-                    fa_s = ga["shell_func_start"][act_sh_a]
-                    fb_s = gb["shell_func_start"][act_sh_b]
-                    if same_l:
-                        diag_mask = act_sh_a == act_sh_b
-                        off_mask = ~diag_mask
-                        if np.any(diag_mask):
-                            ca_tril, cb_tril = np.tril_indices(deg_a)
-                            i_fn = fa_s[diag_mask, None] + ca_tril[None, :]
-                            j_fn = fb_s[diag_mask, None] + cb_tril[None, :]
-                            kk = i_fn + ((2 * m - j_fn - 1) * j_fn) // 2
-                            vals = sp_3c[diag_mask][:, ca_tril, cb_tril, :]
-                            k_list.append(kk.reshape(-1).astype(np.int32))
-                            c_list.append(vals.reshape(-1, md))
-                        if np.any(off_mask):
+                use_cpu_pair = use_cpu_3c or (l_a >= 3) or (aux_basis.max_l > 2)
+
+                for reg_name, mask_reg, np_dtype, k_list, c_list in (
+                    ("tight", rexp < rmaxs, np.float64, kkind_d_parts, cool_d_parts),
+                    ("loose", (rexp >= rmaxs) & (rexp < rmax), np.float32, kkind_s_parts, cool_s_parts),
+                ):
+                    sel = np.where(mask_reg)[0]
+                    if len(sel) == 0:
+                        continue
+
+                    deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
+                    n_sel = len(sel)
+
+                    if use_cpu_pair:
+                        active_sp, inv_sp = np.unique(sp_id[sel], return_inverse=True)
+                        n_act_sp = len(active_sp)
+                        sp_3c = np.zeros((n_act_sp, deg_a, deg_b, md), dtype=np_dtype)
+                        cpu_b_blk = 2048
+                        for b0 in range(0, n_sel, cpu_b_blk):
+                            b1 = min(b0 + cpu_b_blk, n_sel)
+                            sel_b = sel[b0:b1]
+                            inv_b = inv_sp[b0:b1]
+                            nb_cur = b1 - b0
+                            for l_c, adev in aux_info.items():
+                                deg_c = ANG_DEG[l_c]
+                                c0 = adev["func_start0"]
+                                blk_np = _eval_3c_prim_chunk_np(
+                                    l_a, l_b, l_c, normalize, np_dtype,
+                                    ra_all[sel_b], rb_all[sel_b], al_all[sel_b], be_all[sel_b], ca_all[sel_b], cb_all[sel_b],
+                                    adev["rc_np"], adev["gamma_np"], adev["cc_np"],
+                                    omega=omega,
+                                )
+                                if adev["all_single_prim"]:
+                                    flat_c = blk_np.reshape((nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c))
+                                else:
+                                    sh_buf = np.zeros((nb_cur, deg_a, deg_b, adev["num_shells"], deg_c), dtype=np_dtype)
+                                    np.add.at(sh_buf, (slice(None), slice(None), slice(None), adev["prim_local_sh"], slice(None)), blk_np)
+                                    flat_c = sh_buf.reshape((nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c))
+                                np.add.at(sp_3c[:, :, :, c0 : c0 + adev["num_shells"] * deg_c], inv_b, flat_c)
+
+                        act_sh_a = sh_a[active_sp]
+                        act_sh_b = sh_b[active_sp]
+                        fa_s = ga["shell_func_start"][act_sh_a]
+                        fb_s = gb["shell_func_start"][act_sh_b]
+                        if same_l:
+                            diag_mask = act_sh_a == act_sh_b
+                            off_mask = ~diag_mask
+                            if np.any(diag_mask):
+                                ca_tril, cb_tril = np.tril_indices(deg_a)
+                                i_fn = fa_s[diag_mask, None] + ca_tril[None, :]
+                                j_fn = fb_s[diag_mask, None] + cb_tril[None, :]
+                                kk = i_fn + ((2 * m - j_fn - 1) * j_fn) // 2
+                                vals = sp_3c[diag_mask][:, ca_tril, cb_tril, :]
+                                k_list.append(kk.reshape(-1).astype(np.int32))
+                                c_list.append(vals.reshape(-1, md))
+                            if np.any(off_mask):
+                                ca_grid, cb_grid = np.meshgrid(np.arange(deg_a), np.arange(deg_b), indexing="ij")
+                                ca_r, cb_r = ca_grid.ravel(), cb_grid.ravel()
+                                i_fn = fa_s[off_mask, None] + ca_r[None, :]
+                                j_fn = fb_s[off_mask, None] + cb_r[None, :]
+                                kk = i_fn + ((2 * m - j_fn - 1) * j_fn) // 2
+                                vals = sp_3c[off_mask].reshape(-1, md)
+                                k_list.append(kk.reshape(-1).astype(np.int32))
+                                c_list.append(vals)
+                        else:
                             ca_grid, cb_grid = np.meshgrid(np.arange(deg_a), np.arange(deg_b), indexing="ij")
                             ca_r, cb_r = ca_grid.ravel(), cb_grid.ravel()
-                            i_fn = fa_s[off_mask, None] + ca_r[None, :]
-                            j_fn = fb_s[off_mask, None] + cb_r[None, :]
+                            i_fn = fa_s[:, None] + ca_r[None, :]
+                            j_fn = fb_s[:, None] + cb_r[None, :]
                             kk = i_fn + ((2 * m - j_fn - 1) * j_fn) // 2
-                            vals = sp_3c[off_mask].reshape(-1, md)
+                            vals = sp_3c.reshape(-1, md)
                             k_list.append(kk.reshape(-1).astype(np.int32))
                             c_list.append(vals)
                     else:
-                        ca_grid, cb_grid = np.meshgrid(np.arange(deg_a), np.arange(deg_b), indexing="ij")
-                        ca_r, cb_r = ca_grid.ravel(), cb_grid.ravel()
-                        i_fn = fa_s[:, None] + ca_r[None, :]
-                        j_fn = fb_s[:, None] + cb_r[None, :]
-                        kk = i_fn + ((2 * m - j_fn - 1) * j_fn) // 2
-                        vals = sp_3c.reshape(-1, md)
-                        k_list.append(kk.reshape(-1).astype(np.int32))
-                        c_list.append(vals)
-                else:
-                    sel_sp = sp_id[sel]
-                    act_sh_a = sh_a[sel_sp]
-                    act_sh_b = sh_b[sel_sp]
-                    fa_s = ga["shell_func_start"][act_sh_a]
-                    fb_s = gb["shell_func_start"][act_sh_b]
-                    ra_s, rb_s = ra_all[sel], rb_all[sel]
-                    al_s, be_s = al_all[sel], be_all[sel]
-                    p_s = al_s + be_s
-                    inv_p = 1.0 / p_s
-                    p_pos = (al_s[:, None] * ra_s + be_s[:, None] * rb_s) * inv_p[:, None]
-                    pref_base = ca_all[sel] * cb_all[sel] * np.exp(-rexp[sel])
+                        _pack_gpu_bucket_entry(
+                            reg_name, l_a, l_b, same_l, ga, gb, sh_a, sh_b, sp_id,
+                            ra_all, rb_all, al_all, be_all, ca_all, cb_all, rexp, sel,
+                        )
 
-                    ex = hermite_e_1d_np(l_a, l_b, p_pos[:, 0] - ra_s[:, 0], p_pos[:, 0] - rb_s[:, 0], 0.5 * inv_p)
-                    ey = hermite_e_1d_np(l_a, l_b, p_pos[:, 1] - ra_s[:, 1], p_pos[:, 1] - rb_s[:, 1], 0.5 * inv_p)
-                    ez = hermite_e_1d_np(l_a, l_b, p_pos[:, 2] - ra_s[:, 2], p_pos[:, 2] - rb_s[:, 2], 0.5 * inv_p)
-
-                    e_ab = np.zeros((n_sel, q_bucket, len(tuv_idx_map)), dtype=np.float64)
-                    kk_ab = np.full((n_sel, q_bucket), -1, dtype=np.int32)
-                    q_idx = 0
-                    diff_sh = (act_sh_a != act_sh_b) if same_l else None
-                    for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
-                        sa = scales_a[idx_a]
-                        for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
-                            need_mask = same_l and idx_a < idx_b
-                            sab_pref = pref_base * (sa * scales_b[idx_b])
-                            i_fn = fa_s + idx_a
-                            j_fn = fb_s + idx_b
-                            kk_q = i_fn + ((2 * m - j_fn - 1) * j_fn) // 2
-                            if need_mask:
-                                assert diff_sh is not None
-                                sab_pref = np.where(diff_sh, sab_pref, 0.0)
-                                kk_ab[:, q_idx] = np.where(diff_sh, kk_q, -1)
-                            else:
-                                kk_ab[:, q_idx] = kk_q
-                            for t in range(ix + jx + 1):
-                                ext = ex.get((ix, jx, t))
-                                if ext is None:
-                                    continue
-                                for u in range(iy + jy + 1):
-                                    eyu = ey.get((iy, jy, u))
-                                    if eyu is None:
-                                        continue
-                                    exy = ext * eyu
-                                    for v in range(iz_p + jz + 1):
-                                        ezv = ez.get((iz_p, jz, v))
-                                        if ezv is None:
-                                            continue
-                                        e_ab[:, q_idx, tuv_idx_map[(t, u, v)]] = sab_pref * exy * ezv
-                            q_idx += 1
-
-                    gpu_buckets[reg_name][l_ab_max].append((p_pos, p_s, e_ab, kk_ab))
-
-    mm_tot = (m * (m + 1)) // 2
     kk_bucket_step = 256 if mm_tot <= 8192 else 2048
 
     def _bucket_pad_unique_kk(unique_kk: np.ndarray) -> tuple[np.ndarray, int]:
@@ -1750,7 +1978,7 @@ def build_coulomb_fit_data(
             del cool_acc
             return kkind_j, cool_t
 
-        def _pack_direct_regions_fp32(reg_names: tuple[str, ...]) -> DirectCoulomb3cData:
+        def _pack_direct_regions(reg_specs: tuple[tuple[str, jnp.dtype], ...]) -> DirectCoulomb3cData:
             k_max = max(int(rc_s.shape[0]), int(rc_p.shape[0]), int(rc_d.shape[0]), 1)
             direct_b_map = {
                 1: 128 if k_max > 2500 else 256,
@@ -1759,16 +1987,18 @@ def build_coulomb_fit_data(
             }
             raw_regions: list[tuple[int, jnp.dtype, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
             total_bucket_bytes = 0
-            for l_ab_max in (1, 2, 4):
-                entries = [e for rn in reg_names for e in gpu_buckets[rn][l_ab_max]]
-                if not entries:
-                    continue
-                p_pos_c = np.concatenate([e[0] for e in entries], axis=0).astype(np.float32, copy=False)
-                p_exp_c = np.concatenate([e[1] for e in entries], axis=0).astype(np.float32, copy=False)
-                e_ab_c = np.concatenate([e[2] for e in entries], axis=0).astype(np.float32, copy=False)
-                kk_c = np.concatenate([e[3] for e in entries], axis=0)
-                total_bucket_bytes += p_pos_c.nbytes + p_exp_c.nbytes + e_ab_c.nbytes + kk_c.nbytes
-                raw_regions.append((l_ab_max, jnp.float32, p_pos_c, p_exp_c, e_ab_c, kk_c))
+            for rn, target_dt in reg_specs:
+                np_dt = np.float64 if target_dt == jnp.float64 else np.float32
+                for l_ab_max in (1, 2, 4):
+                    entries = gpu_buckets[rn][l_ab_max]
+                    if not entries:
+                        continue
+                    p_pos_c = np.concatenate([e[0] for e in entries], axis=0).astype(np_dt, copy=False)
+                    p_exp_c = np.concatenate([e[1] for e in entries], axis=0).astype(np_dt, copy=False)
+                    e_ab_c = np.concatenate([e[2] for e in entries], axis=0).astype(np_dt, copy=False)
+                    kk_c = np.concatenate([e[3] for e in entries], axis=0)
+                    total_bucket_bytes += p_pos_c.nbytes + p_exp_c.nbytes + e_ab_c.nbytes + kk_c.nbytes
+                    raw_regions.append((l_ab_max, target_dt, p_pos_c, p_exp_c, e_ab_c, kk_c))
 
             keep_on_gpu = total_bucket_bytes <= GPU_DIRECT_BUCKET_VRAM_BUDGET
             packed_buckets: list[tuple[int, jnp.dtype, bool, tuple[tuple[np.ndarray | jax.Array, ...], ...]]] = []
@@ -1824,8 +2054,68 @@ def build_coulomb_fit_data(
                 buckets=tuple(packed_buckets),
             )
 
+        def _pack_cuda_direct_data(
+            tight_parts: list[tuple[np.ndarray, ...]],
+            loose_parts: list[tuple[np.ndarray, ...]],
+        ) -> DirectCoulomb3cData:
+            def _cat_pairs(parts: list[tuple[np.ndarray, ...]]) -> tuple[jax.Array, ...] | None:
+                if not parts:
+                    return None
+                return tuple(
+                    jnp.asarray(np.concatenate([p[i] for p in parts], axis=0), dtype=jnp.int32 if i < 7 else jnp.float64)
+                    for i in range(10)
+                )
+
+            f_aux_at_c, f_aux_lc, f_aux_fc0, f_aux_gam, f_aux_ccg = [], [], [], [], []
+            for l_c in range(aux_basis.max_l + 1):
+                gc = aux_grps[l_c]
+                if gc["num_shells"] == 0:
+                    continue
+                psh = gc["prim_local_sh"]
+                gam_np = gc["prim_exp"].astype(np.float64)
+                cc_np = gc["prim_coef"].astype(np.float64)
+                f_aux_at_c.append(gc["shell_atom"][psh].astype(np.int32))
+                f_aux_lc.append(np.full(len(psh), l_c, dtype=np.int32))
+                f_aux_fc0.append(gc["shell_func_start"][psh].astype(np.int32))
+                f_aux_gam.append(gam_np)
+                f_aux_ccg.append(cc_np / gam_np)
+
+            cuda_aux = (
+                jnp.asarray(np.concatenate(f_aux_at_c, axis=0), dtype=jnp.int32),
+                jnp.asarray(np.concatenate(f_aux_lc, axis=0), dtype=jnp.int32),
+                jnp.asarray(np.concatenate(f_aux_fc0, axis=0), dtype=jnp.int32),
+                jnp.asarray(np.concatenate(f_aux_gam, axis=0), dtype=jnp.float64),
+                jnp.asarray(np.concatenate(f_aux_ccg, axis=0), dtype=jnp.float64),
+            )
+            return DirectCoulomb3cData(
+                normalize=normalize,
+                has_s=has_s, has_p=has_p, has_d=has_d,
+                sp_s=sp_s, sp_p=sp_p, sp_d=sp_d,
+                n_sh_s=n_sh_s, n_sh_p=n_sh_p, n_sh_d=n_sh_d,
+                rc_s=rc_s, g_s=g_s, cc_s=cc_s, psh_s=psh_s,
+                rc_p=rc_p, g_p=g_p, cc_p=cc_p, psh_p=psh_p,
+                rc_d=rc_d, g_d=g_d, cc_d=cc_d, psh_d=psh_d,
+                buckets=(),
+                cuda_rqm=jnp.asarray(np.ascontiguousarray(rqm, dtype=np.float64), dtype=jnp.float64),
+                cuda_aux=cuda_aux,
+                cuda_tight_pairs=_cat_pairs(tight_parts),
+                cuda_loose_pairs=_cat_pairs(loose_parts),
+            )
+
         direct_3c: DirectCoulomb3cData | None = None
-        if est_dense_bytes <= GPU_COULOMB_VRAM_BUDGET:
+        if can_cuda_direct and (cuda_tight_direct or cuda_loose_direct):
+            if cuda_tight_direct:
+                kkind_d_j = jnp.zeros((0,), dtype=jnp.int32)
+                cool_d_j = jnp.zeros((md, 0), dtype=jnp.float64)
+            else:
+                kkind_d_j, cool_d_j = _build_region_gpu("tight", jnp.float64)
+            kkind_s_j = jnp.zeros((0,), dtype=jnp.int32)
+            cool_s_j = jnp.zeros((md, 0), dtype=jnp.float32)
+            direct_3c = _pack_cuda_direct_data(
+                cuda_tight_parts if cuda_tight_direct else [],
+                cuda_loose_parts if cuda_loose_direct else [],
+            )
+        elif est_dense_bytes <= GPU_COULOMB_VRAM_BUDGET:
             # Tier 1: Both tight (FP64) and loose (FP32) precomputed in VRAM
             kkind_d_j, cool_d_j = _build_region_gpu("tight", jnp.float64)
             kkind_s_j, cool_s_j = _build_region_gpu("loose", jnp.float32)
@@ -1834,14 +2124,14 @@ def build_coulomb_fit_data(
             kkind_d_j, cool_d_j = _build_region_gpu("tight", jnp.float64)
             kkind_s_j = jnp.zeros((0,), dtype=jnp.int32)
             cool_s_j = jnp.zeros((md, 0), dtype=jnp.float32)
-            direct_3c = _pack_direct_regions_fp32(("loose",))
+            direct_3c = _pack_direct_regions((("loose", jnp.float32),))
         else:
-            # Tier 3: Full matrix-free direct FP32 (matching g2g AINT_MP=1 CoulombIntegral<float>)
+            # Tier 3: Full matrix-free direct with FP64-capable tight + FP32 loose
             kkind_d_j = jnp.zeros((0,), dtype=jnp.int32)
             cool_d_j = jnp.zeros((md, 0), dtype=jnp.float64)
             kkind_s_j = jnp.zeros((0,), dtype=jnp.int32)
             cool_s_j = jnp.zeros((md, 0), dtype=jnp.float32)
-            direct_3c = _pack_direct_regions_fp32(("tight", "loose"))
+            direct_3c = _pack_direct_regions((("tight", jnp.float64), ("loose", jnp.float32)))
 
     if timer is not None:
         timer.pause("Coulomb precalc", sync_after=(cool_d_j, cool_s_j))
@@ -1909,6 +2199,9 @@ def _direct_3c_rc_scan_gpu(
 
     def body_fn(rc_acc: jax.Array, xs: tuple[jax.Array, jax.Array, jax.Array, jax.Array]):
         p_pos, p_exp, e_ab, kk_ab = xs
+        p_pos = p_pos.astype(work_dtype)
+        p_exp = p_exp.astype(work_dtype)
+        e_ab = e_ab.astype(work_dtype)
         p_vals = jnp.where(kk_ab >= 0, p_w[jnp.maximum(kk_ab, 0)], jnp.asarray(0.0, dtype=work_dtype))
         w_tuv = jnp.einsum("bq,bqm->bm", p_vals, e_ab, precision=jax.lax.Precision.HIGHEST)
         w_sc = (pi5_w / p_exp)[:, None] * w_tuv
@@ -2065,6 +2358,9 @@ def _direct_3c_fock_scan_gpu(
 
     def body_fn(f_buf: jax.Array, xs: tuple[jax.Array, jax.Array, jax.Array, jax.Array]):
         p_pos, p_exp, e_ab, kk_ab = xs
+        p_pos = p_pos.astype(work_dtype)
+        p_exp = p_exp.astype(work_dtype)
+        e_ab = e_ab.astype(work_dtype)
         b_len = p_pos.shape[0]
         v_list = [jnp.zeros((b_len,), dtype=work_dtype) for _ in range(n_tuv)]
 
@@ -2144,22 +2440,44 @@ def _compute_coulomb_rc_precomputed(coulomb: CoulombFitData, p_packed: jax.Array
     return rc
 
 
-def compute_coulomb_rc(coulomb: CoulombFitData, p_packed: jax.Array) -> jax.Array:
+def compute_coulomb_rc(
+    coulomb: CoulombFitData,
+    p_packed: jax.Array,
+    *,
+    force_f64_tight: bool = True,
+) -> jax.Array:
     """Compute auxiliary Coulomb projection `rc[k] = sum_{ab} (ab|k) P_{ab}` (precomputed, hybrid, or direct)."""
     rc = _compute_coulomb_rc_precomputed(coulomb, p_packed)
     if coulomb.direct is None:
         return rc
 
     d = coulomb.direct
-    for l_ab_max, work_dt, on_gpu, super_chunks in d.buckets:
+    if d.cuda_aux is not None:
+        assert d.cuda_rqm is not None
+        from .cuda_ffi import direct_3c_rc_cuda
+
+        if d.cuda_tight_pairs is not None:
+            rc = rc + direct_3c_rc_cuda(
+                d.cuda_rqm, p_packed, *d.cuda_tight_pairs, *d.cuda_aux,
+                m_funcs=coulomb.m, md=coulomb.md, normalize=d.normalize, use_f64=force_f64_tight,
+            )
+        if d.cuda_loose_pairs is not None:
+            rc = rc + direct_3c_rc_cuda(
+                d.cuda_rqm, p_packed, *d.cuda_loose_pairs, *d.cuda_aux,
+                m_funcs=coulomb.m, md=coulomb.md, normalize=d.normalize, use_f64=False,
+            )
+        return rc
+
+    for l_ab_max, target_dt, on_gpu, super_chunks in d.buckets:
+        eff_dt = target_dt if force_f64_tight else jnp.float32
         for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
             if not on_gpu:
-                p_pos_sc = jnp.asarray(p_pos_sc, dtype=work_dt)
-                p_exp_sc = jnp.asarray(p_exp_sc, dtype=work_dt)
-                e_ab_sc = jnp.asarray(e_ab_sc, dtype=work_dt)
+                p_pos_sc = jnp.asarray(p_pos_sc, dtype=eff_dt)
+                p_exp_sc = jnp.asarray(p_exp_sc, dtype=eff_dt)
+                e_ab_sc = jnp.asarray(e_ab_sc, dtype=eff_dt)
                 kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
             rc = rc + _direct_3c_rc_scan_gpu(
-                l_ab_max, work_dt, d.normalize,
+                l_ab_max, eff_dt, d.normalize,
                 d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
                 p_packed, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
                 d.rc_s, d.g_s, d.cc_s, d.psh_s,
@@ -2231,12 +2549,14 @@ def solve_coulomb_ri_j(
     p_packed: jax.Array,
     h_packed: jax.Array,
     energy_only: bool = False,
+    *,
+    force_f64_tight: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Dunlap variational Coulomb fit (precomputed GPU tensors or matrix-free direct 3c)."""
     if coulomb.direct is None:
         return _solve_coulomb_ri_j_precomputed(coulomb, p_packed, h_packed, energy_only=energy_only)
 
-    rc = compute_coulomb_rc(coulomb, p_packed)
+    rc = compute_coulomb_rc(coulomb, p_packed, force_f64_tight=force_f64_tight)
     af = solve_g_metric(coulomb, rc)
     if coulomb.use_cholesky_g:
         e2 = 0.5 * jnp.dot(af, rc)
@@ -2256,16 +2576,34 @@ def solve_coulomb_ri_j(
         )
 
     d = coulomb.direct
+    if d.cuda_aux is not None:
+        assert d.cuda_rqm is not None
+        from .cuda_ffi import direct_3c_fock_cuda
+
+        mm = (coulomb.m * (coulomb.m + 1)) // 2
+        if d.cuda_tight_pairs is not None:
+            f_hj = f_hj + direct_3c_fock_cuda(
+                d.cuda_rqm, af, *d.cuda_tight_pairs, *d.cuda_aux,
+                m_funcs=coulomb.m, mm=mm, normalize=d.normalize, use_f64=force_f64_tight,
+            )
+        if d.cuda_loose_pairs is not None:
+            f_hj = f_hj + direct_3c_fock_cuda(
+                d.cuda_rqm, af, *d.cuda_loose_pairs, *d.cuda_aux,
+                m_funcs=coulomb.m, mm=mm, normalize=d.normalize, use_f64=False,
+            )
+        return e2, f_hj
+
     f_acc = jnp.concatenate([f_hj, jnp.zeros((1,), dtype=jnp.float64)], axis=0)
-    for l_ab_max, work_dt, on_gpu, super_chunks in d.buckets:
+    for l_ab_max, target_dt, on_gpu, super_chunks in d.buckets:
+        eff_dt = target_dt if force_f64_tight else jnp.float32
         for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
             if not on_gpu:
-                p_pos_sc = jnp.asarray(p_pos_sc, dtype=work_dt)
-                p_exp_sc = jnp.asarray(p_exp_sc, dtype=work_dt)
-                e_ab_sc = jnp.asarray(e_ab_sc, dtype=work_dt)
+                p_pos_sc = jnp.asarray(p_pos_sc, dtype=eff_dt)
+                p_exp_sc = jnp.asarray(p_exp_sc, dtype=eff_dt)
+                e_ab_sc = jnp.asarray(e_ab_sc, dtype=eff_dt)
                 kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
             f_acc = _direct_3c_fock_scan_gpu(
-                l_ab_max, work_dt, d.normalize,
+                l_ab_max, eff_dt, d.normalize,
                 d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
                 f_acc, af, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
                 d.rc_s, d.g_s, d.cc_s, d.psh_s,
@@ -2278,6 +2616,147 @@ def solve_coulomb_ri_j(
 # ---------------------------------------------------------------------------
 # GPU Range-Separated / Global Exact Exchange via Attenuated RI-K
 # ---------------------------------------------------------------------------
+
+def build_screened_ao_pairs_cuda(
+    ao_basis: BasisSetData,
+    rqm: np.ndarray,
+    rmax: float = 16.0,
+) -> tuple[jax.Array, ...]:
+    """Build GPU-resident flat screened AO primitive pair arrays (`rexp < rmax`, `s/p/6d`)."""
+    ao_grps = _shell_prims_by_l(ao_basis, rqm)
+    diff_at = rqm[:, None, :] - rqm[None, :, :]
+    d2_at = np.sum(diff_at * diff_at, axis=-1)
+    atmin = ao_basis.atmin
+    mu_at = (atmin[:, None] * atmin[None, :]) / (atmin[:, None] + atmin[None, :])
+    neighbor_atoms = (mu_at * d2_at) < rmax
+
+    f_at_a, f_at_b, f_la, f_lb, f_fa0, f_fb0, f_same, f_al, f_be, f_cacb = (
+        [], [], [], [], [], [], [], [], [], []
+    )
+    for l_a in range(ao_basis.max_l + 1):
+        for l_b in range(l_a + 1):
+            ga, gb = ao_grps[l_a], ao_grps[l_b]
+            if ga["num_shells"] == 0 or gb["num_shells"] == 0:
+                continue
+            same_l = l_a == l_b
+            na, nb = ga["num_shells"], gb["num_shells"]
+            ia, ib = (
+                np.tril_indices(na)
+                if same_l
+                else tuple(x.ravel() for x in np.meshgrid(np.arange(na), np.arange(nb), indexing="ij"))
+            )
+            keep_sp = neighbor_atoms[ga["shell_atom"][ia], gb["shell_atom"][ib]]
+            allowed_sp = np.stack([ia[keep_sp], ib[keep_sp]], axis=-1).astype(np.int32)
+            if len(allowed_sp) == 0:
+                continue
+            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(
+                ga, gb, same_l, allowed_shell_pairs=allowed_sp
+            )
+            ra_all, rb_all = ga["prim_pos"][pa_idx], gb["prim_pos"][pb_idx]
+            al_all, be_all = ga["prim_exp"][pa_idx], gb["prim_exp"][pb_idx]
+            rab = ra_all - rb_all
+            rexp = (al_all * be_all / (al_all + be_all)) * np.sum(rab * rab, axis=-1)
+            sel = np.where(rexp < rmax)[0]
+            if len(sel) == 0:
+                continue
+            sp_sel = sp_id[sel]
+            f_at_a.append(ga["shell_atom"][sh_a][sp_sel].astype(np.int32))
+            f_at_b.append(gb["shell_atom"][sh_b][sp_sel].astype(np.int32))
+            f_la.append(np.full(len(sel), l_a, dtype=np.int32))
+            f_lb.append(np.full(len(sel), l_b, dtype=np.int32))
+            f_fa0.append(ga["shell_func_start"][sh_a][sp_sel].astype(np.int32))
+            f_fb0.append(gb["shell_func_start"][sh_b][sp_sel].astype(np.int32))
+            same_sh = (sh_a[sp_sel] == sh_b[sp_sel]) if same_l else np.zeros(len(sel), dtype=bool)
+            f_same.append(same_sh.astype(np.int32))
+            f_al.append(al_all[sel].astype(np.float64))
+            f_be.append(be_all[sel].astype(np.float64))
+            f_cacb.append((ga["prim_coef"][pa_idx[sel]] * gb["prim_coef"][pb_idx[sel]]).astype(np.float64))
+
+    def _cat_i32(parts: list[np.ndarray]) -> jax.Array:
+        return jnp.asarray(np.concatenate(parts, axis=0) if parts else np.zeros((0,), dtype=np.int32), dtype=jnp.int32)
+
+    def _cat_f64(parts: list[np.ndarray]) -> jax.Array:
+        return jnp.asarray(np.concatenate(parts, axis=0) if parts else np.zeros((0,), dtype=np.float64), dtype=jnp.float64)
+
+    return (
+        _cat_i32(f_at_a), _cat_i32(f_at_b), _cat_i32(f_la), _cat_i32(f_lb),
+        _cat_i32(f_fa0), _cat_i32(f_fb0), _cat_i32(f_same),
+        _cat_f64(f_al), _cat_f64(f_be), _cat_f64(f_cacb),
+    )
+
+
+def build_aux_shell_blocks_cuda(
+    aux_basis: BasisSetData,
+    max_p: int,
+) -> tuple[tuple[tuple[int, int, tuple[jax.Array, ...]], ...], int]:
+    """Partition auxiliary shells into contiguous whole-shell blocks padded to fixed `(p_blk, k_aux)`."""
+    sh_order = np.argsort(aux_basis.shell_func_start)
+    raw_blocks: list[tuple[int, int, list[int]]] = []
+    cur_shells: list[int] = []
+    cur_p0 = 0
+    cur_p1 = 0
+    for s_raw in sh_order:
+        s_i = int(s_raw)
+        fs = int(aux_basis.shell_func_start[s_i])
+        fe = fs + ANG_DEG[int(aux_basis.shell_l[s_i])]
+        if not cur_shells:
+            cur_shells = [s_i]
+            cur_p0 = fs
+            cur_p1 = fe
+        elif (fe - cur_p0) <= max_p:
+            cur_shells.append(s_i)
+            cur_p1 = fe
+        else:
+            raw_blocks.append((cur_p0, cur_p1, cur_shells))
+            cur_shells = [s_i]
+            cur_p0 = fs
+            cur_p1 = fe
+    if cur_shells:
+        raw_blocks.append((cur_p0, cur_p1, cur_shells))
+
+    p_blk_fixed = max((p1 - p0 for p0, p1, _ in raw_blocks), default=1)
+    unpadded: list[tuple[int, int, list[int], list[int], list[int], list[float], list[float]]] = []
+    max_k = 1
+    for p0, p1, sh_list in raw_blocks:
+        x_at_c, x_lc, x_fc_loc, x_gam, x_ccg = [], [], [], [], []
+        for s_i in sh_list:
+            n_pr = int(aux_basis.shell_nprim[s_i])
+            at_s = int(aux_basis.shell_atom[s_i])
+            lc_s = int(aux_basis.shell_l[s_i])
+            fc_loc = int(aux_basis.shell_func_start[s_i]) - p0
+            for kp in range(n_pr):
+                ex_v = float(aux_basis.shell_exps[s_i, kp])
+                co_v = float(aux_basis.shell_coefs[s_i, kp])
+                x_at_c.append(at_s)
+                x_lc.append(lc_s)
+                x_fc_loc.append(fc_loc)
+                x_gam.append(ex_v)
+                x_ccg.append(co_v / ex_v)
+        max_k = max(max_k, len(x_at_c))
+        unpadded.append((p0, p1, x_at_c, x_lc, x_fc_loc, x_gam, x_ccg))
+
+    gpu_blocks: list[tuple[int, int, tuple[jax.Array, ...]]] = []
+    for p0, p1, x_at_c, x_lc, x_fc_loc, x_gam, x_ccg in unpadded:
+        pad = max_k - len(x_at_c)
+        if pad > 0:
+            x_at_c = x_at_c + [0] * pad
+            x_lc = x_lc + [0] * pad
+            x_fc_loc = x_fc_loc + [0] * pad
+            x_gam = x_gam + [1.0] * pad
+            x_ccg = x_ccg + [0.0] * pad
+        gpu_blocks.append((
+            p0,
+            p1,
+            (
+                jnp.asarray(x_at_c, dtype=jnp.int32),
+                jnp.asarray(x_lc, dtype=jnp.int32),
+                jnp.asarray(x_fc_loc, dtype=jnp.int32),
+                jnp.asarray(x_gam, dtype=jnp.float64),
+                jnp.asarray(x_ccg, dtype=jnp.float64),
+            ),
+        ))
+    return tuple(gpu_blocks), p_blk_fixed
+
 
 @dataclass(eq=False)
 class ExchangeLRFitData:
@@ -2299,6 +2778,16 @@ class ExchangeLRFitData:
     ju_j: jax.Array                   # (MM,) int32 col indices (ju >= iu)
     work_dtype: jnp.dtype
     w_mat_2c: np.ndarray | None = None  # (Md, Md) FP64 2-center operator matrix (P | w | Q)
+    # Direct aux-blocked / MO-projected CUDA RI-K fields (avoids 16+ GB AO b_packed tensor!)
+    direct_mode: bool = False
+    md: int = 0
+    direct_rqm: jax.Array | None = None
+    direct_ao_pairs: tuple[jax.Array, ...] | None = None
+    direct_aux_blocks: tuple[tuple[int, int, tuple[jax.Array, ...]], ...] | None = None
+    direct_p_blk: int = 0
+    direct_m_fac: jax.Array | np.ndarray | None = None
+    direct_m_fac_on_gpu: bool = False
+    direct_normalize: bool = True
 
 
 def build_lr_exchange_fit_data(
@@ -2316,6 +2805,7 @@ def build_lr_exchange_fit_data(
 ) -> ExchangeLRFitData:
     """Build variationally-safe Coulomb-metric RI-K tensor `B = Lambda^{1/2} U^T L_J^{-1} J_3c`."""
     m = ao_basis.num_functions
+    md = aux_basis.num_functions
     mm = (m * (m + 1)) // 2
     if coulomb_reuse is not None:
         coul_j = coulomb_reuse
@@ -2357,6 +2847,51 @@ def build_lr_exchange_fit_data(
     use_f32 = m > 128
     np_dt = np.float32 if use_f32 else np.float64
     j_dt = jnp.float32 if use_f32 else jnp.float64
+    iu_np, ju_np = np.triu_indices(m)
+
+    from .cuda_ffi import cuda_ffi_available
+
+    if (
+        (coul_j.direct is not None)
+        and cuda_ffi_available()
+        and (ao_basis.max_l <= 2)
+        and (aux_basis.max_l <= 2)
+    ):
+        # Matrix-free aux-blocked / MO-projected CUDA RI-K:
+        # Eliminates the 16.8 GB AO `b_packed` tensor and 4,602-iter Python precalc loop!
+        max_p = max(16, min(64, (384 * 1024 * 1024) // max(m * m * 4, 1)))
+        ao_pairs_gpu = build_screened_ao_pairs_cuda(ao_basis, rqm, rmax=rmax)
+        aux_blocks_gpu, p_blk_fixed = build_aux_shell_blocks_cuda(aux_basis, max_p)
+        diag_l = np.abs(np.diag(l_j))
+        cond_l = float(diag_l.max() / max(float(diag_l.min()), 1e-30))
+        m_fac_f64 = cond_l > 5.0e3
+        m_fac_np = np.ascontiguousarray(m_fac, dtype=np.float64 if m_fac_f64 else np.float32)
+        m_fac_on_gpu = m_fac_np.nbytes <= gpu_budget_bytes
+        m_fac_store: jax.Array | np.ndarray = (
+            jnp.asarray(m_fac_np, dtype=jnp.float64 if m_fac_f64 else jnp.float32)
+            if m_fac_on_gpu
+            else m_fac_np
+        )
+        return ExchangeLRFitData(
+            m=m,
+            n_eff=n_eff,
+            omega=float(omega),
+            b_packed=np.zeros((0, 0), dtype=np_dt),
+            on_gpu=False,
+            iu_j=jnp.asarray(iu_np, dtype=jnp.int32),
+            ju_j=jnp.asarray(ju_np, dtype=jnp.int32),
+            work_dtype=jnp.float32,
+            w_mat_2c=w_mat,
+            direct_mode=True,
+            md=md,
+            direct_rqm=jnp.asarray(np.ascontiguousarray(rqm, dtype=np.float64), dtype=jnp.float64),
+            direct_ao_pairs=ao_pairs_gpu,
+            direct_aux_blocks=aux_blocks_gpu,
+            direct_p_blk=p_blk_fixed,
+            direct_m_fac=m_fac_store,
+            direct_m_fac_on_gpu=m_fac_on_gpu,
+            direct_normalize=normalize,
+        )
 
     # Transform B = M_fac @ J_3c in FP64 column blocks before optional FP32 storage
     kk_d = np.asarray(coul_j.kkind_d, dtype=np.int32)
@@ -2381,15 +2916,16 @@ def build_lr_exchange_fit_data(
         for p_i in range(n_eff):
             af_p = jnp.asarray(m_fac[p_i], dtype=jnp.float64)
             f_acc = jnp.zeros((mm + 1,), dtype=jnp.float64)
-            for l_ab_max, work_dt, on_gpu, super_chunks in d.buckets:
+            for l_ab_max, target_dt, on_gpu, super_chunks in d.buckets:
+                eff_dt = jnp.float32 if use_f32 else target_dt
                 for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
                     if not on_gpu:
-                        p_pos_sc = jnp.asarray(p_pos_sc, dtype=work_dt)
-                        p_exp_sc = jnp.asarray(p_exp_sc, dtype=work_dt)
-                        e_ab_sc = jnp.asarray(e_ab_sc, dtype=work_dt)
+                        p_pos_sc = jnp.asarray(p_pos_sc, dtype=eff_dt)
+                        p_exp_sc = jnp.asarray(p_exp_sc, dtype=eff_dt)
+                        e_ab_sc = jnp.asarray(e_ab_sc, dtype=eff_dt)
                         kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
                     f_acc = _direct_3c_fock_scan_gpu(
-                        l_ab_max, work_dt, d.normalize,
+                        l_ab_max, eff_dt, d.normalize,
                         d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
                         f_acc, af_p, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
                         d.rc_s, d.g_s, d.cc_s, d.psh_s,
@@ -2398,7 +2934,6 @@ def build_lr_exchange_fit_data(
                     )
             b_packed[p_i] += np.asarray(f_acc[:-1], dtype=np_dt)
 
-    iu_np, ju_np = np.triu_indices(m)
     on_gpu = b_packed.nbytes <= gpu_budget_bytes
     b_store: np.ndarray | jax.Array = jnp.asarray(b_packed, dtype=j_dt) if on_gpu else b_packed
     return ExchangeLRFitData(
@@ -2411,6 +2946,7 @@ def build_lr_exchange_fit_data(
         ju_j=jnp.asarray(ju_np, dtype=jnp.int32),
         work_dtype=j_dt,
         w_mat_2c=w_mat,
+        md=md,
     )
 
 
@@ -2431,6 +2967,175 @@ def _ri_k_chunk_mo_gpu(
     x_2d = jnp.transpose(x, (1, 0, 2)).reshape(m, -1)  # (M, C * N_occ)
     k_blk = jnp.matmul(x_2d, x_2d.T, precision=jax.lax.Precision.HIGHEST)
     return k_blk.astype(jnp.float64)
+
+
+@partial(jax.jit, static_argnames=("m",), donate_argnums=(0,))
+def _direct_rik_half_proj_scatter_gpu(
+    x_half_f32: jax.Array,  # (Md + P_fix, M, K_pad) float32 (donated in-place!)
+    j_blk_f32: jax.Array,   # (P_fix, MM) float32
+    c_occ_f32: jax.Array,   # (M, K_pad) float32
+    iu: jax.Array,
+    ju: jax.Array,
+    p0: jax.Array,          # scalar int32 start row
+    m: int,
+) -> jax.Array:
+    """Unpack one FP32 3c aux block, project onto occupied MOs, and write in-place into `x_half_f32`."""
+    p_len = j_blk_f32.shape[0]
+    j_mat = jnp.zeros((p_len, m, m), dtype=jnp.float32)
+    j_mat = j_mat.at[:, ju, iu].set(j_blk_f32)
+    j_mat = j_mat.at[:, iu, ju].set(j_blk_f32)
+    x_blk = jnp.matmul(j_mat, c_occ_f32, precision=jax.lax.Precision.HIGHEST)
+    return jax.lax.dynamic_update_slice(x_half_f32, x_blk, (p0, jnp.int32(0), jnp.int32(0)))
+
+
+@partial(jax.jit, static_argnames=("m", "md", "k_sub"))
+def _direct_rik_transform_slice_gpu(
+    m_fac_j: jax.Array,     # (n_eff_blk, Md) float32 or float64
+    x_half_f32: jax.Array,  # (Md + P_fix, M, K_pad) float32
+    i0: jax.Array,          # scalar int32 MO offset
+    m: int,
+    md: int,
+    k_sub: int,
+) -> jax.Array:
+    """Slice `x_half[:md, :, i0:i0+k_sub]`, transform `B = M_fac @ X`, and accumulate `B B^T` (FP64)."""
+    x_sub = jax.lax.dynamic_slice(x_half_f32, (jnp.int32(0), jnp.int32(0), i0), (md, m, k_sub)).reshape(md, m * k_sub)
+    b_sub = jnp.matmul(m_fac_j, x_sub.astype(m_fac_j.dtype), precision=jax.lax.Precision.HIGHEST)
+    b_3d = b_sub.reshape(m_fac_j.shape[0], m, k_sub)
+    b_2d = jnp.transpose(b_3d, (1, 0, 2)).reshape(m, -1)
+    return jnp.matmul(b_2d, b_2d.T, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
+
+
+@partial(jax.jit, static_argnames=("m",))
+def _direct_rik_half_proj_gpu(
+    j_blk_f32: jax.Array,  # (P_fix, MM) float32
+    c_occ_f32: jax.Array,  # (M, K_sb) float32
+    iu: jax.Array,
+    ju: jax.Array,
+    m: int,
+) -> jax.Array:
+    """Unpack one FP32 3c aux block and project onto occupied MOs -> `(P_fix, M, K_sb)` FP32."""
+    p_len = j_blk_f32.shape[0]
+    j_mat = jnp.zeros((p_len, m, m), dtype=jnp.float32)
+    j_mat = j_mat.at[:, ju, iu].set(j_blk_f32)
+    j_mat = j_mat.at[:, iu, ju].set(j_blk_f32)
+    return jnp.matmul(j_mat, c_occ_f32, precision=jax.lax.Precision.HIGHEST)
+
+
+@partial(jax.jit, static_argnames=("m",))
+def _direct_rik_transform_accum_gpu(
+    m_fac_j: jax.Array,    # (n_eff_blk, Md) float32 or float64
+    x_sub_f32: jax.Array,  # (Md, M * k_sub) float32
+    m: int,
+) -> jax.Array:
+    """Transform `B = M_fac @ X_half` and accumulate `K_blk = sum_{p,i} B_{p,.,i} B_{p,.,i}^T` (FP64)."""
+    b_sub = jnp.matmul(m_fac_j, x_sub_f32.astype(m_fac_j.dtype), precision=jax.lax.Precision.HIGHEST)
+    b_3d = b_sub.reshape(m_fac_j.shape[0], m, -1)
+    b_2d = jnp.transpose(b_3d, (1, 0, 2)).reshape(m, -1)
+    return jnp.matmul(b_2d, b_2d.T, precision=jax.lax.Precision.HIGHEST).astype(jnp.float64)
+
+
+def _compute_exchange_ri_k_direct_mo(
+    exch_fit: ExchangeLRFitData,
+    c_occ: jax.Array | np.ndarray,
+) -> jax.Array:
+    """Matrix-free aux-blocked / MO-projected CUDA RI-K for arbitrary `c_occ (M, K)`."""
+    from .cuda_ffi import eval_3c_aux_block_cuda
+
+    assert exch_fit.direct_rqm is not None
+    assert exch_fit.direct_ao_pairs is not None
+    assert exch_fit.direct_aux_blocks is not None
+    assert exch_fit.direct_m_fac is not None
+
+    m = exch_fit.m
+    md = exch_fit.md
+    mm = (m * (m + 1)) // 2
+    p_blk_fixed = exch_fit.direct_p_blk
+    c_np = np.asarray(c_occ, dtype=np.float32)
+    k_tot = int(c_np.shape[1])
+    if k_tot == 0:
+        return jnp.zeros((m, m), dtype=jnp.float64)
+
+    # Choose fixed sub-chunk k_sub (<= 256 MiB per transform GEMM) and GPU-resident MO super-batch (<= 2.0 GiB VRAM)
+    k_sub = max(1, min(16, (256 * 1024 * 1024) // max(md * m * 4, 1)))
+    k_sub = min(k_sub, k_tot)
+    gpu_x_budget = 2 * 1024 * 1024 * 1024
+    k_gpu_raw = gpu_x_budget // max((md + p_blk_fixed) * m * 4, 1)
+    keep_x_on_gpu = k_gpu_raw >= k_sub
+    if keep_x_on_gpu:
+        k_super = min(k_tot, max(k_sub, (k_gpu_raw // k_sub) * k_sub))
+    else:
+        k_super_raw = max(k_sub, (4 * 1024 * 1024 * 1024) // max(md * m * 4, 1))
+        k_super = min(k_tot, max(k_sub, (k_super_raw // k_sub) * k_sub))
+
+    m_fac_src = exch_fit.direct_m_fac
+    m_fac_on_gpu = exch_fit.direct_m_fac_on_gpu
+    n_eff = exch_fit.n_eff
+    m_fac_row_blk = max(256, min(n_eff, (256 * 1024 * 1024) // max(md * (8 if m_fac_src.dtype == np.float64 else 4), 1)))
+
+    k_acc = jnp.zeros((m, m), dtype=jnp.float64)
+    for s0 in range(0, k_tot, k_super):
+        s1 = min(k_tot, s0 + k_super)
+        k_cur = s1 - s0
+        # Pad super-batch to fixed multiple of k_sub (exact k_super if > 1 batch) so JIT compiles ONCE!
+        k_pad = k_super if (k_tot > k_super) else (((k_cur + k_sub - 1) // k_sub) * k_sub)
+        if k_pad == k_cur:
+            c_sb_j = jnp.asarray(c_np[:, s0:s1], dtype=jnp.float32)
+        else:
+            c_pad_np = np.zeros((m, k_pad), dtype=np.float32)
+            c_pad_np[:, :k_cur] = c_np[:, s0:s1]
+            c_sb_j = jnp.asarray(c_pad_np, dtype=jnp.float32)
+
+        if keep_x_on_gpu:
+            # In-place donated GPU accumulator: zero host RAM, zero PCIe, zero page faults!
+            x_half_j = jnp.zeros((md + p_blk_fixed, m, k_pad), dtype=jnp.float32)
+            for p0, _p1, aux_blk_arrs in exch_fit.direct_aux_blocks:
+                j_blk = eval_3c_aux_block_cuda(
+                    exch_fit.direct_rqm, *exch_fit.direct_ao_pairs, *aux_blk_arrs,
+                    m_funcs=m, mm=mm, p_blk=p_blk_fixed, normalize=exch_fit.direct_normalize,
+                )
+                x_half_j = _direct_rik_half_proj_scatter_gpu(
+                    x_half_j, j_blk, c_sb_j, exch_fit.iu_j, exch_fit.ju_j, jnp.asarray(p0, dtype=jnp.int32), m
+                )
+            for i0 in range(0, k_cur, k_sub):
+                i0_j = jnp.asarray(i0, dtype=jnp.int32)
+                if m_fac_on_gpu:
+                    assert isinstance(m_fac_src, jax.Array)
+                    k_acc = k_acc + _direct_rik_transform_slice_gpu(m_fac_src, x_half_j, i0_j, m, md, k_sub)
+                else:
+                    for r0 in range(0, n_eff, m_fac_row_blk):
+                        r1 = min(n_eff, r0 + m_fac_row_blk)
+                        k_acc = k_acc + _direct_rik_transform_slice_gpu(
+                            jnp.asarray(m_fac_src[r0:r1]), x_half_j, i0_j, m, md, k_sub
+                        )
+            del x_half_j
+        else:
+            n_subs = k_pad // k_sub
+            x_subs_np = [np.zeros((md, m, k_sub), dtype=np.float32) for _ in range(n_subs)]
+            for p0, p1, aux_blk_arrs in exch_fit.direct_aux_blocks:
+                j_blk = eval_3c_aux_block_cuda(
+                    exch_fit.direct_rqm, *exch_fit.direct_ao_pairs, *aux_blk_arrs,
+                    m_funcs=m, mm=mm, p_blk=p_blk_fixed, normalize=exch_fit.direct_normalize,
+                )
+                x_blk_np = np.asarray(
+                    jax.device_get(_direct_rik_half_proj_gpu(j_blk, c_sb_j, exch_fit.iu_j, exch_fit.ju_j, m)),
+                    dtype=np.float32,
+                )[: p1 - p0]
+                for b_idx in range(n_subs):
+                    x_subs_np[b_idx][p0:p1] = x_blk_np[:, :, b_idx * k_sub : (b_idx + 1) * k_sub]
+            for b_idx in range(n_subs):
+                if b_idx * k_sub >= k_cur:
+                    break
+                x_2d_j = jnp.asarray(x_subs_np[b_idx].reshape(md, m * k_sub), dtype=jnp.float32)
+                if m_fac_on_gpu:
+                    assert isinstance(m_fac_src, jax.Array)
+                    k_acc = k_acc + _direct_rik_transform_accum_gpu(m_fac_src, x_2d_j, m)
+                else:
+                    for r0 in range(0, n_eff, m_fac_row_blk):
+                        r1 = min(n_eff, r0 + m_fac_row_blk)
+                        k_acc = k_acc + _direct_rik_transform_accum_gpu(jnp.asarray(m_fac_src[r0:r1]), x_2d_j, m)
+            del x_subs_np
+
+    return 0.5 * (k_acc + k_acc.T)
 
 
 @partial(jax.jit, static_argnames=("m",))
@@ -2470,6 +3175,46 @@ def compute_exchange_ri_k(
         raise ValueError("Provide either `c_occ` or `rho_s` to compute_exchange_ri_k.")
 
     use_mo = (c_occ is not None) and (c_occ.shape[1] > 0)
+    if exch_fit.direct_mode:
+        if use_mo:
+            assert c_occ is not None
+            return _compute_exchange_ri_k_direct_mo(exch_fit, c_occ)
+        assert rho_s is not None
+        r_np = np.asarray(rho_s)
+        if np.isrealobj(r_np):
+            r_sym = 0.5 * (r_np + r_np.T)
+            evals, evecs = np.linalg.eigh(r_sym)
+            pos = evals > 1e-12
+            neg = evals < -1e-12
+            k_tot = jnp.zeros((m, m), dtype=jnp.float64)
+            if np.any(pos):
+                c_pos = evecs[:, pos] * np.sqrt(evals[pos])[None, :]
+                k_tot = k_tot + _compute_exchange_ri_k_direct_mo(exch_fit, c_pos)
+            if np.any(neg):
+                c_neg = evecs[:, neg] * np.sqrt(-evals[neg])[None, :]
+                k_tot = k_tot - _compute_exchange_ri_k_direct_mo(exch_fit, c_neg)
+            return 0.5 * (k_tot + k_tot.T)
+        # Complex Hermitian fallback via real symmetric Re(rho) + skew-symmetric Im(rho)
+        re_s = 0.5 * (r_np.real + r_np.real.T)
+        im_s = 0.5 * (r_np.imag - r_np.imag.T)
+        k_re = compute_exchange_ri_k(exch_fit, rho_s=re_s)
+        if np.max(np.abs(im_s)) <= 1e-14:
+            return k_re.astype(jnp.complex128)
+        # Anti-symmetric real matrix Im(rho) = U Sigma V^T via Hermitian i*Im(rho)
+        evals_i, evecs_i = np.linalg.eigh(1j * im_s)
+        k_im = jnp.zeros((m, m), dtype=jnp.complex128)
+        for mask, sgn in ((evals_i > 1e-12, -1j), (evals_i < -1e-12, 1j)):
+            if np.any(mask):
+                v_c = evecs_i[:, mask] * np.sqrt(np.abs(evals_i[mask]))[None, :]
+                vr, vi = v_c.real, v_c.imag
+                # sum B (vr + i vi)(vr - i vi)^T B = B(vr vr^T + vi vi^T)B + i B(vi vr^T - vr vi^T)B
+                # Note B(vi vr^T - vr vi^T)B is recovered via (vr+vi)(vr+vi)^T etc.; for Hermitian rho_s,
+                # direct Re(B v) + i Im(B v) uses exact linearity on (vr, vi)
+                k_rr = _compute_exchange_ri_k_direct_mo(exch_fit, vr)
+                k_ii = _compute_exchange_ri_k_direct_mo(exch_fit, vi)
+                k_im = k_im + sgn * (k_rr + k_ii)
+        return k_re.astype(jnp.complex128) + k_im
+
     if use_mo:
         assert c_occ is not None
         c_j = jnp.asarray(c_occ, dtype=exch_fit.work_dtype)

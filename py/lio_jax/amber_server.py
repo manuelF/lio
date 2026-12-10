@@ -459,6 +459,7 @@ class AmberLioServer:
             prefer_gpu_3c=True,
             mo_occ_a=mo_occ_a,
             mo_occ_b=mo_occ_b,
+            exch_full_fit=result.exch_full_fit,
             timer=self.timer,
         )
         self.cached_dxyzqm = np.ascontiguousarray(dxyzqm, dtype="<f8")
