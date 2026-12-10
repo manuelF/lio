@@ -31,7 +31,7 @@ from lio_jax.workflows.neb import (
     run_ci_neb,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _make_geom(iz: np.ndarray, rqm: np.ndarray) -> SystemGeometry:

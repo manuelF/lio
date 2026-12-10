@@ -33,7 +33,7 @@ from lio_jax.xc.pallas_kernels import (
 )
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_boys_accuracy_all_regimes() -> None:

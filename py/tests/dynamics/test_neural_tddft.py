@@ -70,7 +70,7 @@ from lio_jax.neural_tddft.benchmark import _eval_ipa_for_space, evaluate_predict
 from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
 from lio_jax.dynamics.tddft import load_td_fields
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 LIO_TEST = REPO_ROOT / "test" / "LIO_test"
 
 
@@ -983,7 +983,7 @@ def test_chlorophyll_sdf_parser_and_mg_basis_load():
         validate_chlorophyll_geometry,
     )
 
-    sdf_p = Path(__file__).resolve().parents[2] / "test/LIO_test/25_Chlorophyll_TDDFT/CLA_ideal.sdf"
+    sdf_p = Path(__file__).resolve().parents[3] / "test/LIO_test/25_Chlorophyll_TDDFT/CLA_ideal.sdf"
     if not sdf_p.is_file():
         pytest.skip("CLA_ideal.sdf not present locally")
     syms, coords, bonds = parse_v2000_sdf(sdf_p.read_text())
@@ -1022,8 +1022,8 @@ def test_range_separated_hybrid_scf_forces_and_rt_tddft_parity():
     )
     from lio_jax.scf import run_scf
 
-    agua_dir = Path(__file__).resolve().parents[2] / "test/LIO_test/00_agua"
-    hcl_dir = Path(__file__).resolve().parents[2] / "test/LIO_test/07_TDDFTHCL"
+    agua_dir = Path(__file__).resolve().parents[3] / "test/LIO_test/00_agua"
+    hcl_dir = Path(__file__).resolve().parents[3] / "test/LIO_test/07_TDDFTHCL"
 
     # 1. RKS LC-wPBE (omega=0.40) widens HOMO-LUMO gap & converges cleanly
     sys_pbe = prepare_tddft_system(agua_dir, "agua.in", "agua.xyz")
@@ -1285,7 +1285,7 @@ def test_fragment_localization_plasser_lischka_and_diabatization(h2o_system):
     assert abs(float(np.sum(dn))) < 1e-12
 
     # Verify PSII P680 dimer test case metadata if present locally
-    psii_meta = Path(__file__).resolve().parents[2] / "test/LIO_test/26_PSII_Dimer_TDDFT/fragments.json"
+    psii_meta = Path(__file__).resolve().parents[3] / "test/LIO_test/26_PSII_Dimer_TDDFT/fragments.json"
     if psii_meta.is_file():
         m = json.loads(psii_meta.read_text())
         assert m["n_atom"] == 164 and m["n_elec"] == 664

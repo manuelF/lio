@@ -27,7 +27,7 @@ from lio_jax.env.polarizable_mm import (
 from lio_jax.scf import run_scf
 from lio_jax.properties.superexchange import compute_superexchange_coupling
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 BASIS_FILE = REPO_ROOT / "dat" / "basis" / "basis"
 
 

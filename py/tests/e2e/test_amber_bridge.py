@@ -24,7 +24,7 @@ from lio_jax.interfaces.amber_server import (
     _send_msg,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 BRIDGE_DIR = REPO_ROOT / "py" / "amber_bridge"
 SANDER_BIN = Path(os.environ.get("AMBERHOME", "/media/manuel/storage/amber/ambertools26")) / "bin" / "sander"
 
