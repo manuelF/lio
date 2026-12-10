@@ -21,7 +21,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from lio_jax.properties.eckart import build_eckart_tr_basis
-from lio_jax.thermochem import (
+from lio_jax.properties.thermochem import (
     FREQ_AU_AMU_TO_CM1,
     analyze_vibrational_modes,
     compute_harmonic_hessian,

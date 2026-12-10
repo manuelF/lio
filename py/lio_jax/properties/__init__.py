@@ -1,9 +1,27 @@
-"""Post-SCF electronic properties, population analysis, and Eckart projections."""
+"""Post-SCF electronic properties, spectroscopy, spin dynamics, and thermochemistry."""
 
 from __future__ import annotations
 
-from lio_jax.properties import eckart, population
+from lio_jax.properties import (
+    eckart,
+    epr_nmr,
+    population,
+    spin_dynamics,
+    spin_projection,
+    superexchange,
+    thermochem,
+)
 from lio_jax.properties.eckart import build_eckart_tr_basis
+from lio_jax.properties.epr_nmr import (
+    DipolarCouplingResult,
+    HyperfineTensorResult,
+    compute_anderson_exchange_mhz,
+    compute_ao_values_at_points,
+    compute_efg_traceless_contraction,
+    compute_hyperfine_tensors,
+    compute_lowdin_spin_populations,
+    compute_radical_pair_dipolar_tensor,
+)
 from lio_jax.properties.population import (
     DEBYE_LIO,
     compute_dipole_moment,
@@ -14,16 +32,83 @@ from lio_jax.properties.population import (
     write_fukui_file,
     write_mulliken_files,
 )
+from lio_jax.properties.spin_dynamics import (
+    HyperfineNucleusSpec,
+    RadicalPairSiteSpec,
+    build_radical_pair_operators,
+    compute_compass_metrics,
+    fibonacci_sphere,
+    solve_haberkorn_yield,
+    solve_multisite_sle,
+    spin_matrices,
+)
+from lio_jax.properties.spin_projection import (
+    HDvVResult,
+    HeisenbergFitResult,
+    diagonalize_hdvv_hamiltonian,
+    fit_heisenberg_j_couplings,
+    generate_bs_spin_patterns,
+)
+from lio_jax.properties.superexchange import (
+    SuperexchangeResult,
+    compute_superexchange_coupling,
+)
+from lio_jax.properties.thermochem import (
+    HessianResult,
+    ThermochemResult,
+    analyze_vibrational_modes,
+    compute_eyring_rate,
+    compute_harmonic_hessian,
+    compute_thermochemistry,
+    eckart_tunneling_factor,
+    get_atomic_masses,
+)
 
 __all__ = [
     "eckart",
+    "epr_nmr",
     "population",
+    "spin_dynamics",
+    "spin_projection",
+    "superexchange",
+    "thermochem",
     "DEBYE_LIO",
+    "DipolarCouplingResult",
+    "HDvVResult",
+    "HeisenbergFitResult",
+    "HessianResult",
+    "HyperfineNucleusSpec",
+    "HyperfineTensorResult",
+    "RadicalPairSiteSpec",
+    "SuperexchangeResult",
+    "ThermochemResult",
+    "analyze_vibrational_modes",
     "build_eckart_tr_basis",
+    "build_radical_pair_operators",
+    "compute_anderson_exchange_mhz",
+    "compute_ao_values_at_points",
+    "compute_compass_metrics",
     "compute_dipole_moment",
+    "compute_efg_traceless_contraction",
+    "compute_eyring_rate",
     "compute_fukui_indices",
+    "compute_harmonic_hessian",
+    "compute_hyperfine_tensors",
     "compute_lowdin_charges",
+    "compute_lowdin_spin_populations",
     "compute_mulliken_charges",
+    "compute_radical_pair_dipolar_tensor",
+    "compute_superexchange_coupling",
+    "compute_thermochemistry",
+    "diagonalize_hdvv_hamiltonian",
+    "eckart_tunneling_factor",
+    "fibonacci_sphere",
+    "fit_heisenberg_j_couplings",
+    "generate_bs_spin_patterns",
+    "get_atomic_masses",
+    "solve_haberkorn_yield",
+    "solve_multisite_sle",
+    "spin_matrices",
     "write_dipole_file",
     "write_fukui_file",
     "write_mulliken_files",

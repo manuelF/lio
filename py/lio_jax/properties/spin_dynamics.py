@@ -31,7 +31,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .epr_nmr import MHZ_PER_MT
+from lio_jax.properties.epr_nmr import MHZ_PER_MT
 
 TWO_PI: float = 2.0 * math.pi
 # Electron Larmor frequency per microtesla: gamma_e / (2 pi) in MHz / uT (= 0.0280249514 MHz/uT)

@@ -227,7 +227,7 @@ static void start_worker(void) {
         char *argv[] = {
             py_exe,
             "-m",
-            "lio_jax.amber_server",
+            "lio_jax.interfaces.amber_server",
             "--fd-in",
             fd_in_str,
             "--fd-out",

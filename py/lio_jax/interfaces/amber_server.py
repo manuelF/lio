@@ -25,14 +25,14 @@ from lio_jax.core.basis import BasisSetData, load_basis_sets
 from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.timers import HierarchicalTimer
 from lio_jax.forces import build_energy_weighted_density, compute_all_forces
-from lio_jax.input_parser import read_namelist_file
+from lio_jax.interfaces.input_parser import read_namelist_file
 from lio_jax.properties import (
     compute_dipole_moment,
     compute_mulliken_charges,
     write_dipole_file,
     write_mulliken_files,
 )
-from lio_jax.restart import write_restart
+from lio_jax.interfaces.restart import write_restart
 from lio_jax.scf import SCFResult, get_electron_counts, run_scf
 
 # Binary IPC opcodes (must match py/amber_bridge/lio_jax_ipc.c)
@@ -205,7 +205,7 @@ class AmberLioServer:
 
         # 5. Optional ECP setup
         if cfg.ecpmode:
-            from .ecp import load_ecp_data
+            from lio_jax.env.ecp import load_ecp_data
 
             self.ecp_data = load_ecp_data(
                 cfg.tipeecp,
@@ -294,7 +294,7 @@ class AmberLioServer:
         # ECP 1e matrix depends on current QM coordinates
         v_ecp_packed = None
         if self.ecp_data is not None:
-            from .ecp import compute_ecp_integrals
+            from lio_jax.env.ecp import compute_ecp_integrals
 
             self.timer.start("ECP_full")
             v_ecp_packed = compute_ecp_integrals(
@@ -418,7 +418,7 @@ class AmberLioServer:
             )
 
         if self.cfg.timedep > 0:
-            from .tddft import run_tddft
+            from lio_jax.dynamics.tddft import run_tddft
 
             run_tddft(
                 self.cfg,

@@ -11,9 +11,9 @@ import tempfile
 import numpy as np
 
 from lio_jax.core.basis import load_basis_sets
-from lio_jax.dftd3 import compute_dftd3
-from lio_jax.ecp import compute_ecp_forces, compute_ecp_integrals, load_ecp_data
-from lio_jax.input_parser import read_xyz_coords
+from lio_jax.env.dftd3 import compute_dftd3
+from lio_jax.env.ecp import compute_ecp_forces, compute_ecp_integrals, load_ecp_data
+from lio_jax.interfaces.input_parser import read_xyz_coords
 
 
 PY_DIR = Path(__file__).resolve().parents[1]

@@ -17,9 +17,9 @@ from lio_jax.core.constants import ANG_DEG, BOHR, PI
 from lio_jax.core.linalg import diag_symmetric_cpu
 from lio_jax.core.runtime import BoundedCache
 from lio_jax.core.symmetry import unpack_lower_operator
-from lio_jax.dftu import build_broken_symmetry_zeeman_bias
+from lio_jax.env.dftu import build_broken_symmetry_zeeman_bias
 from lio_jax.integrals.one_electron import compute_one_electron_integrals
-from lio_jax.restart import read_restart_with_mos
+from lio_jax.interfaces.restart import read_restart_with_mos
 from lio_jax.scf.diag import build_orthogonalizer_cpu
 from lio_jax.scf.types import GPU_EIGH_M_CROSSOVER
 from lio_jax.xc.grid import RM2T_ANGSTROM

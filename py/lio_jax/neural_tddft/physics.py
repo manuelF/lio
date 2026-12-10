@@ -35,7 +35,7 @@ from lio_jax.dynamics.propagators import (
     build_td_canonical_on,
 )
 from lio_jax.xc.grid import GridGroup, build_dft_grid
-from lio_jax.input_parser import read_namelist_file, read_xyz_coords
+from lio_jax.interfaces.input_parser import read_namelist_file, read_xyz_coords
 from lio_jax.integrals import (
     CoulombFitData,
     ExchangeLRFitData,
@@ -55,8 +55,8 @@ from lio_jax.scf import (
     get_electron_counts,
     run_scf,
 )
-from lio_jax.solvation import build_pcm_cavity, eval_pcm_scf
-from lio_jax.tddft import FS_PER_AU, load_td_fields
+from lio_jax.dynamics.tddft import FS_PER_AU, load_td_fields
+from lio_jax.env.solvation import build_pcm_cavity, eval_pcm_scf
 from lio_jax.xc import XCCache, build_xc_cache, evaluate_xc_closed, evaluate_xc_open
 
 HARTREE_TO_EV: float = 27.211386245988

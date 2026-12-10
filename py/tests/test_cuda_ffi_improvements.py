@@ -644,7 +644,7 @@ def test_cosx_exchange_and_analytical_forces_fd_parity() -> None:
 
 def test_bomd_extrapolation_and_mcweeny_metric_purification() -> None:
     """Wave-3 McWeeny metric purification preserves exact Tr(PS)=N_elec, idempotency, BS-DFT safety, and speeds BOMD."""
-    from lio_jax.amber_server import MD_DENSITY_EXTRAP_WEIGHTS
+    from lio_jax.interfaces.amber_server import MD_DENSITY_EXTRAP_WEIGHTS
     from lio_jax.integrals import compute_one_electron_integrals
     from lio_jax.scf import build_orthogonalizer_cpu, purify_density_in_metric, run_scf
 

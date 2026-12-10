@@ -24,7 +24,7 @@ from typing import Any, Sequence
 import numpy as np
 from scipy.integrate import solve_ivp
 
-from .thermochem import (
+from lio_jax.properties.thermochem import (
     AMU_TO_KG,
     C_CM_S,
     H_PLANCK,
@@ -430,7 +430,7 @@ def solve_catalytic_cycle(
       - Exact Energetic Span `delta_E`, TOF-Determining Intermediate (`TDI`), and Transition State (`TDTS`).
       - Exact Campbell Degrees of Rate Control `X_RC(T_j)` (`sum == +1`) and `X_RC(I_i)` (`sum == -1`).
     """
-    from .thermochem import HA_TO_KCAL_MOL, KB_HA
+    from lio_jax.properties.thermochem import HA_TO_KCAL_MOL, KB_HA
 
     n = len(intermediate_names)
     if len(intermediate_g_kcal) != n or len(ts_names) != n or len(ts_g_kcal) != n:

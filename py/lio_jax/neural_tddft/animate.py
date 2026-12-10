@@ -446,7 +446,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
     if case == "crambin":
         from lio_jax.core.basis import load_basis_sets
         from lio_jax.core.config import LioConfig
-        from lio_jax.input_parser import read_namelist_file, read_xyz_coords
+        from lio_jax.interfaces.input_parser import read_namelist_file, read_xyz_coords
         from .model import GL_C1 as _GL_C1, GL_C2 as _GL_C2
 
         q_cache_p = out_dir / "crambin_qrij_r256_fp32.npz"
@@ -697,8 +697,8 @@ def run_simulation(args: argparse.Namespace) -> Path:
             )
         elif case == "crambin":
             from lio_jax.core.config import LioConfig
-            from lio_jax.input_parser import read_namelist_file
-            from lio_jax.tddft import load_td_fields
+            from lio_jax.interfaces.input_parser import read_namelist_file
+            from lio_jax.dynamics.tddft import load_td_fields
             cfg_p = read_namelist_file(case_dir / inp_name, LioConfig())
             pulse = PulseParams.from_lio_field_spec(load_td_fields(cfg_p, case_dir))
             pulse_desc = f"3D Optical Kick + {t_total_au * FS_PER_AU:.1f} fs Free"

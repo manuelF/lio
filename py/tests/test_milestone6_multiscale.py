@@ -31,11 +31,11 @@ import math
 import numpy as np
 import pytest
 
-from lio_jax.cdft import compute_cdft_ci_coupling, run_cdft_state
+from lio_jax.env.cdft import compute_cdft_ci_coupling, run_cdft_state
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.constants import BOHR
-from lio_jax.kinetics import (
+from lio_jax.workflows.kinetics import (
     ReactionNetwork,
     eyring_tst_rate,
     marcus_et_rate,
@@ -53,7 +53,7 @@ from lio_jax.neural_tddft.exciton_network import (
 from lio_jax.neural_tddft.model import prepare_fast_tddft_propagator
 from lio_jax.neural_tddft.nonadiabatic import rollout_mash_batched, solve_active_tda_states
 from lio_jax.neural_tddft.physics import build_tddft_system
-from lio_jax.spin_projection import (
+from lio_jax.properties.spin_projection import (
     CURIE_PREFACTOR_CGS,
     HA_TO_CM1,
     diagonalize_hdvv_hamiltonian,

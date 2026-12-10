@@ -35,7 +35,7 @@ from lio_jax.core.symmetry import (
     unpack_op_jnp,
 )
 from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord
-from lio_jax.cubegen import MovieWriter
+from lio_jax.interfaces.cubegen import MovieWriter
 from lio_jax.dynamics.propagators import (
     build_dense_coulomb_matrix_if_small,
     build_fock_bias,
@@ -53,14 +53,14 @@ from lio_jax.integrals import (
     solve_coulomb_ri_j,
 )
 from lio_jax.properties import DEBYE_LIO, compute_mulliken_charges
-from lio_jax.restart import read_restart_with_mos, write_restart
+from lio_jax.interfaces.restart import read_restart_with_mos, write_restart
 from lio_jax.scf import (
     SCFResult,
     SCFStepLog,
     build_orthogonalizer,
     get_electron_counts,
 )
-from lio_jax.tddft import (
+from lio_jax.dynamics.tddft import (
     FS_PER_AU,
     TDDFTResult,
     load_td_fields,

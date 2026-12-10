@@ -18,7 +18,7 @@ from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.linalg import diag_symmetric_cpu, solve_pulay_diis_weights
 from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord, sync_jax
-from lio_jax.dftu import eval_dftu_closed_gpu, eval_dftu_open_gpu
+from lio_jax.env.dftu import eval_dftu_closed_gpu, eval_dftu_open_gpu
 from lio_jax.integrals.coulomb_ri import (
     CoulombFitData,
     solve_coulomb_ri_j,
@@ -376,7 +376,7 @@ def run_scf_gpu_loop(
                     v_xc_b = v_xc_b + vu_b_j
             e2_j = e2_j + e_dftu_j
         if pcm_cavity is not None:
-            from lio_jax.solvation import eval_pcm_scf
+            from lio_jax.env.solvation import eval_pcm_scf
 
             rho_tot_cur_np = np.asarray(rho_a_j, dtype=np.float64) if (not cfg.open_shell or rho_b_j is None) else (
                 np.asarray(rho_a_j, dtype=np.float64) + np.asarray(rho_b_j, dtype=np.float64)
@@ -390,7 +390,7 @@ def run_scf_gpu_loop(
                 if cfg.open_shell and v_xc_b is not None:
                     v_xc_b = v_xc_b + v_pcm_j
         if polarizable_mm is not None:
-            from lio_jax.polarizable_mm import eval_polarizable_mm_scf
+            from lio_jax.env.polarizable_mm import eval_polarizable_mm_scf
 
             rho_tot_cur_np = np.asarray(rho_a_j, dtype=np.float64) if (not cfg.open_shell or rho_b_j is None) else (
                 np.asarray(rho_a_j, dtype=np.float64) + np.asarray(rho_b_j, dtype=np.float64)
@@ -1127,7 +1127,7 @@ def run_scf_gpu_loop(
                     edftu_l = float(eval_dftu_open_gpu(hubbard_u_spec, ra_l, rb_l)[0]) if hubbard_u_spec is not None else 0.0
                 epcm_l = 0.0
                 if pcm_cavity is not None:
-                    from lio_jax.solvation import eval_pcm_scf
+                    from lio_jax.env.solvation import eval_pcm_scf
 
                     rt_l_np = np.asarray(ra_l, dtype=np.float64) if not cfg.open_shell else (
                         np.asarray(ra_l, dtype=np.float64) + np.asarray(rb_l, dtype=np.float64)
@@ -1135,7 +1135,7 @@ def run_scf_gpu_loop(
                     epcm_l, _, _ = eval_pcm_scf(pcm_cavity, rt_l_np, need_fock=False)
                 epol_l = 0.0
                 if polarizable_mm is not None:
-                    from lio_jax.polarizable_mm import eval_polarizable_mm_scf
+                    from lio_jax.env.polarizable_mm import eval_polarizable_mm_scf
 
                     rt_l_np = np.asarray(ra_l, dtype=np.float64) if not cfg.open_shell else (
                         np.asarray(ra_l, dtype=np.float64) + np.asarray(rb_l, dtype=np.float64)

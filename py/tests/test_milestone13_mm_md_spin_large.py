@@ -15,13 +15,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from lio_jax.mm_md import (
+from lio_jax.dynamics.mm_md import (
     build_mm_topology,
     compute_mm_energy_and_forces,
     run_mm_md,
     solvate_pdb_droplet,
 )
-from lio_jax.spin_dynamics import (
+from lio_jax.properties.spin_dynamics import (
     HyperfineNucleusSpec,
     RadicalPairSiteSpec,
     fibonacci_sphere,

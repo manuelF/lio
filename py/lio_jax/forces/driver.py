@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 import jax.numpy as jnp
 import numpy as np
 
 from lio_jax.backends import cuda_ffi
 from lio_jax.core.basis import BasisSetData
+from lio_jax.core.protocols import ForceContributor
 from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.core.timers import HierarchicalTimer
+from lio_jax.env.dftu import compute_dftu_pulay_matrix
+from lio_jax.env.terms import (
+    DFTD3ForceContributor,
+    ECPForceContributor,
+    PCMForceContributor,
+    PolarizableMMForceContributor,
+)
 from lio_jax.forces.exchange import compute_ri_k_forces
 from lio_jax.forces.nonxc import (
     eval_nonxc_forces_cpu_hybrid,
@@ -66,6 +74,7 @@ def compute_all_forces(
     mo_occ_b: np.ndarray | None = None,
     exch_full_fit: Any = None,
     exch_lr_fit: Any = None,
+    extra_force_terms: Sequence[ForceContributor] = (),
     timer: HierarchicalTimer | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute analytical gradients `(dxyzqm (natom, 3), dxyzcl (nsol, 3))` in Hartree/Bohr."""
@@ -81,8 +90,6 @@ def compute_all_forces(
     rho_tot = rho_a if rho_b is None else (rho_a + rho_b)
     neg_w = -w_energy_mat
     if hubbard_u_spec is not None:
-        from lio_jax.dftu import compute_dftu_pulay_matrix
-
         neg_w = neg_w + compute_dftu_pulay_matrix(hubbard_u_spec, rho_a, rho_b)
 
     # Pre-evaluate COSX exchange forces so its exact overlap-fit dS term folds directly into neg_w!
@@ -243,67 +250,55 @@ def compute_all_forces(
         timer.pause("Exchange-correlation gradients")
         timer.pause("Coulomb+Exchange-correlation")
 
-    # 5. Optional Effective Core Potential Gradients (`ECP_grad`)
+    # 5–8. Pluggable ForceContributor add-ons (ECP, DFT-D3, C-PCM, PE-QM/MM, custom terms)
+    force_terms: list[ForceContributor] = []
     if ecp_data is not None:
-        from lio_jax.ecp import compute_ecp_forces
-
-        if timer is not None:
-            timer.start("ECP_grad")
-        dxyzqm += compute_ecp_forces(
-            ecp_data,
-            ao_basis,
-            rqm,
-            pack_lower_density(rho_tot),
-            cutecp=cutecp,
-            cut2_0=cut2_0,
-            cut3_0=cut3_0,
-            full_range=ecp_full_range,
-            normalize=normalize,
+        force_terms.append(
+            ECPForceContributor(
+                ecp_data=ecp_data,
+                ao_basis=ao_basis,
+                rqm=rqm,
+                cutecp=cutecp,
+                cut2_0=cut2_0,
+                cut3_0=cut3_0,
+                ecp_full_range=ecp_full_range,
+                normalize=normalize,
+            )
         )
-        if timer is not None:
-            timer.pause("ECP_grad")
-
-    # 6. Optional Grimme DFT-D3 Dispersion Gradients (`DFTD3 Gradients`)
     if dftd3:
-        from lio_jax.dftd3 import compute_dftd3
-
-        if timer is not None:
-            timer.start("DFTD3 Gradients")
-        _, grad_d3 = compute_dftd3(iz_orig if iz_orig is not None else iz, rqm, need_grad=True)
-        if grad_d3 is not None:
-            dxyzqm += grad_d3
-        if timer is not None:
-            timer.pause("DFTD3 Gradients")
-
-    # 7. Optional SWIG C-PCM / COSMO Solvation Gradients
-    if pcm_cavity is not None:
-        from lio_jax.solvation import compute_pcm_forces
-
-        if timer is not None:
-            timer.start("PCM Gradients")
-        dxyzqm += compute_pcm_forces(pcm_cavity, ao_basis, rho_tot, q_pcm=pcm_charges)
-        if timer is not None:
-            timer.pause("PCM Gradients")
-
-    # 8. Optional Thole Polarizable Embedding (`PE-QM/MM`) Gradients
-    if polarizable_mm is not None:
-        from lio_jax.polarizable_mm import compute_polarizable_mm_forces
-
-        if timer is not None:
-            timer.start("PE-MM Gradients")
-        g_pe_qm, g_pe_mm = compute_polarizable_mm_forces(
-            polarizable_mm, ao_basis, rho_tot, mu_ind=mm_dipoles, need_mm_grad=need_pe_mm_grad
+        force_terms.append(
+            DFTD3ForceContributor(iz=iz_orig if iz_orig is not None else iz, rqm=rqm)
         )
-        dxyzqm += g_pe_qm
-        if len(g_pe_mm) > 0:
-            if len(dxyzcl) == len(g_pe_mm):
-                dxyzcl += g_pe_mm
+    if pcm_cavity is not None:
+        force_terms.append(
+            PCMForceContributor(cavity=pcm_cavity, ao_basis=ao_basis, pcm_charges=pcm_charges)
+        )
+    if polarizable_mm is not None:
+        force_terms.append(
+            PolarizableMMForceContributor(
+                pe_data=polarizable_mm,
+                ao_basis=ao_basis,
+                mm_dipoles=mm_dipoles,
+                need_mm_grad=need_pe_mm_grad,
+            )
+        )
+    force_terms.extend(extra_force_terms)
+
+    for term in force_terms:
+        label = getattr(term, "timer_label", None)
+        if timer is not None and label:
+            timer.start(label)
+        g_qm_term, g_mm_term = term.evaluate_forces(rho_a, rho_b)
+        dxyzqm += g_qm_term
+        if g_mm_term is not None and len(g_mm_term) > 0:
+            if len(dxyzcl) == len(g_mm_term):
+                dxyzcl += g_mm_term
             elif len(dxyzcl) == 0:
-                dxyzcl = g_pe_mm.copy()
-            elif len(g_pe_mm) < len(dxyzcl):
-                dxyzcl[: len(g_pe_mm)] += g_pe_mm
-        if timer is not None:
-            timer.pause("PE-MM Gradients")
+                dxyzcl = g_mm_term.copy()
+            elif len(g_mm_term) < len(dxyzcl):
+                dxyzcl[: len(g_mm_term)] += g_mm_term
+        if timer is not None and label:
+            timer.pause(label)
 
     if timer is not None:
         timer.pause("Forces")

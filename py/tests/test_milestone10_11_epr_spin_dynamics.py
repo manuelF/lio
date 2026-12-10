@@ -14,7 +14,10 @@ import pytest
 
 from lio_jax.core.basis import BasisSetData, load_basis_sets
 from lio_jax.core.constants import BOHR, PI
-from lio_jax.epr_nmr import (
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.symmetry import unpack_lower_operator
+from lio_jax.integrals import compute_one_electron_integrals
+from lio_jax.properties.epr_nmr import (
     EE_DIPOLAR_MHZ_BOHR3,
     EPR_PREFACTOR_MHZ,
     ISOTOPE_DATA,
@@ -25,11 +28,7 @@ from lio_jax.epr_nmr import (
     compute_lowdin_spin_populations,
     compute_radical_pair_dipolar_tensor,
 )
-from lio_jax.input_parser import LioConfig, SystemGeometry
-from lio_jax.integrals import compute_one_electron_integrals
-from lio_jax.restart import unpack_lower_operator
-from lio_jax.scf import run_scf
-from lio_jax.spin_dynamics import (
+from lio_jax.properties.spin_dynamics import (
     GAMMA_E_MHZ_PER_UT,
     TWO_PI,
     HyperfineNucleusSpec,
@@ -39,6 +38,7 @@ from lio_jax.spin_dynamics import (
     solve_haberkorn_yield,
     solve_multisite_sle,
 )
+from lio_jax.scf import run_scf
 
 
 def _make_single_primitive_basis(alpha: float, l_val: int) -> BasisSetData:

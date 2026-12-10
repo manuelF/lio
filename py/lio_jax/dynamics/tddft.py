@@ -33,7 +33,7 @@ from lio_jax.core.basis import BasisSetData
 from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
 from lio_jax.core.timers import HierarchicalTimer, sync_jax
-from lio_jax.cubegen import MovieWriter
+from lio_jax.interfaces.cubegen import MovieWriter
 from lio_jax.dynamics.propagators import (
     FockBiasSpec,
     TDFieldSpec,

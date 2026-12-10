@@ -18,7 +18,7 @@ from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32
 from lio_jax.core.symmetry import pack_lower_operator
 from lio_jax.core.timers import HierarchicalTimer
-from lio_jax.integrals import fmm_mm
+import lio_jax.integrals.fmm_mm as fmm_mm
 from lio_jax.integrals.hermite import (
     TUV_INDEX_L4,
     TUV_LIST_L4,

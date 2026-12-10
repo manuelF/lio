@@ -17,7 +17,7 @@ from lio_jax.core.linalg import diag_symmetric_cpu, solve_pulay_diis_weights
 from lio_jax.core.runtime import BoundedCache
 from lio_jax.core.symmetry import pack_lower_density, unpack_lower_operator
 from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord, sync_jax
-from lio_jax.dftu import HubbardUSpec, eval_dftu_closed, eval_dftu_open
+from lio_jax.env.dftu import HubbardUSpec, eval_dftu_closed, eval_dftu_open
 from lio_jax.integrals.coulomb_ri import CoulombFitData, solve_coulomb_ri_j
 from lio_jax.integrals.exchange_ri import ExchangeLRFitData
 from lio_jax.scf.diis import parabolic_line_search_11
@@ -641,7 +641,7 @@ def run_scf_cpu_linalg_loop(
                     vxc_b_np = vxc_b_np + vu_b
             e_pcm_iter = 0.0
             if pcm_cavity is not None:
-                from lio_jax.solvation import eval_pcm_scf
+                from lio_jax.env.solvation import eval_pcm_scf
 
                 rho_tot_cur = rho_a_np if (not cfg.open_shell or rho_b_np is None) else (rho_a_np + rho_b_np)
                 e_pcm_iter, v_pcm_np, _ = eval_pcm_scf(pcm_cavity, rho_tot_cur, need_fock=True)
@@ -651,7 +651,7 @@ def run_scf_cpu_linalg_loop(
                         vxc_b_np = vxc_b_np + v_pcm_np
             e_pol_iter = 0.0
             if polarizable_mm is not None:
-                from lio_jax.polarizable_mm import eval_polarizable_mm_scf
+                from lio_jax.env.polarizable_mm import eval_polarizable_mm_scf
 
                 rho_tot_cur = rho_a_np if (not cfg.open_shell or rho_b_np is None) else (rho_a_np + rho_b_np)
                 e_pol_iter, v_pol_np, _ = eval_polarizable_mm_scf(polarizable_mm, rho_tot_cur, need_fock=True)
@@ -921,13 +921,13 @@ def run_scf_cpu_linalg_loop(
                     edftu_l = eval_dftu_open(hubbard_u_spec, ra_l, rb_l)[0] if hubbard_u_spec is not None else 0.0
                 epcm_l = 0.0
                 if pcm_cavity is not None:
-                    from lio_jax.solvation import eval_pcm_scf
+                    from lio_jax.env.solvation import eval_pcm_scf
 
                     rt_l = ra_l if not cfg.open_shell else (ra_l + rb_l)
                     epcm_l, _, _ = eval_pcm_scf(pcm_cavity, rt_l, need_fock=False)
                 epol_l = 0.0
                 if polarizable_mm is not None:
-                    from lio_jax.polarizable_mm import eval_polarizable_mm_scf
+                    from lio_jax.env.polarizable_mm import eval_polarizable_mm_scf
 
                     rt_l = ra_l if not cfg.open_shell else (ra_l + rb_l)
                     epol_l, _, _ = eval_polarizable_mm_scf(polarizable_mm, rt_l, need_fock=False)

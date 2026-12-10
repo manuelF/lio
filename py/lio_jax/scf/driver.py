@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import gc
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -14,16 +15,21 @@ from lio_jax.core.basis import BasisSetData
 from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.core.timers import HierarchicalTimer
-from lio_jax.cubegen import MovieWriter
-from lio_jax.dftu import (
+from lio_jax.env.dftd3 import compute_dftd3
+from lio_jax.env.dftu import (
     build_broken_symmetry_zeeman_bias,
     build_hubbard_u_spec,
     compute_lowdin_spin_and_s2,
+    compute_yamaguchi_j_cm1,
     eval_dftu_closed,
     eval_dftu_open,
+    flip_spin_density,
 )
+from lio_jax.env.polarizable_mm import eval_polarizable_mm_scf
+from lio_jax.env.solvation import build_pcm_cavity, eval_pcm_scf
 from lio_jax.integrals.coulomb_ri import solve_coulomb_ri_j
-from lio_jax.restart import write_restart
+from lio_jax.interfaces.cubegen import MovieWriter
+from lio_jax.interfaces.restart import write_restart
 from lio_jax.scf._cpu_loop import run_scf_cpu_linalg_loop
 from lio_jax.scf._gpu_loop import run_scf_gpu_loop
 from lio_jax.scf.diag import purify_density_in_metric
@@ -47,7 +53,7 @@ from lio_jax.xc import (
 )
 from lio_jax.xc.grid import build_dft_grid
 
-__all__ = ["run_scf"]
+__all__ = ["run_scf", "run_broken_symmetry_scf"]
 
 
 def run_scf(
@@ -128,7 +134,7 @@ def run_scf(
     has_dftu = hubbard_u_spec is not None
     pcm_cavity = shared.pcm_cavity
     if pcm_cavity is None and cfg.pcm_enable:
-        from lio_jax.solvation import build_pcm_cavity
+        from lio_jax.env.solvation import build_pcm_cavity
 
         pcm_cavity = build_pcm_cavity(
             ao_basis,
@@ -381,7 +387,7 @@ def run_scf(
 
     e_dftd3 = 0.0
     if cfg.dftd3:
-        from lio_jax.dftd3 import compute_dftd3
+        from lio_jax.env.dftd3 import compute_dftd3
 
         tmr.start("DFTD3 Energy")
         iz_d3 = geom.iz_orig if geom.iz_orig is not None else geom.iz
@@ -399,7 +405,7 @@ def run_scf(
     e_pcm_final = 0.0
     pcm_charges_final: np.ndarray | None = None
     if pcm_cavity is not None:
-        from lio_jax.solvation import eval_pcm_scf
+        from lio_jax.env.solvation import eval_pcm_scf
 
         rho_tot_fin = rho_a_np if rho_b_np is None else (rho_a_np + rho_b_np)
         e_pcm_final, _, pcm_charges_final = eval_pcm_scf(pcm_cavity, rho_tot_fin, need_fock=False)
@@ -407,7 +413,7 @@ def run_scf(
     e_pol_final = 0.0
     mm_dipoles_final: np.ndarray | None = None
     if polarizable_mm is not None:
-        from lio_jax.polarizable_mm import eval_polarizable_mm_scf
+        from lio_jax.env.polarizable_mm import eval_polarizable_mm_scf
 
         rho_tot_fin = rho_a_np if rho_b_np is None else (rho_a_np + rho_b_np)
         e_pol_final, _, mm_dipoles_final = eval_polarizable_mm_scf(polarizable_mm, rho_tot_fin, need_fock=False)
@@ -497,3 +503,47 @@ def run_scf(
         exch_lr_fit=exch_lr_fit,
         exch_full_fit=exch_full_fit,
     )
+
+
+def run_broken_symmetry_scf(
+    cfg_bs: LioConfig,
+    geom: SystemGeometry,
+    ao_basis: BasisSetData,
+    aux_basis: BasisSetData,
+    *,
+    flip_atoms: Sequence[int],
+    nunp_hs: int,
+    shared_init: SCFSharedInit | None = None,
+    workdir: str | Path = ".",
+) -> tuple[SCFResult, SCFResult, float]:
+    """Converge high-spin determinant then run ORCA-style FlipSpin BS-UKS.
+
+    Shares one-electron integrals, RI-J Coulomb fit, and XC grids across the
+    high-spin and broken-symmetry determinants, returning ``(res_hs, res_bs,
+    j_yamaguchi_cm1)``.
+    """
+    if shared_init is None:
+        shared_init = build_scf_shared_init(cfg_bs, geom, ao_basis, aux_basis)
+
+    cfg_hs = replace(cfg_bs, open_shell=True, nunp=int(nunp_hs), bs_spin_atoms=None)
+    res_hs = run_scf(cfg_hs, geom, ao_basis, aux_basis, workdir=workdir, shared_init=shared_init)
+
+    assert res_hs.rho_b is not None and res_hs.s_mat is not None
+    pa_bs0, pb_bs0 = flip_spin_density(
+        ao_basis, res_hs.s_mat, res_hs.rho_a, res_hs.rho_b, flip_atoms
+    )
+
+    cfg_bs_clean = replace(cfg_bs, open_shell=True, bs_spin_atoms=None)
+    res_bs = run_scf(
+        cfg_bs_clean,
+        geom,
+        ao_basis,
+        aux_basis,
+        workdir=workdir,
+        shared_init=shared_init,
+        init_rho_override=(pa_bs0, pb_bs0),
+    )
+    j_cm1 = compute_yamaguchi_j_cm1(
+        res_hs.total_energy, res_hs.s_squared, res_bs.total_energy, res_bs.s_squared
+    )
+    return res_hs, res_bs, j_cm1

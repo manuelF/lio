@@ -13,10 +13,10 @@ from scipy.special import hyp1f1
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.timers import HierarchicalTimer
 from lio_jax.xc.grid import build_dft_grid
-from lio_jax.input_parser import read_namelist_file, read_xyz_coords
 from lio_jax.integrals import compute_nuclear_repulsion, compute_one_electron_integrals
 from lio_jax.integrals.boys import boys_all
-from lio_jax.restart import read_restart_with_mos
+from lio_jax.interfaces.input_parser import read_namelist_file, read_xyz_coords
+from lio_jax.interfaces.restart import read_restart_with_mos
 from lio_jax.xc import (
     build_xc_cache,
     evaluate_xc_closed,
@@ -243,3 +243,80 @@ def test_pallas_sparse_xc_matches_reference_fe3h2o6() -> None:
     g_cs_pal = np.zeros_like(g_cs_ref)
     np.add.at(g_cs_pal, ao.func_atom, f_cs_mu)
     np.testing.assert_allclose(g_cs_pal, g_cs_ref, atol=5.0e-5)
+
+
+def test_protocol_adapters_and_extra_force_terms() -> None:
+    """Verify HamiltonianTerm/ForceContributor adapters and custom extra_force_terms dispatch."""
+    from lio_jax.core.config import LioConfig, SystemGeometry
+    from lio_jax.core.constants import BOHR
+    from lio_jax.core.protocols import ForceContributor, HamiltonianTerm
+    from lio_jax.env.dftd3 import compute_dftd3
+    from lio_jax.env.terms import (
+        DFTD3ForceContributor,
+        ECPForceContributor,
+        HubbardUHamiltonianTerm,
+        PCMForceContributor,
+        PCMHamiltonianTerm,
+        PolarizableMMForceContributor,
+        PolarizableMMHamiltonianTerm,
+    )
+    from lio_jax.forces import build_energy_weighted_density, compute_all_forces
+    from lio_jax.scf import run_scf
+
+    for cls in (HubbardUHamiltonianTerm, PCMHamiltonianTerm, PolarizableMMHamiltonianTerm):
+        assert issubclass(cls, HamiltonianTerm)
+    for cls in (
+        ECPForceContributor,
+        DFTD3ForceContributor,
+        PCMForceContributor,
+        PolarizableMMForceContributor,
+    ):
+        assert issubclass(cls, ForceContributor)
+
+    iz = np.array([8, 1, 1], dtype=np.int32)
+    rqm = np.array([[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0]]) / BOHR
+    _, grad_d3_ref = compute_dftd3(iz, rqm, need_grad=True)
+    d3_term = DFTD3ForceContributor(iz=iz, rqm=rqm)
+    assert isinstance(d3_term, ForceContributor)
+    g_qm_d3, g_mm_d3 = d3_term.evaluate_forces(np.zeros((1, 1)))
+    assert g_mm_d3 is None
+    np.testing.assert_allclose(g_qm_d3, grad_d3_ref, atol=1e-14)
+
+    class _ConstantForceTerm:
+        timer_label = "Custom Force Term"
+
+        def __init__(self, delta_qm: np.ndarray) -> None:
+            self._delta_qm = delta_qm
+
+        def evaluate_forces(
+            self, rho_a: np.ndarray, rho_b: np.ndarray | None = None
+        ) -> tuple[np.ndarray, np.ndarray | None]:
+            return self._delta_qm, None
+
+    ao_b, aux_b = load_basis_sets(iz, "6-31G*", "DGauss A2 DFT Coulomb Fitting")
+    cfg = LioConfig(natom=3, iexch=9, igrid=1, igrid2=1, nmax=60, told=1e-6, timers=0)
+    cfg.reconcile()
+    geom = SystemGeometry(
+        iz=iz, rqm=rqm, rmm=np.zeros((0, 3)), pc_mm=np.zeros((0,)), geom_center=np.zeros(3)
+    )
+    res = run_scf(cfg, geom, ao_b, aux_b)
+    w_mat = build_energy_weighted_density(res.eorbs_a, res.mo_a, res.nco)
+    g_base, _ = compute_all_forces(
+        ao_b, aux_b, res.coulomb, res.xc_cache_final, iz, rqm, res.rho_a, None, w_mat
+    )
+    delta = np.array([[0.01, -0.02, 0.03], [-0.01, 0.0, 0.0], [0.0, 0.02, -0.03]])
+    custom = _ConstantForceTerm(delta)
+    assert isinstance(custom, ForceContributor)
+    g_plus, _ = compute_all_forces(
+        ao_b,
+        aux_b,
+        res.coulomb,
+        res.xc_cache_final,
+        iz,
+        rqm,
+        res.rho_a,
+        None,
+        w_mat,
+        extra_force_terms=(custom,),
+    )
+    np.testing.assert_allclose(g_plus - g_base, delta, atol=1e-12)

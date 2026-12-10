@@ -9,12 +9,19 @@ shared by QM/MM partitioning (``qmmm_env``) and MM molecular dynamics
 from __future__ import annotations
 
 __all__ = [
+    "COVALENT_RADII_ANG",
     "DEFAULT_LJ_BY_Z",
     "BB_CHARGES",
     "RESIDUE_FORMAL_CHARGE",
     "FF14SB_SIDECHAIN_CHARGES",
     "GENERIC_HET_CHARGE_BY_Z",
 ]
+
+# Standard covalent radii (Angstrom) for bond inference & default link-atom lever ratios.
+COVALENT_RADII_ANG: dict[int, float] = {
+    1: 0.31, 6: 0.76, 7: 0.71, 8: 0.66, 9: 0.57, 11: 1.66, 12: 1.41,
+    15: 1.07, 16: 1.05, 17: 1.02, 19: 2.03, 20: 1.76, 25: 1.39, 26: 1.32, 29: 1.32, 30: 1.22,
+}
 
 # Standard AMBER ff14SB / GAFF / TIP3P Lennard-Jones parameters:
 # atomic number Z -> (sigma_angstrom, epsilon_kcal_per_mol).

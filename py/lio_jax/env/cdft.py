@@ -524,7 +524,7 @@ def run_cdft(
     warm_rho: tuple[np.ndarray, np.ndarray | None] | None = None
     pmat_old = np.zeros((ao_basis.num_functions * (ao_basis.num_functions + 1)) // 2, dtype=np.float64)
     if cfg.vcinp:
-        from .restart import read_restart
+        from lio_jax.interfaces.restart import read_restart
         rst_p = Path(cfg.frestartin.strip())
         if not rst_p.is_absolute():
             rst_p = workdir / rst_p

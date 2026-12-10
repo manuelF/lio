@@ -27,7 +27,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from lio_jax.tddft import load_td_fields
+from lio_jax.dynamics.tddft import load_td_fields
 from .data import (
     TrajectorySample,
     build_ood_test_pulses,

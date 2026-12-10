@@ -15,7 +15,7 @@ from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.config import LioConfig
 from lio_jax.core.constants import BOHR
 from lio_jax.neural_tddft.mm_bath import TrajectoryMMReplayBath
-from lio_jax.qmmm_env import (
+from lio_jax.env.qmmm import (
     BiomolSystem,
     compute_blurred_mm_correction,
     compute_qmmm_lj_energy_and_forces,

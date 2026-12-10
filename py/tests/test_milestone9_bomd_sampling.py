@@ -8,8 +8,8 @@ import pytest
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.config import LioConfig
 from lio_jax.core.constants import BOHR
-from lio_jax.neb import make_lio_evaluator
-from lio_jax.sampling import (
+from lio_jax.workflows.neb import make_lio_evaluator
+from lio_jax.workflows.sampling import (
     CVSpec,
     CompositeBias,
     HarmonicUmbrellaBias,
@@ -20,7 +20,7 @@ from lio_jax.sampling import (
     solve_mbar,
     solve_wham,
 )
-from lio_jax.thermochem import HA_TO_KCAL_MOL, KB_HA
+from lio_jax.properties.thermochem import HA_TO_KCAL_MOL, KB_HA
 
 
 def test_cv_exact_autodiff_vs_fd():

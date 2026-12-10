@@ -39,7 +39,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from lio_jax.solvation import eval_pcm_td_response
+from lio_jax.env.solvation import eval_pcm_td_response
 from .ehrenfest import FS_PER_AU, HARTREE_TO_CM1, KB_HARTREE_PER_K, VibronicModel
 from .model import (
     ActiveSpaceSpec,

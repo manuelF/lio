@@ -1,4 +1,4 @@
-"""LIO-JAX: Pure JAX/Python GPU-accelerated DFT and QM/MM engine for LIO."""
+"""LIO-JAX: GPU-accelerated JAX/CUDA DFT, RT-TDDFT, and QM/MM quantum chemistry engine."""
 
 from __future__ import annotations
 
@@ -8,6 +8,4 @@ _runtime.configure_jax_runtime()
 
 __version__ = "0.1.0"
 
-__all__ = [
-    "__version__",
-]
+__all__ = ["__version__"]

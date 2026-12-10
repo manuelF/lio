@@ -68,7 +68,7 @@ from lio_jax.neural_tddft import (
 )
 from lio_jax.neural_tddft.benchmark import _eval_ipa_for_space, evaluate_prediction
 from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
-from lio_jax.tddft import load_td_fields
+from lio_jax.dynamics.tddft import load_td_fields
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LIO_TEST = REPO_ROOT / "test" / "LIO_test"

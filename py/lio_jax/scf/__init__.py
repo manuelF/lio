@@ -9,7 +9,7 @@ from lio_jax.scf.diag import (
     build_orthogonalizer_gpu,
     purify_density_in_metric,
 )
-from lio_jax.scf.driver import run_scf
+from lio_jax.scf.driver import run_broken_symmetry_scf, run_scf
 from lio_jax.scf.exchange import (
     eval_hf_exchange_closed_gpu,
     eval_hf_exchange_open_gpu,
@@ -60,5 +60,6 @@ __all__ = [
     "gdm_pseudo_canon_gpu",
     "get_electron_counts",
     "purify_density_in_metric",
+    "run_broken_symmetry_scf",
     "run_scf",
 ]

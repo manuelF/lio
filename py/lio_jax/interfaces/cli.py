@@ -12,9 +12,11 @@ from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.config import LioConfig
 from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.core.timers import HierarchicalTimer
-from lio_jax.cubegen import MovieWriter, write_density_cube
+from lio_jax.dynamics.tddft import run_tddft
 from lio_jax.forces import build_energy_weighted_density, compute_all_forces, write_forces_file
-from lio_jax.input_parser import read_namelist_file, read_xyz_coords
+from lio_jax.interfaces.cubegen import MovieWriter, write_density_cube
+from lio_jax.interfaces.input_parser import read_namelist_file, read_xyz_coords
+from lio_jax.interfaces.restart import read_restart
 from lio_jax.properties import (
     compute_dipole_moment,
     compute_fukui_indices,
@@ -23,9 +25,7 @@ from lio_jax.properties import (
     write_fukui_file,
     write_mulliken_files,
 )
-from lio_jax.restart import read_restart
 from lio_jax.scf import SCFStepLog, get_electron_counts, run_scf
-from lio_jax.tddft import run_tddft
 
 
 def _fmt_f12_6(val: float) -> str:
@@ -106,7 +106,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ecp_data = None
     if cfg.ecpmode:
-        from .ecp import load_ecp_data
+        from lio_jax.env.ecp import load_ecp_data
 
         ecp_data = load_ecp_data(
             cfg.tipeecp,
@@ -213,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
 
     v_ecp_packed = None
     if cfg.ecpmode and ecp_data is not None:
-        from .ecp import compute_ecp_integrals
+        from lio_jax.env.ecp import compute_ecp_integrals
 
         timer.start("ECP_full")
         v_ecp_packed = compute_ecp_integrals(
@@ -287,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     # Mode C: Ground-state SCF / CDFT / TBDFT (optionally followed by properties, forces, and/or TD-DFT)
     bcache_cdft = None
     if cfg.tbdft_calc > 0:
-        from .tbdft import run_tbdft_scf
+        from lio_jax.dynamics.tbdft import run_tbdft_scf
 
         result = run_tbdft_scf(
             cfg,
@@ -300,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
             step_callback=_on_step,
         )
     elif cfg.has_cdft:
-        from .cdft import run_cdft
+        from lio_jax.env.cdft import run_cdft
 
         result, bcache_cdft = run_cdft(
             cfg,
@@ -354,7 +354,7 @@ def main(argv: list[str] | None = None) -> int:
         timer.pause("Population Analysis")
 
     if cfg.becke:
-        from .cdft import build_becke_grid_cache, compute_becke_populations, write_becke_files
+        from lio_jax.env.cdft import build_becke_grid_cache, compute_becke_populations, write_becke_files
 
         timer.start("Population Analysis")
         timer.start("Becke")
@@ -430,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
     td_after_scf = None
     if cfg.timedep > 0:
         if cfg.tbdft_calc > 0:
-            from .tbdft import run_tbdft_td
+            from lio_jax.dynamics.tbdft import run_tbdft_td
 
             td_after_scf = run_tbdft_td(
                 cfg, geom, ao_basis, aux_basis, workdir=workdir,

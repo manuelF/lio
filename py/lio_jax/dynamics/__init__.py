@@ -1,4 +1,10 @@
-"""Real-time electronic and nuclear dynamics utilities and propagators."""
+"""Real-time electronic and nuclear dynamics utilities and drivers.
+
+Eagerly exports shared propagators and field/bias specs from
+:mod:`lio_jax.dynamics.propagators` (zero dependency on ``scf``). Full dynamics
+engines live in ``lio_jax.dynamics.tddft``, ``lio_jax.dynamics.tbdft``, and
+``lio_jax.dynamics.mm_md``.
+"""
 
 from __future__ import annotations
 

@@ -78,7 +78,7 @@ def _find_dftd3_dir() -> Path:
         cand = Path(env_home) / "lioamber" / "dftd3"
         if cand.is_dir():
             return cand
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parents[3]
     return repo_root / "lioamber" / "dftd3"
 
 

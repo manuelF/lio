@@ -13,7 +13,7 @@ import sys
 import numpy as np
 import pytest
 
-from lio_jax.amber_server import (
+from lio_jax.interfaces.amber_server import (
     OP_FINALIZE,
     OP_INIT,
     OP_MM_FORCES,
@@ -43,7 +43,7 @@ def test_amber_server_ipc_water_qmmm(tmp_path: Path) -> None:
     env.setdefault("JAX_COMPILATION_CACHE_DIR", str(REPO_ROOT / "py" / ".jax-cache"))
 
     proc = subprocess.Popen(
-        [sys.executable, "-m", "lio_jax.amber_server", "--fd-in", str(r_in), "--fd-out", str(w_out)],
+        [sys.executable, "-m", "lio_jax.interfaces.amber_server", "--fd-in", str(r_in), "--fd-out", str(w_out)],
         cwd=tmp_path,
         env=env,
         pass_fds=(r_in, w_out),

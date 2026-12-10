@@ -19,7 +19,8 @@ import numpy as np
 from lio_jax.backends import cuda_ffi
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI
-from lio_jax.integrals import hermite, shell_pairs
+import lio_jax.integrals.hermite as hermite
+import lio_jax.integrals.shell_pairs as shell_pairs
 
 __all__ = [
     "eval_point_charge_moments_and_grad_c",

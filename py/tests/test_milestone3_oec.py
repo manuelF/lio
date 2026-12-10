@@ -11,7 +11,8 @@ import pytest
 
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.constants import BOHR
-from lio_jax.dftu import (
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.env.dftu import (
     build_hubbard_u_spec,
     compute_dftu_pulay_matrix,
     compute_yamaguchi_j_cm1,
@@ -19,18 +20,16 @@ from lio_jax.dftu import (
     eval_dftu_closed_gpu,
     eval_dftu_open,
     eval_dftu_open_gpu,
-    run_broken_symmetry_scf,
 )
-from lio_jax.input_parser import LioConfig, SystemGeometry
 from lio_jax.integrals import compute_one_electron_integrals
-from lio_jax.neb import (
+from lio_jax.scf import run_broken_symmetry_scf, run_scf
+from lio_jax.workflows.neb import (
     idpp_interpolate_path,
     make_lio_evaluator,
     optimize_geometry,
     project_density_lowdin,
     run_ci_neb,
 )
-from lio_jax.scf import run_scf
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

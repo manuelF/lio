@@ -9,8 +9,8 @@ import pytest
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.constants import BOHR
 from lio_jax.forces import build_energy_weighted_density, compute_all_forces
-from lio_jax.input_parser import LioConfig, SystemGeometry
-from lio_jax.polarizable_mm import (
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.env.polarizable_mm import (
     build_polarizable_mm,
     compute_polarizable_mm_forces,
     eval_pe_clr_correction,
@@ -25,7 +25,7 @@ from lio_jax.polarizable_mm import (
     solve_induced_dipoles,
 )
 from lio_jax.scf import run_scf
-from lio_jax.superexchange import compute_superexchange_coupling
+from lio_jax.properties.superexchange import compute_superexchange_coupling
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASIS_FILE = REPO_ROOT / "dat" / "basis" / "basis"

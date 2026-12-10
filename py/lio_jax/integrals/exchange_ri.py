@@ -18,7 +18,7 @@ from scipy.linalg import cho_factor, solve_triangular as sp_solve_triangular
 
 from lio_jax.backends import cuda_ffi
 from lio_jax.core.basis import BasisSetData
-from lio_jax.integrals import cosx
+import lio_jax.integrals.cosx as cosx
 from lio_jax.integrals.coulomb_ri import (
     CoulombFitData,
     build_coulomb_fit_data,

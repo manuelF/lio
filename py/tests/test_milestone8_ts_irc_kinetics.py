@@ -9,10 +9,15 @@ import pytest
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.config import LioConfig
 from lio_jax.core.constants import BOHR
-from lio_jax.kinetics import compute_michaelis_menten, solve_catalytic_cycle
-from lio_jax.neb import make_lio_evaluator
-from lio_jax.thermochem import HA_TO_KCAL_MOL, KB_HA, compute_eyring_rate, eckart_tunneling_factor
-from lio_jax.ts_irc import optimize_transition_state_prfo, run_irc
+from lio_jax.properties.thermochem import (
+    HA_TO_KCAL_MOL,
+    KB_HA,
+    compute_eyring_rate,
+    eckart_tunneling_factor,
+)
+from lio_jax.workflows.kinetics import compute_michaelis_menten, solve_catalytic_cycle
+from lio_jax.workflows.neb import make_lio_evaluator
+from lio_jax.workflows.ts_irc import optimize_transition_state_prfo, run_irc
 
 
 def _muller_brown_eval(coords: np.ndarray, extra=None):

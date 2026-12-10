@@ -515,7 +515,7 @@ def _resolve_ecp_file(tipeecp: str, workdir: Path) -> Path:
         cand = Path(env_home) / "dat" / "ECP" / t
         if cand.is_file():
             return cand
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = Path(__file__).resolve().parents[3]
     cand = repo_root / "dat" / "ECP" / t
     if not cand.is_file():
         raise FileNotFoundError(f"ECP parameter file {t} not found in dat/ECP")

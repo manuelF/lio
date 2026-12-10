@@ -26,7 +26,7 @@ import numpy as np
 from scipy.special import logsumexp
 
 from lio_jax.core.constants import BOHR
-from lio_jax.thermochem import AMU_TO_ME, HA_TO_KCAL_MOL, KB_HA, get_atomic_masses
+from lio_jax.properties.thermochem import AMU_TO_ME, HA_TO_KCAL_MOL, KB_HA, get_atomic_masses
 
 AU_TIME_FS: float = 0.024188843265857  # 1 atomic time unit (hbar / E_h) in femtoseconds
 

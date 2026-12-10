@@ -15,7 +15,8 @@ from lio_jax.core.basis import BasisSetData, build_cart_to_sph_matrix
 from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.symmetry import unpack_lower_operator
 from lio_jax.core.timers import HierarchicalTimer
-from lio_jax.dftu import build_hubbard_u_spec
+from lio_jax.env.dftu import build_hubbard_u_spec
+from lio_jax.env.solvation import build_pcm_cavity
 from lio_jax.integrals.coulomb_ri import build_coulomb_fit_data
 from lio_jax.integrals.exchange_ri import ExchangeLRFitData, build_lr_exchange_fit_data
 from lio_jax.integrals.gpu_fused import (
@@ -334,7 +335,7 @@ def build_scf_shared_init(
     )
     pcm_cavity = None
     if cfg.pcm_enable:
-        from lio_jax.solvation import build_pcm_cavity
+        from lio_jax.env.solvation import build_pcm_cavity
 
         pcm_cavity = build_pcm_cavity(
             ao_basis,

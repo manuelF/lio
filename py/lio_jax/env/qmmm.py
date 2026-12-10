@@ -31,6 +31,7 @@ from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI, SYMBOL_TO_Z, Z_TO_SYMBOL
 from lio_jax.env.mm_params import (
     BB_CHARGES,
+    COVALENT_RADII_ANG,
     DEFAULT_LJ_BY_Z,
     FF14SB_SIDECHAIN_CHARGES,
     GENERIC_HET_CHARGE_BY_Z,
@@ -49,12 +50,6 @@ from lio_jax.scf import SCFResult, run_scf
 
 ANG_TO_BOHR: float = 1.0 / BOHR
 KCAL_MOL_TO_HA: float = 1.0 / 627.5094740631
-
-# Standard covalent radii (Angstrom) for bond inference & default link-atom lever ratios
-COVALENT_RADII_ANG: dict[int, float] = {
-    1: 0.31, 6: 0.76, 7: 0.71, 8: 0.66, 9: 0.57, 11: 1.66, 12: 1.41,
-    15: 1.07, 16: 1.05, 17: 1.02, 19: 2.03, 20: 1.76, 25: 1.39, 26: 1.32, 29: 1.32, 30: 1.22,
-}
 
 
 @dataclass
