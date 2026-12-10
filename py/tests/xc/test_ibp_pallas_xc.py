@@ -41,7 +41,7 @@ def test_ibp_gga_pallas_xc_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(xc_mod, "MAX_EAGER_BASIS_BYTES", 1)
     cache_ref = build_xc_cache(groups, ao_b, rqm, iexch=9, normalize=True, use_float32=True, force_ibp=False)
     cache_ibp = build_xc_cache(groups, ao_b, rqm, iexch=9, normalize=True, use_float32=True, force_ibp=True)
-    assert cache_ibp.mode == "pallas_sparse" and cache_ibp.pallas_data is not None and cache_ibp.pallas_data.ibp_mode
+    assert cache_ibp.mode == "pallas_onthefly" and cache_ibp.onthefly_data is not None
 
     e_ref, va_ref = evaluate_xc_closed(cache_ref, rho_c, mo_occ=np.sqrt(2.0) * ca)
     e_ibp, va_ibp = evaluate_xc_closed(cache_ibp, rho_c, mo_occ=np.sqrt(2.0) * ca)

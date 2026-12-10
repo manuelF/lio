@@ -60,11 +60,18 @@ from lio_jax.interfaces.cubegen import MovieWriter
 from lio_jax.properties.population import compute_mulliken_charges, write_mulliken_files
 from lio_jax.scf import SCFResult, get_electron_counts
 from lio_jax.xc import (
+    build_onthefly_xc_data,
     build_xc_cache,
+    can_use_onthefly_xc,
     eval_block_closed,
     eval_block_open,
+    evaluate_onthefly_xc_residual_closed,
+    evaluate_onthefly_xc_residual_open,
     evaluate_xc_closed,
     evaluate_xc_open,
+    get_pbe_ibp_fn,
+    prepare_residual_xc_closed,
+    prepare_residual_xc_open,
 )
 from lio_jax.xc.grid import build_dft_grid
 
@@ -919,7 +926,10 @@ def run_tddft(
                 p0_ao_b = jnp.zeros((m, m), dtype=jnp.float64)
                 p0_pk = pack_real_density_jnp(p0_ao_a, iu_j, ju_j)
                 _, f_hj0_pk = solve_j_fast_td(p0_pk, c_full_j, coulomb, h_tot_j, False, need_energy=False)
-                _, vxc0_a, _ = _fallback_xc_fn(p0_ao_a, p0_ao_b)
+                exc0_fine, vxc0_a_opt = evaluate_xc_closed(xc_cache, p0_ao_a, need_fock=True, need_energy=True)
+                assert vxc0_a_opt is not None
+                vxc0_a = vxc0_a_opt
+                vxc0_b = jnp.zeros_like(p0_ao_a)
                 f0_ao = unpack_op_jnp(f_hj0_pk, iu_j, ju_j, m) + vxc0_a
                 f0_on_np = np.asarray(x_mat_j.T @ (f0_ao @ x_mat_j), dtype=np.float64)
                 f0_on_sym = 0.5 * (f0_on_np + f0_on_np.T)
@@ -952,7 +962,11 @@ def run_tddft(
                 p0_ao_b = jnp.asarray(cb_ao_init @ cb_ao_init.T, dtype=jnp.float64)
                 p0_pk = pack_real_density_jnp(p0_ao_a + p0_ao_b, iu_j, ju_j)
                 _, f_hj0_pk = solve_j_fast_td(p0_pk, c_full_j, coulomb, h_tot_j, False, need_energy=False)
-                _, vxc0_a, vxc0_b = _fallback_xc_fn(p0_ao_a, p0_ao_b)
+                exc0_fine, vxc0_a_opt, vxc0_b_opt = evaluate_xc_open(
+                    xc_cache, p0_ao_a, p0_ao_b, need_fock=True, need_energy=True,
+                )
+                assert vxc0_a_opt is not None and vxc0_b_opt is not None
+                vxc0_a, vxc0_b = vxc0_a_opt, vxc0_b_opt
                 f_hj0 = unpack_op_jnp(f_hj0_pk, iu_j, ju_j, m)
                 f0_ao = jnp.stack([f_hj0 + vxc0_a, f_hj0 + vxc0_b], axis=0)
                 f0_on_ab = np.asarray(jnp.matmul(x_mat_j.T, jnp.matmul(f0_ao, x_mat_j)), dtype=np.float64)
@@ -998,6 +1012,88 @@ def run_tddft(
             ph_half_c = jnp.exp(+1j * (0.5 * tdstep) * eps_j)
             ph_col_c = jnp.exp(-1j * tdstep * eps_occ_j)
 
+            # Stacked on-the-fly dual-grid (igrid=0) + residual BF16 XC: anchors V_xc(P_0)
+            # on the exact fine grid once at t=0 and propagates smooth valence dV_xc(dP)
+            # with zero persistent phi4 VRAM and exact zero-dP warmup skip.
+            _cocc_xc_fn: Callable[[jax.Array, jax.Array, bool], tuple[jax.Array, jax.Array, jax.Array]]
+            use_dual_resid_xc = (
+                (xc_cache.mode in ("pallas_onthefly", "pallas_sparse"))
+                and (ao_basis.max_l <= 2)
+                and (xc_cache.dtype == jnp.float32)
+            )
+            if use_dual_resid_xc:
+                if cfg.igrid2 >= 1:
+                    coarse_groups = build_dft_grid(
+                        geom.iz, geom.rqm, ao_basis,
+                        igrid=0,
+                        little_cube_size=cfg.little_cube_size,
+                        sphere_radius=cfg.sphere_radius,
+                        max_function_exponent=cfg.max_function_exponent,
+                        min_points_per_cube=cfg.min_points_per_cube,
+                        assign_all_functions=cfg.assign_all_functions,
+                        remove_zero_weights=cfg.remove_zero_weights,
+                        gpu_float32_becke=True,
+                    )
+                    otf_resid = (
+                        build_onthefly_xc_data(coarse_groups, ao_basis, geom.rqm, normalize=cfg.norm)
+                        if can_use_onthefly_xc(coarse_groups, True)
+                        else None
+                    )
+                else:
+                    otf_resid = xc_cache.onthefly_data
+            else:
+                otf_resid = None
+
+            if otf_resid is not None:
+                if not cfg.open_shell:
+                    ibp_td_c = get_pbe_ibp_fn(False, xc_cache.omega_rs, xc_cache.hf_alpha, xc_cache.hf_beta)
+                    resid_xc_state = prepare_residual_xc_closed(otf_resid, ibp_td_c, p0_ao_a)
+
+                    def _cocc_xc_closed(ra_r: jax.Array, rb_r: jax.Array, need_e: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
+                        del rb_r
+                        dp_max = jnp.max(jnp.abs(ra_r - p0_ao_a))
+
+                        def _eval_r(ra_in: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+                            e_r, va_r = evaluate_onthefly_xc_residual_closed(
+                                otf_resid, ibp_td_c, resid_xc_state, ra_in,
+                                vxc0_a=vxc0_a, exc0=exc0_fine, need_energy=need_e, dot_prec="bf16",
+                            )
+                            return e_r, va_r, vxc0_b
+
+                        def _reuse_0(_: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+                            e_0 = exc0_fine if need_e else jnp.asarray(0.0, dtype=jnp.float64)
+                            return e_0, vxc0_a, vxc0_b
+
+                        return jax.lax.cond(dp_max < 1.0e-14, _reuse_0, _eval_r, ra_r)
+
+                    _cocc_xc_fn = _cocc_xc_closed
+                else:
+                    ibp_td_o = get_pbe_ibp_fn(True, xc_cache.omega_rs, xc_cache.hf_alpha, xc_cache.hf_beta)
+                    resid_xc_state = prepare_residual_xc_open(otf_resid, ibp_td_o, p0_ao_a, p0_ao_b)
+
+                    def _cocc_xc_open(ra_r: jax.Array, rb_r: jax.Array, need_e: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
+                        dp_max = jnp.maximum(jnp.max(jnp.abs(ra_r - p0_ao_a)), jnp.max(jnp.abs(rb_r - p0_ao_b)))
+
+                        def _eval_r(pair: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array, jax.Array]:
+                            return evaluate_onthefly_xc_residual_open(
+                                otf_resid, ibp_td_o, resid_xc_state, pair[0], pair[1],
+                                vxc0_a=vxc0_a, vxc0_b=vxc0_b, exc0=exc0_fine, need_energy=need_e, dot_prec="bf16",
+                            )
+
+                        def _reuse_0(_: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array, jax.Array]:
+                            e_0 = exc0_fine if need_e else jnp.asarray(0.0, dtype=jnp.float64)
+                            return e_0, vxc0_a, vxc0_b
+
+                        return jax.lax.cond(dp_max < 1.0e-14, _reuse_0, _eval_r, (ra_r, rb_r))
+
+                    _cocc_xc_fn = _cocc_xc_open
+            else:
+                def _cocc_xc_fb(ra_r: jax.Array, rb_r: jax.Array, need_e: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
+                    del need_e
+                    return _fallback_xc_fn(ra_r, rb_r)
+
+                _cocc_xc_fn = _cocc_xc_fb
+
             def _cocc_to_density(c_re: jax.Array, c_im: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
                 p_ao_cur = cocc_residual_to_ao_density_fp32(
                     c_re, c_im, c_occ0_mo, c0_32, c_ao0_32, p0_ao, occ_scale,
@@ -1014,7 +1110,7 @@ def run_tddft(
                 need_energies: bool,
             ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
                 e2, f_hj_pack = solve_j_fast_td(p_pk, c_full_j, coulomb, h_tot_j, False, need_energy=need_energies)
-                exc_v, v_xc_a, v_xc_b = _fallback_xc_fn(ra_r, rb_r)
+                exc_v, v_xc_a, v_xc_b = _cocc_xc_fn(ra_r, rb_r, need_exc_td and need_energies)
                 exc_out = exc_v if (need_exc_td and need_energies) else jnp.asarray(0.0, dtype=jnp.float64)
                 f_base = unpack_op_jnp(f_hj_pack, iu_j, ju_j, m)
                 if has_fields:

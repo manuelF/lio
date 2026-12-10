@@ -35,6 +35,11 @@ from lio_jax.xc.pallas_kernels import (
     build_pallas_sparse_data,
     can_use_pallas_sparse,
 )
+from lio_jax.xc.pallas_onthefly import (
+    OnTheFlyXCData,
+    build_onthefly_xc_data,
+    can_use_onthefly_xc,
+)
 
 __all__ = [
     "FLAT_GPU_BECKE_MAX_ATOMS",
@@ -96,7 +101,7 @@ class XCCache:
     iexch: int
     normalize: bool
     dtype: DTypeLike
-    mode: str  # "empty" | "eager_single" | "eager_scan" | "pallas_sparse" | "hybrid"
+    mode: str  # "empty" | "eager_single" | "eager_scan" | "pallas_onthefly" | "pallas_sparse" | "hybrid"
 
     # Dense / core block arrays (kept for backward compatibility & core sphere groups)
     points: jax.Array          # (n_core_blocks, P_core, 3)
@@ -123,8 +128,9 @@ class XCCache:
     # Tier-2 `PointGroup`-pruned sparse tiers (`M_cap=256`, `M_cap=768`)
     sparse_tiers: tuple[SparseXCTier, ...] = ()
 
-    # Tier-2 Unified Pallas Triton Block-Sparse Cache
+    # Tier-2 Unified Pallas Triton Block-Sparse / On-the-Fly Caches
     pallas_data: PallasSparseXCData | None = None
+    onthefly_data: OnTheFlyXCData | None = None
 
     # Range-separated / global hybrid exchange parameters (0.0 = pure PBE fast path)
     omega_rs: float = 0.0
@@ -140,6 +146,8 @@ class XCCache:
             self.eager_phi4,
             *(t.rad if t.rad is not None else t.points for t in self.sparse_tiers),
         )
+        if self.onthefly_data is not None:
+            base = base + self.onthefly_data.sync_tensors()
         if self.pallas_data is not None:
             return base + self.pallas_data.sync_tensors()
         return base
@@ -812,19 +820,39 @@ def build_xc_cache(
             omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta),
         )
 
-    if (not has_f_shells) and can_use_pallas_sparse(groups, use_float32, allow_ibp=True):
-        p_data = build_pallas_sparse_data(groups, ao_basis, rqm, normalize=normalize, force_ibp=force_ibp)
-        empty_pts = jnp.zeros((0, SCAN_BLOCK_PTS, 3), dtype=dtype)
-        empty_w = jnp.zeros((0, SCAN_BLOCK_PTS), dtype=dtype)
-        return XCCache(
-            m=m, iexch=iexch, normalize=normalize, dtype=dtype, mode="pallas_sparse",
-            points=empty_pts, weights=empty_w,
-            s_centers=s_ctr, s_exps=s_exp, s_coefs=s_cof,
-            p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
-            d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
-            pallas_data=p_data,
-            omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta),
+    if not has_f_shells:
+        est_ch64 = sum(
+            ((len(g.points) + 63) // 64) * ((len(g.func_indices) + 63) // 64)
+            for g in groups
+            if len(g.points) > 0 and len(g.func_indices) > 0
         )
+        want_ibp = bool(force_ibp or (est_ch64 * 11 * 64 * 64 * 4 > 2_500_000_000))
+        if want_ibp and can_use_onthefly_xc(groups, use_float32):
+            otf_data = build_onthefly_xc_data(groups, ao_basis, rqm, normalize=normalize)
+            empty_pts = jnp.zeros((0, SCAN_BLOCK_PTS, 3), dtype=dtype)
+            empty_w = jnp.zeros((0, SCAN_BLOCK_PTS), dtype=dtype)
+            return XCCache(
+                m=m, iexch=iexch, normalize=normalize, dtype=dtype, mode="pallas_onthefly",
+                points=empty_pts, weights=empty_w,
+                s_centers=s_ctr, s_exps=s_exp, s_coefs=s_cof,
+                p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
+                d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
+                onthefly_data=otf_data,
+                omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta),
+            )
+        if can_use_pallas_sparse(groups, use_float32, allow_ibp=True):
+            p_data = build_pallas_sparse_data(groups, ao_basis, rqm, normalize=normalize, force_ibp=force_ibp)
+            empty_pts = jnp.zeros((0, SCAN_BLOCK_PTS, 3), dtype=dtype)
+            empty_w = jnp.zeros((0, SCAN_BLOCK_PTS), dtype=dtype)
+            return XCCache(
+                m=m, iexch=iexch, normalize=normalize, dtype=dtype, mode="pallas_sparse",
+                points=empty_pts, weights=empty_w,
+                s_centers=s_ctr, s_exps=s_exp, s_coefs=s_cof,
+                p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
+                d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
+                pallas_data=p_data,
+                omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta),
+            )
 
     # Tier-2 Hybrid `PointGroup`-Pruned Multi-Tier Sparse (`M_cap=256`, `768`, `1280`) + Core Dense (`M`) Cache!
     sparse_groups_1: list[GridGroup] = []

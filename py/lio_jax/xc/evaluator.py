@@ -37,6 +37,11 @@ from lio_jax.xc.pallas_kernels import (
     evaluate_pallas_xc_forces,
     evaluate_pallas_xc_open,
 )
+from lio_jax.xc.pallas_onthefly import (
+    evaluate_onthefly_xc_closed,
+    evaluate_onthefly_xc_forces,
+    evaluate_onthefly_xc_open,
+)
 
 __all__ = [
     "compute_exact_xc_grid_forces",
@@ -678,6 +683,18 @@ def evaluate_xc_closed(
 
     rs_kw = {"omega_rs": cache.omega_rs, "hf_alpha": cache.hf_alpha, "hf_beta": cache.hf_beta}
 
+    if cache.mode == "pallas_onthefly":
+        assert cache.onthefly_data is not None
+        ibp_fn_c = get_pbe_ibp_fn(False, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
+        return evaluate_onthefly_xc_closed(
+            cache.onthefly_data,
+            ibp_fn_c,
+            rho_ao,
+            need_fock=need_fock,
+            need_energy=need_energy,
+            dot_prec=dot_prec,
+        )
+
     if cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
         pbe_fn = get_pbe_pointwise_fn(False, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
@@ -789,6 +806,19 @@ def evaluate_xc_open(
         return z0, zm, zm
 
     rs_kw = {"omega_rs": cache.omega_rs, "hf_alpha": cache.hf_alpha, "hf_beta": cache.hf_beta}
+
+    if cache.mode == "pallas_onthefly":
+        assert cache.onthefly_data is not None
+        ibp_fn_o = get_pbe_ibp_fn(True, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
+        return evaluate_onthefly_xc_open(
+            cache.onthefly_data,
+            ibp_fn_o,
+            rho_a,
+            rho_b,
+            need_fock=need_fock,
+            need_energy=need_energy,
+            dot_prec=dot_prec,
+        )
 
     if cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
@@ -1758,6 +1788,22 @@ def evaluate_xc_forces(
                 f_mu_j = _scan_forces_open_eager(
                     ra_j, rb_j, cache.eager_phi4, cache.eager_hess1, cache.eager_hess2, cache.eager_weights, **rs_kw
                 )
+    elif cache.mode == "pallas_onthefly":
+        assert cache.onthefly_data is not None
+        if rb_j is None:
+            f_mu_j = evaluate_onthefly_xc_forces(
+                cache.onthefly_data,
+                ra_j,
+                None,
+                ibp_closed_fn=get_pbe_ibp_fn(False, cache.omega_rs, cache.hf_alpha, cache.hf_beta),
+            )
+        else:
+            f_mu_j = evaluate_onthefly_xc_forces(
+                cache.onthefly_data,
+                ra_j,
+                rb_j,
+                ibp_open_fn=get_pbe_ibp_fn(True, cache.omega_rs, cache.hf_alpha, cache.hf_beta),
+            )
     elif cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
         pbe_fn = get_pbe_pointwise_fn(rb_j is not None, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
