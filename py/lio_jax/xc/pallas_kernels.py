@@ -24,7 +24,19 @@ import jax.numpy as jnp
 import numpy as np
 
 from lio_jax.core.basis import BasisSetData
-from lio_jax.grid import GridGroup
+from lio_jax.xc.grid import GridGroup
+
+__all__ = [
+    "MAX_PALLAS_BASIS_BYTES",
+    "MAX_PALLAS_IBP_BYTES",
+    "PALLAS_FOCK_P_SPLIT",
+    "PallasSparseXCData",
+    "can_use_pallas_sparse",
+    "build_pallas_sparse_data",
+    "evaluate_pallas_xc_closed",
+    "evaluate_pallas_xc_open",
+    "evaluate_pallas_xc_forces",
+]
 
 
 MAX_PALLAS_BASIS_BYTES: int = 5 * 1024 * 1024 * 1024  # 5 GiB Tier-2 Pallas cache cap

@@ -11,16 +11,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.config import LioConfig
 from lio_jax.integrals import CoulombFitData, solve_coulomb_ri_j
 
 __all__ = [
     "TDFieldSpec",
     "FockBiasSpec",
+    "build_fock_bias",
     "eval_fock_bias_scale_np",
     "eval_fock_bias_scale_jnp",
     "eval_electric_field_jnp",
@@ -77,6 +81,52 @@ class FockBiasSpec:
     timegrow: float = 0.0
     timefall: float = 0.0
     timeamp0: float = 0.01
+
+
+def build_fock_bias(
+    cfg: LioConfig,
+    ao_basis: BasisSetData,
+    s_mat: np.ndarray,
+    workdir: Path,
+) -> FockBiasSpec:
+    """Build Löwdin-projected atomic Fock bias matrix ``V_bias = S^{1/2} diag(w) S^{1/2}``.
+
+    Replicates ``fockbias_subs.f90``.
+
+    Args:
+        cfg: Parsed LIO configuration.
+        ao_basis: Contracted AO basis set metadata.
+        s_mat: Symmetric AO overlap matrix of shape ``(M, M)``.
+        workdir: Directory used to resolve relative ``fockbias_readfile`` paths.
+
+    Returns:
+        :class:`FockBiasSpec` containing the AO-basis bias matrix and envelope
+        timing parameters.
+    """
+    m = ao_basis.num_functions
+    active = bool(getattr(cfg, "fockbias_is_active", False))
+    if not active:
+        return FockBiasSpec(active=False, v_bias_ao=jnp.zeros((m, m), dtype=jnp.float64))
+
+    fname = str(getattr(cfg, "fockbias_readfile", "atombias.in")).strip()
+    fpath = Path(fname) if Path(fname).is_absolute() else (workdir / fname)
+    raw_tokens = fpath.read_text(encoding="utf-8").replace("D", "E").replace("d", "e").split()
+    w_atom = np.array([float(x) for x in raw_tokens[: cfg.natom]], dtype=np.float64)
+    w_func = w_atom[ao_basis.func_atom]
+
+    evals, evecs = np.linalg.eigh(0.5 * (s_mat + s_mat.T))
+    s_half = (evecs * np.sqrt(np.maximum(evals, 0.0))[None, :]) @ evecs.T
+    s_half = np.where(np.abs(s_half) < 1.0e-10, 0.0, s_half)
+    v_bias = (s_half * w_func[None, :]) @ s_half.T
+
+    return FockBiasSpec(
+        active=True,
+        v_bias_ao=jnp.asarray(v_bias, dtype=jnp.float64),
+        is_shaped=bool(getattr(cfg, "fockbias_is_shaped", False)),
+        timegrow=float(getattr(cfg, "fockbias_timegrow", 0.0)),
+        timefall=float(getattr(cfg, "fockbias_timefall", 0.0)),
+        timeamp0=float(getattr(cfg, "fockbias_timeamp0", 0.01)),
+    )
 
 
 def eval_fock_bias_scale_np(bias: FockBiasSpec, t_au: float) -> float:

@@ -21,7 +21,7 @@ from lio_jax.core.basis import (
 )
 from lio_jax.core.constants import BOHR, CARTESIAN_POWERS
 from lio_jax.forces import build_energy_weighted_density, compute_all_forces, compute_ri_k_forces
-from lio_jax.grid import build_dft_grid
+from lio_jax.xc.grid import build_dft_grid
 from lio_jax.input_parser import LioConfig, SystemGeometry
 from lio_jax.integrals import compute_one_electron_integrals
 from lio_jax.neb import make_lio_evaluator, optimize_geometry

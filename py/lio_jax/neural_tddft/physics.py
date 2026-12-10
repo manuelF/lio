@@ -34,7 +34,7 @@ from lio_jax.dynamics.propagators import (
     build_dense_coulomb_matrix_if_small,
     build_td_canonical_on,
 )
-from lio_jax.grid import GridGroup, build_dft_grid
+from lio_jax.xc.grid import GridGroup, build_dft_grid
 from lio_jax.input_parser import read_namelist_file, read_xyz_coords
 from lio_jax.integrals import (
     CoulombFitData,

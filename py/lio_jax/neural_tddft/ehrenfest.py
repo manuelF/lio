@@ -44,7 +44,7 @@ from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI32
 from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
 from lio_jax.forces import compute_all_forces
-from lio_jax.grid import build_dft_grid
+from lio_jax.xc.grid import build_dft_grid
 from lio_jax.integrals import (
     build_coulomb_fit_data,
     build_lr_exchange_fit_data,

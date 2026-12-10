@@ -63,9 +63,6 @@ forbidden_modules = [
     "lio_jax.env",
     "lio_jax.scf",
     "lio_jax.forces",
-    "lio_jax.grid",
-    "lio_jax.cosx",
-    "lio_jax.gpu_integrals",
     "lio_jax.tddft",
     "lio_jax.tbdft",
     "lio_jax.solvation",
@@ -89,9 +86,6 @@ forbidden_modules = [
     "lio_jax.env",
     "lio_jax.scf",
     "lio_jax.forces",
-    "lio_jax.grid",
-    "lio_jax.cosx",
-    "lio_jax.gpu_integrals",
     "lio_jax.tddft",
     "lio_jax.tbdft",
     "lio_jax.solvation",
@@ -99,6 +93,59 @@ forbidden_modules = [
     "lio_jax.qmmm_env",
     "lio_jax.mm_md",
     "lio_jax.neural_tddft",
+    "lio_jax.cli",
+    "lio_jax.amber_server",
+]
+
+[[tool.importlinter.contracts]]
+name = "Layer 2 (xc) has no dependency on integrals, scf, forces, or higher layers"
+type = "forbidden"
+source_modules = ["lio_jax.xc"]
+forbidden_modules = [
+    "lio_jax.integrals",
+    "lio_jax.scf",
+    "lio_jax.forces",
+    "lio_jax.dynamics",
+    "lio_jax.properties",
+    "lio_jax.env",
+    "lio_jax.tddft",
+    "lio_jax.tbdft",
+    "lio_jax.solvation",
+    "lio_jax.polarizable_mm",
+    "lio_jax.qmmm_env",
+    "lio_jax.neural_tddft",
+    "lio_jax.cli",
+    "lio_jax.amber_server",
+]
+
+[[tool.importlinter.contracts]]
+name = "Layer 2 (integrals) has no dependency on scf, forces, or higher layers"
+type = "forbidden"
+source_modules = ["lio_jax.integrals"]
+forbidden_modules = [
+    "lio_jax.scf",
+    "lio_jax.forces",
+    "lio_jax.dynamics",
+    "lio_jax.properties",
+    "lio_jax.env",
+    "lio_jax.tddft",
+    "lio_jax.tbdft",
+    "lio_jax.solvation",
+    "lio_jax.polarizable_mm",
+    "lio_jax.qmmm_env",
+    "lio_jax.neural_tddft",
+    "lio_jax.cli",
+    "lio_jax.amber_server",
+]
+
+[[tool.importlinter.contracts]]
+name = "Layer 3 (scf and forces) are acyclic (scf never imports forces)"
+type = "forbidden"
+source_modules = ["lio_jax.scf"]
+forbidden_modules = [
+    "lio_jax.forces",
+    "lio_jax.tddft",
+    "lio_jax.tbdft",
     "lio_jax.cli",
     "lio_jax.amber_server",
 ]

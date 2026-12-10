@@ -25,18 +25,34 @@ import scipy.linalg
 from lio_jax.backends.cuda_ffi import (
     cuda_ffi_available,
     eval_1e_2c_3c_cuda,
+    eval_frc_vmm_fmm_far_cuda,
     eval_nonxc_forces_cuda,
+    eval_vmm_fmm_far_cuda,
 )
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
-from lio_jax.integrals import CoulombFitData
+from lio_jax.core.runtime import BoundedCache
 from lio_jax.integrals.boys import boys_all
+from lio_jax.integrals.coulomb_ri import CoulombFitData
+from lio_jax.integrals.fmm_mm import build_mm_fmm_partition, compute_ens_far_np
 from lio_jax.integrals.hermite import hermite_e_1d, hermite_e_single_center_1d, hermite_r_3d
 from lio_jax.integrals.shell_pairs import (
     comp_axial_scales,
     expand_shell_pair_primitives,
     shell_prims_by_l,
 )
+
+__all__ = [
+    "GPUIntegralTopology",
+    "can_use_gpu_integrals",
+    "get_gpu_integral_topology",
+    "pack_mm_chunks",
+    "pack_mm_flat",
+    "launch_1e_and_coulomb_fused_gpu",
+    "finish_1e_and_coulomb_fused_gpu",
+    "eval_1e_and_coulomb_fused_gpu",
+    "eval_nonxc_forces_fused_gpu",
+]
 
 MAX_GPU_FUSED_PRIM_PAIRS: int = 65_536
 MAX_GPU_DENSE_COOL_BYTES: int = 256 * 1024 * 1024
@@ -113,7 +129,9 @@ class GPUIntegralTopology:
     cuda_flat: tuple[jax.Array, ...] | None = None  # 25 flat arrays for native CUDA FFI kernels
 
 
-_TOPO_CACHE: dict[tuple[int, int, bool], tuple[BasisSetData, BasisSetData, GPUIntegralTopology]] = {}
+_TOPO_CACHE: BoundedCache[
+    tuple[int, int, bool], tuple[BasisSetData, BasisSetData, GPUIntegralTopology]
+] = BoundedCache(maxsize=16)
 
 
 def can_use_gpu_integrals(ao_basis: BasisSetData, aux_basis: BasisSetData) -> bool:
@@ -420,8 +438,6 @@ def get_gpu_integral_topology(
         cuda_flat=cuda_flat,
     )
 
-    if len(_TOPO_CACHE) >= 16:
-        _TOPO_CACHE.clear()
     _TOPO_CACHE[key] = (ao_basis, aux_basis, topo)
     return topo
 
@@ -1387,8 +1403,8 @@ def _build_nonxc_forces_cuda_jit(topo: GPUIntegralTopology):
     return _forces_cuda_fn
 
 
-_EVAL_JIT_CACHE: dict[int, Any] = {}
-_FORCES_JIT_CACHE: dict[int, Any] = {}
+_EVAL_JIT_CACHE: BoundedCache[int, Any] = BoundedCache(maxsize=16)
+_FORCES_JIT_CACHE: BoundedCache[int, Any] = BoundedCache(maxsize=16)
 
 
 def launch_1e_and_coulomb_fused_gpu(
@@ -1405,8 +1421,6 @@ def launch_1e_and_coulomb_fused_gpu(
     topo = get_gpu_integral_topology(ao_basis, aux_basis, normalize=normalize)
     fn = _EVAL_JIT_CACHE.get(id(topo))
     if fn is None:
-        if len(_EVAL_JIT_CACHE) >= 16:
-            _EVAL_JIT_CACHE.clear()
         fn = _build_1e_and_coulomb_cuda_jit(topo) if topo.cuda_flat is not None else _build_1e_and_coulomb_jit(topo)
         _EVAL_JIT_CACHE[id(topo)] = fn
 
@@ -1415,17 +1429,12 @@ def launch_1e_and_coulomb_fused_gpu(
         iz_j = jnp.asarray(iz, dtype=jnp.float64)
         fmm_part = None
         if rmm is not None and pc_mm is not None and len(pc_mm) >= 4096:
-            from lio_jax.integrals.fmm_mm import build_mm_fmm_partition
-
             ao_flat = topo.cuda_flat[:10]
             fmm_part = build_mm_fmm_partition(
                 rqm, rmm, pc_mm, ao_flat[0], ao_flat[1], ao_flat[7], ao_flat[8],
                 atmin=ao_basis.atmin,
             )
         if fmm_part is not None:
-            from lio_jax.backends.cuda_ffi import eval_vmm_fmm_far_cuda
-            from lio_jax.integrals.fmm_mm import compute_ens_far_np
-
             _, rmm_flat, q_flat, _ = pack_mm_flat(fmm_part.rmm_near, fmm_part.qmm_near)
             outputs = fn(rqm_j, iz_j, rmm_flat, q_flat, float(rmax))
             ht_far_j = eval_vmm_fmm_far_cuda(
@@ -1544,8 +1553,6 @@ def eval_nonxc_forces_fused_gpu(
     topo = get_gpu_integral_topology(ao_basis, aux_basis, normalize=normalize)
     fn = _FORCES_JIT_CACHE.get(id(topo))
     if fn is None:
-        if len(_FORCES_JIT_CACHE) >= 16:
-            _FORCES_JIT_CACHE.clear()
         fn = _build_nonxc_forces_cuda_jit(topo) if topo.cuda_flat is not None else _build_nonxc_forces_jit(topo)
         _FORCES_JIT_CACHE[id(topo)] = fn
 
@@ -1557,16 +1564,12 @@ def eval_nonxc_forces_fused_gpu(
         af_j = jnp.asarray(af, dtype=jnp.float64)
         fmm_part = None
         if rmm is not None and pc_mm is not None and len(pc_mm) >= 4096:
-            from lio_jax.integrals.fmm_mm import build_mm_fmm_partition
-
             ao_flat = topo.cuda_flat[:10]
             fmm_part = build_mm_fmm_partition(
                 rqm, rmm, pc_mm, ao_flat[0], ao_flat[1], ao_flat[7], ao_flat[8],
                 atmin=ao_basis.atmin,
             )
         if fmm_part is not None:
-            from lio_jax.backends.cuda_ffi import eval_frc_vmm_fmm_far_cuda
-
             _, rmm_near_flat, q_near_flat, n_near = pack_mm_flat(fmm_part.rmm_near, fmm_part.qmm_near)
             dqm_near_j, dcl_near_flat_j = fn(
                 rqm_j, iz_j, rmm_near_flat, q_near_flat, rho_j, neg_w_j, af_j, float(rmax),

@@ -18,6 +18,15 @@ from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import ANG_DEG, BOHR
 from lio_jax.xc.lebedev import build_lebedev_grid
 
+__all__ = [
+    "RM2T_ANGSTROM",
+    "NRT_TABLE",
+    "NR2T_TABLE",
+    "GridGroup",
+    "build_dft_grid",
+    "compute_becke_weight_gradient",
+]
+
 
 # Slater radii Rm2t(0:54) in Angstrom (lioamber/grid.f90:19-23)
 RM2T_ANGSTROM: tuple[float, ...] = (

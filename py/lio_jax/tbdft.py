@@ -38,12 +38,13 @@ from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord
 from lio_jax.cubegen import MovieWriter
 from lio_jax.dynamics.propagators import (
     build_dense_coulomb_matrix_if_small,
+    build_fock_bias,
     build_td_canonical_on,
     eval_electric_field_jnp,
     eval_fock_bias_scale_jnp,
     magnus_bch_real_split,
 )
-from lio_jax.grid import build_dft_grid
+from lio_jax.xc.grid import build_dft_grid
 from lio_jax.integrals import (
     build_coulomb_fit_data,
     compute_dipole_integrals,
@@ -62,7 +63,6 @@ from lio_jax.scf import (
 from lio_jax.tddft import (
     FS_PER_AU,
     TDDFTResult,
-    build_fock_bias,
     load_td_fields,
 )
 from lio_jax.xc import (

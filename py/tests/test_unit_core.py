@@ -12,7 +12,7 @@ from scipy.special import hyp1f1
 
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.timers import HierarchicalTimer
-from lio_jax.grid import build_dft_grid
+from lio_jax.xc.grid import build_dft_grid
 from lio_jax.input_parser import read_namelist_file, read_xyz_coords
 from lio_jax.integrals import compute_nuclear_repulsion, compute_one_electron_integrals
 from lio_jax.integrals.boys import boys_all
@@ -23,9 +23,9 @@ from lio_jax.xc import (
     evaluate_xc_forces,
     evaluate_xc_open,
 )
-from lio_jax.xc._core_impl import _pbe_closed_pointwise, _pbe_open_pointwise
+from lio_jax.xc.functionals import pbe_closed_pointwise, pbe_open_pointwise
 from lio_jax.xc.lebedev import build_lebedev_grid
-from lio_jax.xc_pallas import (
+from lio_jax.xc.pallas_kernels import (
     build_pallas_sparse_data,
     evaluate_pallas_xc_closed,
     evaluate_pallas_xc_forces,
@@ -69,8 +69,8 @@ def test_pbe_open_matches_closed_for_unpolarized_density() -> None:
         [[2e-5, -1e-5, 1e-5], [0.01, -0.01, 0.005], [0.1, -0.2, 0.05], [-0.5, 0.4, -0.3]],
         dtype=jnp.float64,
     )
-    exc_cs, v_cs = _pbe_closed_pointwise(rho, grad, hess1, hess2)
-    exc_os, va_os, vb_os = _pbe_open_pointwise(
+    exc_cs, v_cs = pbe_closed_pointwise(rho, grad, hess1, hess2)
+    exc_os, va_os, vb_os = pbe_open_pointwise(
         0.5 * rho, 0.5 * grad, 0.5 * hess1, 0.5 * hess2,
         0.5 * rho, 0.5 * grad, 0.5 * hess1, 0.5 * hess2,
     )
@@ -171,18 +171,18 @@ def test_pallas_sparse_xc_matches_reference_fe3h2o6() -> None:
     # 1. Open-shell physical MO case: nco_a=41 (<64) and nco_a+nco_b=87 (>64)
     e_ref, va_ref, vb_ref = evaluate_xc_open(ref_cache, pa_j, pb_j, need_fock=True, need_energy=True)
     assert va_ref is not None and vb_ref is not None
-    e_ao, va_ao, vb_ao = evaluate_pallas_xc_open(pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=True, need_energy=True)
+    e_ao, va_ao, vb_ao = evaluate_pallas_xc_open(pdata, pbe_open_pointwise, pa_j, pb_j, need_fock=True, need_energy=True)
     e_mo, va_mo, vb_mo = evaluate_pallas_xc_open(
-        pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=True, need_energy=True, mo_occ_a=ca_j, mo_occ_b=cb_j
+        pdata, pbe_open_pointwise, pa_j, pb_j, need_fock=True, need_energy=True, mo_occ_a=ca_j, mo_occ_b=cb_j
     )
     assert va_ao is not None and vb_ao is not None and va_mo is not None and vb_mo is not None
     assert abs(float(e_ao) - float(e_ref)) < 5.0e-6
     assert abs(float(e_mo) - float(e_ref)) < 5.0e-6
     e_ao_rep, _, _ = evaluate_pallas_xc_open(
-        pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=False, need_energy=True
+        pdata, pbe_open_pointwise, pa_j, pb_j, need_fock=False, need_energy=True
     )
     e_mo_rep, _, _ = evaluate_pallas_xc_open(
-        pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=False, need_energy=True, mo_occ_a=ca_j, mo_occ_b=cb_j
+        pdata, pbe_open_pointwise, pa_j, pb_j, need_fock=False, need_energy=True, mo_occ_a=ca_j, mo_occ_b=cb_j
     )
     assert float(e_ao_rep) == float(e_ao)
     assert float(e_mo_rep) == float(e_mo)
@@ -193,12 +193,12 @@ def test_pallas_sparse_xc_matches_reference_fe3h2o6() -> None:
 
     # Verify need_fock=False and need_energy=False branches
     e_only, va_none, vb_none = evaluate_pallas_xc_open(
-        pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=False, need_energy=True, mo_occ_a=ca_j, mo_occ_b=cb_j
+        pdata, pbe_open_pointwise, pa_j, pb_j, need_fock=False, need_energy=True, mo_occ_a=ca_j, mo_occ_b=cb_j
     )
     assert va_none is None and vb_none is None
     assert abs(float(e_only) - float(e_ref)) < 5.0e-6
     e_zero, va_nf, vb_nf = evaluate_pallas_xc_open(
-        pdata, _pbe_open_pointwise, pa_j, pb_j, need_fock=True, need_energy=False, mo_occ_a=ca_j, mo_occ_b=cb_j
+        pdata, pbe_open_pointwise, pa_j, pb_j, need_fock=True, need_energy=False, mo_occ_a=ca_j, mo_occ_b=cb_j
     )
     assert float(e_zero) == 0.0 and va_nf is not None and vb_nf is not None
     np.testing.assert_allclose(np.asarray(va_nf), np.asarray(va_mo), atol=1.0e-6)
@@ -211,7 +211,7 @@ def test_pallas_sparse_xc_matches_reference_fe3h2o6() -> None:
         pa_t, pb_t = ca_t @ ca_t.T, cb_t @ cb_t.T
         er, var, vbr = evaluate_xc_open(ref_cache, pa_t, pb_t, need_fock=True, need_energy=True)
         em, vam, vbm = evaluate_pallas_xc_open(
-            pdata, _pbe_open_pointwise, pa_t, pb_t, need_fock=True, need_energy=True, mo_occ_a=ca_t, mo_occ_b=cb_t
+            pdata, pbe_open_pointwise, pa_t, pb_t, need_fock=True, need_energy=True, mo_occ_a=ca_t, mo_occ_b=cb_t
         )
         assert abs(float(em) - float(er)) < 5.0e-6
         np.testing.assert_allclose(np.asarray(vam), np.asarray(var), atol=5.0e-5)
@@ -222,9 +222,9 @@ def test_pallas_sparse_xc_matches_reference_fe3h2o6() -> None:
     ca_cs = jnp.asarray(ca[:, :41] * np.sqrt(2.0), dtype=jnp.float32)
     p_cs_mo = ca_cs @ ca_cs.T
     e_cs_ref, v_cs_ref = evaluate_xc_closed(ref_cache, p_cs_mo, need_fock=True, need_energy=True)
-    e_cs_ao, v_cs_ao = evaluate_pallas_xc_closed(pdata, _pbe_closed_pointwise, p_cs_mo, need_fock=True, need_energy=True)
+    e_cs_ao, v_cs_ao = evaluate_pallas_xc_closed(pdata, pbe_closed_pointwise, p_cs_mo, need_fock=True, need_energy=True)
     e_cs_mo, v_cs_mo = evaluate_pallas_xc_closed(
-        pdata, _pbe_closed_pointwise, p_cs_mo, need_fock=True, need_energy=True, mo_occ=ca_cs
+        pdata, pbe_closed_pointwise, p_cs_mo, need_fock=True, need_energy=True, mo_occ=ca_cs
     )
     assert abs(float(e_cs_ao) - float(e_cs_ref)) < 5.0e-6
     assert abs(float(e_cs_mo) - float(e_cs_ref)) < 5.0e-6
@@ -233,13 +233,13 @@ def test_pallas_sparse_xc_matches_reference_fe3h2o6() -> None:
 
     # 4. Open-shell & closed-shell XC nuclear forces parity
     g_os_ref = evaluate_xc_forces(ref_cache, ao.func_atom, len(geom.iz), pa_j, pb_j)
-    f_os_mu = np.asarray(evaluate_pallas_xc_forces(pdata, _pbe_open_pointwise, pa_j, pb_j))
+    f_os_mu = np.asarray(evaluate_pallas_xc_forces(pdata, pbe_open_pointwise, pa_j, pb_j))
     g_os_pal = np.zeros_like(g_os_ref)
     np.add.at(g_os_pal, ao.func_atom, f_os_mu)
     np.testing.assert_allclose(g_os_pal, g_os_ref, atol=5.0e-5)
 
     g_cs_ref = evaluate_xc_forces(ref_cache, ao.func_atom, len(geom.iz), p_cs)
-    f_cs_mu = np.asarray(evaluate_pallas_xc_forces(pdata, _pbe_closed_pointwise, p_cs))
+    f_cs_mu = np.asarray(evaluate_pallas_xc_forces(pdata, pbe_closed_pointwise, p_cs))
     g_cs_pal = np.zeros_like(g_cs_ref)
     np.add.at(g_cs_pal, ao.func_atom, f_cs_mu)
     np.testing.assert_allclose(g_cs_pal, g_cs_ref, atol=5.0e-5)

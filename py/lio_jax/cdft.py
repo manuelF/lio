@@ -25,7 +25,7 @@ from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.constants import CARTESIAN_POWERS
 from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.core.timers import HierarchicalTimer
-from lio_jax.grid import GridGroup
+from lio_jax.xc.grid import GridGroup
 from lio_jax.scf import (
     SCFResult,
     SCFSharedInit,

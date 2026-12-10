@@ -38,6 +38,7 @@ from lio_jax.dynamics.propagators import (
     FockBiasSpec,
     TDFieldSpec,
     build_dense_coulomb_matrix_if_small,
+    build_fock_bias,
     build_td_canonical_on,
     eval_electric_field_jnp,
     eval_fock_bias_scale_jnp,
@@ -47,7 +48,7 @@ from lio_jax.dynamics.propagators import (
     magnus_expm_cossin,
     solve_j_fast_td,
 )
-from lio_jax.grid import build_dft_grid
+from lio_jax.xc.grid import build_dft_grid
 from lio_jax.integrals import (
     CoulombFitData,
     build_coulomb_fit_data,
@@ -169,34 +170,6 @@ def load_td_fields(cfg: LioConfig, workdir: Path) -> TDFieldSpec:
         t_decay=jnp.asarray(decays, dtype=jnp.float64),
         center=jnp.asarray(centers, dtype=jnp.float64),
         amp_xyz=jnp.asarray(amps, dtype=jnp.float64),
-    )
-
-
-def build_fock_bias(cfg: LioConfig, ao_basis: BasisSetData, s_mat: np.ndarray, workdir: Path) -> FockBiasSpec:
-    """Build `V_bias = S^{1/2} diag(w_{Nuc(mu)}) S^{1/2}` (`fockbias_subs.f90`)."""
-    m = ao_basis.num_functions
-    active = bool(getattr(cfg, "fockbias_is_active", False))
-    if not active:
-        return FockBiasSpec(active=False, v_bias_ao=jnp.zeros((m, m), dtype=jnp.float64))
-
-    fname = str(getattr(cfg, "fockbias_readfile", "atombias.in")).strip()
-    fpath = Path(fname) if Path(fname).is_absolute() else (workdir / fname)
-    raw_tokens = fpath.read_text(encoding="utf-8").replace("D", "E").replace("d", "e").split()
-    w_atom = np.array([float(x) for x in raw_tokens[: cfg.natom]], dtype=np.float64)
-    w_func = w_atom[ao_basis.func_atom]
-
-    evals, evecs = np.linalg.eigh(0.5 * (s_mat + s_mat.T))
-    s_half = (evecs * np.sqrt(np.maximum(evals, 0.0))[None, :]) @ evecs.T
-    s_half = np.where(np.abs(s_half) < 1.0e-10, 0.0, s_half)
-    v_bias = (s_half * w_func[None, :]) @ s_half.T
-
-    return FockBiasSpec(
-        active=True,
-        v_bias_ao=jnp.asarray(v_bias, dtype=jnp.float64),
-        is_shaped=bool(getattr(cfg, "fockbias_is_shaped", False)),
-        timegrow=float(getattr(cfg, "fockbias_timegrow", 0.0)),
-        timefall=float(getattr(cfg, "fockbias_timefall", 0.0)),
-        timeamp0=float(getattr(cfg, "fockbias_timeamp0", 0.01)),
     )
 
 

@@ -1,37 +1,65 @@
-"""Layer-2 analytical Gaussian integrals, RI-J/RI-K density fitting, and MM FMM operators."""
+"""Layer-2 analytical Gaussian integrals, RI-J/RI-K density fitting, COSX, and MM FMM operators."""
 
 from __future__ import annotations
 
-from lio_jax.integrals import boys, fmm_mm, hermite, point_charges, shell_pairs
-from lio_jax.integrals._core_impl import (
-    CoulombFitData,
-    DirectCoulomb3cData,
-    ExchangeLRFitData,
+from lio_jax.integrals import (
+    boys,
+    cosx,
+    coulomb_ri,
+    exchange_ri,
+    fmm_mm,
+    gpu_fused,
+    hermite,
+    one_electron,
+    point_charges,
+    shell_pairs,
+)
+from lio_jax.integrals.boys import boys_all, boys_all_np
+from lio_jax.integrals.cosx import (
+    CosxCoarseGrid,
+    CosxData,
+    build_cosx_csr_pairs_cuda,
+    build_cosx_data,
+    compute_cosx_forces,
+    evaluate_cosx_exchange,
+    evaluate_cosx_exchange_incremental,
+)
+from lio_jax.integrals.coulomb_ri import (
     GPU_COULOMB_VRAM_BUDGET,
     GPU_DIRECT_BUCKET_VRAM_BUDGET,
-    build_aux_shell_blocks_cuda,
+    CoulombFitData,
+    DirectCoulomb3cData,
     build_coulomb_fit_data,
-    build_lr_exchange_fit_data,
-    build_screened_ao_pairs_cuda,
     cho_factor_blocked_gpu,
     cho_factor_blocked_gpu_resident,
     compute_coulomb_rc,
-    compute_dipole_integrals,
-    compute_exchange_ri_k,
-    compute_nuclear_repulsion,
-    compute_one_electron_integrals,
     compute_two_center_metric_np,
     direct_3c_fock_scan_gpu,
     solve_coulomb_ri_j,
     solve_coulomb_ri_j_incremental,
     solve_g_metric,
 )
-from lio_jax.integrals.boys import boys_all, boys_all_np
+from lio_jax.integrals.exchange_ri import (
+    ExchangeLRFitData,
+    build_lr_exchange_fit_data,
+    compute_exchange_ri_k,
+)
 from lio_jax.integrals.fmm_mm import (
     MmFmmPartition,
     build_mm_fmm_partition,
     compute_ens_far_np,
     compute_fmm_rcut,
+)
+from lio_jax.integrals.gpu_fused import (
+    GPUIntegralTopology,
+    can_use_gpu_integrals,
+    eval_1e_and_coulomb_fused_gpu,
+    eval_nonxc_forces_fused_gpu,
+    finish_1e_and_coulomb_fused_gpu,
+    get_gpu_integral_topology,
+    launch_1e_and_coulomb_fused_gpu,
+    pack_mm_chunks,
+    pack_mm_flat,
 )
 from lio_jax.integrals.hermite import (
     SHIFT_X_L2_TO_L3,
@@ -56,6 +84,13 @@ from lio_jax.integrals.hermite import (
     hermite_r_3d,
     hermite_r_3d_np,
 )
+from lio_jax.integrals.one_electron import (
+    build_aux_shell_blocks_cuda,
+    build_screened_ao_pairs_cuda,
+    compute_dipole_integrals,
+    compute_nuclear_repulsion,
+    compute_one_electron_integrals,
+)
 from lio_jax.integrals.point_charges import (
     eval_point_charge_moments_and_grad_c,
     precompute_ao_pair_table,
@@ -72,9 +107,12 @@ from lio_jax.integrals.shell_pairs import (
 )
 
 __all__ = [
+    "CosxCoarseGrid",
+    "CosxData",
     "CoulombFitData",
     "DirectCoulomb3cData",
     "ExchangeLRFitData",
+    "GPUIntegralTopology",
     "GPU_COULOMB_VRAM_BUDGET",
     "GPU_DIRECT_BUCKET_VRAM_BUDGET",
     "MmFmmPartition",
@@ -97,13 +135,17 @@ __all__ = [
     "boys_all",
     "boys_all_np",
     "build_aux_shell_blocks_cuda",
+    "build_cosx_csr_pairs_cuda",
+    "build_cosx_data",
     "build_coulomb_fit_data",
     "build_lr_exchange_fit_data",
     "build_mm_fmm_partition",
     "build_screened_ao_pairs_cuda",
+    "can_use_gpu_integrals",
     "cho_factor_blocked_gpu",
     "cho_factor_blocked_gpu_resident",
     "comp_axial_scales",
+    "compute_cosx_forces",
     "compute_coulomb_rc",
     "compute_dipole_integrals",
     "compute_ens_far_np",
@@ -112,11 +154,21 @@ __all__ = [
     "compute_nuclear_repulsion",
     "compute_one_electron_integrals",
     "compute_two_center_metric_np",
+    "cosx",
+    "coulomb_ri",
     "direct_3c_fock_scan_gpu",
+    "eval_1e_and_coulomb_fused_gpu",
+    "eval_nonxc_forces_fused_gpu",
     "eval_point_charge_moments_and_grad_c",
+    "evaluate_cosx_exchange",
+    "evaluate_cosx_exchange_incremental",
+    "exchange_ri",
     "expand_shell_pair_primitives",
     "extract_shell_pair_weights",
+    "finish_1e_and_coulomb_fused_gpu",
     "fmm_mm",
+    "get_gpu_integral_topology",
+    "gpu_fused",
     "hermite",
     "hermite_e_1d",
     "hermite_e_1d_np",
@@ -124,6 +176,10 @@ __all__ = [
     "hermite_e_single_center_1d_np",
     "hermite_r_3d",
     "hermite_r_3d_np",
+    "launch_1e_and_coulomb_fused_gpu",
+    "one_electron",
+    "pack_mm_chunks",
+    "pack_mm_flat",
     "point_charges",
     "precompute_ao_pair_table",
     "proj_3c_vbv_chunk_gpu",

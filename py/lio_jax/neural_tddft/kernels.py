@@ -44,7 +44,7 @@ from scipy.linalg import solve_triangular as sp_solve_triangular
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import ANG_DEG, INV_SQRT3
 from lio_jax.core.symmetry import pack_real_density_jnp
-from lio_jax.grid import GridGroup, build_dft_grid
+from lio_jax.xc.grid import GridGroup, build_dft_grid
 from lio_jax.integrals import (
     CoulombFitData,
     compute_coulomb_rc,

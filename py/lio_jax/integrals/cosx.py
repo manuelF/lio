@@ -28,8 +28,23 @@ from scipy.linalg import cho_factor, cho_solve
 from lio_jax.backends.cuda_ffi import cuda_ffi_available, eval_cosx_forces_cuda, eval_cosx_gmat_cuda
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import BOHR, PI
-from lio_jax.grid import RM2T_ANGSTROM
+from lio_jax.integrals.one_electron import build_screened_ao_pairs_cuda
+from lio_jax.xc.grid import RM2T_ANGSTROM
 from lio_jax.xc.lebedev import build_lebedev_26, build_lebedev_grid
+
+__all__ = [
+    "COSX_CHUNK_PTS",
+    "COSX_FRC_CHUNK_PTS",
+    "COSX_BECKE_BLK",
+    "COSX_BECKE_KNEAR",
+    "CosxCoarseGrid",
+    "CosxData",
+    "build_cosx_csr_pairs_cuda",
+    "build_cosx_data",
+    "evaluate_cosx_exchange",
+    "evaluate_cosx_exchange_incremental",
+    "compute_cosx_forces",
+]
 
 
 COSX_CHUNK_PTS = 4096
@@ -359,8 +374,6 @@ def build_cosx_csr_pairs_cuda(
     int, int, int,
 ]:
     """Build geometry-precomputed, LA/LB-partitioned CSR AO pair tables for zero-spill COSX v2."""
-    from .integrals import build_screened_ao_pairs_cuda
-
     (
         u_at_a, u_at_b, u_la, u_lb, u_fa0, u_fb0, u_same_sh, u_al, u_be, u_cacb
     ) = [np.asarray(x) for x in jax.device_get(build_screened_ao_pairs_cuda(ao_basis, rqm, rmax=rmax))]
