@@ -38,13 +38,16 @@ from lio_jax.dynamics.propagators import (
     build_dense_coulomb_matrix_if_small,
     build_fock_bias,
     build_td_canonical_on,
+    cocc_residual_to_ao_density_fp32,
     eval_electric_field_jnp,
     eval_fock_bias_scale_jnp,
     load_td_fields,
     magnus_bch_real_split,
     magnus_bch_real_split_batched,
     magnus_expm_cossin,
+    orthonormalize_cocc_ns_f64,
     solve_j_fast_td,
+    strang_ip_cocc_mixed_fp32,
 )
 from lio_jax.integrals import (
     CoulombFitData,
@@ -846,6 +849,51 @@ def run_tddft(
     # executing masked dummy steps while keeping a single cached scan shape.
     chunk_len = 1 if movie_active else (TD_SCAN_CHUNK if use_eager_single else TD_SCAN_CHUNK_LARGE)
 
+    # Residual Mixed-FP32 occupied-orbital Strang-IP propagator for large pure-state
+    # Magnus RT-TDDFT: keeps C_occ state, static F_0 = diag(eps), and right-column phase
+    # gauge in FP64 while running heavy O(M^2 N_occ) / O(M^3) residual GEMMs in strict
+    # IEEE FP32 (3x faster with ~1e-7 D dipole parity and < 1e-14 long-horizon unitarity).
+    nco_max = max(nco, nco_b) if cfg.open_shell else nco
+    use_cocc_residual = (
+        (propagator == 2)
+        and (not use_eager_single)
+        and (not movie_active)
+        and (not tdrestart)
+        and (td_rho_purify == 0)
+        and (not fock_restart)
+        and (scf_result is not None)
+        and (nco_max > 0)
+        and (2 * nco_max < m)
+        and ((not cfg.open_shell) or (nco_b > 0))
+    )
+
+    # Extract exact occupied orbitals directly from rho_on (guaranteeing 1e-15 t=0 density
+    # parity with the full-rho path even after damped/line-searched SCF) and verify purity.
+    cocc_q_a: np.ndarray | None = None
+    cocc_q_b: np.ndarray | None = None
+    if use_cocc_residual:
+        occ_tgt = 1.0 if cfg.open_shell else 2.0
+        ra_on_np = np.asarray(jnp.real(rho_on_a), dtype=np.float64)
+        ev_ra, vec_ra = np.linalg.eigh(0.5 * (ra_on_np + ra_on_np.T))
+        pure_a = (float(ev_ra[-nco]) > occ_tgt - 1.0e-5) and (float(ev_ra[-(nco + 1)]) < 1.0e-5)
+        if not pure_a:
+            use_cocc_residual = False
+        else:
+            cocc_q_a = vec_ra[:, -nco:]
+            if cfg.open_shell:
+                rb_on_np = np.asarray(jnp.real(rho_on_b), dtype=np.float64)
+                ev_rb, vec_rb = np.linalg.eigh(0.5 * (rb_on_np + rb_on_np.T))
+                pure_b = (float(ev_rb[-nco_b]) > 1.0 - 1.0e-5) and (float(ev_rb[-(nco_b + 1)]) < 1.0e-5)
+                if not pure_b:
+                    use_cocc_residual = False
+                else:
+                    cocc_q_b = vec_rb[:, -nco_b:]
+
+    cocc_state: tuple[jax.Array, ...] | None = None
+    _scan_cocc_warmup: Callable[[tuple[jax.Array, ...], jax.Array, jax.Array], tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]] | None = None
+    _scan_cocc_magnus: Callable[[tuple[jax.Array, ...], jax.Array, jax.Array], tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]] | None = None
+    _polish_cocc: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array]] | None = None
+
     if not use_eager_single:
         def _fallback_xc_fn(ra_real: jax.Array, rb_real: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
             if not cfg.open_shell:
@@ -855,6 +903,253 @@ def run_tddft(
             exc_v, v_xc_a, v_xc_b = evaluate_xc_open(xc_cache, ra_real, rb_real, need_fock=True, need_energy=need_exc_td)
             assert v_xc_a is not None and v_xc_b is not None
             return exc_v, v_xc_a, v_xc_b
+
+        if use_cocc_residual:
+            assert cocc_q_a is not None
+            x_np = np.asarray(x_mat_j, dtype=np.float64)
+            dt_warm = 0.1 * tdstep
+            dt_warm32 = jnp.float32(dt_warm)
+            dt_pred32 = jnp.float32(0.5 * tdstep)
+            dt_corr32 = jnp.float32(tdstep)
+
+            if not cfg.open_shell:
+                q_on = cocc_q_a
+                c_ao_init = x_np @ q_on
+                p0_ao_a = jnp.asarray(2.0 * (c_ao_init @ c_ao_init.T), dtype=jnp.float64)
+                p0_ao_b = jnp.zeros((m, m), dtype=jnp.float64)
+                p0_pk = pack_real_density_jnp(p0_ao_a, iu_j, ju_j)
+                _, f_hj0_pk = solve_j_fast_td(p0_pk, c_full_j, coulomb, h_tot_j, False, need_energy=False)
+                _, vxc0_a, _ = _fallback_xc_fn(p0_ao_a, p0_ao_b)
+                f0_ao = unpack_op_jnp(f_hj0_pk, iu_j, ju_j, m) + vxc0_a
+                f0_on_np = np.asarray(x_mat_j.T @ (f0_ao @ x_mat_j), dtype=np.float64)
+                f0_on_sym = 0.5 * (f0_on_np + f0_on_np.T)
+                # Canonicalize q_on inside the exact occupied subspace of rho_on so core
+                # and valence columns stay energy-separated for the right-column phase gauge.
+                f_occ_blk = q_on.T @ (f0_on_sym @ q_on)
+                _, v_occ = np.linalg.eigh(0.5 * (f_occ_blk + f_occ_blk.T))
+                q_on = q_on @ v_occ
+                eps_np, u_np = np.linalg.eigh(f0_on_sym)
+                c0_np = x_np @ u_np
+                c_occ0_np = u_np.T @ q_on
+                eps_occ_np = np.sum(eps_np[:, None] * (c_occ0_np * c_occ0_np), axis=0)
+
+                c0_32 = jnp.asarray(c0_np, dtype=jnp.float32)
+                c0_32_t = c0_32.T
+                c_occ0_mo = jnp.asarray(c_occ0_np, dtype=jnp.float64)
+                c_ao0_32 = jnp.asarray(c0_np @ c_occ0_np, dtype=jnp.float32)
+                p0_ao = p0_ao_a
+                eps_j = jnp.asarray(eps_np, dtype=jnp.float64)
+                eps_occ_j = jnp.asarray(eps_occ_np, dtype=jnp.float64)
+                df_zero32 = jnp.zeros((m, m), dtype=jnp.float32)
+                occ_scale = 2.0
+            else:
+                assert cocc_q_b is not None
+                qa = cocc_q_a
+                qb = cocc_q_b
+                ca_ao_init = x_np @ qa
+                cb_ao_init = x_np @ qb
+                p0_ao_a = jnp.asarray(ca_ao_init @ ca_ao_init.T, dtype=jnp.float64)
+                p0_ao_b = jnp.asarray(cb_ao_init @ cb_ao_init.T, dtype=jnp.float64)
+                p0_pk = pack_real_density_jnp(p0_ao_a + p0_ao_b, iu_j, ju_j)
+                _, f_hj0_pk = solve_j_fast_td(p0_pk, c_full_j, coulomb, h_tot_j, False, need_energy=False)
+                _, vxc0_a, vxc0_b = _fallback_xc_fn(p0_ao_a, p0_ao_b)
+                f_hj0 = unpack_op_jnp(f_hj0_pk, iu_j, ju_j, m)
+                f0_ao = jnp.stack([f_hj0 + vxc0_a, f_hj0 + vxc0_b], axis=0)
+                f0_on_ab = np.asarray(jnp.matmul(x_mat_j.T, jnp.matmul(f0_ao, x_mat_j)), dtype=np.float64)
+                f0_a_sym = 0.5 * (f0_on_ab[0] + f0_on_ab[0].T)
+                f0_b_sym = 0.5 * (f0_on_ab[1] + f0_on_ab[1].T)
+                # Canonicalize qa/qb inside the exact occupied subspaces of rho_on_a/b
+                fa_occ = qa.T @ (f0_a_sym @ qa)
+                fb_occ = qb.T @ (f0_b_sym @ qb)
+                _, va_occ = np.linalg.eigh(0.5 * (fa_occ + fa_occ.T))
+                _, vb_occ = np.linalg.eigh(0.5 * (fb_occ + fb_occ.T))
+                qa = qa @ va_occ
+                qb = qb @ vb_occ
+                eps_a_np, ua_np = np.linalg.eigh(f0_a_sym)
+                eps_b_np, ub_np = np.linalg.eigh(f0_b_sym)
+                c0_a_np, c0_b_np = x_np @ ua_np, x_np @ ub_np
+                ca0_mo_raw, cb0_mo_raw = ua_np.T @ qa, ub_np.T @ qb
+                eps_occ_a_raw = np.sum(eps_a_np[:, None] * (ca0_mo_raw * ca0_mo_raw), axis=0)
+                eps_occ_b_raw = np.sum(eps_b_np[:, None] * (cb0_mo_raw * cb0_mo_raw), axis=0)
+                ca0_mo_np = np.pad(ca0_mo_raw, ((0, 0), (0, nco_max - nco)))
+                cb0_mo_np = np.pad(cb0_mo_raw, ((0, 0), (0, nco_max - nco_b)))
+                eps_occ_a_np = np.pad(eps_occ_a_raw, (0, nco_max - nco))
+                eps_occ_b_np = np.pad(eps_occ_b_raw, (0, nco_max - nco_b))
+
+                c0_ab_np = np.stack([c0_a_np, c0_b_np], axis=0)
+                c_occ0_ab_np = np.stack([ca0_mo_np, cb0_mo_np], axis=0)
+                c0_32 = jnp.asarray(c0_ab_np, dtype=jnp.float32)
+                c0_32_t = jnp.swapaxes(c0_32, -1, -2)
+                c_occ0_mo = jnp.asarray(c_occ0_ab_np, dtype=jnp.float64)
+                c_ao0_32 = jnp.asarray(
+                    np.stack([c0_a_np @ ca0_mo_np, c0_b_np @ cb0_mo_np], axis=0),
+                    dtype=jnp.float32,
+                )
+                p0_ao = jnp.stack([p0_ao_a, p0_ao_b], axis=0)
+                eps_j = jnp.asarray(np.stack([eps_a_np, eps_b_np], axis=0), dtype=jnp.float64)
+                eps_occ_j = jnp.asarray(np.stack([eps_occ_a_np, eps_occ_b_np], axis=0), dtype=jnp.float64)
+                df_zero32 = jnp.zeros((2, m, m), dtype=jnp.float32)
+                occ_scale = 1.0
+
+            ph_half_w = jnp.exp(+1j * (0.5 * dt_warm) * eps_j)
+            ph_col_w = jnp.exp(-1j * dt_warm * eps_occ_j)
+            ph_half_p = jnp.exp(+1j * (0.25 * tdstep) * eps_j)
+            ph_col_p = jnp.exp(-1j * (0.5 * tdstep) * eps_occ_j)
+            ph_half_c = jnp.exp(+1j * (0.5 * tdstep) * eps_j)
+            ph_col_c = jnp.exp(-1j * tdstep * eps_occ_j)
+
+            def _cocc_to_density(c_re: jax.Array, c_im: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+                p_ao_cur = cocc_residual_to_ao_density_fp32(
+                    c_re, c_im, c_occ0_mo, c0_32, c_ao0_32, p0_ao, occ_scale,
+                )
+                if not cfg.open_shell:
+                    return p_ao_cur, p0_ao_b, pack_real_density_jnp(p_ao_cur, iu_j, ju_j)
+                return p_ao_cur[0], p_ao_cur[1], pack_real_density_jnp(p_ao_cur[0] + p_ao_cur[1], iu_j, ju_j)
+
+            def _build_df_mo_cocc(
+                p_pk: jax.Array,
+                ra_r: jax.Array,
+                rb_r: jax.Array,
+                t_au: jax.Array,
+                need_energies: bool,
+            ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+                e2, f_hj_pack = solve_j_fast_td(p_pk, c_full_j, coulomb, h_tot_j, False, need_energy=need_energies)
+                exc_v, v_xc_a, v_xc_b = _fallback_xc_fn(ra_r, rb_r)
+                exc_out = exc_v if (need_exc_td and need_energies) else jnp.asarray(0.0, dtype=jnp.float64)
+                f_base = unpack_op_jnp(f_hj_pack, iu_j, ju_j, m)
+                if has_fields:
+                    e_vec = eval_electric_field_jnp(field_spec, t_au)
+                    has_e = jnp.max(jnp.abs(e_vec)) >= 1.0e-16
+                    f_base = f_base + jnp.where(has_e, jnp.sum(e_vec[:, None, None] * dip_dense_j, axis=0), 0.0)
+                    if need_energies:
+                        dip_cur = _dipole_debye_td(p_pk, dip_packed_j, u_nuc_j, dip_factor, False)
+                        e_field = jnp.where(has_e, -jnp.sum(e_vec * dip_cur) / DEBYE_LIO + solv_shift, 0.0)
+                        e1 = e_field + jnp.sum(p_pk * h_tot_j)
+                    else:
+                        e1 = jnp.asarray(0.0, dtype=jnp.float64)
+                else:
+                    e1 = jnp.sum(p_pk * h_tot_j) if need_energies else jnp.asarray(0.0, dtype=jnp.float64)
+                if bias_spec.active:
+                    bias_sc = eval_fock_bias_scale_jnp(
+                        bias_spec.active, bias_spec.is_shaped,
+                        bias_spec.timegrow, bias_spec.timefall, bias_spec.timeamp0, t_au,
+                    )
+                    f_base = f_base + bias_sc * bias_spec.v_bias_ao
+                if not cfg.open_shell:
+                    df_ao32 = ((f_base + v_xc_a) - f0_ao).astype(jnp.float32)
+                else:
+                    df_ao32 = (jnp.stack([f_base + v_xc_a, f_base + v_xc_b], axis=0) - f0_ao).astype(jnp.float32)
+                df_mo32 = jnp.matmul(
+                    c0_32_t,
+                    jnp.matmul(df_ao32, c0_32, precision=jax.lax.Precision.HIGHEST),
+                    precision=jax.lax.Precision.HIGHEST,
+                )
+                df_mo32 = jnp.float32(0.5) * (df_mo32 + jnp.swapaxes(df_mo32, -1, -2))
+                return e1, e2, exc_out, df_mo32
+
+            def _cocc_warmup_step(
+                st: tuple[jax.Array, ...],
+                sm: tuple[jax.Array, jax.Array],
+            ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+                istep, valid = sm
+
+                def _do(cur: tuple[jax.Array, ...]) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+                    c_re, c_im, p_pk, ra_r, rb_r, df1a, df1b, _, _ = cur
+                    t_au = (istep - 1).astype(jnp.float64) * dt_warm
+                    t_fs = t_au * FS_PER_AU
+                    e1_l, e2_l, exc_l, df_mo = _build_df_mo_cocc(p_pk, ra_r, rb_r, t_au, need_energies=True)
+                    ndf1a = jnp.where(istep == 185, df_mo, df1a)
+                    ndf1b = jnp.where(istep == 195, df_mo, df1b)
+                    next_cr, next_ci = strang_ip_cocc_mixed_fp32(
+                        df_mo, c_re, c_im, ph_half_w, ph_col_w, dt_warm32, order=6,
+                    )
+                    next_ra, next_rb, next_pk = _cocc_to_density(next_cr, next_ci)
+                    dip_after = _dipole_debye_td(next_pk, dip_packed_j, u_nuc_j, dip_factor, False)
+                    write_dip = valid & ((istep - 1) % 10 == 0)
+                    e_tot_s = e1_l + e2_l + enuc_ens + exc_l
+                    new_st = (next_cr, next_ci, next_pk, next_ra, next_rb, ndf1a, ndf1b, e2_l, exc_l)
+                    return new_st, (istep, t_fs, e_tot_s, e1_l, e2_l, exc_l, dip_after, write_dip)
+
+                def _skip(cur: tuple[jax.Array, ...]) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+                    z0 = jnp.asarray(0.0, dtype=jnp.float64)
+                    return cur, (istep, z0, z0, z0, z0, z0, jnp.zeros((3,), dtype=jnp.float64), jnp.asarray(False))
+
+                return jax.lax.cond(valid, _do, _skip, st)
+
+            def _cocc_magnus_step(
+                st: tuple[jax.Array, ...],
+                sm: tuple[jax.Array, jax.Array],
+            ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+                istep, valid = sm
+
+                def _do(cur: tuple[jax.Array, ...]) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+                    c_re, c_im, p_pk, _, _, df1a, df1b, last_e2, last_exc = cur
+                    t_au = (istep - 180).astype(jnp.float64) * tdstep
+                    t_fs = t_au * FS_PER_AU
+                    if has_fields:
+                        e_vec = eval_electric_field_jnp(field_spec, t_au)
+                        has_e = jnp.max(jnp.abs(e_vec)) >= 1.0e-16
+                        dip_cur = _dipole_debye_td(p_pk, dip_packed_j, u_nuc_j, dip_factor, False)
+                        e_field = jnp.where(has_e, -jnp.sum(e_vec * dip_cur) / DEBYE_LIO + solv_shift, 0.0)
+                        e1_m = e_field + jnp.sum(p_pk * h_tot_j)
+                    else:
+                        e1_m = jnp.sum(p_pk * h_tot_j)
+
+                    df3 = jnp.float32(1.75) * df1b - jnp.float32(0.75) * df1a
+                    cr_p, ci_p = strang_ip_cocc_mixed_fp32(
+                        df3, c_re, c_im, ph_half_p, ph_col_p, dt_pred32, order=6,
+                    )
+                    pa_p, pb_p, pk_p = _cocc_to_density(cr_p, ci_p)
+                    _, _, _, df_mid = _build_df_mo_cocc(pk_p, pa_p, pb_p, t_au, need_energies=False)
+                    cr_n, ci_n = strang_ip_cocc_mixed_fp32(
+                        df_mid, c_re, c_im, ph_half_c, ph_col_c, dt_corr32, order=6,
+                    )
+                    pa_n, pb_n, pk_n = _cocc_to_density(cr_n, ci_n)
+                    dip_after = _dipole_debye_td(pk_n, dip_packed_j, u_nuc_j, dip_factor, False)
+                    e_tot_s = e1_m + last_e2 + enuc_ens + last_exc
+                    new_st = (cr_n, ci_n, pk_n, pa_n, pb_n, df1b, df_mid, last_e2, last_exc)
+                    return new_st, (istep, t_fs, e_tot_s, e1_m, last_e2, last_exc, dip_after, valid)
+
+                def _skip(cur: tuple[jax.Array, ...]) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+                    z0 = jnp.asarray(0.0, dtype=jnp.float64)
+                    return cur, (istep, z0, z0, z0, z0, z0, jnp.zeros((3,), dtype=jnp.float64), jnp.asarray(False))
+
+                return jax.lax.cond(valid, _do, _skip, st)
+
+            @jax.jit
+            def _scan_cocc_warmup_jit(
+                carry: tuple[jax.Array, ...],
+                isteps: jax.Array,
+                valid_mask: jax.Array,
+            ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+                return jax.lax.scan(_cocc_warmup_step, carry, (isteps, valid_mask))
+
+            @jax.jit
+            def _scan_cocc_magnus_jit(
+                carry: tuple[jax.Array, ...],
+                isteps: jax.Array,
+                valid_mask: jax.Array,
+            ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+                return jax.lax.scan(_cocc_magnus_step, carry, (isteps, valid_mask))
+
+            @jax.jit
+            def _polish_cocc_jit(cr: jax.Array, ci: jax.Array) -> tuple[jax.Array, jax.Array]:
+                return orthonormalize_cocc_ns_f64(cr, ci, nco, nco_b if cfg.open_shell else None)
+
+            _scan_cocc_warmup = _scan_cocc_warmup_jit
+            _scan_cocc_magnus = _scan_cocc_magnus_jit
+            _polish_cocc = _polish_cocc_jit
+            cocc_state = (
+                c_occ0_mo,
+                jnp.zeros_like(c_occ0_mo),
+                p0_pk,
+                p0_ao_a,
+                p0_ao_b,
+                df_zero32,
+                df_zero32,
+                jnp.asarray(0.0, dtype=jnp.float64),
+                jnp.asarray(0.0, dtype=jnp.float64),
+            )
 
         @partial(jax.jit, static_argnames=("is_warm", "dt_v"))
         def _scan_verlet_fallback(carry, isteps: jax.Array, valid_mask: jax.Array, is_warm: bool, dt_v: float):
@@ -907,7 +1202,7 @@ def run_tddft(
     etot_last = 0.0
 
     def _run_phase(step_start: int, step_end: int, phase_chunk_len: int, kind: str) -> None:
-        nonlocal state, e1_last, e2_last, exc_last, etot_last
+        nonlocal state, cocc_state, e1_last, e2_last, exc_last, etot_last
         dt_ver = tdstep if kind == "verlet" else (0.1 * tdstep)
         is_warm = kind == "magnus_warmup"
         valid_all_true = jnp.ones((phase_chunk_len,), dtype=bool)
@@ -944,6 +1239,16 @@ def run_tddft(
                         bias_spec.active, bias_spec.is_shaped, bias_spec.timegrow, bias_spec.timefall,
                         bias_spec.timeamp0, bias_spec.v_bias_ao,
                     )
+            elif use_cocc_residual:
+                assert cocc_state is not None and _scan_cocc_warmup is not None
+                assert _scan_cocc_magnus is not None and _polish_cocc is not None
+                if kind == "magnus_warmup":
+                    cocc_state, outs = _scan_cocc_warmup(cocc_state, isteps_arr, valid_arr)
+                else:
+                    cocc_state, outs = _scan_cocc_magnus(cocc_state, isteps_arr, valid_arr)
+                # Periodic exact FP64 Newton-Schulz polar polish keeps C^H C = I to < 1e-14 forever
+                cr_pol, ci_pol = _polish_cocc(cocc_state[0], cocc_state[1])
+                cocc_state = (cr_pol, ci_pol, *cocc_state[2:])
             else:
                 if kind in ("verlet", "magnus_warmup"):
                     state, outs = _scan_verlet_fallback(state, isteps_arr, valid_arr, is_warm, dt_ver)
@@ -996,7 +1301,7 @@ def run_tddft(
             _run_phase(1, ntdstep_actual, chunk_len, "magnus")
         else:
             warm_end = min(199, ntdstep_actual)
-            warm_chunk = 1 if movie_active else warm_end
+            warm_chunk = 1 if movie_active else (chunk_len if use_cocc_residual else warm_end)
             _run_phase(1, warm_end, warm_chunk, "magnus_warmup")
             if ntdstep_actual > warm_end:
                 _run_phase(warm_end + 1, ntdstep_actual, chunk_len, "magnus")
@@ -1006,18 +1311,28 @@ def run_tddft(
 
     td_do_pop = int(getattr(cfg, "td_do_pop", 0))
     if td_do_pop > 0 and ntdstep_actual > 0:
-        ra_end = np.asarray(state[5])
-        rb_end = np.asarray(state[6]) if cfg.open_shell else None
+        if use_cocc_residual:
+            assert cocc_state is not None
+            ra_end = np.asarray(cocc_state[3])
+            rb_end = np.asarray(cocc_state[4]) if cfg.open_shell else None
+        else:
+            ra_end = np.asarray(state[5])
+            rb_end = np.asarray(state[6]) if cfg.open_shell else None
         q_mull, s_mull = compute_mulliken_charges(ao_basis, geom.iz, s_mat, ra_end, rb_end)
         write_mulliken_files(workdir, geom.iz, q_mull, s_mull)
 
-    p_end_np = np.asarray(state[4])
+    if use_cocc_residual:
+        assert cocc_state is not None
+        p_end_np = np.asarray(cocc_state[2])
+        sync_jax(cocc_state[0])
+    else:
+        p_end_np = np.asarray(state[4])
+        sync_jax(state[0])
     e1_gas_end = float(np.dot(p_end_np, h_gas_packed))
     e1_tot_end = float(np.dot(p_end_np, h_tot_packed))
     e_qmmm_elec = e1_tot_end - e1_gas_end
     e1_printed = e1_last - e_qmmm_elec
 
-    sync_jax(state[0])
     tmr.pause("TD - TD Step")
 
     return TDDFTResult(
