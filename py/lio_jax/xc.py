@@ -2716,6 +2716,12 @@ def _scan_xc_open_streaming(
 # Public Dispatchers: `evaluate_xc_closed`, `evaluate_xc_open`, `evaluate_xc_forces`
 # ---------------------------------------------------------------------------
 
+@jax.jit
+def _symmetrize_fock(v: jax.Array) -> jax.Array:
+    """Fused symmetrization to avoid eager v.T + v + 0.5* temporaries on large N."""
+    return 0.5 * (v + v.T)
+
+
 def evaluate_xc_closed(
     cache: XCCache,
     rho_ao: jax.Array | np.ndarray,
@@ -2764,7 +2770,7 @@ def evaluate_xc_closed(
         )
     else:
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)
-        v_xc = jnp.zeros((cache.m, cache.m), dtype=jnp.float64)
+        v_xc: jax.Array | None = None
         for tier in cache.sparse_tiers:
             e_sp, v_sp = _scan_xc_closed_sparse(
                 cache.dtype, need_fock, need_energy, use_mo, in_arg,
@@ -2774,7 +2780,7 @@ def evaluate_xc_closed(
             )
             e_tot = e_tot + e_sp
             if need_fock:
-                v_xc = v_xc + v_sp
+                v_xc = v_sp if v_xc is None else (v_xc + v_sp)
 
         if cache.points.shape[0] > 0:
             if cache.rad_s is not None and cache.rad_p is not None and cache.rad_d is not None:
@@ -2797,11 +2803,15 @@ def evaluate_xc_closed(
                 )
             e_tot = e_tot + e_c
             if need_fock:
-                v_xc = v_xc + v_c
+                v_xc = v_c if v_xc is None else (v_xc + v_c)
+
+        if need_fock and v_xc is None:
+            v_xc = jnp.zeros((cache.m, cache.m), dtype=jnp.float64)
 
     if not need_fock:
         return e_tot, None
-    return e_tot, 0.5 * (v_xc + v_xc.T)
+    assert v_xc is not None
+    return e_tot, _symmetrize_fock(v_xc)
 
 
 def evaluate_xc_open(
@@ -2903,7 +2913,7 @@ def evaluate_xc_open(
 
     if not need_fock:
         return e_tot, None, None
-    return e_tot, 0.5 * (va + va.T), 0.5 * (vb + vb.T)
+    return e_tot, _symmetrize_fock(va), _symmetrize_fock(vb)
 
 
 # ---------------------------------------------------------------------------
