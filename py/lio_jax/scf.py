@@ -193,8 +193,13 @@ def _eval_hf_exchange_closed_gpu(
     exch_lr_fit: ExchangeLRFitData | None,
     rho_a: jax.Array | np.ndarray,
     cur_mo_a: jax.Array | np.ndarray | None = None,
-) -> tuple[jax.Array, jax.Array | None]:
-    """Evaluate closed-shell hybrid / range-separated RI-K exchange `(e_hf_x, K_a)` in FP64.
+    *,
+    cosx_use_coarse: bool = False,
+    cosx_inc_full: Any = None,
+    cosx_inc_lr: Any = None,
+    return_inc_state: bool = False,
+) -> Any:
+    """Evaluate closed-shell hybrid / range-separated RI-K or COSX exchange `(e_hf_x, K_a)` in FP64.
 
     Note: `rho_a = 2 P_alpha = cur_mo_a @ cur_mo_a.T`, so `K_a = K[P_alpha] = 0.5 * K[rho_a]`
     and `E_hf_x = -0.5 * Tr(rho_a @ K_a)`.
@@ -202,20 +207,40 @@ def _eval_hf_exchange_closed_gpu(
     has_full = (cfg.hf_alpha > 0.0) and (exch_full_fit is not None)
     has_lr = (cfg.hf_beta > 0.0) and (exch_lr_fit is not None)
     if not (has_full or has_lr):
+        if return_inc_state:
+            return jnp.asarray(0.0, dtype=jnp.float64), None, None, None
         return jnp.asarray(0.0, dtype=jnp.float64), None
     k_tot: jax.Array | None = None
+    new_inc_full = None
+    new_inc_lr = None
+    ra_j = jnp.asarray(rho_a, dtype=jnp.float64)
     if has_full:
         assert exch_full_fit is not None
-        k_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
+        if exch_full_fit.cosx_data is not None:
+            from .cosx import evaluate_cosx_exchange_incremental
+
+            k_f, _, new_inc_full = evaluate_cosx_exchange_incremental(
+                exch_full_fit.cosx_data, ra_j, None, use_coarse=cosx_use_coarse, inc_state=cosx_inc_full
+            )
+        else:
+            k_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
         k_tot = (0.5 * float(cfg.hf_alpha)) * k_f
     if has_lr:
         assert exch_lr_fit is not None
-        k_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
+        if exch_lr_fit.cosx_data is not None:
+            from .cosx import evaluate_cosx_exchange_incremental
+
+            k_l, _, new_inc_lr = evaluate_cosx_exchange_incremental(
+                exch_lr_fit.cosx_data, ra_j, None, use_coarse=cosx_use_coarse, inc_state=cosx_inc_lr
+            )
+        else:
+            k_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
         term = (0.5 * float(cfg.hf_beta)) * k_l
         k_tot = term if k_tot is None else (k_tot + term)
     assert k_tot is not None
-    ra_j = jnp.asarray(rho_a, dtype=jnp.float64)
     e_hf_x = -0.5 * jnp.sum(ra_j * k_tot)
+    if return_inc_state:
+        return e_hf_x, k_tot, new_inc_full, new_inc_lr
     return e_hf_x, k_tot
 
 
@@ -227,20 +252,34 @@ def _eval_hf_exchange_open_gpu(
     rho_b: jax.Array | np.ndarray,
     cur_mo_a: jax.Array | np.ndarray | None = None,
     cur_mo_b: jax.Array | np.ndarray | None = None,
-) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
-    """Evaluate open-shell hybrid / range-separated RI-K exchange `(e_hf_x, K_a, K_b)` in FP64."""
+    *,
+    cosx_use_coarse: bool = False,
+    cosx_inc_full: Any = None,
+    cosx_inc_lr: Any = None,
+    return_inc_state: bool = False,
+) -> Any:
+    """Evaluate open-shell hybrid / range-separated RI-K or COSX exchange `(e_hf_x, K_a, K_b)` in FP64."""
     has_full = (cfg.hf_alpha > 0.0) and (exch_full_fit is not None)
     has_lr = (cfg.hf_beta > 0.0) and (exch_lr_fit is not None)
     if not (has_full or has_lr):
+        if return_inc_state:
+            return jnp.asarray(0.0, dtype=jnp.float64), None, None, None, None
         return jnp.asarray(0.0, dtype=jnp.float64), None, None
     ka_tot: jax.Array | None = None
     kb_tot: jax.Array | None = None
+    new_inc_full = None
+    new_inc_lr = None
+    ra_j = jnp.asarray(rho_a, dtype=jnp.float64)
+    rb_j = jnp.asarray(rho_b, dtype=jnp.float64)
     if has_full:
         assert exch_full_fit is not None
         if exch_full_fit.cosx_data is not None:
-            from .cosx import evaluate_cosx_exchange
+            from .cosx import evaluate_cosx_exchange_incremental
 
-            ka_f, kb_f = evaluate_cosx_exchange(exch_full_fit.cosx_data, rho_a, rho_b)
+            ka_f, kb_f, new_inc_full = evaluate_cosx_exchange_incremental(
+                exch_full_fit.cosx_data, ra_j, rb_j, use_coarse=cosx_use_coarse, inc_state=cosx_inc_full
+            )
+            assert kb_f is not None
         else:
             ka_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
             kb_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_b, rho_s=None if cur_mo_b is not None else rho_b)
@@ -249,9 +288,12 @@ def _eval_hf_exchange_open_gpu(
     if has_lr:
         assert exch_lr_fit is not None
         if exch_lr_fit.cosx_data is not None:
-            from .cosx import evaluate_cosx_exchange
+            from .cosx import evaluate_cosx_exchange_incremental
 
-            ka_l, kb_l = evaluate_cosx_exchange(exch_lr_fit.cosx_data, rho_a, rho_b)
+            ka_l, kb_l, new_inc_lr = evaluate_cosx_exchange_incremental(
+                exch_lr_fit.cosx_data, ra_j, rb_j, use_coarse=cosx_use_coarse, inc_state=cosx_inc_lr
+            )
+            assert kb_l is not None
         else:
             ka_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
             kb_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_b, rho_s=None if cur_mo_b is not None else rho_b)
@@ -260,9 +302,9 @@ def _eval_hf_exchange_open_gpu(
         ka_tot = ta if ka_tot is None else (ka_tot + ta)
         kb_tot = tb if kb_tot is None else (kb_tot + tb)
     assert ka_tot is not None and kb_tot is not None
-    ra_j = jnp.asarray(rho_a, dtype=jnp.float64)
-    rb_j = jnp.asarray(rho_b, dtype=jnp.float64)
     e_hf_x = -0.5 * (jnp.sum(ra_j * ka_tot) + jnp.sum(rb_j * kb_tot))
+    if return_inc_state:
+        return e_hf_x, ka_tot, kb_tot, new_inc_full, new_inc_lr
     return e_hf_x, ka_tot, kb_tot
 
 
@@ -581,7 +623,9 @@ def _diag_fock_open_gpu_f32(
 
 @jax.jit
 def _moc_basechange_gpu(x_mat: jax.Array, c_on: jax.Array) -> jax.Array:
-    c_ao = jnp.matmul(x_mat, c_on)
+    from .tc_linalg import tc_matmul_f64
+
+    c_ao = tc_matmul_f64(x_mat, c_on)
     signs = jnp.where(c_ao[0, :] < 0.0, -1.0, 1.0)
     return c_ao * signs[None, :]
 
@@ -652,9 +696,11 @@ def _diis_commut_occ_impl(
             jnp.max(jnp.abs(comm32)).astype(jnp.float64),
             jnp.sqrt(jnp.sum(comm32 * comm32) / float(m)).astype(jnp.float64),
         )
-    f_on = jnp.matmul(x_mat.T, jnp.matmul(f_ao, x_mat))
-    fc = jnp.matmul(f_on, c_on_occ)
-    fp = occ_f * jnp.matmul(fc, c_on_occ.T)
+    from .tc_linalg import tc_matmul_f64
+
+    f_on = tc_matmul_f64(x_mat.T, tc_matmul_f64(f_ao, x_mat))
+    fc = tc_matmul_f64(f_on, c_on_occ)
+    fp = occ_f * tc_matmul_f64(fc, c_on_occ.T)
     comm = fp - fp.T
     comm = comm.at[jnp.diag_indices(m)].set(0.0)
     return f_on, comm, jnp.max(jnp.abs(comm)), jnp.sqrt(jnp.sum(comm * comm) / float(m))
@@ -690,9 +736,11 @@ def _diis_commut_ao_impl(
             jnp.max(jnp.abs(comm32)).astype(jnp.float64),
             jnp.sqrt(jnp.sum(comm32 * comm32) / float(m)).astype(jnp.float64),
         )
-    p_on = jnp.matmul(y_mat.T, jnp.matmul(rho_ao, y_mat))
-    f_on = jnp.matmul(x_mat.T, jnp.matmul(f_ao, x_mat))
-    fp = jnp.matmul(f_on, p_on)
+    from .tc_linalg import tc_matmul_f64
+
+    p_on = tc_matmul_f64(y_mat.T, tc_matmul_f64(rho_ao, y_mat))
+    f_on = tc_matmul_f64(x_mat.T, tc_matmul_f64(f_ao, x_mat))
+    fp = tc_matmul_f64(f_on, p_on)
     comm = fp - fp.T
     comm = comm.at[jnp.diag_indices(m)].set(0.0)
     return f_on, comm, jnp.max(jnp.abs(comm)), jnp.sqrt(jnp.sum(comm * comm) / float(m))
@@ -720,10 +768,12 @@ def _post_diag_spin_impl(
         rho_new = (jnp.float32(occ_f) * jnp.matmul(mo_occ32, mo_occ32.T, precision=jax.lax.Precision.HIGHEST)).astype(jnp.float64)
         mo_occ = mo_occ32.astype(jnp.float64)
     else:
-        mo_occ = jnp.matmul(x_mat, c_on_occ)
+        from .tc_linalg import tc_matmul_f64
+
+        mo_occ = tc_matmul_f64(x_mat, c_on_occ)
         signs = jnp.where(mo_occ[0, :] < 0.0, -1.0, 1.0)
         mo_occ = mo_occ * signs[None, :]
-        rho_new = occ_f * jnp.matmul(mo_occ, mo_occ.T)
+        rho_new = occ_f * tc_matmul_f64(mo_occ, mo_occ.T)
     next_mo_occ = math.sqrt(occ_f) * mo_occ if occ_f != 1.0 else mo_occ
     return c_on_occ, next_mo_occ, rho_new
 
@@ -3498,6 +3548,14 @@ def run_scf(
         last_c_on_b: jax.Array | None = None
         j_inc_state: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
         j_inc_age = 0
+        has_cosx_coarse = (
+            ((exch_full_fit is not None) and (exch_full_fit.cosx_data is not None) and (exch_full_fit.cosx_data.coarse_grid is not None))
+            or ((exch_lr_fit is not None) and (exch_lr_fit.cosx_data is not None) and (exch_lr_fit.cosx_data.coarse_grid is not None))
+        )
+        cosx_fine_latched = (not has_cosx_coarse) or has_warm_guess or (cfg.conver_method == 1) or (cfg.rho_ls > 1)
+        k_inc_full_state: Any = None
+        k_inc_lr_state: Any = None
+        k_inc_age = 0
         occ_f_j = jnp.asarray(1.0 if cfg.open_shell else 2.0, dtype=jnp.float64)
 
         # Geometric Direct Minimization (L-BFGS orbital-rotation SOSCF) automatic fallback for stalled/oscillating DIIS
@@ -3570,12 +3628,23 @@ def run_scf(
             need_exc_iter = cfg.energy_all_iterations or gdm_active
             early_f32_la = (not use_cpu_eigh) and (not f64_eigh_latched)
             xc_dot_prec = "bf16" if early_f32_la else "highest"
+            use_cosx_inc = (k_inc_age < 5) and (rho_diff < 2.0e-2)
+            if not use_cosx_inc:
+                k_inc_full_state = None
+                k_inc_lr_state = None
             if not cfg.open_shell:
                 exc_iter_j, v_xc_a = evaluate_xc_closed(
                     xc_cache_scf, rho_a_j, need_fock=True, need_energy=need_exc_iter, mo_occ=cur_mo_occ_a,
                     dot_prec=xc_dot_prec,
                 )
-                e_hfx_j, k_a_j = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, rho_a_j, cur_mo_occ_a)
+                e_hfx_j, k_a_j, k_inc_full_state, k_inc_lr_state = _eval_hf_exchange_closed_gpu(
+                    cfg, exch_full_fit, exch_lr_fit, rho_a_j, cur_mo_occ_a,
+                    cosx_use_coarse=(not cosx_fine_latched),
+                    cosx_inc_full=k_inc_full_state,
+                    cosx_inc_lr=k_inc_lr_state,
+                    return_inc_state=True,
+                )
+                k_inc_age = (k_inc_age + 1) if (use_cosx_inc and (k_inc_full_state is not None or k_inc_lr_state is not None)) else 0
                 if k_a_j is not None and v_xc_a is not None:
                     v_xc_a = v_xc_a - k_a_j
                 v_xc_b = None
@@ -3591,9 +3660,14 @@ def run_scf(
                     mo_occ_b=cur_mo_occ_b,
                     dot_prec=xc_dot_prec,
                 )
-                e_hfx_j, k_a_j, k_b_j = _eval_hf_exchange_open_gpu(
-                    cfg, exch_full_fit, exch_lr_fit, rho_a_j, rho_b_j, cur_mo_occ_a, cur_mo_occ_b
+                e_hfx_j, k_a_j, k_b_j, k_inc_full_state, k_inc_lr_state = _eval_hf_exchange_open_gpu(
+                    cfg, exch_full_fit, exch_lr_fit, rho_a_j, rho_b_j, cur_mo_occ_a, cur_mo_occ_b,
+                    cosx_use_coarse=(not cosx_fine_latched),
+                    cosx_inc_full=k_inc_full_state,
+                    cosx_inc_lr=k_inc_lr_state,
+                    return_inc_state=True,
                 )
+                k_inc_age = (k_inc_age + 1) if (use_cosx_inc and (k_inc_full_state is not None or k_inc_lr_state is not None)) else 0
                 if k_a_j is not None and k_b_j is not None and v_xc_a is not None and v_xc_b is not None:
                     v_xc_a = v_xc_a - k_a_j
                     v_xc_b = v_xc_b - k_b_j
@@ -4240,11 +4314,30 @@ def run_scf(
                         f64_eigh_latched = True
                     if cfg.open_shell:
                         assert f_on_b is not None
-                        diag_open_fn = _diag_fock_open_gpu if f64_eigh_latched else _diag_fock_open_gpu_f32
-                        eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = diag_open_fn(f_on_a, f_on_b)
+                        if f64_eigh_latched and m_on >= 1500 and (0 < nco < m_on) and (0 < nco_b < m_on):
+                            from .tc_linalg import tc_eigh_occupied_f64_gpu
+
+                            ea_p, ca_p, ra_p = tc_eigh_occupied_f64_gpu(f_on_a, nco)
+                            eb_p, cb_p, rb_p = tc_eigh_occupied_f64_gpu(f_on_b, nco_b)
+                            if max(float(ra_p), float(rb_p)) < 1.0e-8:
+                                eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = ea_p, ca_p, eb_p, cb_p
+                            else:
+                                eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = _diag_fock_open_gpu(f_on_a, f_on_b)
+                        else:
+                            diag_open_fn = _diag_fock_open_gpu if f64_eigh_latched else _diag_fock_open_gpu_f32
+                            eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = diag_open_fn(f_on_a, f_on_b)
                     else:
-                        diag_fn = _diag_fock_on_gpu if f64_eigh_latched else _diag_fock_on_gpu_f32
-                        eorbs_a_j, c_on_a = diag_fn(f_on_a)
+                        if f64_eigh_latched and m_on >= 1500 and (0 < nco < m_on):
+                            from .tc_linalg import tc_eigh_occupied_f64_gpu
+
+                            ea_p, ca_p, ra_p = tc_eigh_occupied_f64_gpu(f_on_a, nco)
+                            if float(ra_p) < 1.0e-8:
+                                eorbs_a_j, c_on_a = ea_p, ca_p
+                            else:
+                                eorbs_a_j, c_on_a = _diag_fock_on_gpu(f_on_a)
+                        else:
+                            diag_fn = _diag_fock_on_gpu if f64_eigh_latched else _diag_fock_on_gpu_f32
+                            eorbs_a_j, c_on_a = diag_fn(f_on_a)
                         c_on_b = None
                 if ls_applied:
                     eorbs_a_j = eorbs_a_j.at[nco:].add(-cfg.lvl_shift_en)
@@ -4426,7 +4519,7 @@ def run_scf(
 
             e_diff = abs(e_iter - evieja)
 
-            if fine_xc_latched and (not gdm_step_rejected) and (e_diff < cfg.etold):
+            if fine_xc_latched and cosx_fine_latched and (not gdm_step_rejected) and (e_diff < cfg.etold):
                 if conver_method == 1 or rho_ls_mode > 1:
                     converged = rho_diff < cfg.told
                 elif gdm_active:
@@ -4519,13 +4612,17 @@ def run_scf(
                         hf_beta=cfg.hf_beta,
                     )
                     tmr.pause("Exchange-correlation grid setup", sync_after=xc_cache_scf.sync_tensors())
-                    # Unified fine handoff: switch XC grid, FP64 eigh, and FP64 direct-3c together once!
+                    # Unified fine handoff: switch XC grid, COSX GridX2, FP64 eigh, and FP64 direct-3c together once!
                     fine_xc_latched = True
+                    cosx_fine_latched = True
                     f64_eigh_latched = True
                     f64_direct_latched = True
                     f64_xc_latched = xc_cache_scf.dtype == jnp.float64
                     j_inc_state = None
                     j_inc_age = 0
+                    k_inc_full_state = None
+                    k_inc_lr_state = None
+                    k_inc_age = 0
                     slot_order.clear()
                     energy_hist.clear()
                     emat_win = np.zeros((0, 0), dtype=np.float64)
@@ -4543,15 +4640,19 @@ def run_scf(
                         gdm_best_state = None
                         gdm_best_e = 1.0e30
                         gdm_reject_streak = 0
-                elif (not f64_direct_latched) and fine_xc_latched and (
+                elif ((not f64_direct_latched) or (not cosx_fine_latched)) and fine_xc_latched and (
                     (rho_diff < 5.0e-5)
                     or (f64_eigh_latched and diis_error < 2.0e-3)
                     or (niter >= 35)
                 ):
                     f64_direct_latched = True
+                    cosx_fine_latched = True
                     f64_eigh_latched = True
                     j_inc_state = None
                     j_inc_age = 0
+                    k_inc_full_state = None
+                    k_inc_lr_state = None
+                    k_inc_age = 0
                     slot_order.clear()
                     energy_hist.clear()
                     emat_win = np.zeros((0, 0), dtype=np.float64)
@@ -4715,7 +4816,12 @@ def run_scf(
         exc_final_j, _ = evaluate_xc_closed(
             xc_cache_final, rho_a_j, need_fock=False, need_energy=True, mo_occ=cur_mo_occ_a
         )
-        ehfx_final_j, _ = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, rho_a_j, cur_mo_occ_a)
+        ehfx_final_j, _ = _eval_hf_exchange_closed_gpu(
+            cfg, exch_full_fit, exch_lr_fit, rho_a_j, cur_mo_occ_a,
+            cosx_use_coarse=False,
+            cosx_inc_full=k_inc_full_state if (not use_cpu_linalg and cosx_fine_latched) else None,
+            cosx_inc_lr=k_inc_lr_state if (not use_cpu_linalg and cosx_fine_latched) else None,
+        )
     else:
         assert rho_b_j is not None
         exc_final_j, _, _ = evaluate_xc_open(
@@ -4728,7 +4834,10 @@ def run_scf(
             mo_occ_b=cur_mo_occ_b,
         )
         ehfx_final_j, _, _ = _eval_hf_exchange_open_gpu(
-            cfg, exch_full_fit, exch_lr_fit, rho_a_j, rho_b_j, cur_mo_occ_a, cur_mo_occ_b
+            cfg, exch_full_fit, exch_lr_fit, rho_a_j, rho_b_j, cur_mo_occ_a, cur_mo_occ_b,
+            cosx_use_coarse=False,
+            cosx_inc_full=k_inc_full_state if (not use_cpu_linalg and cosx_fine_latched) else None,
+            cosx_inc_lr=k_inc_lr_state if (not use_cpu_linalg and cosx_fine_latched) else None,
         )
     e_xc_final = float(exc_final_j)
     e_hfx_final = float(ehfx_final_j)

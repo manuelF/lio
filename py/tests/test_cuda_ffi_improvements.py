@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import gc
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -698,4 +699,227 @@ def test_bomd_extrapolation_and_mcweeny_metric_purification() -> None:
         if len(hist) > 4:
             hist.pop(0)
     assert float(np.mean(warm_iters[5:])) <= 0.65 * float(np.mean(cold_iters[5:]))
+
+
+def test_ozaki2_tc_gemm_cholesky_and_eigh_parity() -> None:
+    """Wave-4 Ozaki-II INT8 Tensor-Core FP64 GEMM, blocked Cholesky, and polished occupied eigh match exact FP64."""
+    from lio_jax.integrals import _cho_factor_blocked_gpu, _cho_factor_blocked_gpu_resident
+    from lio_jax.tc_linalg import tc_eigh_occupied_f64_gpu, tc_matmul_f64_jit
+
+    rng = np.random.default_rng(2026)
+
+    # 1. Ozaki-II 16-modulus CRT FP64 GEMM (`N=1056` -> M*N*K > 1e9 activates INT8 Tensor-Core path)
+    n_mm = 1056
+    a_np = rng.standard_normal((n_mm, n_mm)) * (10.0 ** rng.uniform(-2.0, 2.0, size=(n_mm, 1)))
+    b_np = rng.standard_normal((n_mm, n_mm)) * (10.0 ** rng.uniform(-2.0, 2.0, size=(1, n_mm)))
+    a_j = jnp.asarray(a_np, dtype=jnp.float64)
+    b_j = jnp.asarray(b_np, dtype=jnp.float64)
+    c_tc = np.asarray(jax.device_get(tc_matmul_f64_jit(a_j, b_j)), dtype=np.float64)
+    c_ref = np.asarray(jax.device_get(jnp.matmul(a_j, b_j, precision=jax.lax.Precision.HIGHEST)), dtype=np.float64)
+    rel_err = float(np.linalg.norm(c_tc - c_ref) / np.linalg.norm(c_ref))
+    assert rel_err < 1.0e-13, f"Ozaki-II rel_err={rel_err:.3e}"
+
+    # 2. Blocked GPU Cholesky (both device-resident and host-tiled paths) via Ozaki-II TRSM/SYRK
+    n_ch = 1280
+    r_ch = rng.standard_normal((n_ch, n_ch)) / np.sqrt(n_ch)
+    spd = r_ch @ r_ch.T + 2.0 * np.eye(n_ch)
+    l_res = np.asarray(jax.device_get(_cho_factor_blocked_gpu_resident(spd, blk=640)), dtype=np.float64)
+    l_ooc = _cho_factor_blocked_gpu(spd, blk=640)
+    for tag, l_mat in (("resident", l_res), ("ooc", l_ooc)):
+        recon_err = float(np.linalg.norm(l_mat @ l_mat.T - spd) / np.linalg.norm(spd))
+        assert recon_err < 1.0e-13, f"Cholesky ({tag}) recon_err={recon_err:.3e}"
+
+    # 3. Polished occupied-subspace eigensolver (`ssyevd` + 1-step FP64 Rayleigh-Ritz via Ozaki-II)
+    n_eig, nocc = 1024, 96
+    h0 = rng.standard_normal((n_eig, n_eig))
+    h0 = (h0 + h0.T) / np.sqrt(2.0 * n_eig)
+    _, q_orth = np.linalg.eigh(h0)
+    w_gapped = np.concatenate([np.linspace(-15.0, -0.35, nocc), np.linspace(-0.28, 6.0, n_eig - nocc)])
+    h_gapped = (q_orth * w_gapped[None, :]) @ q_orth.T
+    h_j = jnp.asarray(h_gapped, dtype=jnp.float64)
+
+    eo_tc, c_tc_j, res_tc = tc_eigh_occupied_f64_gpu(h_j, nocc)
+    w_ref, v_ref = jnp.linalg.eigh(h_j)
+    eo_np, c_np, w_np, v_np = (np.asarray(x, dtype=np.float64) for x in jax.device_get((eo_tc, c_tc_j, w_ref, v_ref)))
+    assert float(res_tc) < 1.0e-10, f"TC eigh residual too high: {float(res_tc):.3e}"
+    assert float(np.max(np.abs(eo_np[:nocc] - w_np[:nocc]))) < 1.0e-12
+    p_tc = c_np[:, :nocc] @ c_np[:, :nocc].T
+    p_ref = v_np[:, :nocc] @ v_np[:, :nocc].T
+    assert float(np.max(np.abs(p_tc - p_ref))) < 1.0e-11
+
+    # 4. Metallic small-gap safety guard triggers fallback (`res_eff >= 1.0`)
+    w_metal = np.concatenate([np.linspace(-15.0, -0.30005, nocc), np.linspace(-0.29995, 6.0, n_eig - nocc)])
+    h_metal = (q_orth * w_metal[None, :]) @ q_orth.T
+    _, _, res_metal = tc_eigh_occupied_f64_gpu(jnp.asarray(h_metal, dtype=jnp.float64), nocc)
+    assert float(res_metal) >= 1.0
+
+
+def test_cosx_v2_incremental_and_coarse_to_fine_parity() -> None:
+    """Wave-4 COSX v2 incremental K[P_k]=K[P_{k-1}]+K[dP] and GridX1->GridX2 match full evaluation."""
+    from lio_jax.cosx import (
+        build_cosx_data,
+        evaluate_cosx_exchange,
+        evaluate_cosx_exchange_incremental,
+    )
+    from lio_jax.integrals import compute_one_electron_integrals
+
+    iz = np.array([8, 1, 1, 8, 1, 1], dtype=np.int32)
+    rqm = np.array([
+        [0.0, 0.0, 0.0], [0.76, 0.59, 0.0], [-0.72, 0.61, 0.10],
+        [2.90, 0.15, 0.05], [3.62, 0.70, -0.10], [2.25, 0.85, 0.12],
+    ], dtype=np.float64) * ANG_TO_BOHR
+    ao_b, _ = load_basis_sets(iz, "6-31G*", "DGauss A2 DFT Coulomb Fitting")
+    s_mat, _, _ = compute_one_electron_integrals(ao_b, iz, rqm, rmax=16.0, normalize=True)
+    cosx = build_cosx_data(ao_b, iz, rqm, s_mat, omega=0.0)
+
+    m = ao_b.num_functions
+    rng = np.random.default_rng(123)
+    c0 = rng.normal(0.0, 0.15, (m, 10))
+    dc = rng.normal(0.0, 0.01, (m, 10))
+    p0 = jnp.asarray(c0 @ c0.T, dtype=jnp.float64)
+    p1 = jnp.asarray((c0 + dc) @ (c0 + dc).T, dtype=jnp.float64)
+    p2 = jnp.asarray((c0 + 1.5 * dc) @ (c0 + 1.5 * dc).T, dtype=jnp.float64)
+
+    # Closed-shell incremental K matches fresh full K
+    k0, _, st = evaluate_cosx_exchange_incremental(cosx, p0, None, inc_state=None)
+    k1_inc, _, st = evaluate_cosx_exchange_incremental(cosx, p1, None, inc_state=st)
+    k2_inc, _, _ = evaluate_cosx_exchange_incremental(cosx, p2, None, inc_state=st)
+    k2_full = evaluate_cosx_exchange(cosx, p2, None)
+    assert isinstance(k2_full, jax.Array)
+    assert float(np.max(np.abs(np.asarray(k2_inc) - np.asarray(k2_full)))) < 5.0e-6
+
+    # Open-shell incremental K matches fresh full K
+    c0b = rng.normal(0.0, 0.15, (m, 8))
+    dcb = rng.normal(0.0, 0.01, (m, 8))
+    p0b = jnp.asarray(c0b @ c0b.T, dtype=jnp.float64)
+    p1b = jnp.asarray((c0b + dcb) @ (c0b + dcb).T, dtype=jnp.float64)
+    _, _, stb = evaluate_cosx_exchange_incremental(cosx, p0, p0b, inc_state=None)
+    ka_inc, kb_inc, _ = evaluate_cosx_exchange_incremental(cosx, p1, p1b, inc_state=stb)
+    ka_full, kb_full = evaluate_cosx_exchange(cosx, p1, p1b)
+    assert kb_inc is not None
+    assert float(np.max(np.abs(np.asarray(ka_inc) - np.asarray(ka_full)))) < 5.0e-6
+    assert float(np.max(np.abs(np.asarray(kb_inc) - np.asarray(kb_full)))) < 5.0e-6
+
+
+def test_fmm_vmm_and_forces_exact_fp64_parity() -> None:
+    """Wave-4 Near-Field Exact FP64 + Far-Field Cell-Multipole (FMM, L=8) matches brute-force V_mm & forces + FD."""
+    from lio_jax.cuda_ffi import (
+        eval_1e_cuda,
+        eval_frc_vmm_fmm_far_cuda,
+        eval_nonxc_forces_cuda,
+        eval_vmm_fmm_far_cuda,
+    )
+    from lio_jax.fmm_mm import build_mm_fmm_partition
+    from lio_jax.integrals import build_screened_ao_pairs_cuda
+
+    iz = np.array([8, 1, 1], dtype=np.int32)
+    rqm = np.array([[0.0, 0.0, 0.0], [0.76, 0.59, 0.0], [-0.72, 0.61, 0.12]], dtype=np.float64) * ANG_TO_BOHR
+    ao_b, aux_b = load_basis_sets(iz, "6-31G*", "DGauss A2 DFT Coulomb Fitting")
+    m = ao_b.num_functions
+    mm = (m * (m + 1)) // 2
+
+    # Build 5,000 synthetic neutral MM charges: 250 near (6..18 Bohr) + 4,750 far (24..75 Bohr)
+    rng = np.random.default_rng(999)
+    dirs = rng.standard_normal((5000, 3))
+    dirs /= np.linalg.norm(dirs, axis=-1, keepdims=True)
+    radii = np.concatenate([rng.uniform(6.0, 18.0, 250), rng.uniform(24.0, 75.0, 4750)])
+    rmm = dirs * radii[:, None]
+    qmm = rng.uniform(-0.8, 0.8, 5000)
+    qmm -= qmm.mean()
+
+    ao_pairs = build_screened_ao_pairs_cuda(ao_b, rqm, rmax=45.0)
+    fmm_part = build_mm_fmm_partition(
+        rqm, rmm, qmm, ao_pairs[0], ao_pairs[1], ao_pairs[7], ao_pairs[8], atmin=ao_b.atmin
+    )
+    assert fmm_part is not None
+    assert len(fmm_part.near_idx) + len(fmm_part.far_idx) == 5000
+    assert len(fmm_part.near_idx) >= 250 and len(fmm_part.far_idx) > 4500
+
+    rqm_j = jnp.asarray(rqm, dtype=jnp.float64)
+    iz_j = jnp.asarray(iz, dtype=jnp.float64)
+    rmm_near_j = jnp.asarray(fmm_part.rmm_near, dtype=jnp.float64)
+    qmm_near_j = jnp.asarray(fmm_part.qmm_near, dtype=jnp.float64)
+    rmm_far_j = jnp.asarray(fmm_part.rmm_far, dtype=jnp.float64)
+    qmm_far_j = jnp.asarray(fmm_part.qmm_far, dtype=jnp.float64)
+
+    # 1. Exact V_mm matrix parity vs brute-force FP64 eval_1e_cuda
+    _, _, ht_near = eval_1e_cuda(rqm_j, iz_j, rmm_near_j, qmm_near_j, *ao_pairs, m_funcs=m, mm=mm, normalize=True, rmax=16.0)
+    ht_far = eval_vmm_fmm_far_cuda(
+        rqm_j, rmm_far_j, qmm_far_j, fmm_part.cell_centers_j, fmm_part.grid_to_cell_j, *ao_pairs,
+        m_funcs=m, mm=mm, normalize=True, rmax=16.0,
+        qmin=fmm_part.qmin, inv_h=fmm_part.inv_h, grid_shape=fmm_part.grid_shape,
+    )
+    _, _, ht_ref = eval_1e_cuda(
+        rqm_j, iz_j, jnp.asarray(rmm, dtype=jnp.float64), jnp.asarray(qmm, dtype=jnp.float64),
+        *ao_pairs, m_funcs=m, mm=mm, normalize=True, rmax=16.0,
+    )
+    max_dh = float(np.max(np.abs(np.asarray(ht_near + ht_far) - np.asarray(ht_ref))))
+    assert max_dh < 1.0e-9, f"FMM V_mm max|dH|={max_dh:.3e}"
+
+    # 2. Exact QM & MM forces parity vs brute-force eval_nonxc_forces_cuda + FD on far MM atom
+    c_occ = rng.normal(0.0, 0.2, (m, 5))
+    rho_tot = 2.0 * (c_occ @ c_occ.T)
+    rho_j = jnp.asarray(rho_tot, dtype=jnp.float64)
+    zero_w = jnp.zeros((m, m), dtype=jnp.float64)
+    empty_i32 = jnp.zeros((0,), dtype=jnp.int32)
+    empty_f64 = jnp.zeros((0,), dtype=jnp.float64)
+
+    dqm_near, dcl_near = eval_nonxc_forces_cuda(
+        rqm_j, iz_j, rmm_near_j, qmm_near_j, rho_j, zero_w, empty_f64, *ao_pairs,
+        empty_i32, empty_i32, empty_i32, empty_f64, empty_f64,
+        empty_i32, empty_i32, empty_i32, empty_i32, empty_i32, empty_i32, empty_i32,
+        empty_f64, empty_f64, empty_f64,
+        m_funcs=m, normalize=True, rmax=16.0,
+    )
+    dqm_far, dcl_far = eval_frc_vmm_fmm_far_cuda(
+        rqm_j, iz_j, rmm_far_j, qmm_far_j, rho_j, fmm_part.cell_centers_j, fmm_part.grid_to_cell_j, *ao_pairs,
+        m_funcs=m, normalize=True,
+        qmin=fmm_part.qmin, inv_h=fmm_part.inv_h, grid_shape=fmm_part.grid_shape,
+    )
+    dqm_ref, dcl_ref = eval_nonxc_forces_cuda(
+        rqm_j, iz_j, jnp.asarray(rmm, dtype=jnp.float64), jnp.asarray(qmm, dtype=jnp.float64),
+        rho_j, zero_w, empty_f64, *ao_pairs,
+        empty_i32, empty_i32, empty_i32, empty_f64, empty_f64,
+        empty_i32, empty_i32, empty_i32, empty_i32, empty_i32, empty_i32, empty_i32,
+        empty_f64, empty_f64, empty_f64,
+        m_funcs=m, normalize=True, rmax=16.0,
+    )
+    dcl_fmm = np.empty_like(rmm)
+    dcl_fmm[fmm_part.near_idx] = np.asarray(dcl_near, dtype=np.float64)
+    dcl_fmm[fmm_part.far_idx] = np.asarray(dcl_far, dtype=np.float64)
+    dqm_fmm = np.asarray(dqm_near + dqm_far, dtype=np.float64)
+
+    max_df_qm = float(np.max(np.abs(dqm_fmm - np.asarray(dqm_ref, dtype=np.float64))))
+    max_df_mm = float(np.max(np.abs(dcl_fmm - np.asarray(dcl_ref, dtype=np.float64))))
+    assert max_df_qm < 1.0e-5, f"FMM dF_qm={max_df_qm:.3e}"
+    assert max_df_mm < 1.0e-6, f"FMM dF_mm={max_df_mm:.3e}"
+
+    # 3. Exact variational finite-difference check on a far-field MM atom (dist ~ 25 Bohr)!
+    iu, ju = np.triu_indices(m)
+    rho_pack = rho_tot[iu, ju].copy()
+    rho_pack[iu != ju] *= 2.0
+    test_far_local = 0
+    test_mm_global = int(fmm_part.far_idx[test_far_local])
+    eps = 1.0e-4
+
+    def _e_far_mm(r_far_in: np.ndarray) -> float:
+        ht_f = eval_vmm_fmm_far_cuda(
+            rqm_j, jnp.asarray(r_far_in, dtype=jnp.float64), qmm_far_j,
+            fmm_part.cell_centers_j, fmm_part.grid_to_cell_j, *ao_pairs,
+            m_funcs=m, mm=mm, normalize=True, rmax=45.0,
+            qmin=fmm_part.qmin, inv_h=fmm_part.inv_h, grid_shape=fmm_part.grid_shape,
+        )
+        e_el = float(np.dot(rho_pack, np.asarray(ht_f, dtype=np.float64)))
+        # Nuclear repulsion with test_far_local
+        diff = rqm - r_far_in[test_far_local][None, :]
+        e_nuc = float(qmm_far_j[test_far_local]) * float(np.sum(iz / np.linalg.norm(diff, axis=-1)))
+        return e_el + e_nuc
+
+    for ax in range(3):
+        rp = fmm_part.rmm_far.copy(); rp[test_far_local, ax] += eps
+        rm = fmm_part.rmm_far.copy(); rm[test_far_local, ax] -= eps
+        g_fd = (_e_far_mm(rp) - _e_far_mm(rm)) / (2.0 * eps)
+        g_ana = float(dcl_fmm[test_mm_global, ax])
+        assert abs(g_ana - g_fd) < 1.0e-7, f"Far MM FD ax={ax}: ana={g_ana:.9f} fd={g_fd:.9f}"
+
 

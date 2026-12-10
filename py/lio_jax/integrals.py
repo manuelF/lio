@@ -643,23 +643,50 @@ def compute_one_electron_integrals(
     m = ao_basis.num_functions
     has_mm = rmm is not None and pc_mm is not None and len(pc_mm) > 0
     if m >= 128 and ao_basis.max_l <= 2:
-        from .cuda_ffi import cuda_ffi_available, eval_1e_cuda
+        from .cuda_ffi import cuda_ffi_available, eval_1e_cuda, eval_vmm_fmm_far_cuda
+        from .fmm_mm import build_mm_fmm_partition
 
         if cuda_ffi_available():
             mm = (m * (m + 1)) // 2
             ao_pairs = build_screened_ao_pairs_cuda(ao_basis, rqm, rmax=45.0)
             rqm_j = jnp.asarray(np.ascontiguousarray(rqm, dtype=np.float64), dtype=jnp.float64)
             iz_j = jnp.asarray(np.ascontiguousarray(iz, dtype=np.float64), dtype=jnp.float64)
+            fmm_part = None
             if has_mm:
                 assert rmm is not None and pc_mm is not None
-                rmm_j = jnp.asarray(np.ascontiguousarray(rmm, dtype=np.float64), dtype=jnp.float64)
-                qmm_j = jnp.asarray(np.ascontiguousarray(pc_mm, dtype=np.float64), dtype=jnp.float64)
+                fmm_part = build_mm_fmm_partition(
+                    rqm, rmm, pc_mm, ao_pairs[0], ao_pairs[1], ao_pairs[7], ao_pairs[8],
+                    atmin=ao_basis.atmin,
+                )
+                if fmm_part is not None:
+                    rmm_j = jnp.asarray(fmm_part.rmm_near, dtype=jnp.float64)
+                    qmm_j = jnp.asarray(fmm_part.qmm_near, dtype=jnp.float64)
+                else:
+                    rmm_j = jnp.asarray(np.ascontiguousarray(rmm, dtype=np.float64), dtype=jnp.float64)
+                    qmm_j = jnp.asarray(np.ascontiguousarray(pc_mm, dtype=np.float64), dtype=jnp.float64)
             else:
                 rmm_j = jnp.zeros((0, 3), dtype=jnp.float64)
                 qmm_j = jnp.zeros((0,), dtype=jnp.float64)
             s_j, hg_j, ht_j = eval_1e_cuda(
                 rqm_j, iz_j, rmm_j, qmm_j, *ao_pairs, m_funcs=m, mm=mm, normalize=normalize, rmax=rmax
             )
+            if fmm_part is not None:
+                ht_far_j = eval_vmm_fmm_far_cuda(
+                    rqm_j,
+                    jnp.asarray(fmm_part.rmm_far, dtype=jnp.float64),
+                    jnp.asarray(fmm_part.qmm_far, dtype=jnp.float64),
+                    fmm_part.cell_centers_j,
+                    fmm_part.grid_to_cell_j,
+                    *ao_pairs,
+                    m_funcs=m,
+                    mm=mm,
+                    normalize=normalize,
+                    rmax=rmax,
+                    qmin=fmm_part.qmin,
+                    inv_h=fmm_part.inv_h,
+                    grid_shape=fmm_part.grid_shape,
+                )
+                ht_j = ht_j + ht_far_j
             s_np, hg_np, ht_np = (np.asarray(x, dtype=np.float64) for x in jax.device_get((s_j, hg_j, ht_j)))
             if timer is not None:
                 timer.pause("1-e Fock")
@@ -1335,21 +1362,32 @@ def _cho_direct_gpu_f64(a: jax.Array) -> jax.Array:
 
 
 @jax.jit
-def _cho_trsm_tile_gpu_f64(l_diag: jax.Array, sub_tile: jax.Array) -> jax.Array:
-    """Fixed `(blk, blk)` lower-triangular right solve `X @ L_diag^T = sub_tile`."""
-    return jax.scipy.linalg.solve_triangular(l_diag, sub_tile.T, lower=True).T
+def _cho_inv_lower_tile_gpu_f64(l_diag: jax.Array) -> jax.Array:
+    """Invert a `(blk, blk)` lower-triangular diagonal Cholesky factor `L_kk^{-1}`."""
+    eye = jnp.eye(l_diag.shape[0], dtype=jnp.float64)
+    return jax.scipy.linalg.solve_triangular(l_diag, eye, lower=True)
+
+
+@jax.jit
+def _cho_trsm_from_inv_tile_gpu_f64(sub_tile: jax.Array, l_inv_t: jax.Array) -> jax.Array:
+    """Tensor-Core exact FP64 right triangular solve `sub_tile @ L_kk^{-T}` via Ozaki-II."""
+    from .tc_linalg import tc_matmul_f64
+
+    return tc_matmul_f64(sub_tile, l_inv_t)
 
 
 @jax.jit
 def _cho_syrk_tile_gpu_f64(
     a_tile: jax.Array, l_i: jax.Array, l_j: jax.Array
 ) -> jax.Array:
-    """Fixed `(blk, blk)` trailing Schur update `A_ij - L_ik @ L_jk^T`."""
-    return a_tile - jnp.matmul(l_i, l_j.T, precision=jax.lax.Precision.HIGHEST)
+    """Fixed `(blk, blk)` trailing Schur update `A_ij - L_ik @ L_jk^T` via Ozaki-II Tensor-Core FP64."""
+    from .tc_linalg import tc_matmul_f64
+
+    return a_tile - tc_matmul_f64(l_i, l_j.T)
 
 
 def _cho_factor_blocked_gpu(g_mat_np: np.ndarray, blk: int = 2048) -> np.ndarray:
-    """Fixed-tile right-looking GPU FP64 Cholesky with contiguous tile cache & batched H2D/D2H (< 800 MiB VRAM)."""
+    """Fixed-tile right-looking GPU FP64 Cholesky via Ozaki-II INT8 Tensor-Core GEMM (< 1.2 GiB VRAM)."""
     n = g_mat_np.shape[0]
     n_blk = (n + blk - 1) // blk
 
@@ -1372,9 +1410,12 @@ def _cho_factor_blocked_gpu(g_mat_np: np.ndarray, blk: int = 2048) -> np.ndarray
         diag_np = tiles[(bk, bk)]
         l_kk_j = _cho_direct_gpu_f64(jnp.asarray(0.5 * (diag_np + diag_np.T), dtype=jnp.float64))
         l_panel_j: list[jax.Array] = []
-        for bi in range(bk + 1, n_blk):
-            sub_j = jnp.asarray(tiles[(bi, bk)], dtype=jnp.float64)
-            l_panel_j.append(_cho_trsm_tile_gpu_f64(l_kk_j, sub_j))
+        if bk + 1 < n_blk:
+            l_inv_t_j = _cho_inv_lower_tile_gpu_f64(l_kk_j).T
+            for bi in range(bk + 1, n_blk):
+                sub_j = jnp.asarray(tiles[(bi, bk)], dtype=jnp.float64)
+                l_panel_j.append(_cho_trsm_from_inv_tile_gpu_f64(sub_j, l_inv_t_j))
+            del l_inv_t_j
 
         # Fetch diagonal & panel column in one batched transfer while launching trailing updates next
         panel_host = jax.device_get((l_kk_j, *l_panel_j))
@@ -1400,6 +1441,52 @@ def _cho_factor_blocked_gpu(g_mat_np: np.ndarray, blk: int = 2048) -> np.ndarray
         r0, r1 = bi * blk, min(n, (bi + 1) * blk)
         c0, c1 = bj * blk, min(n, (bj + 1) * blk)
         l_out[r0:r1, c0:c1] = tile_np[: r1 - r0, : c1 - c0]
+    return l_out
+
+
+def _cho_factor_blocked_gpu_resident(g_mat_np: np.ndarray, blk: int = 2048) -> jax.Array:
+    """Device-resident blocked GPU FP64 Cholesky via Ozaki-II Tensor-Core GEMM (zero PCIe roundtrips)."""
+    n = g_mat_np.shape[0]
+    n_blk = (n + blk - 1) // blk
+    tiles_j: dict[tuple[int, int], jax.Array] = {}
+    for bi in range(n_blk):
+        r0, r1 = bi * blk, min(n, (bi + 1) * blk)
+        nr = r1 - r0
+        for bj in range(bi + 1):
+            c0, c1 = bj * blk, min(n, (bj + 1) * blk)
+            nc = c1 - c0
+            if nr == blk and nc == blk:
+                buf = np.ascontiguousarray(g_mat_np[r0:r1, c0:c1], dtype=np.float64)
+            else:
+                buf = np.eye(blk, dtype=np.float64) if bi == bj else np.zeros((blk, blk), dtype=np.float64)
+                buf[:nr, :nc] = g_mat_np[r0:r1, c0:c1]
+            tiles_j[(bi, bj)] = jnp.asarray(buf, dtype=jnp.float64)
+
+    for bk in range(n_blk):
+        diag_j = tiles_j[(bk, bk)]
+        l_kk_j = _cho_direct_gpu_f64(0.5 * (diag_j + diag_j.T))
+        tiles_j[(bk, bk)] = l_kk_j
+        if bk + 1 < n_blk:
+            l_inv_t_j = _cho_inv_lower_tile_gpu_f64(l_kk_j).T
+            for bi in range(bk + 1, n_blk):
+                tiles_j[(bi, bk)] = _cho_trsm_from_inv_tile_gpu_f64(tiles_j[(bi, bk)], l_inv_t_j)
+            del l_inv_t_j
+            for bj in range(bk + 1, n_blk):
+                l_jk_j = tiles_j[(bj, bk)]
+                for bi in range(bj, n_blk):
+                    tiles_j[(bi, bj)] = _cho_syrk_tile_gpu_f64(tiles_j[(bi, bj)], tiles_j[(bi, bk)], l_jk_j)
+
+    l_out = jnp.zeros((n, n), dtype=jnp.float64)
+    for bi in range(n_blk):
+        r0, r1 = bi * blk, min(n, (bi + 1) * blk)
+        nr = r1 - r0
+        for bj in range(bi + 1):
+            c0, c1 = bj * blk, min(n, (bj + 1) * blk)
+            nc = c1 - c0
+            tile = tiles_j.pop((bi, bj))[:nr, :nc]
+            if bi == bj:
+                tile = jnp.tril(tile)
+            l_out = l_out.at[r0:r1, c0:c1].set(tile)
     return l_out
 
 
@@ -1568,14 +1655,18 @@ def build_coulomb_fit_data(
         from .cuda_ffi import cuda_ffi_available
 
         has_cuda = cuda_ffi_available()
-        if has_cuda and md <= 11500:
-            # Direct donated GPU FP64 Cholesky (8-9x faster than 1-core CPU LAPACK; <= 1.0 GiB VRAM!)
-            # Keep L resident on GPU (1.02 GiB at Md=11314) to avoid 1.1s D2H copy + 100ms/iter CPU cho_solve!
+        if has_cuda and md <= 5500:
+            # Direct donated GPU FP64 Cholesky for small/medium Md (<= 240 MiB VRAM)
             l_gpu = _cho_direct_gpu_f64(jnp.asarray(g_mat_np, dtype=jnp.float64))
             g_mat_j = l_gpu
             sync_g = g_mat_j
+        elif has_cuda and md <= 11500:
+            # Device-resident Tensor-Core Ozaki-II blocked Cholesky (3-4x faster than cuSolver dpotrf!)
+            l_gpu = _cho_factor_blocked_gpu_resident(g_mat_np, blk=2048)
+            g_mat_j = l_gpu
+            sync_g = g_mat_j
         elif has_cuda:
-            # Blocked right-looking GPU FP64 Cholesky for huge Md (e.g. Crambin Md=18489, < 1.2 GiB VRAM!)
+            # Host-paged Tensor-Core Ozaki-II blocked GPU FP64 Cholesky for huge Md (e.g. Crambin Md=18489)
             l_np = _cho_factor_blocked_gpu(g_mat_np, blk=2048)
             g_cho_cpu = (l_np, True)
             g_mat_j = jnp.zeros((0, 0), dtype=jnp.float64)

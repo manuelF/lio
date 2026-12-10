@@ -1413,10 +1413,46 @@ def launch_1e_and_coulomb_fused_gpu(
         _EVAL_JIT_CACHE[id(topo)] = fn
 
     if topo.cuda_flat is not None:
+        rqm_j = jnp.asarray(rqm, dtype=jnp.float64)
+        iz_j = jnp.asarray(iz, dtype=jnp.float64)
+        fmm_part = None
+        if rmm is not None and pc_mm is not None and len(pc_mm) >= 4096:
+            from .fmm_mm import build_mm_fmm_partition
+
+            ao_flat = topo.cuda_flat[:10]
+            fmm_part = build_mm_fmm_partition(
+                rqm, rmm, pc_mm, ao_flat[0], ao_flat[1], ao_flat[7], ao_flat[8],
+                atmin=ao_basis.atmin,
+            )
+        if fmm_part is not None:
+            from .cuda_ffi import eval_vmm_fmm_far_cuda
+            from .fmm_mm import compute_ens_far_np
+
+            _, rmm_flat, q_flat, _ = pack_mm_flat(fmm_part.rmm_near, fmm_part.qmm_near)
+            outputs = fn(rqm_j, iz_j, rmm_flat, q_flat, float(rmax))
+            ht_far_j = eval_vmm_fmm_far_cuda(
+                rqm_j,
+                jnp.asarray(fmm_part.rmm_far, dtype=jnp.float64),
+                jnp.asarray(fmm_part.qmm_far, dtype=jnp.float64),
+                fmm_part.cell_centers_j,
+                fmm_part.grid_to_cell_j,
+                *topo.cuda_flat[:10],
+                m_funcs=topo.m,
+                mm=topo.mm,
+                normalize=topo.normalize,
+                rmax=float(rmax),
+                qmin=fmm_part.qmin,
+                inv_h=fmm_part.inv_h,
+                grid_shape=fmm_part.grid_shape,
+            )
+            ens_far = compute_ens_far_np(iz, rqm, fmm_part.rmm_far, fmm_part.qmm_far)
+            enuc_j, ens_j, s_j, h_gas_j, h_tot_j, g_mat_j, g_inv_j, cool_d_j = outputs
+            return topo, (enuc_j, ens_j + jnp.asarray(ens_far, dtype=jnp.float64), s_j, h_gas_j, h_tot_j + ht_far_j, g_mat_j, g_inv_j, cool_d_j)
+
         _, rmm_flat, q_flat, _ = pack_mm_flat(rmm, pc_mm)
         outputs = fn(
-            jnp.asarray(rqm, dtype=jnp.float64),
-            jnp.asarray(iz, dtype=jnp.float64),
+            rqm_j,
+            iz_j,
             rmm_flat,
             q_flat,
             float(rmax),
@@ -1516,15 +1552,59 @@ def eval_nonxc_forces_fused_gpu(
         _FORCES_JIT_CACHE[id(topo)] = fn
 
     if topo.cuda_flat is not None:
+        rqm_j = jnp.asarray(rqm, dtype=jnp.float64)
+        iz_j = jnp.asarray(iz, dtype=jnp.float64)
+        rho_j = jnp.asarray(rho_tot, dtype=jnp.float64)
+        neg_w_j = jnp.asarray(neg_w, dtype=jnp.float64)
+        af_j = jnp.asarray(af, dtype=jnp.float64)
+        fmm_part = None
+        if rmm is not None and pc_mm is not None and len(pc_mm) >= 4096:
+            from .fmm_mm import build_mm_fmm_partition
+
+            ao_flat = topo.cuda_flat[:10]
+            fmm_part = build_mm_fmm_partition(
+                rqm, rmm, pc_mm, ao_flat[0], ao_flat[1], ao_flat[7], ao_flat[8],
+                atmin=ao_basis.atmin,
+            )
+        if fmm_part is not None:
+            from .cuda_ffi import eval_frc_vmm_fmm_far_cuda
+
+            _, rmm_near_flat, q_near_flat, n_near = pack_mm_flat(fmm_part.rmm_near, fmm_part.qmm_near)
+            dqm_near_j, dcl_near_flat_j = fn(
+                rqm_j, iz_j, rmm_near_flat, q_near_flat, rho_j, neg_w_j, af_j, float(rmax),
+            )
+            dqm_far_j, dcl_far_j = eval_frc_vmm_fmm_far_cuda(
+                rqm_j,
+                iz_j,
+                jnp.asarray(fmm_part.rmm_far, dtype=jnp.float64),
+                jnp.asarray(fmm_part.qmm_far, dtype=jnp.float64),
+                rho_j,
+                fmm_part.cell_centers_j,
+                fmm_part.grid_to_cell_j,
+                *topo.cuda_flat[:10],
+                m_funcs=topo.m,
+                normalize=topo.normalize,
+                qmin=fmm_part.qmin,
+                inv_h=fmm_part.inv_h,
+                grid_shape=fmm_part.grid_shape,
+            )
+            dqm_np, dcl_near_np, dcl_far_np = jax.device_get((dqm_near_j + dqm_far_j, dcl_near_flat_j, dcl_far_j))
+            assert pc_mm is not None
+            dcl_full = np.empty((len(pc_mm), 3), dtype=np.float64)
+            if n_near > 0:
+                dcl_full[fmm_part.near_idx] = np.asarray(dcl_near_np, dtype=np.float64)[:n_near]
+            dcl_full[fmm_part.far_idx] = np.asarray(dcl_far_np, dtype=np.float64)
+            return np.array(dqm_np, dtype=np.float64, copy=True), dcl_full
+
         has_mm, rmm_flat, q_flat, nsol = pack_mm_flat(rmm, pc_mm)
         dqm_j, dcl_flat_j = fn(
-            jnp.asarray(rqm, dtype=jnp.float64),
-            jnp.asarray(iz, dtype=jnp.float64),
+            rqm_j,
+            iz_j,
             rmm_flat,
             q_flat,
-            jnp.asarray(rho_tot, dtype=jnp.float64),
-            jnp.asarray(neg_w, dtype=jnp.float64),
-            jnp.asarray(af, dtype=jnp.float64),
+            rho_j,
+            neg_w_j,
+            af_j,
             float(rmax),
         )
         if has_mm:

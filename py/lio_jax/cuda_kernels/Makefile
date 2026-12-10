@@ -22,7 +22,7 @@ OBJS      := $(SRCS:.cu=.o)
 
 all: $(TARGET)
 
-%.o: %.cu lio_boys_hermite.cuh lio_boys_tables.cuh
+%.o: %.cu lio_boys_hermite.cuh lio_boys_tables.cuh lio_fmm_mm.cuh
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(TARGET): $(OBJS)

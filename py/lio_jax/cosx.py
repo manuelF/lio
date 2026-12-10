@@ -32,9 +32,19 @@ from .grid import RM2T_ANGSTROM, build_lebedev_grid, _orbit_a6, _orbit_b12, _orb
 
 
 COSX_CHUNK_PTS = 4096
-COSX_FRC_CHUNK_PTS = 2048
+COSX_FRC_CHUNK_PTS = 4096
 COSX_BECKE_BLK = 256
 COSX_BECKE_KNEAR = 48
+
+
+@dataclass(eq=False)
+class CosxCoarseGrid:
+    """Compact GridX1 coarse quadrature (Lebedev-26) for early hybrid SCF iterations."""
+
+    n_pts: int
+    t_mat_j: jax.Array                        # (m, m) float64 = S @ N_coarse^{-1}
+    pts_chunks_j: tuple[jax.Array, ...]       # each (COSX_CHUNK_PTS, 3) float64
+    w_chunks_j: tuple[jax.Array, ...]         # each (COSX_CHUNK_PTS,) float64
 
 
 @dataclass(eq=False)
@@ -51,7 +61,18 @@ class CosxData:
     s_mat_j: jax.Array                        # (m, m) float64
     n_inv_j: jax.Array                        # (m, m) float64
     t_mat_j: jax.Array                        # (m, m) float64 = S @ N^{-1}
-    ao_pairs_gpu: tuple[jax.Array, ...]       # 10 CSR arrays (sh_row_ptr..pr_cacb)
+    # Precomputed geometry-only COSX v2 CSR arrays (bra shells sorted by la=0,1,2)
+    sh_seg_ptr_j: jax.Array                   # (n_sh, 4) int32 [lb0, lb1, lb2, end]
+    sh_at_a_j: jax.Array                      # (n_sh,) int32
+    sh_fa0_j: jax.Array                       # (n_sh,) int32
+    pr_fb0_j: jax.Array                       # (n_pairs,) int32
+    pr_p4_j: jax.Array                        # (n_pairs, 4) float32 (px, py, pz, p_eval)
+    pr_a4_j: jax.Array                        # (n_pairs, 4) float32 (pax, pay, paz, pref)
+    pr_b4_j: jax.Array                        # (n_pairs, 4) float32 (pbx, pby, pbz, i2p)
+    pr_al_j: jax.Array                        # (n_pairs,) float32
+    n_sh_s: int
+    n_sh_p: int
+    n_sh_d: int
     # Basis shell/function metadata on GPU for fast chunked Phi & grad Phi evaluation
     sh_ctr_j: jax.Array                       # (n_sh, 3) float32
     sh_exp_j: jax.Array                       # (n_sh, max_prim) float32
@@ -68,6 +89,7 @@ class CosxData:
     w_chunks_j: tuple[jax.Array, ...]         # each (COSX_CHUNK_PTS,) float64 (0 on pad)
     w0_chunks_j: tuple[jax.Array, ...]        # each (COSX_CHUNK_PTS,) float64 raw radial*ang weight (0 on pad)
     atom_chunks_j: tuple[jax.Array, ...]      # each (COSX_CHUNK_PTS,) int32 (-1 on pad)
+    coarse_grid: CosxCoarseGrid | None = None
 
 
 @partial(jax.jit, static_argnames=("need_grad",))
@@ -341,9 +363,15 @@ def _build_lebedev_26() -> tuple[np.ndarray, np.ndarray]:
 def build_cosx_csr_pairs_cuda(
     ao_basis: BasisSetData,
     rqm: np.ndarray,
+    *,
+    omega: float = 0.0,
     rmax: float = 16.0,
-) -> tuple[jax.Array, ...]:
-    """Build directed CSR AO primitive pair table indexed by bra shell `sh_a` for zero-atomic COSX."""
+) -> tuple[
+    jax.Array, jax.Array, jax.Array, jax.Array,
+    jax.Array, jax.Array, jax.Array, jax.Array,
+    int, int, int,
+]:
+    """Build geometry-precomputed, LA/LB-partitioned CSR AO pair tables for zero-spill COSX v2."""
     from .integrals import build_screened_ao_pairs_cuda
 
     (
@@ -351,32 +379,39 @@ def build_cosx_csr_pairs_cuda(
     ) = [np.asarray(x) for x in jax.device_get(build_screened_ao_pairs_cuda(ao_basis, rqm, rmax=rmax))]
 
     n_sh = ao_basis.num_shells
-    sh_at_a = ao_basis.shell_atom.astype(np.int32)
-    sh_la = ao_basis.shell_l.astype(np.int32)
-    sh_fa0 = ao_basis.shell_func_start.astype(np.int32)
+    orig_sh_la = ao_basis.shell_l.astype(np.int32)
+    sh_order = np.argsort(orig_sh_la, kind="stable").astype(np.int32)
+    n_sh_s = int(np.sum(orig_sh_la == 0))
+    n_sh_p = int(np.sum(orig_sh_la == 1))
+    n_sh_d = int(np.sum(orig_sh_la == 2))
 
-    fa0_to_sh = np.full(ao_basis.num_functions, -1, dtype=np.int32)
-    fa0_to_sh[sh_fa0] = np.arange(n_sh, dtype=np.int32)
+    sh_at_a = ao_basis.shell_atom[sh_order].astype(np.int32)
+    sh_fa0 = ao_basis.shell_func_start[sh_order].astype(np.int32)
+
+    fa0_to_new_sh = np.full(ao_basis.num_functions, -1, dtype=np.int32)
+    fa0_to_new_sh[sh_fa0] = np.arange(n_sh, dtype=np.int32)
 
     if len(u_fa0) == 0:
         return (
-            jnp.zeros((n_sh + 1,), dtype=jnp.int32),
+            jnp.zeros((n_sh, 4), dtype=jnp.int32),
             jnp.asarray(sh_at_a, dtype=jnp.int32),
-            jnp.asarray(sh_la, dtype=jnp.int32),
             jnp.asarray(sh_fa0, dtype=jnp.int32),
             jnp.zeros((0,), dtype=jnp.int32),
-            jnp.zeros((0,), dtype=jnp.int32),
-            jnp.zeros((0,), dtype=jnp.int32),
-            jnp.zeros((0,), dtype=jnp.float64),
-            jnp.zeros((0,), dtype=jnp.float64),
-            jnp.zeros((0,), dtype=jnp.float64),
+            jnp.zeros((0, 4), dtype=jnp.float32),
+            jnp.zeros((0, 4), dtype=jnp.float32),
+            jnp.zeros((0, 4), dtype=jnp.float32),
+            jnp.zeros((0,), dtype=jnp.float32),
+            n_sh_s,
+            n_sh_p,
+            n_sh_d,
         )
 
-    sha_f = fa0_to_sh[u_fa0]
-    shb_f = fa0_to_sh[u_fb0]
+    sha_f = fa0_to_new_sh[u_fa0]
+    shb_f = fa0_to_new_sh[u_fb0]
     off_mask = sha_f != shb_f
 
     dir_sha = np.concatenate([sha_f, shb_f[off_mask]])
+    dir_at_a = np.concatenate([u_at_a, u_at_b[off_mask]]).astype(np.int32)
     dir_at_b = np.concatenate([u_at_b, u_at_a[off_mask]]).astype(np.int32)
     dir_lb = np.concatenate([u_lb, u_la[off_mask]]).astype(np.int32)
     dir_fb0 = np.concatenate([u_fb0, u_fa0[off_mask]]).astype(np.int32)
@@ -384,23 +419,91 @@ def build_cosx_csr_pairs_cuda(
     dir_be = np.concatenate([u_be, u_al[off_mask]]).astype(np.float64)
     dir_cacb = np.concatenate([u_cacb, u_cacb[off_mask]]).astype(np.float64)
 
+    # Precompute exact FP64 Gaussian product geometry ONCE per geometry & prune dead pairs
+    p = dir_al + dir_be
+    inv_p = 1.0 / p
+    ra = rqm[dir_at_a]
+    rb = rqm[dir_at_b]
+    diff = ra - rb
+    mu_d2 = (dir_al * dir_be * inv_p) * np.sum(diff * diff, axis=1)
+    keep = (dir_cacb != 0.0) & (mu_d2 < 36.0)
+
+    dir_sha = dir_sha[keep]
+    dir_lb = dir_lb[keep]
+    dir_fb0 = dir_fb0[keep]
+    dir_al = dir_al[keep]
+    dir_be = dir_be[keep]
+    dir_cacb = dir_cacb[keep]
+    p = p[keep]
+    inv_p = inv_p[keep]
+    ra = ra[keep]
+    rb = rb[keep]
+    mu_d2 = mu_d2[keep]
+
     order = np.lexsort((dir_fb0, dir_lb, dir_sha))
     dir_sha = dir_sha[order]
-    counts = np.bincount(dir_sha, minlength=n_sh).astype(np.int32)
-    sh_row_ptr = np.zeros(n_sh + 1, dtype=np.int32)
-    np.cumsum(counts, out=sh_row_ptr[1:])
+    dir_lb = dir_lb[order]
+    dir_fb0 = dir_fb0[order]
+    dir_al = dir_al[order]
+    dir_be = dir_be[order]
+    dir_cacb = dir_cacb[order]
+    p = p[order]
+    inv_p = inv_p[order]
+    ra = ra[order]
+    rb = rb[order]
+    mu_d2 = mu_d2[order]
+
+    # Build (n_sh, 4) segment pointers: [start_lb0, start_lb1, start_lb2, end]
+    key3 = dir_sha * 3 + dir_lb
+    seg_counts = np.bincount(key3, minlength=n_sh * 3).astype(np.int32)
+    seg_cum = np.zeros(n_sh * 3 + 1, dtype=np.int32)
+    np.cumsum(seg_counts, out=seg_cum[1:])
+    sh_seg_ptr = np.empty((n_sh, 4), dtype=np.int32)
+    sh_seg_ptr[:, 0] = seg_cum[0 : 3 * n_sh : 3]
+    sh_seg_ptr[:, 1] = seg_cum[1 : 3 * n_sh : 3]
+    sh_seg_ptr[:, 2] = seg_cum[2 : 3 * n_sh : 3]
+    sh_seg_ptr[:, 3] = seg_cum[3 : 3 * n_sh + 1 : 3]
+
+    if omega > 0.0:
+        w2 = float(omega) * float(omega)
+        frac = w2 / (p + w2)
+        p_eval = p * frac
+        theta = np.sqrt(frac)
+    else:
+        p_eval = p
+        theta = np.ones_like(p)
+
+    pref = dir_cacb * np.exp(-mu_d2) * (2.0 * PI * inv_p) * theta
+    p_pos = (dir_al[:, None] * ra + dir_be[:, None] * rb) * inv_p[:, None]
+    pa = p_pos - ra
+    pb = p_pos - rb
+    i2p = 0.5 * inv_p
+
+    n_pairs = len(dir_fb0)
+    pr_p4 = np.empty((n_pairs, 4), dtype=np.float32)
+    pr_p4[:, :3] = p_pos.astype(np.float32)
+    pr_p4[:, 3] = p_eval.astype(np.float32)
+
+    pr_a4 = np.empty((n_pairs, 4), dtype=np.float32)
+    pr_a4[:, :3] = pa.astype(np.float32)
+    pr_a4[:, 3] = pref.astype(np.float32)
+
+    pr_b4 = np.empty((n_pairs, 4), dtype=np.float32)
+    pr_b4[:, :3] = pb.astype(np.float32)
+    pr_b4[:, 3] = i2p.astype(np.float32)
 
     return (
-        jnp.asarray(sh_row_ptr, dtype=jnp.int32),
+        jnp.asarray(sh_seg_ptr, dtype=jnp.int32),
         jnp.asarray(sh_at_a, dtype=jnp.int32),
-        jnp.asarray(sh_la, dtype=jnp.int32),
         jnp.asarray(sh_fa0, dtype=jnp.int32),
-        jnp.asarray(dir_at_b[order], dtype=jnp.int32),
-        jnp.asarray(dir_lb[order], dtype=jnp.int32),
-        jnp.asarray(dir_fb0[order], dtype=jnp.int32),
-        jnp.asarray(dir_al[order], dtype=jnp.float64),
-        jnp.asarray(dir_be[order], dtype=jnp.float64),
-        jnp.asarray(dir_cacb[order], dtype=jnp.float64),
+        jnp.asarray(dir_fb0, dtype=jnp.int32),
+        jnp.asarray(pr_p4, dtype=jnp.float32),
+        jnp.asarray(pr_a4, dtype=jnp.float32),
+        jnp.asarray(pr_b4, dtype=jnp.float32),
+        jnp.asarray(dir_al.astype(np.float32), dtype=jnp.float32),
+        n_sh_s,
+        n_sh_p,
+        n_sh_d,
     )
 
 
@@ -417,8 +520,8 @@ def _build_cosx_grid_points(
     """Build compact 3D-Morton-sorted COSX grid `(pts, w_tot, w0_raw, home_atom)` with exact Top-48 Becke."""
     natom = len(iz)
     rm_atom = np.array([RM2T_ANGSTROM[int(z)] / (2.0 * BOHR) for z in iz], dtype=np.float64)
-    e_ang50, w_ang50 = build_lebedev_grid(n_ang)
     e_ang26, w_ang26 = _build_lebedev_26()
+    e_ang50, w_ang50 = (e_ang26, w_ang26) if n_ang <= 26 else build_lebedev_grid(n_ang)
 
     pts_list: list[np.ndarray] = []
     w0_list: list[np.ndarray] = []
@@ -516,31 +619,34 @@ def build_cosx_data(
         w0_np = np.zeros_like(w_np)
     n_pts = len(w_np)
 
-    # Pack into fixed-size COSX_CHUNK_PTS chunks (edge-padded coordinates keep bounding boxes tight!)
-    n_chunks = max(1, (n_pts + COSX_CHUNK_PTS - 1) // COSX_CHUNK_PTS)
-    pts_chunks: list[jax.Array] = []
-    w_chunks: list[jax.Array] = []
-    w0_chunks: list[jax.Array] = []
-    at_chunks: list[jax.Array] = []
-    for c in range(n_chunks):
-        s0 = c * COSX_CHUNK_PTS
-        s1 = min(n_pts, s0 + COSX_CHUNK_PTS)
-        nc = s1 - s0
-        p_buf = np.zeros((COSX_CHUNK_PTS, 3), dtype=np.float64)
-        w_buf = np.zeros((COSX_CHUNK_PTS,), dtype=np.float64)
-        w0_buf = np.zeros((COSX_CHUNK_PTS,), dtype=np.float64)
-        a_buf = np.full((COSX_CHUNK_PTS,), -1, dtype=np.int32)
-        if nc > 0:
-            p_buf[:nc] = pts_np[s0:s1]
-            if nc < COSX_CHUNK_PTS:
-                p_buf[nc:] = pts_np[s1 - 1]
-            w_buf[:nc] = w_np[s0:s1]
-            w0_buf[:nc] = w0_np[s0:s1]
-            a_buf[:nc] = at_np[s0:s1]
-        pts_chunks.append(jnp.asarray(p_buf, dtype=jnp.float64))
-        w_chunks.append(jnp.asarray(w_buf, dtype=jnp.float64))
-        w0_chunks.append(jnp.asarray(w0_buf, dtype=jnp.float64))
-        at_chunks.append(jnp.asarray(a_buf, dtype=jnp.int32))
+    def _pack_chunks(
+        pts_a: np.ndarray, w_a: np.ndarray, w0_a: np.ndarray, at_a: np.ndarray
+    ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...], tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+        n_p = len(w_a)
+        n_ch = max(1, (n_p + COSX_CHUNK_PTS - 1) // COSX_CHUNK_PTS)
+        pc, wc, w0c, ac = [], [], [], []
+        for ci in range(n_ch):
+            s0 = ci * COSX_CHUNK_PTS
+            s1 = min(n_p, s0 + COSX_CHUNK_PTS)
+            nc = s1 - s0
+            p_buf = np.zeros((COSX_CHUNK_PTS, 3), dtype=np.float64)
+            w_buf = np.zeros((COSX_CHUNK_PTS,), dtype=np.float64)
+            w0_buf = np.zeros((COSX_CHUNK_PTS,), dtype=np.float64)
+            a_buf = np.full((COSX_CHUNK_PTS,), -1, dtype=np.int32)
+            if nc > 0:
+                p_buf[:nc] = pts_a[s0:s1]
+                if nc < COSX_CHUNK_PTS:
+                    p_buf[nc:] = pts_a[s1 - 1]
+                w_buf[:nc] = w_a[s0:s1]
+                w0_buf[:nc] = w0_a[s0:s1]
+                a_buf[:nc] = at_a[s0:s1]
+            pc.append(jnp.asarray(p_buf, dtype=jnp.float64))
+            wc.append(jnp.asarray(w_buf, dtype=jnp.float64))
+            w0c.append(jnp.asarray(w0_buf, dtype=jnp.float64))
+            ac.append(jnp.asarray(a_buf, dtype=jnp.int32))
+        return tuple(pc), tuple(wc), tuple(w0c), tuple(ac)
+
+    pts_chunks, w_chunks, w0_chunks, at_chunks = _pack_chunks(pts_np, w_np, w0_np, at_np)
 
     # Basis metadata on GPU
     sh_ctr_j = jnp.asarray(rqm[ao_basis.shell_atom], dtype=jnp.float32)
@@ -555,29 +661,59 @@ def build_cosx_data(
     fn_sc_j = jnp.asarray(fn_sc_np, dtype=jnp.float32)
     fn_atom_j = jnp.asarray(ao_basis.func_atom, dtype=jnp.int32)
 
-    # Assemble exact numerical overlap matrix N = Phi^T W Phi in FP64
-    n_acc = jnp.zeros((m, m), dtype=jnp.float64)
-    for p_c, w_c in zip(pts_chunks, w_chunks, strict=True):
-        phi_c, _, _, _ = _eval_ao_phi_chunk_gpu(
-            p_c, sh_ctr_j, sh_exp_j, sh_cof_j, fn_sh_j, fn_ctr_j, fn_px_j, fn_py_j, fn_pz_j, fn_sc_j,
-            need_grad=False,
-        )
-        n_acc = _accum_overlap_chunk_gpu(n_acc, phi_c, w_c)
-
-    n_np = np.asarray(jax.device_get(n_acc), dtype=np.float64)
-    n_np = 0.5 * (n_np + n_np.T)
-    try:
-        l_n = cho_factor(n_np, lower=True, check_finite=False)
-        n_inv_np = cho_solve(l_n, np.eye(m, dtype=np.float64), check_finite=False)
-    except np.linalg.LinAlgError:
-        ev, ec = np.linalg.eigh(n_np)
-        inv_ev = np.where(ev > 1.0e-12, 1.0 / np.maximum(ev, 1.0e-12), 0.0)
-        n_inv_np = (ec * inv_ev[None, :]) @ ec.T
-    n_inv_np = 0.5 * (n_inv_np + n_inv_np.T)
     s_sym = 0.5 * (np.asarray(s_mat, dtype=np.float64) + np.asarray(s_mat, dtype=np.float64).T)
-    t_mat_np = s_sym @ n_inv_np
 
-    ao_pairs = ao_pairs_reuse if ao_pairs_reuse is not None else build_cosx_csr_pairs_cuda(ao_basis, rqm, rmax=rmax)
+    def _fit_overlap_matrix(
+        p_ch: tuple[jax.Array, ...], w_ch: tuple[jax.Array, ...]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        n_acc = jnp.zeros((m, m), dtype=jnp.float64)
+        for p_c, w_c in zip(p_ch, w_ch, strict=True):
+            phi_c, _, _, _ = _eval_ao_phi_chunk_gpu(
+                p_c, sh_ctr_j, sh_exp_j, sh_cof_j, fn_sh_j, fn_ctr_j, fn_px_j, fn_py_j, fn_pz_j, fn_sc_j,
+                need_grad=False,
+            )
+            n_acc = _accum_overlap_chunk_gpu(n_acc, phi_c, w_c)
+        n_np = np.asarray(jax.device_get(n_acc), dtype=np.float64)
+        n_np = 0.5 * (n_np + n_np.T)
+        try:
+            l_n = cho_factor(n_np, lower=True, check_finite=False)
+            n_inv = cho_solve(l_n, np.eye(m, dtype=np.float64), check_finite=False)
+        except np.linalg.LinAlgError:
+            ev, ec = np.linalg.eigh(n_np)
+            inv_ev = np.where(ev > 1.0e-12, 1.0 / np.maximum(ev, 1.0e-12), 0.0)
+            n_inv = (ec * inv_ev[None, :]) @ ec.T
+        n_inv = 0.5 * (n_inv + n_inv.T)
+        return n_inv, s_sym @ n_inv
+
+    n_inv_np, t_mat_np = _fit_overlap_matrix(pts_chunks, w_chunks)
+
+    # Lightweight coarse GridX1 (Lebedev-26, ~2.2x fewer pts) for early SCF iterations on large molecules
+    coarse_grid: CosxCoarseGrid | None = None
+    if m >= 512:
+        pts_c1, w_c1, w0_c1, at_c1 = _build_cosx_grid_points(
+            iz, rqm, ao_basis, nr_h=12, nr_heavy=14, n_ang=26
+        )
+        pc1, wc1, _, _ = _pack_chunks(pts_c1, w_c1, w0_c1, at_c1)
+        _, t_c1_np = _fit_overlap_matrix(pc1, wc1)
+        coarse_grid = CosxCoarseGrid(
+            n_pts=len(w_c1),
+            t_mat_j=jnp.asarray(t_c1_np, dtype=jnp.float64),
+            pts_chunks_j=pc1,
+            w_chunks_j=wc1,
+        )
+
+    if ao_pairs_reuse is not None:
+        (
+            sh_seg_ptr_j, sh_at_a_j, sh_fa0_j, pr_fb0_j,
+            pr_p4_j, pr_a4_j, pr_b4_j, pr_al_j,
+            n_sh_s, n_sh_p, n_sh_d,
+        ) = ao_pairs_reuse  # type: ignore[misc]
+    else:
+        (
+            sh_seg_ptr_j, sh_at_a_j, sh_fa0_j, pr_fb0_j,
+            pr_p4_j, pr_a4_j, pr_b4_j, pr_al_j,
+            n_sh_s, n_sh_p, n_sh_d,
+        ) = build_cosx_csr_pairs_cuda(ao_basis, rqm, omega=omega, rmax=rmax)
 
     return CosxData(
         m=m,
@@ -590,7 +726,17 @@ def build_cosx_data(
         s_mat_j=jnp.asarray(s_sym, dtype=jnp.float64),
         n_inv_j=jnp.asarray(n_inv_np, dtype=jnp.float64),
         t_mat_j=jnp.asarray(t_mat_np, dtype=jnp.float64),
-        ao_pairs_gpu=ao_pairs,
+        sh_seg_ptr_j=sh_seg_ptr_j,
+        sh_at_a_j=sh_at_a_j,
+        sh_fa0_j=sh_fa0_j,
+        pr_fb0_j=pr_fb0_j,
+        pr_p4_j=pr_p4_j,
+        pr_a4_j=pr_a4_j,
+        pr_b4_j=pr_b4_j,
+        pr_al_j=pr_al_j,
+        n_sh_s=n_sh_s,
+        n_sh_p=n_sh_p,
+        n_sh_d=n_sh_d,
         sh_ctr_j=sh_ctr_j,
         sh_exp_j=sh_exp_j,
         sh_cof_j=sh_cof_j,
@@ -601,10 +747,11 @@ def build_cosx_data(
         fn_pz_j=fn_pz_j,
         fn_sc_j=fn_sc_j,
         fn_atom_j=fn_atom_j,
-        pts_chunks_j=tuple(pts_chunks),
-        w_chunks_j=tuple(w_chunks),
-        w0_chunks_j=tuple(w0_chunks),
-        atom_chunks_j=tuple(at_chunks),
+        pts_chunks_j=pts_chunks,
+        w_chunks_j=w_chunks,
+        w0_chunks_j=w0_chunks,
+        atom_chunks_j=at_chunks,
+        coarse_grid=coarse_grid,
     )
 
 
@@ -612,6 +759,8 @@ def evaluate_cosx_exchange(
     cosx: CosxData,
     rho_a: jax.Array | np.ndarray,
     rho_b: jax.Array | np.ndarray | None = None,
+    *,
+    use_coarse: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Compute symmetric overlap-fitted COSX exchange `K[rho_a]` (or `(K[rho_a], K[rho_b])`) in FP64."""
     ra32 = jnp.asarray(rho_a, dtype=jnp.float32)
@@ -623,8 +772,17 @@ def evaluate_cosx_exchange(
         d_stack = jnp.stack([ra32, rb32], axis=0)
         n_spins = 2
 
+    if use_coarse and cosx.coarse_grid is not None:
+        pts_chunks = cosx.coarse_grid.pts_chunks_j
+        w_chunks = cosx.coarse_grid.w_chunks_j
+        t_mat_j = cosx.coarse_grid.t_mat_j
+    else:
+        pts_chunks = cosx.pts_chunks_j
+        w_chunks = cosx.w_chunks_j
+        t_mat_j = cosx.t_mat_j
+
     u_acc = jnp.zeros((n_spins, cosx.m, cosx.m), dtype=jnp.float64)
-    for pts_c, w_c in zip(cosx.pts_chunks_j, cosx.w_chunks_j, strict=True):
+    for pts_c, w_c in zip(pts_chunks, w_chunks, strict=True):
         phi_c, _, _, _ = _eval_ao_phi_chunk_gpu(
             pts_c,
             cosx.sh_ctr_j, cosx.sh_exp_j, cosx.sh_cof_j,
@@ -633,15 +791,56 @@ def evaluate_cosx_exchange(
         )
         f_mat, f_max_blk = _cosx_prep_f_chunk_gpu(phi_c, d_stack)
         g_mat = eval_cosx_gmat_cuda(
-            cosx.rqm_j, pts_c, f_mat, f_max_blk, *cosx.ao_pairs_gpu,
-            m_funcs=cosx.m, normalize=cosx.normalize, omega=cosx.omega,
+            pts_c, f_mat, f_max_blk,
+            cosx.sh_seg_ptr_j, cosx.sh_fa0_j,
+            cosx.pr_fb0_j, cosx.pr_p4_j, cosx.pr_a4_j, cosx.pr_b4_j,
+            m_funcs=cosx.m, normalize=cosx.normalize,
+            n_sh_s=cosx.n_sh_s, n_sh_p=cosx.n_sh_p, n_sh_d=cosx.n_sh_d,
         )
         u_acc = _cosx_accum_u_chunk_gpu(u_acc, phi_c, w_c, g_mat)
 
-    k_sym = _cosx_finish_k_gpu(cosx.t_mat_j, u_acc)
+    k_sym = _cosx_finish_k_gpu(t_mat_j, u_acc)
     if rho_b is None:
         return k_sym[0]
     return k_sym[0], k_sym[1]
+
+
+def evaluate_cosx_exchange_incremental(
+    cosx: CosxData,
+    rho_a: jax.Array,
+    rho_b: jax.Array | None = None,
+    *,
+    use_coarse: bool = False,
+    inc_state: tuple[jax.Array, jax.Array | None, jax.Array, jax.Array | None] | None = None,
+) -> tuple[
+    jax.Array,
+    jax.Array | None,
+    tuple[jax.Array, jax.Array | None, jax.Array, jax.Array | None],
+]:
+    """Incremental COSX exchange `K[P_k] = K[P_{k-1}] + K[dP]` exploiting `f_max_blk` sparsity."""
+    ra64 = jnp.asarray(rho_a, dtype=jnp.float64)
+    rb64 = jnp.asarray(rho_b, dtype=jnp.float64) if rho_b is not None else None
+    if inc_state is not None:
+        prev_ra, prev_rb, prev_ka, prev_kb = inc_state
+        dra = ra64 - prev_ra
+        if rb64 is None:
+            dka = evaluate_cosx_exchange(cosx, dra, None, use_coarse=use_coarse)
+            assert isinstance(dka, jax.Array)
+            ka = prev_ka + dka
+            return ka, None, (ra64, None, ka, None)
+        assert prev_rb is not None and prev_kb is not None
+        drb = rb64 - prev_rb
+        dka, dkb = evaluate_cosx_exchange(cosx, dra, drb, use_coarse=use_coarse)
+        ka = prev_ka + dka
+        kb = prev_kb + dkb
+        return ka, kb, (ra64, rb64, ka, kb)
+
+    if rb64 is None:
+        ka = evaluate_cosx_exchange(cosx, ra64, None, use_coarse=use_coarse)
+        assert isinstance(ka, jax.Array)
+        return ka, None, (ra64, None, ka, None)
+    ka, kb = evaluate_cosx_exchange(cosx, ra64, rb64, use_coarse=use_coarse)
+    return ka, kb, (ra64, rb64, ka, kb)
 
 
 def compute_cosx_forces(
@@ -704,8 +903,11 @@ def compute_cosx_forces(
                 ff_mat, ff_max_blk = _cosx_prep_f_chunk_gpu(phi_c, pair_stack)
                 # Compute G and G_tilde simultaneously in ONE CUDA launch (n_spins=2)!
                 gg_mat = eval_cosx_gmat_cuda(
-                    cosx.rqm_j, pts_c, ff_mat, ff_max_blk, *cosx.ao_pairs_gpu,
-                    m_funcs=cosx.m, normalize=cosx.normalize, omega=cosx.omega,
+                    pts_c, ff_mat, ff_max_blk,
+                    cosx.sh_seg_ptr_j, cosx.sh_fa0_j,
+                    cosx.pr_fb0_j, cosx.pr_p4_j, cosx.pr_a4_j, cosx.pr_b4_j,
+                    m_funcs=cosx.m, normalize=cosx.normalize,
+                    n_sh_s=cosx.n_sh_s, n_sh_p=cosx.n_sh_p, n_sh_d=cosx.n_sh_d,
                 )
                 g_c = gg_mat[0:1]    # (1, M, P)
                 gt_c = gg_mat[1:2]   # (1, M, P)
@@ -738,8 +940,12 @@ def compute_cosx_forces(
                 (1, 0),
             )  # (n_blk_sub, M)
             grad_acc = grad_acc + eval_cosx_forces_cuda(
-                cosx.rqm_j, pts_c, (-c_s) * w_c, at_c, f_all, ft_all, f_max_blk_frc, *cosx.ao_pairs_gpu,
-                m_funcs=cosx.m, normalize=cosx.normalize, include_grid_shift=include_grid_shift, omega=cosx.omega,
+                pts_c, (-c_s) * w_c, at_c, f_all, ft_all, f_max_blk_frc,
+                cosx.sh_seg_ptr_j, cosx.sh_at_a_j, cosx.sh_fa0_j,
+                cosx.pr_fb0_j, cosx.pr_p4_j, cosx.pr_a4_j, cosx.pr_b4_j, cosx.pr_al_j,
+                natom=cosx.natom, m_funcs=cosx.m, normalize=cosx.normalize,
+                include_grid_shift=include_grid_shift,
+                n_sh_s=cosx.n_sh_s, n_sh_p=cosx.n_sh_p, n_sh_d=cosx.n_sh_d,
             )
 
     # Assemble W_S^cosx (dE_x/dS) and M_N (dE_x/dN via N = Phi^T W Phi)

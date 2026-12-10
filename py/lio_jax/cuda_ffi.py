@@ -49,6 +49,8 @@ def cuda_ffi_available() -> bool:
                 ("lio_eval_2c_metric_strip_f64", "LioEval2cMetricStripF64"),
                 ("lio_cosx_gmat_f32", "LioCosxGMatF32"),
                 ("lio_cosx_forces_f64", "LioCosxForcesF64"),
+                ("lio_vmm_fmm_far_f64", "LioVmmFmmFarF64"),
+                ("lio_frc_vmm_fmm_far_f64", "LioFrcVmmFmmFarF64"),
                 ("lio_sym_eigh_small_f64", "LioSymEighSmallF64"),
                 ("lio_sym_eigh_warm_f64", "LioSymEighWarmF64"),
             ):
@@ -509,6 +511,117 @@ def eval_1e_cuda(
     )
 
 
+def eval_vmm_fmm_far_cuda(
+    rqm: jax.Array,
+    rmm_far: jax.Array,
+    qmm_far: jax.Array,
+    cell_centers: jax.Array,
+    grid_to_cell: jax.Array,
+    ao_at_a: jax.Array,
+    ao_at_b: jax.Array,
+    ao_la: jax.Array,
+    ao_lb: jax.Array,
+    ao_fa0: jax.Array,
+    ao_fb0: jax.Array,
+    ao_same_sh: jax.Array,
+    ao_al: jax.Array,
+    ao_be: jax.Array,
+    ao_cacb: jax.Array,
+    *,
+    m_funcs: int,
+    mm: int,
+    normalize: bool,
+    rmax: float,
+    qmin: tuple[float, float, float],
+    inv_h: float,
+    grid_shape: tuple[int, int, int],
+) -> jax.Array:
+    """Exact FP64 far-field Cell-Multipole (FMM, L=10) 1-electron V_mm contribution `(mm,)`."""
+    assert cuda_ffi_available()
+    n_cells = max(int(cell_centers.shape[0]), 1)
+    call = jax.ffi.ffi_call(
+        "lio_vmm_fmm_far_f64",
+        (
+            jax.ShapeDtypeStruct((mm,), jnp.float64),
+            jax.ShapeDtypeStruct((n_cells, 81), jnp.float64),
+            jax.ShapeDtypeStruct((n_cells, 165), jnp.float64),
+        ),
+    )
+    h_tot_far, _, _ = call(
+        rqm, rmm_far, qmm_far, cell_centers, grid_to_cell,
+        ao_at_a, ao_at_b, ao_la, ao_lb, ao_fa0, ao_fb0, ao_same_sh, ao_al, ao_be, ao_cacb,
+        m_funcs=int(m_funcs),
+        mm=int(mm),
+        normalize=1 if normalize else 0,
+        rmax=float(rmax),
+        qmin_x=float(qmin[0]),
+        qmin_y=float(qmin[1]),
+        qmin_z=float(qmin[2]),
+        inv_h=float(inv_h),
+        nx=int(grid_shape[0]),
+        ny=int(grid_shape[1]),
+        nz=int(grid_shape[2]),
+    )
+    return h_tot_far
+
+
+def eval_frc_vmm_fmm_far_cuda(
+    rqm: jax.Array,
+    iz: jax.Array,
+    rmm_far: jax.Array,
+    qmm_far: jax.Array,
+    rho_tot: jax.Array,
+    cell_centers: jax.Array,
+    grid_to_cell: jax.Array,
+    ao_at_a: jax.Array,
+    ao_at_b: jax.Array,
+    ao_la: jax.Array,
+    ao_lb: jax.Array,
+    ao_fa0: jax.Array,
+    ao_fb0: jax.Array,
+    ao_same_sh: jax.Array,
+    ao_al: jax.Array,
+    ao_be: jax.Array,
+    ao_cacb: jax.Array,
+    *,
+    m_funcs: int,
+    normalize: bool,
+    qmin: tuple[float, float, float],
+    inv_h: float,
+    grid_shape: tuple[int, int, int],
+) -> tuple[jax.Array, jax.Array]:
+    """Exact FP64 far-field Cell-Multipole (FMM, L=10) QM+MM forces `(dxyzqm_far, dxyzcl_far)`."""
+    assert cuda_ffi_available()
+    natom = int(rqm.shape[0])
+    nsol_far = int(qmm_far.shape[0])
+    n_cells = max(int(cell_centers.shape[0]), 1)
+    call = jax.ffi.ffi_call(
+        "lio_frc_vmm_fmm_far_f64",
+        (
+            jax.ShapeDtypeStruct((natom, 3), jnp.float64),
+            jax.ShapeDtypeStruct((nsol_far, 3), jnp.float64),
+            jax.ShapeDtypeStruct((n_cells, 81), jnp.float64),
+            jax.ShapeDtypeStruct((n_cells, 165), jnp.float64),
+            jax.ShapeDtypeStruct((n_cells, 120), jnp.float64),
+            jax.ShapeDtypeStruct((n_cells, 3, 81), jnp.float64),
+        ),
+    )
+    dqm_far, dcl_far, _, _, _, _ = call(
+        rqm, iz, rmm_far, qmm_far, rho_tot, cell_centers, grid_to_cell,
+        ao_at_a, ao_at_b, ao_la, ao_lb, ao_fa0, ao_fb0, ao_same_sh, ao_al, ao_be, ao_cacb,
+        m_funcs=int(m_funcs),
+        normalize=1 if normalize else 0,
+        qmin_x=float(qmin[0]),
+        qmin_y=float(qmin[1]),
+        qmin_z=float(qmin[2]),
+        inv_h=float(inv_h),
+        nx=int(grid_shape[0]),
+        ny=int(grid_shape[1]),
+        nz=int(grid_shape[2]),
+    )
+    return dqm_far, dcl_far
+
+
 def eval_2c_metric_strip_cuda(
     rqm: jax.Array,
     row_at: jax.Array,
@@ -545,26 +658,23 @@ def eval_2c_metric_strip_cuda(
 
 
 def eval_cosx_gmat_cuda(
-    rqm: jax.Array,
     grid_pts: jax.Array,
     f_mat: jax.Array,
     f_max: jax.Array,
-    sh_row_ptr: jax.Array,
-    sh_at_a: jax.Array,
-    sh_la: jax.Array,
+    sh_seg_ptr: jax.Array,
     sh_fa0: jax.Array,
-    pr_at_b: jax.Array,
-    pr_lb: jax.Array,
     pr_fb0: jax.Array,
-    pr_al: jax.Array,
-    pr_be: jax.Array,
-    pr_cacb: jax.Array,
+    pr_p4: jax.Array,
+    pr_a4: jax.Array,
+    pr_b4: jax.Array,
     *,
     m_funcs: int,
     normalize: bool,
-    omega: float = 0.0,
+    n_sh_s: int,
+    n_sh_p: int,
+    n_sh_d: int,
 ) -> jax.Array:
-    """Zero-atomic coalesced CSR CUDA COSX/sn-K intermediate `G[s, nu, g]`."""
+    """Zero-spill (LA, LB)-specialized native CUDA COSX/sn-K intermediate `G[s, nu, g]`."""
     assert cuda_ffi_available()
     n_spins = int(f_mat.shape[0])
     n_pts = int(grid_pts.shape[0])
@@ -573,50 +683,56 @@ def eval_cosx_gmat_cuda(
         jax.ShapeDtypeStruct((n_spins, int(m_funcs), n_pts), jnp.float32),
     )
     return call(
-        rqm, grid_pts, f_mat, f_max,
-        sh_row_ptr, sh_at_a, sh_la, sh_fa0, pr_at_b, pr_lb, pr_fb0, pr_al, pr_be, pr_cacb,
+        grid_pts, f_mat, f_max,
+        sh_seg_ptr, sh_fa0,
+        pr_fb0, pr_p4, pr_a4, pr_b4,
         m_funcs=int(m_funcs),
         normalize=1 if normalize else 0,
-        omega=float(omega),
+        n_sh_s=int(n_sh_s),
+        n_sh_p=int(n_sh_p),
+        n_sh_d=int(n_sh_d),
     )
 
 
 def eval_cosx_forces_cuda(
-    rqm: jax.Array,
     grid_pts: jax.Array,
     grid_w: jax.Array,
     grid_atom: jax.Array,
     f_mat: jax.Array,
     ft_mat: jax.Array,
     f_max: jax.Array,
-    sh_row_ptr: jax.Array,
+    sh_seg_ptr: jax.Array,
     sh_at_a: jax.Array,
-    sh_la: jax.Array,
     sh_fa0: jax.Array,
-    pr_at_b: jax.Array,
-    pr_lb: jax.Array,
     pr_fb0: jax.Array,
+    pr_p4: jax.Array,
+    pr_a4: jax.Array,
+    pr_b4: jax.Array,
     pr_al: jax.Array,
-    pr_be: jax.Array,
-    pr_cacb: jax.Array,
     *,
+    natom: int,
     m_funcs: int,
     normalize: bool,
     include_grid_shift: bool = True,
-    omega: float = 0.0,
+    n_sh_s: int,
+    n_sh_p: int,
+    n_sh_d: int,
 ) -> jax.Array:
-    """Exact FP64 analytical CSR COSX integral-derivative nuclear gradient `(natom, 3)`."""
+    """Zero-spill (LA, LB)-specialized exact FP64 analytical COSX nuclear gradient `(natom, 3)`."""
     assert cuda_ffi_available()
-    natom = int(rqm.shape[0])
     call = jax.ffi.ffi_call(
         "lio_cosx_forces_f64",
-        jax.ShapeDtypeStruct((natom, 3), jnp.float64),
+        jax.ShapeDtypeStruct((int(natom), 3), jnp.float64),
     )
     return call(
-        rqm, grid_pts, grid_w, grid_atom, f_mat, ft_mat, f_max,
-        sh_row_ptr, sh_at_a, sh_la, sh_fa0, pr_at_b, pr_lb, pr_fb0, pr_al, pr_be, pr_cacb,
+        grid_pts, grid_w, grid_atom, f_mat, ft_mat, f_max,
+        sh_seg_ptr, sh_at_a, sh_fa0,
+        pr_fb0, pr_p4, pr_a4, pr_b4, pr_al,
+        natom=int(natom),
         m_funcs=int(m_funcs),
         normalize=1 if normalize else 0,
         include_grid_shift=1 if include_grid_shift else 0,
-        omega=float(omega),
+        n_sh_s=int(n_sh_s),
+        n_sh_p=int(n_sh_p),
+        n_sh_d=int(n_sh_d),
     )

@@ -32,6 +32,37 @@ static __device__ __constant__ int kCartPz[3][6] = {
 };
 static __device__ __constant__ int kAngDeg[3] = {1, 3, 6};
 
+// Compile-time constexpr copies for zero-branch template-unrolled kernels
+constexpr int kCartPxC[3][6] = {
+    {0, 0, 0, 0, 0, 0},
+    {1, 0, 0, 0, 0, 0},
+    {2, 1, 0, 1, 0, 0},
+};
+constexpr int kCartPyC[3][6] = {
+    {0, 0, 0, 0, 0, 0},
+    {0, 1, 0, 0, 0, 0},
+    {0, 1, 2, 0, 1, 0},
+};
+constexpr int kCartPzC[3][6] = {
+    {0, 0, 0, 0, 0, 0},
+    {0, 0, 1, 0, 0, 0},
+    {0, 0, 0, 1, 1, 2},
+};
+constexpr int kAngDegC[3] = {1, 3, 6};
+
+template <int V>
+struct IntC {
+  static constexpr int value = V;
+};
+
+template <int I, int N, typename Fn>
+__device__ __forceinline__ void unroll_c(Fn&& fn) {
+  if constexpr (I < N) {
+    fn(IntC<I>{});
+    unroll_c<I + 1, N>(fn);
+  }
+}
+
 __device__ __forceinline__ double comp_axial_scale(int l_val, int idx, int normalize) {
   if (!normalize || l_val < 2) return 1.0;
   // dxx (0), dyy (2), dzz (5) carry 1/sqrt(3)
@@ -431,6 +462,97 @@ __device__ __forceinline__ int sc_terms_1d(int k, double inv_2g, int* ts, double
   ts[0] = 0; cs[0] = inv_2g;
   ts[1] = 2; cs[1] = inv_2g * inv_2g;
   return 2;
+}
+
+// Zero-stack compile-time closed-form 1D McMurchie-Davidson Hermite E^{I,J}_t (0 <= I <= 3, 0 <= J <= 2)
+template <int I, int J>
+__device__ __forceinline__ void e1d_row_f32_t(float pa, float pb, float i2p, float* __restrict__ out) {
+  if constexpr (I == 0 && J == 0) {
+    out[0] = 1.0f;
+  } else if constexpr (I == 1 && J == 0) {
+    out[0] = pa;
+    out[1] = i2p;
+  } else if constexpr (I == 0 && J == 1) {
+    out[0] = pb;
+    out[1] = i2p;
+  } else if constexpr (I == 2 && J == 0) {
+    out[0] = fmaf(pa, pa, i2p);
+    out[1] = 2.0f * pa * i2p;
+    out[2] = i2p * i2p;
+  } else if constexpr (I == 0 && J == 2) {
+    out[0] = fmaf(pb, pb, i2p);
+    out[1] = 2.0f * pb * i2p;
+    out[2] = i2p * i2p;
+  } else if constexpr (I == 1 && J == 1) {
+    out[0] = fmaf(pa, pb, i2p);
+    out[1] = (pa + pb) * i2p;
+    out[2] = i2p * i2p;
+  } else if constexpr (I == 3 && J == 0) {
+    const float i2p2 = i2p * i2p;
+    const float pa2 = pa * pa;
+    out[0] = pa * fmaf(3.0f, i2p, pa2);
+    out[1] = 3.0f * (pa2 + i2p) * i2p;
+    out[2] = 3.0f * pa * i2p2;
+    out[3] = i2p2 * i2p;
+  } else if constexpr (I == 2 && J == 1) {
+    const float i2p2 = i2p * i2p;
+    const float pa2 = pa * pa;
+    const float s = fmaf(2.0f, pa, pb);
+    out[0] = fmaf(pa2, pb, s * i2p);
+    out[1] = fmaf(3.0f, i2p, fmaf(2.0f * pa, pb, pa2)) * i2p;
+    out[2] = s * i2p2;
+    out[3] = i2p2 * i2p;
+  } else if constexpr (I == 1 && J == 2) {
+    const float i2p2 = i2p * i2p;
+    const float pb2 = pb * pb;
+    const float s = fmaf(2.0f, pb, pa);
+    out[0] = fmaf(pb2, pa, s * i2p);
+    out[1] = fmaf(3.0f, i2p, fmaf(2.0f * pb, pa, pb2)) * i2p;
+    out[2] = s * i2p2;
+    out[3] = i2p2 * i2p;
+  } else if constexpr (I == 3 && J == 1) {
+    float e21[4];
+    e1d_row_f32_t<2, 1>(pa, pb, i2p, e21);
+    out[0] = fmaf(pa, e21[0], e21[1]);
+    out[1] = fmaf(i2p, e21[0], fmaf(pa, e21[1], 2.0f * e21[2]));
+    out[2] = fmaf(i2p, e21[1], fmaf(pa, e21[2], 3.0f * e21[3]));
+    out[3] = fmaf(i2p, e21[2], pa * e21[3]);
+    out[4] = i2p * e21[3];
+  } else if constexpr (I == 2 && J == 2) {
+    float e12[4];
+    e1d_row_f32_t<1, 2>(pa, pb, i2p, e12);
+    out[0] = fmaf(pa, e12[0], e12[1]);
+    out[1] = fmaf(i2p, e12[0], fmaf(pa, e12[1], 2.0f * e12[2]));
+    out[2] = fmaf(i2p, e12[1], fmaf(pa, e12[2], 3.0f * e12[3]));
+    out[3] = fmaf(i2p, e12[2], pa * e12[3]);
+    out[4] = i2p * e12[3];
+  } else if constexpr (I == 3 && J == 2) {
+    float e22[5];
+    e1d_row_f32_t<2, 2>(pa, pb, i2p, e22);
+    out[0] = fmaf(pa, e22[0], e22[1]);
+    out[1] = fmaf(i2p, e22[0], fmaf(pa, e22[1], 2.0f * e22[2]));
+    out[2] = fmaf(i2p, e22[1], fmaf(pa, e22[2], 3.0f * e22[3]));
+    out[3] = fmaf(i2p, e22[2], fmaf(pa, e22[3], 4.0f * e22[4]));
+    out[4] = fmaf(i2p, e22[3], pa * e22[4]);
+    out[5] = i2p * e22[4];
+  }
+}
+
+template <int I, int J>
+__device__ __forceinline__ void da_e1d_row_f32_t(
+    float al, float pa, float pb, float i2p, float* __restrict__ out) {
+  float ep[I + J + 2];
+  e1d_row_f32_t<I + 1, J>(pa, pb, i2p, ep);
+  const float two_al = 2.0f * al;
+  #pragma unroll
+  for (int t = 0; t <= I + J + 1; ++t) out[t] = two_al * ep[t];
+  if constexpr (I >= 1) {
+    float em[I + J];
+    e1d_row_f32_t<I - 1, J>(pa, pb, i2p, em);
+    const float fi = (float)I;
+    #pragma unroll
+    for (int t = 0; t <= I + J - 1; ++t) out[t] = fmaf(-fi, em[t], out[t]);
+  }
 }
 
 }  // namespace lio_cuda

@@ -1535,23 +1535,43 @@ def _eval_nonxc_forces_large_cuda(
     def _cat_f64(parts: list[np.ndarray]) -> jax.Array:
         return jnp.asarray(np.concatenate(parts, axis=0) if parts else np.zeros((0,), dtype=np.float64), dtype=jnp.float64)
 
+    from .cuda_ffi import eval_frc_vmm_fmm_far_cuda, eval_nonxc_forces_cuda
+    from .fmm_mm import build_mm_fmm_partition
+
     empty_i32 = jnp.zeros((0,), dtype=jnp.int32)
     empty_f64 = jnp.zeros((0,), dtype=jnp.float64)
     has_mm = rmm is not None and pc_mm is not None and len(pc_mm) > 0
-    rmm_j = jnp.asarray(np.ascontiguousarray(rmm, dtype=np.float64), dtype=jnp.float64) if has_mm else jnp.zeros((0, 3), dtype=jnp.float64)
-    qmm_j = jnp.asarray(np.ascontiguousarray(pc_mm, dtype=np.float64), dtype=jnp.float64) if has_mm else jnp.zeros((0,), dtype=jnp.float64)
-
-    dqm_j, dcl_j = eval_nonxc_forces_cuda(
-        jnp.asarray(np.ascontiguousarray(rqm, dtype=np.float64), dtype=jnp.float64),
-        jnp.asarray(iz, dtype=jnp.float64),
-        rmm_j,
-        qmm_j,
-        jnp.asarray(np.ascontiguousarray(rho_tot, dtype=np.float64), dtype=jnp.float64),
-        jnp.asarray(np.ascontiguousarray(neg_w, dtype=np.float64), dtype=jnp.float64),
-        jnp.asarray(af, dtype=jnp.float64),
+    ao_arrs = (
         _cat_i32(f_ao_at_a), _cat_i32(f_ao_at_b), _cat_i32(f_ao_la), _cat_i32(f_ao_lb),
         _cat_i32(f_ao_fa0), _cat_i32(f_ao_fb0), _cat_i32(f_ao_same),
         _cat_f64(f_ao_al), _cat_f64(f_ao_be), _cat_f64(f_ao_cacb),
+    )
+    rqm_j = jnp.asarray(np.ascontiguousarray(rqm, dtype=np.float64), dtype=jnp.float64)
+    iz_j = jnp.asarray(iz, dtype=jnp.float64)
+    rho_j = jnp.asarray(np.ascontiguousarray(rho_tot, dtype=np.float64), dtype=jnp.float64)
+    neg_w_j = jnp.asarray(np.ascontiguousarray(neg_w, dtype=np.float64), dtype=jnp.float64)
+    af_j = jnp.asarray(af, dtype=jnp.float64)
+
+    fmm_part = None
+    if has_mm:
+        assert rmm is not None and pc_mm is not None
+        fmm_part = build_mm_fmm_partition(
+            rqm, rmm, pc_mm, ao_arrs[0], ao_arrs[1], ao_arrs[7], ao_arrs[8],
+            atmin=ao_basis.atmin,
+        )
+        if fmm_part is not None:
+            rmm_j = jnp.asarray(fmm_part.rmm_near, dtype=jnp.float64)
+            qmm_j = jnp.asarray(fmm_part.qmm_near, dtype=jnp.float64)
+        else:
+            rmm_j = jnp.asarray(np.ascontiguousarray(rmm, dtype=np.float64), dtype=jnp.float64)
+            qmm_j = jnp.asarray(np.ascontiguousarray(pc_mm, dtype=np.float64), dtype=jnp.float64)
+    else:
+        rmm_j = jnp.zeros((0, 3), dtype=jnp.float64)
+        qmm_j = jnp.zeros((0,), dtype=jnp.float64)
+
+    dqm_j, dcl_j = eval_nonxc_forces_cuda(
+        rqm_j, iz_j, rmm_j, qmm_j, rho_j, neg_w_j, af_j,
+        *ao_arrs,
         _cat_i32(f_aux_at_c), _cat_i32(f_aux_lc), _cat_i32(f_aux_fc0), _cat_f64(f_aux_gam), _cat_f64(f_aux_ccg),
         empty_i32, empty_i32, empty_i32, empty_i32, empty_i32, empty_i32, empty_i32,
         empty_f64, empty_f64, empty_f64,
@@ -1559,6 +1579,29 @@ def _eval_nonxc_forces_large_cuda(
         normalize=normalize,
         rmax=float(rmax),
     )
+    if fmm_part is not None:
+        assert pc_mm is not None
+        dqm_far_j, dcl_far_j = eval_frc_vmm_fmm_far_cuda(
+            rqm_j,
+            iz_j,
+            jnp.asarray(fmm_part.rmm_far, dtype=jnp.float64),
+            jnp.asarray(fmm_part.qmm_far, dtype=jnp.float64),
+            rho_j,
+            fmm_part.cell_centers_j,
+            fmm_part.grid_to_cell_j,
+            *ao_arrs,
+            m_funcs=m_funcs,
+            normalize=normalize,
+            qmin=fmm_part.qmin,
+            inv_h=fmm_part.inv_h,
+            grid_shape=fmm_part.grid_shape,
+        )
+        dqm_np, dcl_near_np, dcl_far_np = jax.device_get((dqm_j + dqm_far_j, dcl_j, dcl_far_j))
+        dcl_full = np.empty((len(pc_mm), 3), dtype=np.float64)
+        if len(fmm_part.near_idx) > 0:
+            dcl_full[fmm_part.near_idx] = np.asarray(dcl_near_np, dtype=np.float64)
+        dcl_full[fmm_part.far_idx] = np.asarray(dcl_far_np, dtype=np.float64)
+        return np.array(dqm_np, dtype=np.float64, copy=True), dcl_full
     if has_mm:
         dqm_np, dcl_np = jax.device_get((dqm_j, dcl_j))
         return np.array(dqm_np, dtype=np.float64, copy=True), np.array(dcl_np, dtype=np.float64, copy=True)

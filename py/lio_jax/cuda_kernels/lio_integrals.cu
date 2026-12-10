@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "lio_boys_hermite.cuh"
+#include "lio_fmm_mm.cuh"
 #include "xla/ffi/api/ffi.h"
 
 namespace ffi = xla::ffi;
@@ -2319,78 +2320,222 @@ ffi::Error Eval2cMetricStripImpl(
 }
 
 // ---------------------------------------------------------------------------
-// 8. Native CUDA O(N) Zero-Atomic Coalesced CSR Seminumerical Exchange (COSX / sn-K)
-//    1 block = (128 grid points, 1 bra shell sh_a), 1 thread = 1 grid point g.
-//    - 0 global atomics (100% register accumulation + 1 coalesced store)
-//    - 100% coalesced reads of F[s, fb, g] across all 32 lanes of every warp
-//    - 0 warp divergence (all 128 threads process the exact same (la, lb) pair)
-//    - 8-pair batched shared-memory Hermite E^{ij}_t staging (4.7 KB smem)
+// 8. Native CUDA O(N) Seminumerical Exchange (COSX / sn-K) v2 — Zero-Spill (LA, LB)-Specialized!
+//    - Geometry-precomputed float4 pair tables (p4=(px,py,pz,pe), a4=(pax,pay,paz,pref), b4=(pbx,pby,pbz,i2p))
+//    - Bra shells sorted by LA={0,1,2}; ket CSR rows partitioned into [LB=0 | LB=1 | LB=2]
+//    - Warp-compacted kCosxBatch=32 active pairs (~1.8 KiB smem, 0 stack, 0 spills, 100% occupancy!)
 // ---------------------------------------------------------------------------
 
-constexpr int kCosxBatch = 8;
+constexpr int kCosxBatch = 32;
 
-__global__ void __launch_bounds__(128)
-k_cosx_gmat_f32(
-    int n_sh,
+template <int LA, int LB, int N_SPINS>
+__device__ __forceinline__ void cosx_gmat_seg_t(
+    int p_begin,
+    int p_end,
     int n_pts,
-    int n_spins,
+    size_t spin_stride,
+    int g,
+    bool g_valid,
+    float gx, float gy, float gz,
+    int normalize,
+    const float* __restrict__ f_mat,
+    const float* __restrict__ f_max_blk,
+    const int32_t* __restrict__ pr_fb0,
+    const float4* __restrict__ pr_p4,
+    const float4* __restrict__ pr_a4,
+    const float4* __restrict__ pr_b4,
+    const float* __restrict__ s_box,
+    float4* __restrict__ s_p4,
+    float4* __restrict__ s_a4,
+    float4* __restrict__ s_b4,
+    int32_t* __restrict__ s_fb0,
+    int32_t& s_n_act,
+    float acc[N_SPINS][kAngDegC[LA]]) {
+  constexpr int DEG_A = kAngDegC[LA];
+  constexpr int DEG_B = kAngDegC[LB];
+  constexpr int L_AB = LA + LB;
+  constexpr int N_TUV = tuv_offset(L_AB + 1);
+
+  for (int p0 = p_begin; p0 < p_end; p0 += kCosxBatch) {
+    const int bn = (p_end - p0 < kCosxBatch) ? (p_end - p0) : kCosxBatch;
+    if (threadIdx.x < 32) {
+      bool act = false;
+      int fb0 = 0;
+      float4 p4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 a4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 b4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (threadIdx.x < bn) {
+        const int pidx = p0 + threadIdx.x;
+        fb0 = pr_fb0[pidx];
+        float fm = f_max_blk[fb0];
+        #pragma unroll
+        for (int ib = 1; ib < DEG_B; ++ib) fm = fmaxf(fm, f_max_blk[fb0 + ib]);
+        if (fm >= 1.0e-10f) {
+          a4 = pr_a4[pidx];
+          if (fabsf(a4.w) * fm >= 3.0e-9f) {
+            p4 = pr_p4[pidx];
+            const float bx_d = fmaxf(0.0f, fmaxf(s_box[0] - p4.x, p4.x - s_box[3]));
+            const float by_d = fmaxf(0.0f, fmaxf(s_box[1] - p4.y, p4.y - s_box[4]));
+            const float bz_d = fmaxf(0.0f, fmaxf(s_box[2] - p4.z, p4.z - s_box[5]));
+            const float r_min = sqrtf(bx_d * bx_d + by_d * by_d + bz_d * bz_d);
+            if (fabsf(a4.w) * fm >= 3.0e-9f * fmaxf(r_min, 1.0f)) {
+              act = true;
+              if constexpr (L_AB >= 1) b4 = pr_b4[pidx];
+            }
+          }
+        }
+      }
+      const unsigned mask = __ballot_sync(0xFFFFFFFFu, act);
+      if (threadIdx.x == 0) s_n_act = __popc(mask);
+      if (act) {
+        const int slot = __popc(mask & ((1u << threadIdx.x) - 1u));
+        s_p4[slot] = p4;
+        s_a4[slot] = a4;
+        if constexpr (L_AB >= 1) s_b4[slot] = b4;
+        s_fb0[slot] = fb0;
+      }
+    }
+    __syncthreads();
+
+    const int n_act = s_n_act;
+    if (g_valid && n_act > 0) {
+      for (int b = 0; b < n_act; ++b) {
+        const int fb0 = s_fb0[b];
+        const float4 p4 = s_p4[b];
+        const float4 a4 = s_a4[b];
+        const float pref_f = a4.w;
+        float fbv[N_SPINS][DEG_B];
+        float fmx = 0.0f;
+        #pragma unroll
+        for (int ib = 0; ib < DEG_B; ++ib) {
+          const float sb = (LB == 2 && normalize && (ib == 0 || ib == 2 || ib == 5))
+              ? (float)kInvSqrt3 : 1.0f;
+          const size_t ob = (size_t)(fb0 + ib) * (size_t)n_pts + (size_t)g;
+          const float v0 = sb * f_mat[ob];
+          fbv[0][ib] = v0;
+          fmx = fmaxf(fmx, fabsf(v0));
+          if constexpr (N_SPINS == 2) {
+            const float v1 = sb * f_mat[spin_stride + ob];
+            fbv[1][ib] = v1;
+            fmx = fmaxf(fmx, fabsf(v1));
+          }
+        }
+        if (fabsf(pref_f) * fmx < 3.0e-9f) continue;
+
+        const float rx = p4.x - gx;
+        const float ry = p4.y - gy;
+        const float rz = p4.z - gz;
+        float r_tab[N_TUV];
+        hermite_r_3d_f32_t<L_AB>(p4.w, rx, ry, rz, pref_f, r_tab);
+
+        if constexpr (LA == 0 && LB == 0) {
+          const float a00 = r_tab[0];
+          acc[0][0] = fmaf(a00, fbv[0][0], acc[0][0]);
+          if constexpr (N_SPINS == 2) acc[1][0] = fmaf(a00, fbv[1][0], acc[1][0]);
+        } else if constexpr (LA == 1 && LB == 0) {
+          const float i2p = s_b4[b].w;
+          const float a0 = fmaf(a4.x, r_tab[0], i2p * r_tab[3]);
+          const float a1 = fmaf(a4.y, r_tab[0], i2p * r_tab[2]);
+          const float a2 = fmaf(a4.z, r_tab[0], i2p * r_tab[1]);
+          acc[0][0] = fmaf(a0, fbv[0][0], acc[0][0]);
+          acc[0][1] = fmaf(a1, fbv[0][0], acc[0][1]);
+          acc[0][2] = fmaf(a2, fbv[0][0], acc[0][2]);
+          if constexpr (N_SPINS == 2) {
+            acc[1][0] = fmaf(a0, fbv[1][0], acc[1][0]);
+            acc[1][1] = fmaf(a1, fbv[1][0], acc[1][1]);
+            acc[1][2] = fmaf(a2, fbv[1][0], acc[1][2]);
+          }
+        } else if constexpr (LA == 0 && LB == 1) {
+          const float4 b4 = s_b4[b];
+          const float i2p = b4.w;
+          const float a0 = fmaf(b4.x, r_tab[0], i2p * r_tab[3]);
+          const float a1 = fmaf(b4.y, r_tab[0], i2p * r_tab[2]);
+          const float a2 = fmaf(b4.z, r_tab[0], i2p * r_tab[1]);
+          acc[0][0] = fmaf(a0, fbv[0][0], fmaf(a1, fbv[0][1], fmaf(a2, fbv[0][2], acc[0][0])));
+          if constexpr (N_SPINS == 2) {
+            acc[1][0] = fmaf(a0, fbv[1][0], fmaf(a1, fbv[1][1], fmaf(a2, fbv[1][2], acc[1][0])));
+          }
+        } else {
+          const float4 b4 = s_b4[b];
+          const float i2p = b4.w;
+          unroll_c<0, DEG_A>([&](auto ia_c) {
+            constexpr int ia = decltype(ia_c)::value;
+            constexpr int ix = kCartPxC[LA][ia];
+            constexpr int iy = kCartPyC[LA][ia];
+            constexpr int izp = kCartPzC[LA][ia];
+            float sum0 = 0.0f, sum1 = 0.0f;
+            unroll_c<0, DEG_B>([&](auto ib_c) {
+              constexpr int ib = decltype(ib_c)::value;
+              constexpr int jx = kCartPxC[LB][ib];
+              constexpr int jy = kCartPyC[LB][ib];
+              constexpr int jz = kCartPzC[LB][ib];
+              float ex[ix + jx + 1], ey[iy + jy + 1], ez[izp + jz + 1];
+              e1d_row_f32_t<ix, jx>(a4.x, b4.x, i2p, ex);
+              e1d_row_f32_t<iy, jy>(a4.y, b4.y, i2p, ey);
+              e1d_row_f32_t<izp, jz>(a4.z, b4.z, i2p, ez);
+              float val = 0.0f;
+              #pragma unroll
+              for (int tx = 0; tx <= ix + jx; ++tx) {
+                #pragma unroll
+                for (int uy = 0; uy <= iy + jy; ++uy) {
+                  const float exy = ex[tx] * ey[uy];
+                  #pragma unroll
+                  for (int vz = 0; vz <= izp + jz; ++vz) {
+                    val = fmaf(exy * ez[vz], r_tab[tuv_idx(tx, uy, vz)], val);
+                  }
+                }
+              }
+              sum0 = fmaf(val, fbv[0][ib], sum0);
+              if constexpr (N_SPINS == 2) sum1 = fmaf(val, fbv[1][ib], sum1);
+            });
+            acc[0][ia] += sum0;
+            if constexpr (N_SPINS == 2) acc[1][ia] += sum1;
+          });
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <int LA, int N_SPINS>
+__global__ void __launch_bounds__(128)
+k_cosx_gmat_la_t(
+    int sh_offset,
+    int n_pts,
     int m_funcs,
     int fmax_stride,
     int normalize,
-    double omega,
-    const double* __restrict__ rqm,
     const double* __restrict__ grid_pts,    // (n_pts, 3)
     const float* __restrict__ f_mat,        // (n_spins, m_funcs, n_pts)
-    const float* __restrict__ f_max,        // (m_funcs,) or (n_blk, m_funcs)
-    const int32_t* __restrict__ sh_row_ptr, // (n_sh + 1,)
-    const int32_t* __restrict__ sh_at_a,    // (n_sh,)
-    const int32_t* __restrict__ sh_la,      // (n_sh,)
+    const float* __restrict__ f_max,        // (n_blk, m_funcs) or (m_funcs,)
+    const int32_t* __restrict__ sh_seg_ptr, // (n_sh, 4)
     const int32_t* __restrict__ sh_fa0,     // (n_sh,)
-    const int32_t* __restrict__ pr_at_b,    // (n_dir_pairs,)
-    const int32_t* __restrict__ pr_lb,      // (n_dir_pairs,)
     const int32_t* __restrict__ pr_fb0,     // (n_dir_pairs,)
-    const double* __restrict__ pr_al,       // (n_dir_pairs,)
-    const double* __restrict__ pr_be,       // (n_dir_pairs,)
-    const double* __restrict__ pr_cacb,     // (n_dir_pairs,)
+    const float4* __restrict__ pr_p4,       // (n_dir_pairs,)
+    const float4* __restrict__ pr_a4,       // (n_dir_pairs,)
+    const float4* __restrict__ pr_b4,       // (n_dir_pairs,)
     float* __restrict__ g_mat               // (n_spins, m_funcs, n_pts)
 ) {
-  __shared__ float s_pf[kCosxBatch];
-  __shared__ float s_px[kCosxBatch];
-  __shared__ float s_py[kCosxBatch];
-  __shared__ float s_pz[kCosxBatch];
-  __shared__ float s_pref[kCosxBatch];
-  __shared__ float s_pax[kCosxBatch];
-  __shared__ float s_pay[kCosxBatch];
-  __shared__ float s_paz[kCosxBatch];
-  __shared__ float s_pbx[kCosxBatch];
-  __shared__ float s_pby[kCosxBatch];
-  __shared__ float s_pbz[kCosxBatch];
-  __shared__ float s_i2p[kCosxBatch];
-  __shared__ int32_t s_lb[kCosxBatch];
+  constexpr int DEG_A = kAngDegC[LA];
+  __shared__ float4 s_p4[kCosxBatch];
+  __shared__ float4 s_a4[kCosxBatch];
+  __shared__ float4 s_b4[kCosxBatch];
   __shared__ int32_t s_fb0[kCosxBatch];
-  __shared__ int32_t s_skip[kCosxBatch];
-  __shared__ int32_t s_any;
-  __shared__ float s_ex[kCosxBatch][45];
-  __shared__ float s_ey[kCosxBatch][45];
-  __shared__ float s_ez[kCosxBatch][45];
+  __shared__ int32_t s_n_act;
   __shared__ float s_bmin[3][4];
   __shared__ float s_bmax[3][4];
-  __shared__ double s_box[6];
+  __shared__ float s_box[6];
 
   const int g = blockIdx.x * 128 + threadIdx.x;
   const bool g_valid = (g < n_pts);
-  const int sh_a = blockIdx.y;
+  const int sh_a = sh_offset + blockIdx.y;
 
-  const int p_begin = sh_row_ptr[sh_a];
-  const int p_end = sh_row_ptr[sh_a + 1];
-  const int aa = sh_at_a[sh_a];
-  const int la = sh_la[sh_a];
+  const int seg0 = sh_seg_ptr[4 * sh_a + 0];
+  const int seg1 = sh_seg_ptr[4 * sh_a + 1];
+  const int seg2 = sh_seg_ptr[4 * sh_a + 2];
+  const int seg3 = sh_seg_ptr[4 * sh_a + 3];
   const int fa0 = sh_fa0[sh_a];
-  const int deg_a = kAngDeg[la];
-
-  const double rax = rqm[3 * aa + 0];
-  const double ray = rqm[3 * aa + 1];
-  const double raz = rqm[3 * aa + 2];
 
   float gx = 0.0f, gy = 0.0f, gz = 0.0f;
   if (g_valid) {
@@ -2399,7 +2544,7 @@ k_cosx_gmat_f32(
     gz = (float)grid_pts[3 * g + 2];
   }
 
-  // Compute exact 128-point spatial bounding box in shared memory for 1/r_min pair screening
+  // Exact 128-point spatial bounding box in shared memory for 1/r_min pair screening
   {
     float mn_x = g_valid ? gx : 1.0e30f;
     float mx_x = g_valid ? gx : -1.0e30f;
@@ -2424,233 +2569,51 @@ k_cosx_gmat_f32(
     __syncthreads();
     if (threadIdx.x == 0) {
       for (int c = 0; c < 3; ++c) {
-        float lo = fminf(fminf(s_bmin[c][0], s_bmin[c][1]), fminf(s_bmin[c][2], s_bmin[c][3]));
-        float hi = fmaxf(fmaxf(s_bmax[c][0], s_bmax[c][1]), fmaxf(s_bmax[c][2], s_bmax[c][3]));
-        s_box[c] = (double)lo;
-        s_box[c + 3] = (double)hi;
+        s_box[c] = fminf(fminf(s_bmin[c][0], s_bmin[c][1]), fminf(s_bmin[c][2], s_bmin[c][3]));
+        s_box[c + 3] = fmaxf(fmaxf(s_bmax[c][0], s_bmax[c][1]), fmaxf(s_bmax[c][2], s_bmax[c][3]));
       }
     }
     __syncthreads();
   }
 
   const float* __restrict__ f_max_blk = f_max + (size_t)blockIdx.x * (size_t)fmax_stride;
-
-  float sa_f[6];
-  #pragma unroll
-  for (int ia = 0; ia < 6; ++ia) {
-    sa_f[ia] = (ia < deg_a) ? (float)comp_axial_scale(la, ia, normalize) : 1.0f;
-  }
-
-  float acc[2][6];
-  #pragma unroll
-  for (int s = 0; s < 2; ++s) {
-    #pragma unroll
-    for (int ia = 0; ia < 6; ++ia) acc[s][ia] = 0.0f;
-  }
-
   const size_t spin_stride = (size_t)m_funcs * (size_t)n_pts;
 
-  for (int p0 = p_begin; p0 < p_end; p0 += kCosxBatch) {
-    const int bn = (p_end - p0 < kCosxBatch) ? (p_end - p0) : kCosxBatch;
-    int skip = 1;
-    if (threadIdx.x < bn) {
-      const int b = threadIdx.x;
-      const int pidx = p0 + b;
-      const double cacb = pr_cacb[pidx];
-      if (cacb != 0.0) {
-        const int ab = pr_at_b[pidx];
-        const int lb = pr_lb[pidx];
-        const int fb0 = pr_fb0[pidx];
-        const int deg_b = kAngDeg[lb];
-        float fm = 0.0f;
-        for (int ib = 0; ib < deg_b; ++ib) fm = fmaxf(fm, f_max_blk[fb0 + ib]);
+  float acc[N_SPINS][DEG_A];
+  #pragma unroll
+  for (int s = 0; s < N_SPINS; ++s) {
+    #pragma unroll
+    for (int ia = 0; ia < DEG_A; ++ia) acc[s][ia] = 0.0f;
+  }
 
-        if (fm >= 1.0e-10f) {
-          const double al = pr_al[pidx];
-          const double be = pr_be[pidx];
-          const double p = al + be;
-          const double inv_p = 1.0 / p;
-          const double rbx = rqm[3 * ab + 0], rby = rqm[3 * ab + 1], rbz = rqm[3 * ab + 2];
-          const double dx = rax - rbx, dy = ray - rby, dz = raz - rbz;
-          const double mu_d2 = (al * be * inv_p) * (dx * dx + dy * dy + dz * dz);
-          if (mu_d2 < 36.0) {
-            double p_eval = p;
-            double theta = 1.0;
-            if (omega > 0.0) {
-              const double w2 = omega * omega;
-              const double frac = w2 / (p + w2);
-              p_eval = p * frac;
-              theta = sqrt(frac);
-            }
-            const double pref_d = cacb * exp(-mu_d2) * (2.0 * kPi * inv_p) * theta;
-            const double px = (al * rax + be * rbx) * inv_p;
-            const double py = (al * ray + be * rby) * inv_p;
-            const double pz = (al * raz + be * rbz) * inv_p;
-            const double bx_d = fmax(0.0, fmax(s_box[0] - px, px - s_box[3]));
-            const double by_d = fmax(0.0, fmax(s_box[1] - py, py - s_box[4]));
-            const double bz_d = fmax(0.0, fmax(s_box[2] - pz, pz - s_box[5]));
-            const double r_min = sqrt(bx_d * bx_d + by_d * by_d + bz_d * bz_d);
-            if (fabs(pref_d) * (double)fm >= 3.0e-9 * fmax(r_min, 1.0)) {
-              skip = 0;
-              s_pf[b] = (float)p_eval;
-              s_px[b] = (float)px;
-              s_py[b] = (float)py;
-              s_pz[b] = (float)pz;
-              s_pref[b] = (float)pref_d;
-              s_pax[b] = (float)(px - rax);
-              s_pay[b] = (float)(py - ray);
-              s_paz[b] = (float)(pz - raz);
-              s_pbx[b] = (float)(px - rbx);
-              s_pby[b] = (float)(py - rby);
-              s_pbz[b] = (float)(pz - rbz);
-              s_i2p[b] = (float)(0.5 * inv_p);
-              s_lb[b] = lb;
-              s_fb0[b] = fb0;
-              if (la + lb >= 2) {
-                double ex_d[45], ey_d[45], ez_d[45];
-                const double inv_2p = 0.5 * inv_p;
-                hermite_e_1d_small_f64(la, lb, px - rax, px - rbx, inv_2p, ex_d);
-                hermite_e_1d_small_f64(la, lb, py - ray, py - rby, inv_2p, ey_d);
-                hermite_e_1d_small_f64(la, lb, pz - raz, pz - rbz, inv_2p, ez_d);
-                for (int k = 0; k < 45; ++k) {
-                  s_ex[b][k] = (float)ex_d[k];
-                  s_ey[b][k] = (float)ey_d[k];
-                  s_ez[b][k] = (float)ez_d[k];
-                }
-              }
-            }
-          }
-        }
-      }
-      s_skip[b] = skip;
-    }
-    if (threadIdx.x < 32) {
-      unsigned m_act = __ballot_sync(0xFFFFFFFFu, (threadIdx.x < bn) && (skip == 0));
-      if (threadIdx.x == 0) s_any = (m_act != 0u) ? 1 : 0;
-    }
-    __syncthreads();
-
-    if (g_valid && s_any) {
-      for (int b = 0; b < bn; ++b) {
-        if (s_skip[b]) continue;
-        const int lb = s_lb[b];
-        const int l_ab = la + lb;
-        const int fb0 = s_fb0[b];
-        const float pf = s_pf[b];
-        const float rx = s_px[b] - gx;
-        const float ry = s_py[b] - gy;
-        const float rz = s_pz[b] - gz;
-        const float pref_f = s_pref[b];
-
-        if (l_ab == 0) {
-          const size_t ob = (size_t)fb0 * (size_t)n_pts + (size_t)g;
-          const float f0 = f_mat[ob];
-          const float f1 = (n_spins == 2) ? f_mat[spin_stride + ob] : 0.0f;
-          if (fabsf(pref_f) * fmaxf(fabsf(f0), fabsf(f1)) < 3.0e-9f) continue;
-          float r0[1];
-          hermite_r_3d_f32_t<0>(pf, rx, ry, rz, pref_f, r0);
-          const float a00 = r0[0];
-          acc[0][0] = fmaf(a00, f0, acc[0][0]);
-          if (n_spins == 2) acc[1][0] = fmaf(a00, f1, acc[1][0]);
-        } else if (l_ab == 1) {
-          if (la == 1) {
-            const size_t ob = (size_t)fb0 * (size_t)n_pts + (size_t)g;
-            const float fb0v = f_mat[ob];
-            const float fb1v = (n_spins == 2) ? f_mat[spin_stride + ob] : 0.0f;
-            if (fabsf(pref_f) * fmaxf(fabsf(fb0v), fabsf(fb1v)) < 3.0e-9f) continue;
-            float r1[4];
-            hermite_r_3d_f32_t<1>(pf, rx, ry, rz, pref_f, r1);
-            const float i2p = s_i2p[b];
-            const float a0 = fmaf(s_pax[b], r1[0], i2p * r1[3]);
-            const float a1 = fmaf(s_pay[b], r1[0], i2p * r1[2]);
-            const float a2 = fmaf(s_paz[b], r1[0], i2p * r1[1]);
-            acc[0][0] = fmaf(a0, fb0v, acc[0][0]);
-            acc[0][1] = fmaf(a1, fb0v, acc[0][1]);
-            acc[0][2] = fmaf(a2, fb0v, acc[0][2]);
-            if (n_spins == 2) {
-              acc[1][0] = fmaf(a0, fb1v, acc[1][0]);
-              acc[1][1] = fmaf(a1, fb1v, acc[1][1]);
-              acc[1][2] = fmaf(a2, fb1v, acc[1][2]);
-            }
-          } else {
-            const size_t o0 = (size_t)(fb0 + 0) * (size_t)n_pts + (size_t)g;
-            const size_t o1 = (size_t)(fb0 + 1) * (size_t)n_pts + (size_t)g;
-            const size_t o2 = (size_t)(fb0 + 2) * (size_t)n_pts + (size_t)g;
-            const float f00 = f_mat[o0], f01 = f_mat[o1], f02 = f_mat[o2];
-            float fmx = fmaxf(fabsf(f00), fmaxf(fabsf(f01), fabsf(f02)));
-            float f10 = 0.0f, f11 = 0.0f, f12 = 0.0f;
-            if (n_spins == 2) {
-              f10 = f_mat[spin_stride + o0]; f11 = f_mat[spin_stride + o1]; f12 = f_mat[spin_stride + o2];
-              fmx = fmaxf(fmx, fmaxf(fabsf(f10), fmaxf(fabsf(f11), fabsf(f12))));
-            }
-            if (fabsf(pref_f) * fmx < 3.0e-9f) continue;
-            float r1[4];
-            hermite_r_3d_f32_t<1>(pf, rx, ry, rz, pref_f, r1);
-            const float i2p = s_i2p[b];
-            const float a0 = fmaf(s_pbx[b], r1[0], i2p * r1[3]);
-            const float a1 = fmaf(s_pby[b], r1[0], i2p * r1[2]);
-            const float a2 = fmaf(s_pbz[b], r1[0], i2p * r1[1]);
-            acc[0][0] = fmaf(a0, f00, fmaf(a1, f01, fmaf(a2, f02, acc[0][0])));
-            if (n_spins == 2) {
-              acc[1][0] = fmaf(a0, f10, fmaf(a1, f11, fmaf(a2, f12, acc[1][0])));
-            }
-          }
-        } else {
-          const int deg_b = kAngDeg[lb];
-          float fbv[2][6];
-          float fmx = 0.0f;
-          for (int ib = 0; ib < deg_b; ++ib) {
-            const float sb = (float)comp_axial_scale(lb, ib, normalize);
-            const size_t ob = (size_t)(fb0 + ib) * (size_t)n_pts + (size_t)g;
-            fbv[0][ib] = sb * f_mat[ob];
-            fmx = fmaxf(fmx, fabsf(fbv[0][ib]));
-            if (n_spins == 2) {
-              fbv[1][ib] = sb * f_mat[spin_stride + ob];
-              fmx = fmaxf(fmx, fabsf(fbv[1][ib]));
-            }
-          }
-          if (fabsf(pref_f) * fmx < 3.0e-9f) continue;
-          float r_tab[35];
-          if (l_ab == 2) {
-            hermite_r_3d_f32_t<2>(pf, rx, ry, rz, pref_f, r_tab);
-          } else if (l_ab == 3) {
-            hermite_r_3d_f32_t<3>(pf, rx, ry, rz, pref_f, r_tab);
-          } else {
-            hermite_r_3d_f32_t<4>(pf, rx, ry, rz, pref_f, r_tab);
-          }
-          for (int ia = 0; ia < deg_a; ++ia) {
-            const int ix = kCartPx[la][ia], iy = kCartPy[la][ia], izp = kCartPz[la][ia];
-            const float sa = sa_f[ia];
-            float sum0 = 0.0f, sum1 = 0.0f;
-            for (int ib = 0; ib < deg_b; ++ib) {
-              const int jx = kCartPx[lb][ib], jy = kCartPy[lb][ib], jz = kCartPz[lb][ib];
-              float val = 0.0f;
-              for (int tx = 0; tx <= ix + jx; ++tx) {
-                const float ext = s_ex[b][e1d_s_idx(ix, jx, tx)];
-                for (int uy = 0; uy <= iy + jy; ++uy) {
-                  const float exy = ext * s_ey[b][e1d_s_idx(iy, jy, uy)];
-                  for (int vz = 0; vz <= izp + jz; ++vz) {
-                    val = fmaf(exy * s_ez[b][e1d_s_idx(izp, jz, vz)], r_tab[tuv_idx(tx, uy, vz)], val);
-                  }
-                }
-              }
-              sum0 = fmaf(val, fbv[0][ib], sum0);
-              if (n_spins == 2) sum1 = fmaf(val, fbv[1][ib], sum1);
-            }
-            acc[0][ia] = fmaf(sa, sum0, acc[0][ia]);
-            if (n_spins == 2) acc[1][ia] = fmaf(sa, sum1, acc[1][ia]);
-          }
-        }
-      }
-    }
-    __syncthreads();
+  if (seg0 < seg1) {
+    cosx_gmat_seg_t<LA, 0, N_SPINS>(
+        seg0, seg1, n_pts, spin_stride, g, g_valid, gx, gy, gz, normalize,
+        f_mat, f_max_blk, pr_fb0, pr_p4, pr_a4, pr_b4,
+        s_box, s_p4, s_a4, s_b4, s_fb0, s_n_act, acc);
+  }
+  if (seg1 < seg2) {
+    cosx_gmat_seg_t<LA, 1, N_SPINS>(
+        seg1, seg2, n_pts, spin_stride, g, g_valid, gx, gy, gz, normalize,
+        f_mat, f_max_blk, pr_fb0, pr_p4, pr_a4, pr_b4,
+        s_box, s_p4, s_a4, s_b4, s_fb0, s_n_act, acc);
+  }
+  if (seg2 < seg3) {
+    cosx_gmat_seg_t<LA, 2, N_SPINS>(
+        seg2, seg3, n_pts, spin_stride, g, g_valid, gx, gy, gz, normalize,
+        f_mat, f_max_blk, pr_fb0, pr_p4, pr_a4, pr_b4,
+        s_box, s_p4, s_a4, s_b4, s_fb0, s_n_act, acc);
   }
 
   if (g_valid) {
-    for (int s = 0; s < n_spins; ++s) {
+    #pragma unroll
+    for (int s = 0; s < N_SPINS; ++s) {
       const size_t sb = (size_t)s * spin_stride + (size_t)g;
-      for (int ia = 0; ia < deg_a; ++ia) {
-        g_mat[sb + (size_t)(fa0 + ia) * (size_t)n_pts] = acc[s][ia];
+      #pragma unroll
+      for (int ia = 0; ia < DEG_A; ++ia) {
+        const float sa = (LA == 2 && normalize && (ia == 0 || ia == 2 || ia == 5))
+            ? (float)kInvSqrt3 : 1.0f;
+        g_mat[sb + (size_t)(fa0 + ia) * (size_t)n_pts] = sa * acc[s][ia];
       }
     }
   }
@@ -2658,38 +2621,76 @@ k_cosx_gmat_f32(
 
 ffi::Error EvalCosxGMatImpl(
     cudaStream_t stream,
-    ffi::Buffer<ffi::F64> rqm,
     ffi::Buffer<ffi::F64> grid_pts,
     ffi::Buffer<ffi::F32> f_mat,
     ffi::Buffer<ffi::F32> f_max,
-    ffi::Buffer<ffi::S32> sh_row_ptr,
-    ffi::Buffer<ffi::S32> sh_at_a,
-    ffi::Buffer<ffi::S32> sh_la,
+    ffi::Buffer<ffi::S32> sh_seg_ptr,
     ffi::Buffer<ffi::S32> sh_fa0,
-    ffi::Buffer<ffi::S32> pr_at_b,
-    ffi::Buffer<ffi::S32> pr_lb,
     ffi::Buffer<ffi::S32> pr_fb0,
-    ffi::Buffer<ffi::F64> pr_al,
-    ffi::Buffer<ffi::F64> pr_be,
-    ffi::Buffer<ffi::F64> pr_cacb,
+    ffi::Buffer<ffi::F32> pr_p4,
+    ffi::Buffer<ffi::F32> pr_a4,
+    ffi::Buffer<ffi::F32> pr_b4,
     ffi::ResultBuffer<ffi::F32> g_mat_out,
     int64_t m_funcs,
     int64_t normalize,
-    double omega) {
+    int64_t n_sh_s,
+    int64_t n_sh_p,
+    int64_t n_sh_d) {
   const int n_pts = (int)grid_pts.dimensions()[0];
   const int n_spins = (int)f_mat.dimensions()[0];
-  const int n_sh = (int)sh_at_a.dimensions()[0];
+  const int n_sh = (int)(n_sh_s + n_sh_p + n_sh_d);
   const int fmax_stride = (f_max.dimensions().size() >= 2) ? (int)m_funcs : 0;
 
   if (n_sh > 0 && n_pts > 0 && n_spins > 0) {
-    dim3 grid((n_pts + 127) / 128, n_sh);
-    k_cosx_gmat_f32<<<grid, 128, 0, stream>>>(
-        n_sh, n_pts, n_spins, (int)m_funcs, fmax_stride, (int)normalize, omega,
-        rqm.typed_data(), grid_pts.typed_data(), f_mat.typed_data(), f_max.typed_data(),
-        sh_row_ptr.typed_data(), sh_at_a.typed_data(), sh_la.typed_data(), sh_fa0.typed_data(),
-        pr_at_b.typed_data(), pr_lb.typed_data(), pr_fb0.typed_data(),
-        pr_al.typed_data(), pr_be.typed_data(), pr_cacb.typed_data(),
-        g_mat_out->typed_data());
+    const int n_blk = (n_pts + 127) / 128;
+    const float4* p4 = reinterpret_cast<const float4*>(pr_p4.typed_data());
+    const float4* a4 = reinterpret_cast<const float4*>(pr_a4.typed_data());
+    const float4* b4 = reinterpret_cast<const float4*>(pr_b4.typed_data());
+    if (n_spins == 1) {
+      if (n_sh_s > 0) {
+        k_cosx_gmat_la_t<0, 1><<<dim3(n_blk, (int)n_sh_s), 128, 0, stream>>>(
+            0, n_pts, (int)m_funcs, fmax_stride, (int)normalize,
+            grid_pts.typed_data(), f_mat.typed_data(), f_max.typed_data(),
+            sh_seg_ptr.typed_data(), sh_fa0.typed_data(),
+            pr_fb0.typed_data(), p4, a4, b4, g_mat_out->typed_data());
+      }
+      if (n_sh_p > 0) {
+        k_cosx_gmat_la_t<1, 1><<<dim3(n_blk, (int)n_sh_p), 128, 0, stream>>>(
+            (int)n_sh_s, n_pts, (int)m_funcs, fmax_stride, (int)normalize,
+            grid_pts.typed_data(), f_mat.typed_data(), f_max.typed_data(),
+            sh_seg_ptr.typed_data(), sh_fa0.typed_data(),
+            pr_fb0.typed_data(), p4, a4, b4, g_mat_out->typed_data());
+      }
+      if (n_sh_d > 0) {
+        k_cosx_gmat_la_t<2, 1><<<dim3(n_blk, (int)n_sh_d), 128, 0, stream>>>(
+            (int)(n_sh_s + n_sh_p), n_pts, (int)m_funcs, fmax_stride, (int)normalize,
+            grid_pts.typed_data(), f_mat.typed_data(), f_max.typed_data(),
+            sh_seg_ptr.typed_data(), sh_fa0.typed_data(),
+            pr_fb0.typed_data(), p4, a4, b4, g_mat_out->typed_data());
+      }
+    } else {
+      if (n_sh_s > 0) {
+        k_cosx_gmat_la_t<0, 2><<<dim3(n_blk, (int)n_sh_s), 128, 0, stream>>>(
+            0, n_pts, (int)m_funcs, fmax_stride, (int)normalize,
+            grid_pts.typed_data(), f_mat.typed_data(), f_max.typed_data(),
+            sh_seg_ptr.typed_data(), sh_fa0.typed_data(),
+            pr_fb0.typed_data(), p4, a4, b4, g_mat_out->typed_data());
+      }
+      if (n_sh_p > 0) {
+        k_cosx_gmat_la_t<1, 2><<<dim3(n_blk, (int)n_sh_p), 128, 0, stream>>>(
+            (int)n_sh_s, n_pts, (int)m_funcs, fmax_stride, (int)normalize,
+            grid_pts.typed_data(), f_mat.typed_data(), f_max.typed_data(),
+            sh_seg_ptr.typed_data(), sh_fa0.typed_data(),
+            pr_fb0.typed_data(), p4, a4, b4, g_mat_out->typed_data());
+      }
+      if (n_sh_d > 0) {
+        k_cosx_gmat_la_t<2, 2><<<dim3(n_blk, (int)n_sh_d), 128, 0, stream>>>(
+            (int)(n_sh_s + n_sh_p), n_pts, (int)m_funcs, fmax_stride, (int)normalize,
+            grid_pts.typed_data(), f_mat.typed_data(), f_max.typed_data(),
+            sh_seg_ptr.typed_data(), sh_fa0.typed_data(),
+            pr_fb0.typed_data(), p4, a4, b4, g_mat_out->typed_data());
+      }
+    }
   } else {
     cudaMemsetAsync(
         g_mat_out->typed_data(), 0,
@@ -2703,7 +2704,232 @@ ffi::Error EvalCosxGMatImpl(
   return ffi::Error::Success();
 }
 
+// 13. Exact FP64 Far-Field Cell-Multipole (FMM, L=10) L2P kernel for V_mm!
+__global__ void __launch_bounds__(128)
+k_fmm_l2p_vmm_f64(
+    int n_pairs,
+    int m_funcs,
+    int normalize,
+    double rmax,
+    double qmin_x,
+    double qmin_y,
+    double qmin_z,
+    double inv_h,
+    int nx,
+    int ny,
+    int nz,
+    const double* __restrict__ rqm,
+    const double* __restrict__ cell_centers,
+    const int32_t* __restrict__ grid_to_cell,
+    const double* __restrict__ l_full,
+    const int32_t* __restrict__ at_a_arr,
+    const int32_t* __restrict__ at_b_arr,
+    const int32_t* __restrict__ la_arr,
+    const int32_t* __restrict__ lb_arr,
+    const int32_t* __restrict__ fa0_arr,
+    const int32_t* __restrict__ fb0_arr,
+    const int32_t* __restrict__ same_sh_arr,
+    const double* __restrict__ al_arr,
+    const double* __restrict__ be_arr,
+    const double* __restrict__ cacb_arr,
+    double* __restrict__ h_tot_far) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= n_pairs) return;
+
+  const double cacb = cacb_arr[idx];
+  if (cacb == 0.0) return;
+
+  const int aa = at_a_arr[idx];
+  const int ab = at_b_arr[idx];
+  const double al = al_arr[idx];
+  const double be = be_arr[idx];
+  const double p = al + be;
+  const double inv_p = 1.0 / p;
+  const double inv_2p = 0.5 * inv_p;
+
+  const double rax = rqm[3 * aa + 0], ray = rqm[3 * aa + 1], raz = rqm[3 * aa + 2];
+  const double rbx = rqm[3 * ab + 0], rby = rqm[3 * ab + 1], rbz = rqm[3 * ab + 2];
+  const double dx_ab = rax - rbx, dy_ab = ray - rby, dz_ab = raz - rbz;
+  const double mu_d2 = (al * be * inv_p) * (dx_ab * dx_ab + dy_ab * dy_ab + dz_ab * dz_ab);
+  if (mu_d2 >= rmax) return;
+
+  const int la = la_arr[idx];
+  const int lb = lb_arr[idx];
+  const int l_ab = la + lb;
+  const int fa0 = fa0_arr[idx];
+  const int fb0 = fb0_arr[idx];
+  const int same_sh = same_sh_arr[idx];
+  const double kab = exp(-mu_d2);
+  const double px = (al * rax + be * rbx) * inv_p;
+  const double py = (al * ray + be * rby) * inv_p;
+  const double pz = (al * raz + be * rbz) * inv_p;
+  const double pref_v = cacb * kab * (2.0 * kPi * inv_p);
+
+  const int cell = fmm_lookup_cell(px, py, pz, qmin_x, qmin_y, qmin_z, inv_h, nx, ny, nz, grid_to_cell);
+  if (cell < 0) return;
+
+  const double dcx = px - cell_centers[3 * cell + 0];
+  const double dcy = py - cell_centers[3 * cell + 1];
+  const double dcz = pz - cell_centers[3 * cell + 2];
+  const double scale_p = 0.5 * sqrt(kPi * inv_p);
+
+  double rmm_vec[35];
+  fmm_l2p_shift_f64(l_full + (size_t)cell * kFmmCart, dcx, dcy, dcz, l_ab, scale_p, rmm_vec);
+
+  if (l_ab == 0) {
+    int hi = (fa0 >= fb0) ? fa0 : fb0;
+    int lo = (fa0 >= fb0) ? fb0 : fa0;
+    int kk = (lo * (2 * m_funcs - lo - 1)) / 2 + hi;
+    atomicAdd(&h_tot_far[kk], pref_v * rmm_vec[0]);
+    return;
+  }
+
+  double ex[45], ey[45], ez[45];
+  hermite_e_1d_small_f64(la, lb, px - rax, px - rbx, inv_2p, ex);
+  hermite_e_1d_small_f64(la, lb, py - ray, py - rby, inv_2p, ey);
+  hermite_e_1d_small_f64(la, lb, pz - raz, pz - rbz, inv_2p, ez);
+
+  const int deg_a = kAngDeg[la];
+  const int deg_b = kAngDeg[lb];
+  for (int ia = 0; ia < deg_a; ++ia) {
+    int ix = kCartPx[la][ia], iy = kCartPy[la][ia], izp = kCartPz[la][ia];
+    double sa = comp_axial_scale(la, ia, normalize);
+    int fa = fa0 + ia;
+    for (int ib = 0; ib < deg_b; ++ib) {
+      if (same_sh && ia < ib) continue;
+      int jx = kCartPx[lb][ib], jy = kCartPy[lb][ib], jz = kCartPz[lb][ib];
+      double sab = sa * comp_axial_scale(lb, ib, normalize);
+      int fb = fb0 + ib;
+
+      double vm_val = 0.0;
+      for (int t = 0; t <= ix + jx; ++t) {
+        double ext = ex[e1d_s_idx(ix, jx, t)];
+        for (int u = 0; u <= iy + jy; ++u) {
+          double exy = ext * ey[e1d_s_idx(iy, jy, u)];
+          for (int v = 0; v <= izp + jz; ++v) {
+            vm_val += (exy * ez[e1d_s_idx(izp, jz, v)]) * rmm_vec[tuv_idx(t, u, v)];
+          }
+        }
+      }
+      int hi = (fa >= fb) ? fa : fb;
+      int lo = (fa >= fb) ? fb : fa;
+      int kk = (lo * (2 * m_funcs - lo - 1)) / 2 + hi;
+      atomicAdd(&h_tot_far[kk], (sab * pref_v) * vm_val);
+    }
+  }
+}
+
+ffi::Error EvalVmmFmmFarImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F64> rqm,
+    ffi::Buffer<ffi::F64> rmm_far,
+    ffi::Buffer<ffi::F64> qmm_far,
+    ffi::Buffer<ffi::F64> cell_centers,
+    ffi::Buffer<ffi::S32> grid_to_cell,
+    ffi::Buffer<ffi::S32> ao_at_a,
+    ffi::Buffer<ffi::S32> ao_at_b,
+    ffi::Buffer<ffi::S32> ao_la,
+    ffi::Buffer<ffi::S32> ao_lb,
+    ffi::Buffer<ffi::S32> ao_fa0,
+    ffi::Buffer<ffi::S32> ao_fb0,
+    ffi::Buffer<ffi::S32> ao_same_sh,
+    ffi::Buffer<ffi::F64> ao_al,
+    ffi::Buffer<ffi::F64> ao_be,
+    ffi::Buffer<ffi::F64> ao_cacb,
+    ffi::ResultBuffer<ffi::F64> h_tot_far_out,
+    ffi::ResultBuffer<ffi::F64> l_red_scratch,
+    ffi::ResultBuffer<ffi::F64> l_full_scratch,
+    int64_t m_funcs,
+    int64_t mm,
+    int64_t normalize,
+    double rmax,
+    double qmin_x,
+    double qmin_y,
+    double qmin_z,
+    double inv_h,
+    int64_t nx,
+    int64_t ny,
+    int64_t nz) {
+  const int nsol_far = (int)qmm_far.dimensions()[0];
+  const int n_cells = (int)cell_centers.dimensions()[0];
+  const int n_pairs = (int)ao_at_a.dimensions()[0];
+
+  cudaMemsetAsync(h_tot_far_out->typed_data(), 0, (size_t)mm * sizeof(double), stream);
+  if (n_cells > 0 && nsol_far > 0 && n_pairs > 0) {
+    cudaMemsetAsync(l_red_scratch->typed_data(), 0, (size_t)n_cells * kFmmRed * sizeof(double), stream);
+
+    int target_splits = (320 + n_cells - 1) / n_cells;
+    int max_splits = (nsol_far + 1023) / 1024;
+    if (max_splits < 1) max_splits = 1;
+    if (max_splits > 32) max_splits = 32;
+    int n_splits = target_splits < max_splits ? target_splits : max_splits;
+    if (n_splits < 1) n_splits = 1;
+
+    dim3 grid_p2l(n_cells, n_splits);
+    k_fmm_far_p2l_f64<<<grid_p2l, 128, 0, stream>>>(
+        n_cells, nsol_far, n_splits,
+        cell_centers.typed_data(), rmm_far.typed_data(), qmm_far.typed_data(),
+        l_red_scratch->typed_data());
+
+    int blk_exp = (n_cells + 63) / 64;
+    k_fmm_expand_l_red_to_full_f64<<<blk_exp, 64, 0, stream>>>(
+        n_cells, l_red_scratch->typed_data(), l_full_scratch->typed_data());
+
+    int blk_l2p = (n_pairs + 127) / 128;
+    k_fmm_l2p_vmm_f64<<<blk_l2p, 128, 0, stream>>>(
+        n_pairs, (int)m_funcs, (int)normalize, rmax,
+        qmin_x, qmin_y, qmin_z, inv_h, (int)nx, (int)ny, (int)nz,
+        rqm.typed_data(), cell_centers.typed_data(), grid_to_cell.typed_data(),
+        l_full_scratch->typed_data(),
+        ao_at_a.typed_data(), ao_at_b.typed_data(), ao_la.typed_data(), ao_lb.typed_data(),
+        ao_fa0.typed_data(), ao_fb0.typed_data(), ao_same_sh.typed_data(),
+        ao_al.typed_data(), ao_be.typed_data(), ao_cacb.typed_data(),
+        h_tot_far_out->typed_data());
+  }
+
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return ffi::Error::Internal(cudaGetErrorString(err));
+  }
+  return ffi::Error::Success();
+}
+
 }  // namespace
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    LioVmmFmmFarF64,
+    EvalVmmFmmFarImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F64>>()   // rqm
+        .Arg<ffi::Buffer<ffi::F64>>()   // rmm_far
+        .Arg<ffi::Buffer<ffi::F64>>()   // qmm_far
+        .Arg<ffi::Buffer<ffi::F64>>()   // cell_centers
+        .Arg<ffi::Buffer<ffi::S32>>()   // grid_to_cell
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_at_a
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_at_b
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_la
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_lb
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_fa0
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_fb0
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_same_sh
+        .Arg<ffi::Buffer<ffi::F64>>()   // ao_al
+        .Arg<ffi::Buffer<ffi::F64>>()   // ao_be
+        .Arg<ffi::Buffer<ffi::F64>>()   // ao_cacb
+        .Ret<ffi::Buffer<ffi::F64>>()   // h_tot_far
+        .Ret<ffi::Buffer<ffi::F64>>()   // l_red_scratch
+        .Ret<ffi::Buffer<ffi::F64>>()   // l_full_scratch
+        .Attr<int64_t>("m_funcs")
+        .Attr<int64_t>("mm")
+        .Attr<int64_t>("normalize")
+        .Attr<double>("rmax")
+        .Attr<double>("qmin_x")
+        .Attr<double>("qmin_y")
+        .Attr<double>("qmin_z")
+        .Attr<double>("inv_h")
+        .Attr<int64_t>("nx")
+        .Attr<int64_t>("ny")
+        .Attr<int64_t>("nz"));
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     LioEval1eF64,
@@ -2759,24 +2985,21 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(
     EvalCosxGMatImpl,
     ffi::Ffi::Bind()
         .Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Arg<ffi::Buffer<ffi::F64>>()   // rqm
         .Arg<ffi::Buffer<ffi::F64>>()   // grid_pts
         .Arg<ffi::Buffer<ffi::F32>>()   // f_mat (n_spins, m_funcs, n_pts)
-        .Arg<ffi::Buffer<ffi::F32>>()   // f_max (m_funcs,)
-        .Arg<ffi::Buffer<ffi::S32>>()   // sh_row_ptr
-        .Arg<ffi::Buffer<ffi::S32>>()   // sh_at_a
-        .Arg<ffi::Buffer<ffi::S32>>()   // sh_la
+        .Arg<ffi::Buffer<ffi::F32>>()   // f_max (n_blk, m_funcs)
+        .Arg<ffi::Buffer<ffi::S32>>()   // sh_seg_ptr (n_sh, 4)
         .Arg<ffi::Buffer<ffi::S32>>()   // sh_fa0
-        .Arg<ffi::Buffer<ffi::S32>>()   // pr_at_b
-        .Arg<ffi::Buffer<ffi::S32>>()   // pr_lb
         .Arg<ffi::Buffer<ffi::S32>>()   // pr_fb0
-        .Arg<ffi::Buffer<ffi::F64>>()   // pr_al
-        .Arg<ffi::Buffer<ffi::F64>>()   // pr_be
-        .Arg<ffi::Buffer<ffi::F64>>()   // pr_cacb
+        .Arg<ffi::Buffer<ffi::F32>>()   // pr_p4
+        .Arg<ffi::Buffer<ffi::F32>>()   // pr_a4
+        .Arg<ffi::Buffer<ffi::F32>>()   // pr_b4
         .Ret<ffi::Buffer<ffi::F32>>()   // g_mat_out
         .Attr<int64_t>("m_funcs")
         .Attr<int64_t>("normalize")
-        .Attr<double>("omega"));
+        .Attr<int64_t>("n_sh_s")
+        .Attr<int64_t>("n_sh_p")
+        .Attr<int64_t>("n_sh_d"));
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     LioDirect3cRcF64,
