@@ -25,42 +25,53 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .basis import BasisSetData
-from .cubegen import MovieWriter
-from .grid import build_dft_grid
-from .input_parser import LioConfig, SystemGeometry
-from .integrals import (
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.linalg import diag_symmetric_cpu, solve_pulay_diis_weights
+from lio_jax.core.symmetry import (
+    pack_lower_density,
+    pack_real_density_jnp,
+    unpack_lower_operator,
+    unpack_op_jnp,
+)
+from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord
+from lio_jax.cubegen import MovieWriter
+from lio_jax.dynamics.propagators import (
+    build_dense_coulomb_matrix_if_small,
+    build_td_canonical_on,
+    eval_electric_field_jnp,
+    eval_fock_bias_scale_jnp,
+    magnus_bch_real_split,
+)
+from lio_jax.grid import build_dft_grid
+from lio_jax.integrals import (
     build_coulomb_fit_data,
     compute_dipole_integrals,
     compute_nuclear_repulsion,
     compute_one_electron_integrals,
     solve_coulomb_ri_j,
 )
-from .properties import DEBYE_LIO, compute_mulliken_charges
-from .restart import pack_lower_density, read_restart_with_mos, unpack_lower_operator, write_restart
-from .scf import (
+from lio_jax.properties import DEBYE_LIO, compute_mulliken_charges
+from lio_jax.restart import read_restart_with_mos, write_restart
+from lio_jax.scf import (
     SCFResult,
     SCFStepLog,
-    _diag_fock_on_cpu,
-    _solve_pulay_diis_weights,
     build_orthogonalizer,
     get_electron_counts,
 )
-from .tddft import (
+from lio_jax.tddft import (
     FS_PER_AU,
     TDDFTResult,
-    _build_dense_coulomb_matrix_if_small,
-    _build_td_canonical_on,
-    _eval_electric_field_jnp,
-    _eval_fock_bias_scale_jnp,
-    _magnus_bch_real_split,
-    _pack_real_density_jnp,
-    _unpack_op_jnp,
     build_fock_bias,
     load_td_fields,
 )
-from .timers import HierarchicalTimer, IterTimingRecord
-from .xc import _eval_block_closed, _eval_block_open, build_xc_cache, evaluate_xc_closed, evaluate_xc_open
+from lio_jax.xc import (
+    build_xc_cache,
+    eval_block_closed,
+    eval_block_open,
+    evaluate_xc_closed,
+    evaluate_xc_open,
+)
 
 
 @dataclass
@@ -319,7 +330,7 @@ def run_tbdft_scf(
         )
     else:
         h_qm = unpack_lower_operator(h_tot_packed, m_qm)
-        _, c_on = _diag_fock_on_cpu(x_qm.T @ h_qm @ x_qm)
+        _, c_on = diag_symmetric_cpu(x_qm.T @ h_qm @ x_qm)
         c_ao = x_qm @ c_on
         if not cfg.open_shell:
             rho_qm_a = 2.0 * (c_ao[:, :nco_qm] @ c_ao[:, :nco_qm].T)
@@ -495,7 +506,7 @@ def run_tbdft_scf(
 
         tmr.start("SCF acceleration")
         if diis_on:
-            weights_c = _solve_pulay_diis_weights(emat_win)
+            weights_c = solve_pulay_diis_weights(emat_win)
             w_ring = np.zeros(ndiis, dtype=np.float64)
             for idx_w, sl in enumerate(slot_order):
                 w_ring[sl] = weights_c[idx_w]
@@ -515,9 +526,9 @@ def run_tbdft_scf(
 
         t_diag0 = time.perf_counter()
         tmr.start("SCF - Fock Diagonalization (sum)")
-        eorbs_a, c_on_a = _diag_fock_on_cpu(f_on_a)
+        eorbs_a, c_on_a = diag_symmetric_cpu(f_on_a)
         if cfg.open_shell and f_on_b is not None:
-            eorbs_b, c_on_b = _diag_fock_on_cpu(f_on_b)
+            eorbs_b, c_on_b = diag_symmetric_cpu(f_on_b)
         else:
             c_on_b = None
         tmr.pause("SCF - Fock Diagonalization (sum)")
@@ -736,7 +747,7 @@ def run_tbdft_td(
     tmr.start("TD - TD Step")
 
     # Extended canonical orthonormalizer `(m_tot, m_tot)` (`TD.f90:632-716`, `getXY_TBDFT`)
-    x_qm_j, y_qm_j = _build_td_canonical_on(s_mat)
+    x_qm_j, y_qm_j = build_td_canonical_on(s_mat)
     x_ext_np = np.eye(m_tot, dtype=np.float64)
     y_ext_np = np.eye(m_tot, dtype=np.float64)
     x_ext_np[mtb:, mtb:] = np.asarray(x_qm_j)
@@ -760,7 +771,7 @@ def run_tbdft_td(
     iu_j = jnp.asarray(iu_qm_np, dtype=jnp.int32)
     ju_j = jnp.asarray(ju_qm_np, dtype=jnp.int32)
     h_tot_j = jnp.asarray(h_tot_packed, dtype=jnp.float64)
-    c_full_j = _build_dense_coulomb_matrix_if_small(coulomb)
+    c_full_j = build_dense_coulomb_matrix_if_small(coulomb)
 
     h_tb_base_j = jnp.asarray(setup.h_tb_base, dtype=jnp.float64)
     h_tb_bias_j = jnp.asarray(setup.h_tb_bias_unit, dtype=jnp.float64)
@@ -797,11 +808,11 @@ def run_tbdft_td(
         rho0_b_c = jnp.asarray(rho0_ext_b_np, dtype=jnp.complex128)
         rho_on_b = jnp.matmul(y_ext_c.T, jnp.matmul(rho0_b_c, y_ext_c))
         rb_qm0 = jnp.asarray(scf_result.rho_b, dtype=jnp.float64)
-        p_packed0 = _pack_real_density_jnp(ra_qm0 + rb_qm0, iu_j, ju_j)
+        p_packed0 = pack_real_density_jnp(ra_qm0 + rb_qm0, iu_j, ju_j)
     else:
         rho_on_b = jnp.zeros((m_tot, m_tot), dtype=jnp.complex128)
         rb_qm0 = jnp.zeros((m_qm, m_qm), dtype=jnp.float64)
-        p_packed0 = _pack_real_density_jnp(ra_qm0, iu_j, ju_j)
+        p_packed0 = pack_real_density_jnp(ra_qm0, iu_j, ju_j)
 
     propagator = int(cfg.propagator)
     ntdstep_in = int(cfg.ntdstep)
@@ -856,14 +867,14 @@ def run_tbdft_td(
         if xc_cache.mode == "eager_single":
             assert xc_cache.eager_phi4 is not None and xc_cache.eager_hess1 is not None and xc_cache.eager_hess2 is not None and xc_cache.eager_weights is not None
             if not cfg.open_shell:
-                exc_v, v_raw = _eval_block_closed(
+                exc_v, v_raw = eval_block_closed(
                     True, need_exc_td, False, ra_qm.astype(xc_cache.dtype),
                     xc_cache.eager_phi4, xc_cache.eager_hess1, xc_cache.eager_hess2, xc_cache.eager_weights,
                 )
                 v_xc_a = 0.5 * (v_raw + v_raw.T)
                 v_xc_b = jnp.zeros_like(ra_qm)
             else:
-                exc_v, vab_raw = _eval_block_open(
+                exc_v, vab_raw = eval_block_open(
                     True, need_exc_td, False, ra_qm.astype(xc_cache.dtype), rb_qm.astype(xc_cache.dtype),
                     xc_cache.eager_phi4, xc_cache.eager_hess1, xc_cache.eager_hess2, xc_cache.eager_weights,
                 )
@@ -880,17 +891,17 @@ def run_tbdft_td(
         assert v_xc_a is not None
         exc_out = exc_v if need_exc_td else jnp.asarray(0.0, dtype=jnp.float64)
 
-        e_vec = _eval_electric_field_jnp(field_spec, t_au)
+        e_vec = eval_electric_field_jnp(field_spec, t_au)
         has_e = jnp.max(jnp.abs(e_vec)) >= 1.0e-16
         dip_cur = _dipole_debye_jnp(p_pack)
         e_field = jnp.where(has_e, -jnp.sum(e_vec * dip_cur) / DEBYE_LIO + solv_shift, 0.0)
         e1 = e_field + jnp.sum(p_pack * h_tot_j)
 
         v_fld = jnp.where(has_e, jnp.sum(e_vec[:, None, None] * dip_dense_j, axis=0), 0.0)
-        bias_sc = _eval_fock_bias_scale_jnp(
+        bias_sc = eval_fock_bias_scale_jnp(
             bias_spec.active, bias_spec.is_shaped, bias_spec.timegrow, bias_spec.timefall, bias_spec.timeamp0, t_au
         )
-        f_qm_base = _unpack_op_jnp(f_hj_pack, iu_j, ju_j, m_qm) + v_fld + bias_sc * bias_spec.v_bias_ao
+        f_qm_base = unpack_op_jnp(f_hj_pack, iu_j, ju_j, m_qm) + v_fld + bias_sc * bias_spec.v_bias_ao
 
         ft = _bias_ramp_jnp(istep)
         h_chim = h_tb_base_j + ft * h_tb_bias_j
@@ -960,7 +971,7 @@ def run_tbdft_td(
 
             def _do_magnus(_):
                 dt_m = jnp.asarray(tdstep, dtype=jnp.float64)
-                e_vec = _eval_electric_field_jnp(field_spec, t_au)
+                e_vec = eval_electric_field_jnp(field_spec, t_au)
                 has_e = jnp.max(jnp.abs(e_vec)) >= 1.0e-16
                 dip_cur = _dipole_debye_jnp(p_pack)
                 e_field = jnp.where(has_e, -jnp.sum(e_vec * dip_cur) / DEBYE_LIO + solv_shift, 0.0)
@@ -978,24 +989,24 @@ def run_tbdft_td(
                     d_on_b = jnp.zeros_like(rho_a_on)
 
                 f3_a = 1.75 * f1b_a - 0.75 * f1a_a
-                rho4_a = _magnus_bch_real_split(f3_a, rho_a_on, nbch_pred, 0.5 * dt_m, fusable_mm=False)
+                rho4_a = magnus_bch_real_split(f3_a, rho_a_on, nbch_pred, 0.5 * dt_m, fusable_mm=False)
                 fba_a = jnp.matmul(x_ext_j, jnp.matmul(jnp.real(rho4_a), x_ext_j.T))
                 pa_pred = fba_a[mtb:, mtb:]
                 if cfg.open_shell:
                     f3_b = 1.75 * f1b_b - 0.75 * f1a_b
-                    rho4_b = _magnus_bch_real_split(f3_b, rho_b_on, nbch_pred, 0.5 * dt_m, fusable_mm=False)
+                    rho4_b = magnus_bch_real_split(f3_b, rho_b_on, nbch_pred, 0.5 * dt_m, fusable_mm=False)
                     fba_b = jnp.matmul(x_ext_j, jnp.matmul(jnp.real(rho4_b), x_ext_j.T))
                     pb_pred = fba_b[mtb:, mtb:]
-                    p_pred_pack = _pack_real_density_jnp(pa_pred + pb_pred, iu_j, ju_j)
+                    p_pred_pack = pack_real_density_jnp(pa_pred + pb_pred, iu_j, ju_j)
                 else:
                     pb_pred = rb_qm
-                    p_pred_pack = _pack_real_density_jnp(pa_pred, iu_j, ju_j)
+                    p_pred_pack = pack_real_density_jnp(pa_pred, iu_j, ju_j)
 
                 _, _, _, fmid_a, fmid_b = _build_chimera_fock_on_jnp(p_pred_pack, pa_pred, pb_pred, t_au, istep)
-                unit_ra_on = _magnus_bch_real_split(fmid_a, rho_a_on, nbch, dt_m, fusable_mm=False)
+                unit_ra_on = magnus_bch_real_split(fmid_a, rho_a_on, nbch, dt_m, fusable_mm=False)
                 new_ra_on = unit_ra_on - d_on_a if tbdft_calc == 3 else unit_ra_on
                 if cfg.open_shell:
-                    unit_rb_on = _magnus_bch_real_split(fmid_b, rho_b_on, nbch, dt_m, fusable_mm=False)
+                    unit_rb_on = magnus_bch_real_split(fmid_b, rho_b_on, nbch, dt_m, fusable_mm=False)
                     new_rb_on = unit_rb_on - d_on_b if tbdft_calc == 3 else unit_rb_on
                 else:
                     new_rb_on = rho_b_on
@@ -1019,11 +1030,11 @@ def run_tbdft_td(
             if cfg.open_shell:
                 next_rb_ao_full = jnp.matmul(x_ext_j, jnp.matmul(jnp.real(next_rb_on), x_ext_j.T))
                 next_rb_qm = next_rb_ao_full[mtb:, mtb:]
-                next_p_pack = _pack_real_density_jnp(next_ra_qm + next_rb_qm, iu_j, ju_j)
+                next_p_pack = pack_real_density_jnp(next_ra_qm + next_rb_qm, iu_j, ju_j)
             else:
                 next_rb_ao_full = jnp.zeros_like(next_ra_ao_full)
                 next_rb_qm = rb_qm
-                next_p_pack = _pack_real_density_jnp(next_ra_qm, iu_j, ju_j)
+                next_p_pack = pack_real_density_jnp(next_ra_qm, iu_j, ju_j)
 
             dip_after = _dipole_debye_jnp(next_p_pack)
             write_dip = jnp.where((propagator > 1) & is_lpfrg, ((istep - 1) % 10) == 0, True)

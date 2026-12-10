@@ -31,10 +31,10 @@ import math
 import numpy as np
 import pytest
 
-from lio_jax.basis import load_basis_sets
 from lio_jax.cdft import compute_cdft_ci_coupling, run_cdft_state
-from lio_jax.constants import BOHR
-from lio_jax.input_parser import LioConfig, SystemGeometry
+from lio_jax.core.basis import load_basis_sets
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import BOHR
 from lio_jax.kinetics import (
     ReactionNetwork,
     eyring_tst_rate,

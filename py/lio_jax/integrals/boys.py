@@ -9,6 +9,11 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.special import erf as sp_erf
 
+__all__ = [
+    "boys_all",
+    "boys_all_np",
+]
+
 
 def boys_all(t: jax.Array, n_max: int) -> jax.Array:
     """Compute [F_0(T), F_1(T), ..., F_{n_max}(T)] in float64 (<1e-15) or float32 (<1e-6).

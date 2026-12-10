@@ -9,7 +9,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .diff_tddft import _make_exact_xc_evaluator, propagate_exact_tddft
+from .diff_tddft import make_exact_xc_evaluator, propagate_exact_tddft
 from .model import ActiveSpaceSpec, compute_gl4_field_pack
 from .physics import PulseParams, TDDFTSystem, eval_pulse_waveform
 
@@ -46,7 +46,7 @@ def compute_exact_dvxc_targets(
     Used for Stage-0 direct operator supervision of `eval_neural_xc_potential` — giving
     dense `S * R * R` zero-drift supervision per macro-step snapshot!
     """
-    xc_fn = _make_exact_xc_evaluator(sys)
+    xc_fn = make_exact_xc_evaluator(sys)
     lo, hi = space.lo, space.hi
     c_a = sys.c_mo_a
     c_b = sys.c_mo_b

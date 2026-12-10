@@ -27,7 +27,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..tddft import load_td_fields
+from lio_jax.tddft import load_td_fields
 from .data import (
     TrajectorySample,
     build_ood_test_pulses,
@@ -714,8 +714,8 @@ def run_suite_large_bio_fullvirt(out_dir: Path, only_system: str | None = None) 
             aux_xc_rank=64, factored_rank=8, n_sq=3,
         )
         # Direct Stage-0 operator training on host-staged (R, Delta V_xc) batches (minimal GPU VRAM!)
-        from .model import _build_sym_modes, count_params, eval_neural_xc_potential, init_unitary_params
-        from .train import _adamw_init, _adamw_step
+        from .model import build_sym_modes, count_params, eval_neural_xc_potential, init_unitary_params
+        from .train import adamw_init, adamw_step
         import math as _math
 
         r_all_np = np.concatenate([x[0] for x in train_cpu], axis=0)
@@ -729,17 +729,17 @@ def run_suite_large_bio_fullvirt(out_dir: Path, only_system: str | None = None) 
 
         params = init_unitary_params(cfg, jax.random.PRNGKey(0))
         n_params = count_params(params)
-        m_opt, v_opt = _adamw_init(params)
+        m_opt, v_opt = adamw_init(params)
 
         def _op_loss(p, r_b, t_b, sc_b):
-            b_sym = _build_sym_modes(p, cfg)
+            b_sym = build_sym_modes(p, cfg)
             pred, _ = jax.vmap(lambda r_i: eval_neural_xc_potential(p, cfg, space, b_sym, r_i, mem=None))(r_b)
             return jnp.mean(jnp.sum((pred - t_b) ** 2, axis=(-3, -2, -1)) / (sc_b ** 2))
 
         @jax.jit
         def _op_step(p, ms, vs, r_b, t_b, sc_b, step_i, lr_v):
             lv, g = jax.value_and_grad(_op_loss)(p, r_b, t_b, sc_b)
-            np_, nm_, nv_, _ = _adamw_step(p, g, ms, vs, step_i, lr_v, 2e-4)
+            np_, nm_, nv_, _ = adamw_step(p, g, ms, vs, step_i, lr_v, 2e-4)
             return np_, nm_, nv_, lv
 
         t_tr0 = time.perf_counter()
@@ -859,7 +859,7 @@ def run_suite_gfp77_proof(out_dir: Path) -> dict[str, Any]:
     from .model import (
         GL_C1,
         GL_C2,
-        _build_sym_modes,
+        build_sym_modes,
         build_streaming_field_nodes,
         count_params,
         eval_neural_xc_potential,
@@ -867,7 +867,7 @@ def run_suite_gfp77_proof(out_dir: Path) -> dict[str, Any]:
         rollout_unitary_streaming_field,
     )
     from .physics import apply_free_rotation, compute_filon_field_matrix, expm_unitary_ps12
-    from .train import _adamw_init, _adamw_step
+    from .train import adamw_init, adamw_step
 
     print("\n================ SUITE 6: 22_GFP77_TDDFT_QMMM PROOF (28,272 ATOMS, M=688, 10k-50k STEPS) ================", flush=True)
     case_dir = Path("test/LIO_test/22_GFP77_TDDFT_QMMM").resolve()
@@ -1033,17 +1033,17 @@ def run_suite_gfp77_proof(out_dir: Path) -> dict[str, Any]:
 
     params = init_unitary_params(cfg_f32, jax.random.PRNGKey(0))
     n_params = count_params(params)
-    m_opt, v_opt = _adamw_init(params)
+    m_opt, v_opt = adamw_init(params)
 
     def _op_loss(p, r_b, t_b, sc_b):
-        b_sym = _build_sym_modes(p, cfg_f32).astype(jnp.float32)
+        b_sym = build_sym_modes(p, cfg_f32).astype(jnp.float32)
         pred, _ = jax.vmap(lambda r_i: eval_neural_xc_potential(p, cfg_f32, space, b_sym, r_i, mem=None))(r_b)
         return jnp.mean(jnp.sum((pred - t_b) ** 2, axis=(-3, -2, -1)) / (sc_b ** 2))
 
     @jax.jit
     def _op_step(p, ms, vs, r_b, t_b, sc_b, step_i, lr_v):
         lv, g = jax.value_and_grad(_op_loss)(p, r_b, t_b, sc_b)
-        np_, nm_, nv_, _ = _adamw_step(p, g, ms, vs, step_i, lr_v, 2e-4)
+        np_, nm_, nv_, _ = adamw_step(p, g, ms, vs, step_i, lr_v, 2e-4)
         return np_, nm_, nv_, lv
 
     t_tr0 = time.perf_counter()
@@ -1262,14 +1262,14 @@ def run_suite_heme_proof(out_dir: Path) -> dict[str, Any]:
     import tempfile
 
     from .model import (
-        _build_sym_modes,
+        build_sym_modes,
         build_streaming_field_nodes,
         count_params,
         eval_neural_xc_potential,
         init_unitary_params,
         rollout_unitary_streaming_field,
     )
-    from .train import _adamw_init, _adamw_step
+    from .train import adamw_init, adamw_step
 
     print("\n================ SUITE 7: 23_Heme_TDDFT PROOF (OPEN-SHELL UKS Fe-HEME, M=685, 264 Ha, 10k-50k STEPS) ================", flush=True)
     case_dir = Path("test/LIO_test/23_Heme_TDDFT").resolve()
@@ -1485,18 +1485,18 @@ def run_suite_heme_proof(out_dir: Path) -> dict[str, Any]:
 
     params = init_unitary_params(cfg_f32, jax.random.PRNGKey(0))
     n_params = count_params(params)
-    m_opt, v_opt = _adamw_init(params)
+    m_opt, v_opt = adamw_init(params)
 
     def _op_loss(p, q_arg, r_b, t_b, sc_b):
         sp_w = dataclasses.replace(space_noq, q_rij=q_arg)
-        b_sym = _build_sym_modes(p, cfg_f32).astype(jnp.float32)
+        b_sym = build_sym_modes(p, cfg_f32).astype(jnp.float32)
         pred, _ = jax.vmap(lambda r_i: eval_neural_xc_potential(p, cfg_f32, sp_w, b_sym, r_i, mem=None))(r_b)
         return jnp.mean(jnp.sum((pred - t_b) ** 2, axis=(-3, -2, -1)) / (sc_b ** 2))
 
     @jax.jit
     def _op_step(p, ms, vs, q_arg, r_b, t_b, sc_b, step_i, lr_v):
         lv, g = jax.value_and_grad(_op_loss)(p, q_arg, r_b, t_b, sc_b)
-        np_, nm_, nv_, _ = _adamw_step(p, g, ms, vs, step_i, lr_v, 2e-4)
+        np_, nm_, nv_, _ = adamw_step(p, g, ms, vs, step_i, lr_v, 2e-4)
         return np_, nm_, nv_, lv
 
     t_tr0 = time.perf_counter()

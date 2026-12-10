@@ -33,7 +33,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .basis import ANG_DEG, BasisSetData
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import ANG_DEG
 
 EV_PER_HARTREE = 27.211386245988
 

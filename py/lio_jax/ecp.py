@@ -20,8 +20,8 @@ from pathlib import Path
 import numpy as np
 from scipy import special as sp_special
 
-from .basis import BasisSetData
-from .constants import ANG_DEG, CARTESIAN_POWERS, PI, RPI, Z_TO_SYMBOL
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, RPI, Z_TO_SYMBOL
 
 
 PI12: float = 1.77245385090552  # Exact `pi12` from `ECP_mod.f90:181`

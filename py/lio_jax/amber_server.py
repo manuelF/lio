@@ -21,18 +21,19 @@ from typing import Any
 import jax
 import numpy as np
 
-from .basis import BasisSetData, load_basis_sets
-from .forces import build_energy_weighted_density, compute_all_forces
-from .input_parser import LioConfig, SystemGeometry, read_namelist_file
-from .properties import (
+from lio_jax.core.basis import BasisSetData, load_basis_sets
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.timers import HierarchicalTimer
+from lio_jax.forces import build_energy_weighted_density, compute_all_forces
+from lio_jax.input_parser import read_namelist_file
+from lio_jax.properties import (
     compute_dipole_moment,
     compute_mulliken_charges,
     write_dipole_file,
     write_mulliken_files,
 )
-from .restart import write_restart
-from .scf import SCFResult, get_electron_counts, run_scf
-from .timers import HierarchicalTimer
+from lio_jax.restart import write_restart
+from lio_jax.scf import SCFResult, get_electron_counts, run_scf
 
 # Binary IPC opcodes (must match py/amber_bridge/lio_jax_ipc.c)
 OP_OK = 0

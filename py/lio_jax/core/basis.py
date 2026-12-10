@@ -9,7 +9,20 @@ from pathlib import Path
 
 import numpy as np
 
-from .constants import ANG_DEG, CARTESIAN_POWERS, INV_SQRT3, PI32, SPH_DEG, SYMBOL_TO_Z
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, INV_SQRT3, PI32, SPH_DEG, SYMBOL_TO_Z
+
+__all__ = [
+    "ANG_DEG",
+    "BasisSetData",
+    "CARTESIAN_POWERS",
+    "ElementBasisBlock",
+    "build_cart_to_sph_matrix",
+    "cartesian_axial_scale",
+    "get_cart_to_sph_block",
+    "load_basis_sets",
+    "parse_gbs_file",
+    "resolve_liohome",
+]
 
 
 @dataclass
@@ -468,13 +481,21 @@ def _build_basis_data(
 
 
 def resolve_liohome(explicit_liohome: str | Path | None = None) -> Path:
+    """Resolves the LIO repository root directory containing `dat/basis/`.
+
+    Args:
+      explicit_liohome: Optional explicit override path.
+
+    Returns:
+      Resolved `Path` to the LIO root directory.
+    """
     if explicit_liohome is not None:
         return Path(explicit_liohome).resolve()
     env = os.environ.get("LIOHOME")
     if env:
         return Path(env).resolve()
-    # Default: repo root (parent of py/)
-    return Path(__file__).resolve().parents[2]
+    # Default: repo root (parent of py/, three levels above py/lio_jax/core/basis.py).
+    return Path(__file__).resolve().parents[3]
 
 
 def _load_blocks_from_spec(

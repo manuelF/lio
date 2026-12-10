@@ -8,11 +8,14 @@ import sys
 
 import jax
 
-from .basis import load_basis_sets
-from .cubegen import MovieWriter, write_density_cube
-from .forces import build_energy_weighted_density, compute_all_forces, write_forces_file
-from .input_parser import LioConfig, read_namelist_file, read_xyz_coords
-from .properties import (
+from lio_jax.core.basis import load_basis_sets
+from lio_jax.core.config import LioConfig
+from lio_jax.core.symmetry import pack_lower_density
+from lio_jax.core.timers import HierarchicalTimer
+from lio_jax.cubegen import MovieWriter, write_density_cube
+from lio_jax.forces import build_energy_weighted_density, compute_all_forces, write_forces_file
+from lio_jax.input_parser import read_namelist_file, read_xyz_coords
+from lio_jax.properties import (
     compute_dipole_moment,
     compute_fukui_indices,
     compute_mulliken_charges,
@@ -20,10 +23,9 @@ from .properties import (
     write_fukui_file,
     write_mulliken_files,
 )
-from .restart import pack_lower_density, read_restart
-from .scf import SCFStepLog, get_electron_counts, run_scf
-from .tddft import run_tddft
-from .timers import HierarchicalTimer
+from lio_jax.restart import read_restart
+from lio_jax.scf import SCFStepLog, get_electron_counts, run_scf
+from lio_jax.tddft import run_tddft
 
 
 def _fmt_f12_6(val: float) -> str:

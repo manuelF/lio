@@ -19,6 +19,8 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
+from lio_jax.properties.eckart import build_eckart_tr_basis
+
 
 # CODATA 2018 physical constants
 AMU_TO_ME: float = 1822.888486209
@@ -93,43 +95,6 @@ class ThermochemResult:
     n_modes_imag: int
 
 
-def _build_eckart_tr_basis(
-    coords_bohr: np.ndarray,
-    masses_amu: np.ndarray,
-    tol: float = 1e-8,
-) -> np.ndarray:
-    """Construct orthonormal mass-weighted translation & rotation basis `(3N, n_tr)` (`n_tr = 5 or 6`)."""
-    natom = len(masses_amu)
-    m_tot = float(np.sum(masses_amu))
-    com = np.sum(masses_amu[:, None] * coords_bohr, axis=0) / m_tot
-    rel = coords_bohr - com[None, :]
-    sqrt_m = np.sqrt(masses_amu)
-
-    vecs: list[np.ndarray] = []
-    # 3 translations
-    for axis in range(3):
-        v = np.zeros((natom, 3), dtype=np.float64)
-        v[:, axis] = sqrt_m
-        vecs.append(v.ravel())
-
-    # 3 rotations around principal axes of inertia
-    inertia = np.zeros((3, 3), dtype=np.float64)
-    for a in range(natom):
-        r = rel[a]
-        inertia += masses_amu[a] * (np.dot(r, r) * np.eye(3) - np.outer(r, r))
-    _, axes = np.linalg.eigh(inertia)
-    for k in range(3):
-        ax = axes[:, k]
-        # Cross product ax x r_a for each atom
-        v = np.cross(ax[None, :], rel) * sqrt_m[:, None]
-        vecs.append(v.ravel())
-
-    mat = np.column_stack(vecs)  # (3N, 6)
-    u, s, _ = np.linalg.svd(mat, full_matrices=False)
-    keep = s > tol
-    return u[:, keep]
-
-
 def analyze_vibrational_modes(
     hessian_cart: np.ndarray,
     iz: np.ndarray,
@@ -158,7 +123,7 @@ def analyze_vibrational_modes(
     h_mw = 0.5 * (h_mw + h_mw.T)
 
     if project_tr:
-        tr_basis = _build_eckart_tr_basis(coords_bohr[act], masses_act)
+        tr_basis = build_eckart_tr_basis(coords_bohr[act], masses_act)
         n_tr = tr_basis.shape[1]
         proj = np.eye(h_mw.shape[0]) - tr_basis @ tr_basis.T
         h_proj = proj @ h_mw @ proj

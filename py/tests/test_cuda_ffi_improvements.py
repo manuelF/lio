@@ -11,34 +11,32 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from lio_jax.basis import load_basis_sets
-from lio_jax.constants import BOHR
-from lio_jax.cuda_ffi import (
+from lio_jax.backends.cuda_ffi import (
     cuda_ffi_available,
     eval_3c_aux_block_cuda,
     eval_nonxc_forces_cuda,
     eval_pc_grad_cuda,
     eval_pc_moments_cuda,
 )
+from lio_jax.core.basis import load_basis_sets
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import BOHR
+from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.forces import (
-    TUV_LIST_L5,
     _eval_nonxc_forces_large_cuda,
     compute_all_forces,
     compute_ri_k_forces,
 )
-from lio_jax.input_parser import LioConfig, SystemGeometry
 from lio_jax.integrals import (
-    TUV_LIST_L4,
     build_coulomb_fit_data,
     build_lr_exchange_fit_data,
     compute_coulomb_rc,
     compute_exchange_ri_k,
     compute_one_electron_integrals,
-    hermite_r_3d_np,
     solve_coulomb_ri_j,
     solve_g_metric,
 )
-from lio_jax.restart import pack_lower_density
+from lio_jax.integrals.hermite import TUV_LIST_L4, TUV_LIST_L5, hermite_r_3d_np
 from lio_jax.scf import (
     _build_sad_initial_density,
     _gdm_geodesic_rotate_gpu,
@@ -200,7 +198,7 @@ def test_sad_initial_guess_trace_invariance_and_convergence() -> None:
 
 def test_direct_3c_f64_tight_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Forced Tier-3 direct-3c with `force_f64_tight=True` matches Tier-1 FP64 tight + FP32 loose to < 1e-12."""
-    import lio_jax.integrals as integ_mod
+    import lio_jax.integrals._core_impl as integ_mod
 
     # Acetaldehyde (C2H4O, m*md > 4000 so GPU 3c path executes!)
     iz = np.array([6, 6, 8, 1, 1, 1, 1], dtype=np.int32)
@@ -293,10 +291,10 @@ def test_chunked_nonxc_forces_and_direct_2c_cuda() -> None:
     # Also verify multi-chunk execution explicitly by forcing small mp_scratch (256 rows < n_pairs)!
     import jax
 
-    from lio_jax.integrals import _shell_prims_by_l, _expand_shell_pair_primitives
+    from lio_jax.integrals.shell_pairs import expand_shell_pair_primitives, shell_prims_by_l
 
-    ao_grps = _shell_prims_by_l(ao_b, rqm)
-    aux_grps = _shell_prims_by_l(aux_b, rqm)
+    ao_grps = shell_prims_by_l(ao_b, rqm)
+    aux_grps = shell_prims_by_l(aux_b, rqm)
     f_ao = [[] for _ in range(10)]
     for la in range(ao_b.max_l + 1):
         for lb in range(la + 1):
@@ -304,7 +302,7 @@ def test_chunked_nonxc_forces_and_direct_2c_cuda() -> None:
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
                 continue
             same_l = la == lb
-            pa, pb, sp, sha, shb = _expand_shell_pair_primitives(ga, gb, same_l)
+            pa, pb, sp, sha, shb = expand_shell_pair_primitives(ga, gb, same_l)
             n_p = len(pa)
             f_ao[0].append(ga["shell_atom"][sha][sp].astype(np.int32))
             f_ao[1].append(gb["shell_atom"][shb][sp].astype(np.int32))
@@ -354,7 +352,7 @@ def test_chunked_nonxc_forces_and_direct_2c_cuda() -> None:
 @pytest.mark.skipif(not cuda_ffi_available(), reason="CUDA FFI library not available")
 def test_direct_aux_blocked_cuda_rik_scf_and_forces(monkeypatch: pytest.MonkeyPatch) -> None:
     """Direct aux-blocked / MO-projected CUDA RI-K (PBE0 & LC-wPBE, SCF K & forces) matches in-core reference."""
-    import lio_jax.integrals as integ_mod
+    import lio_jax.integrals._core_impl as integ_mod
 
     iz = np.array([6, 6, 8, 1, 1, 1, 1], dtype=np.int32)
     rqm = np.array(
@@ -446,11 +444,11 @@ def test_gdm_geodesic_unitarity_and_gradient_parity() -> None:
 def test_eval_1e_and_2c_metric_strip_cuda_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Wave-3 `LioEval1eF64`, `LioEval2cMetricStripF64` (omega=0 & 0.4), and blocked GPU Cholesky match CPU."""
     from scipy.linalg import cho_factor, cho_solve
-    import lio_jax.cuda_ffi as cuda_ffi_mod
-    from lio_jax.cuda_ffi import eval_1e_cuda
+    import lio_jax.backends.cuda_ffi as cuda_ffi_mod
+    from lio_jax.backends.cuda_ffi import eval_1e_cuda
     from lio_jax.integrals import (
-        _cho_factor_blocked_gpu,
         build_screened_ao_pairs_cuda,
+        cho_factor_blocked_gpu,
         compute_one_electron_integrals,
         compute_two_center_metric_np,
     )
@@ -512,7 +510,7 @@ def test_eval_1e_and_2c_metric_strip_cuda_parity(monkeypatch: pytest.MonkeyPatch
         assert np.max(np.abs(g_cu - g_ref)) < 1.0e-12
 
     g_pd = compute_two_center_metric_np(aux_b, rqm, normalize=True, omega=0.0)
-    l_blk = _cho_factor_blocked_gpu(g_pd, blk=64)
+    l_blk = cho_factor_blocked_gpu(g_pd, blk=64)
     assert l_blk.flags["F_CONTIGUOUS"]
     l_ref, _ = cho_factor(g_pd, lower=True, check_finite=False)
     rhs = np.linspace(-1.0, 1.0, g_pd.shape[0], dtype=np.float64)
@@ -525,7 +523,7 @@ def test_eval_1e_and_2c_metric_strip_cuda_parity(monkeypatch: pytest.MonkeyPatch
 @pytest.mark.skipif(not cuda_ffi_available(), reason="CUDA FFI library not available")
 def test_ibp_gga_pallas_xc_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     """Wave-3 Hessian-free IBP-GGA Pallas XC matches Euler-Lagrange XC on closed & open-shell GGA energy + forces."""
-    import lio_jax.xc as xc_mod
+    import lio_jax.xc._core_impl as xc_mod
     from lio_jax.grid import build_dft_grid
     from lio_jax.xc import build_xc_cache, evaluate_xc_closed, evaluate_xc_forces, evaluate_xc_open
 
@@ -703,8 +701,8 @@ def test_bomd_extrapolation_and_mcweeny_metric_purification() -> None:
 
 def test_ozaki2_tc_gemm_cholesky_and_eigh_parity() -> None:
     """Wave-4 Ozaki-II INT8 Tensor-Core FP64 GEMM, blocked Cholesky, and polished occupied eigh match exact FP64."""
-    from lio_jax.integrals import _cho_factor_blocked_gpu, _cho_factor_blocked_gpu_resident
-    from lio_jax.tc_linalg import tc_eigh_occupied_f64_gpu, tc_matmul_f64_jit
+    from lio_jax.backends.tc_linalg import tc_eigh_occupied_f64_gpu, tc_matmul_f64_jit
+    from lio_jax.integrals import cho_factor_blocked_gpu, cho_factor_blocked_gpu_resident
 
     rng = np.random.default_rng(2026)
 
@@ -723,8 +721,8 @@ def test_ozaki2_tc_gemm_cholesky_and_eigh_parity() -> None:
     n_ch = 1280
     r_ch = rng.standard_normal((n_ch, n_ch)) / np.sqrt(n_ch)
     spd = r_ch @ r_ch.T + 2.0 * np.eye(n_ch)
-    l_res = np.asarray(jax.device_get(_cho_factor_blocked_gpu_resident(spd, blk=640)), dtype=np.float64)
-    l_ooc = _cho_factor_blocked_gpu(spd, blk=640)
+    l_res = np.asarray(jax.device_get(cho_factor_blocked_gpu_resident(spd, blk=640)), dtype=np.float64)
+    l_ooc = cho_factor_blocked_gpu(spd, blk=640)
     for tag, l_mat in (("resident", l_res), ("ooc", l_ooc)):
         recon_err = float(np.linalg.norm(l_mat @ l_mat.T - spd) / np.linalg.norm(spd))
         assert recon_err < 1.0e-13, f"Cholesky ({tag}) recon_err={recon_err:.3e}"
@@ -803,13 +801,13 @@ def test_cosx_v2_incremental_and_coarse_to_fine_parity() -> None:
 
 def test_fmm_vmm_and_forces_exact_fp64_parity() -> None:
     """Wave-4 Near-Field Exact FP64 + Far-Field Cell-Multipole (FMM, L=8) matches brute-force V_mm & forces + FD."""
-    from lio_jax.cuda_ffi import (
+    from lio_jax.backends.cuda_ffi import (
         eval_1e_cuda,
         eval_frc_vmm_fmm_far_cuda,
         eval_nonxc_forces_cuda,
         eval_vmm_fmm_far_cuda,
     )
-    from lio_jax.fmm_mm import build_mm_fmm_partition
+    from lio_jax.integrals.fmm_mm import build_mm_fmm_partition
     from lio_jax.integrals import build_screened_ao_pairs_cuda
 
     iz = np.array([8, 1, 1], dtype=np.int32)

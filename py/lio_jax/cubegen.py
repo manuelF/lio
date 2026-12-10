@@ -11,9 +11,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .basis import BasisSetData
-from .constants import ANG_DEG, Z_TO_SYMBOL
-from .restart import unpack_lower_density
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import ANG_DEG, Z_TO_SYMBOL
+from lio_jax.core.symmetry import unpack_lower_density
 
 
 @dataclass

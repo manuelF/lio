@@ -39,12 +39,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..solvation import eval_pcm_td_response
+from lio_jax.solvation import eval_pcm_td_response
 from .ehrenfest import FS_PER_AU, HARTREE_TO_CM1, KB_HARTREE_PER_K, VibronicModel
 from .model import (
     ActiveSpaceSpec,
     ModelConfig,
-    _build_sym_modes,
+    build_sym_modes,
     apply_lr_exchange_from_space,
     eval_neural_xc_potential,
     space_has_lr_exchange,
@@ -104,7 +104,7 @@ def solve_active_tda_states(
     has_lr_ex = cfg.use_lr_exchange and space_has_lr_exchange(space)
     work_rdt = jnp.float32 if cfg.precision in ("fp32", "fp32_ns64", "fp32_psi64") else jnp.float64
     work_cdt = jnp.complex64 if work_rdt == jnp.float32 else jnp.complex128
-    b_sym = _build_sym_modes(params, cfg).astype(work_rdt)
+    b_sym = build_sym_modes(params, cfg).astype(work_rdt)
 
     n_occ_list = [max(0, min(space.hi, space.nco_a) - space.lo)]
     if s_dim == 2:

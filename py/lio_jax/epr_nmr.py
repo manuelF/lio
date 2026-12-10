@@ -19,9 +19,9 @@ from typing import Sequence
 
 import numpy as np
 
-from .basis import BasisSetData, build_cart_to_sph_matrix
-from .constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI
-from .integrals import hermite_e_1d_np, hermite_r_3d_np
+from lio_jax.core.basis import BasisSetData, build_cart_to_sph_matrix
+from lio_jax.core.constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI
+from lio_jax.integrals.hermite import hermite_e_1d_np, hermite_r_3d_np
 
 # Exact CODATA 2018 fundamental physical constants
 G_FREE_ELECTRON: float = 2.00231930436256

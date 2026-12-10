@@ -9,8 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from lio_jax.basis import load_basis_sets
-from lio_jax.constants import BOHR
+from lio_jax.core.basis import load_basis_sets
+from lio_jax.core.constants import BOHR
 from lio_jax.dftu import (
     build_hubbard_u_spec,
     compute_dftu_pulay_matrix,

@@ -14,8 +14,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .basis import BasisSetData
-from .constants import ANG_DEG, BOHR, PI
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import ANG_DEG, BOHR
+from lio_jax.xc.lebedev import build_lebedev_grid
 
 
 # Slater radii Rm2t(0:54) in Angstrom (lioamber/grid.f90:19-23)
@@ -56,155 +57,6 @@ class GridGroup:
     point_atom: np.ndarray | None = None        # (npts,) int32 parent atom owning each grid point
     raw_quad_weights: np.ndarray | None = None  # (npts,) float64 w_rad * w_ang before Becke weight
     rm_atom: np.ndarray | None = None           # (natom,) float64 atomic Bragg-Slater radii used for Becke
-
-
-# ---------------------------------------------------------------------------
-# Lebedev Angular Grids (50, 116, 194) matching lioamber/grid.f90:51-479
-# ---------------------------------------------------------------------------
-
-def _orbit_a6() -> np.ndarray:
-    return np.array(
-        [
-            [0.0, 0.0, 1.0],
-            [0.0, 0.0, -1.0],
-            [0.0, 1.0, 0.0],
-            [0.0, -1.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [-1.0, 0.0, 0.0],
-        ],
-        dtype=np.float64,
-    )
-
-
-def _orbit_b12() -> np.ndarray:
-    sq2 = math.sqrt(0.5)
-    return np.array(
-        [
-            [sq2, sq2, 0.0], [sq2, -sq2, 0.0], [-sq2, -sq2, 0.0], [-sq2, sq2, 0.0],
-            [sq2, 0.0, sq2], [sq2, 0.0, -sq2], [-sq2, 0.0, -sq2], [-sq2, 0.0, sq2],
-            [0.0, sq2, sq2], [0.0, sq2, -sq2], [0.0, -sq2, -sq2], [0.0, -sq2, sq2],
-        ],
-        dtype=np.float64,
-    )
-
-
-def _orbit_c8() -> np.ndarray:
-    s = 1.0 / math.sqrt(3.0)
-    return np.array(
-        [
-            [s, s, s], [-s, s, s], [-s, -s, s], [-s, -s, -s],
-            [s, -s, -s], [s, -s, s], [s, s, -s], [-s, s, -s],
-        ],
-        dtype=np.float64,
-    )
-
-
-def _orbit_d24(el: float, em: float) -> np.ndarray:
-    signs = [
-        (1, 1, 1), (-1, 1, 1), (-1, -1, 1), (-1, -1, -1),
-        (1, -1, -1), (1, -1, 1), (1, 1, -1), (-1, 1, -1),
-    ]
-    pts = []
-    for sx, sy, sz in signs:
-        pts.append([sx * el, sy * el, sz * em])
-    for sx, sy, sz in signs:
-        pts.append([sx * el, sy * em, sz * el])
-    for sx, sy, sz in signs:
-        pts.append([sx * em, sy * el, sz * el])
-    return np.array(pts, dtype=np.float64)
-
-
-def _orbit_e24(p1: float, q1: float) -> np.ndarray:
-    pts = []
-    for a, b in ((p1, q1), (q1, p1)):
-        pts.extend([
-            [a, b, 0.0], [a, -b, 0.0], [-a, -b, 0.0], [-a, b, 0.0],
-            [a, 0.0, b], [a, 0.0, -b], [-a, 0.0, -b], [-a, 0.0, b],
-            [0.0, a, b], [0.0, a, -b], [0.0, -a, -b], [0.0, -a, b],
-        ])
-    return np.array(pts, dtype=np.float64)
-
-
-def _orbit_f48(r1: float, u1: float, w1: float) -> np.ndarray:
-    signs = [
-        (1, 1, 1), (1, 1, -1), (1, -1, 1), (-1, 1, 1),
-        (1, -1, -1), (-1, 1, -1), (-1, -1, 1), (-1, -1, -1),
-    ]
-    perms = [
-        (r1, u1, w1), (r1, w1, u1),
-        (u1, r1, w1), (u1, w1, r1),
-        (w1, u1, r1), (w1, r1, u1),
-    ]
-    pts = []
-    for a, b, c in perms:
-        for sx, sy, sz in signs:
-            pts.append([sx * a, sy * b, sz * c])
-    return np.array(pts, dtype=np.float64)
-
-
-def build_lebedev_grid(n_ang: int) -> tuple[np.ndarray, np.ndarray]:
-    """Return `(e_xyz[n_ang, 3], wang[n_ang])` matching `lioamber/grid.f90` bit-for-bit."""
-    pi4 = 4.0 * PI
-    if n_ang == 50:
-        e = np.concatenate([
-            _orbit_a6(),
-            _orbit_b12(),
-            _orbit_c8(),
-            _orbit_d24(0.301511344578, 0.904534033733),
-        ], axis=0)
-        w = np.concatenate([
-            np.full(6, 0.0126984126985),
-            np.full(12, 0.0225749559083),
-            np.full(8, 0.02109375),
-            np.full(24, 0.0201733355379),
-        ]) * pi4
-        return e, w
-
-    if n_ang == 116:
-        e = np.concatenate([
-            _orbit_b12(),
-            _orbit_c8(),
-            _orbit_d24(0.162263300152, 0.973314565209),
-            _orbit_d24(0.383386152638, 0.840255982384),
-            _orbit_d24(0.686647945709, 0.238807866929),
-            _orbit_e24(0.878158910604, 0.478369028812),
-        ], axis=0)
-        w = np.concatenate([
-            np.full(12, 0.00200918797730),
-            np.full(8, 0.00988550016044),
-            np.full(24, 0.00844068048232),
-            np.full(24, 0.00987390742389),
-            np.full(24, 0.0093573216900),
-            np.full(24, 0.00969499636166),
-        ]) * pi4
-        return e, w
-
-    if n_ang == 194:
-        e = np.concatenate([
-            _orbit_a6(),
-            _orbit_b12(),
-            _orbit_c8(),
-            _orbit_d24(0.444693317871, 0.777493219315),
-            _orbit_d24(0.289246562758, 0.912509096867),
-            _orbit_d24(0.671297344270, 0.314196994183),
-            _orbit_d24(0.129933544765, 0.982972302707),
-            _orbit_e24(0.938319218138, 0.345770219761),
-            _orbit_f48(0.836036015482, 0.159041710538, 0.525118572443),
-        ], axis=0)
-        w = np.concatenate([
-            np.full(6, 0.00178234044724),
-            np.full(12, 0.00571690594988),
-            np.full(8, 0.00557338317884),
-            np.full(24, 0.00551877146727),
-            np.full(24, 0.00515823771181),
-            np.full(24, 0.00560870408259),
-            np.full(24, 0.00410677702817),
-            np.full(24, 0.00505184606462),
-            np.full(48, 0.00553024891623),
-        ]) * pi4
-        return e, w
-
-    raise ValueError(f"Unsupported angular grid size {n_ang}")
 
 
 # ---------------------------------------------------------------------------

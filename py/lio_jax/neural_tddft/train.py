@@ -25,7 +25,7 @@ from .data import TrajectorySample
 from .model import (
     ActiveSpaceSpec,
     ModelConfig,
-    _build_sym_modes,
+    build_sym_modes,
     count_params,
     eval_neural_xc_potential,
     init_unconstrained_ode_params,
@@ -75,11 +75,11 @@ def _pack_batch(
     return v_packs, rho_batch, dip_batch, rho_scale, dip_scale
 
 
-def _adamw_init(params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def adamw_init(params: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     return jax.tree.map(jnp.zeros_like, params), jax.tree.map(jnp.zeros_like, params)
 
 
-def _adamw_step(
+def adamw_step(
     params: dict[str, Any],
     grads: dict[str, Any],
     m: dict[str, Any],
@@ -152,7 +152,7 @@ def _pretrain_xc_operator(
     bs = min(batch_size, n_tot)
 
     def _op_loss(p, r_b, t_b, sc_b):
-        b_sym = _build_sym_modes(p, cfg)
+        b_sym = build_sym_modes(p, cfg)
         pred, _ = jax.vmap(lambda r_i: eval_neural_xc_potential(p, cfg, space, b_sym, r_i, mem=None))(r_b)
         per_ex = jnp.sum((pred - t_b) ** 2, axis=(-3, -2, -1)) / (sc_b ** 2)
         return jnp.mean(per_ex)
@@ -160,10 +160,10 @@ def _pretrain_xc_operator(
     @jax.jit
     def _step(p, m_s, v_s, r_b, t_b, sc_b, step_num, lr_val):
         loss_v, grads = jax.value_and_grad(_op_loss)(p, r_b, t_b, sc_b)
-        new_p, new_m, new_v, _ = _adamw_step(p, grads, m_s, v_s, step_num, lr_val, weight_decay)
+        new_p, new_m, new_v, _ = adamw_step(p, grads, m_s, v_s, step_num, lr_val, weight_decay)
         return new_p, new_m, new_v, loss_v
 
-    m_opt, v_opt = _adamw_init(params)
+    m_opt, v_opt = adamw_init(params)
     rng = np.random.default_rng(seed)
     start_l = float("nan")
     end_l = float("nan")
@@ -236,7 +236,7 @@ def train_unitary_neural_tddft(
         op_loss = float("nan")
 
     # Phase 2: End-to-End Differentiable GL4-IP Unitary Rollout BPTT
-    m_opt, v_opt = _adamw_init(params)
+    m_opt, v_opt = adamw_init(params)
     global_step = 0
     stage_losses: list[tuple[int, float, float]] = []
     best_params = params
@@ -276,7 +276,7 @@ def train_unitary_neural_tddft(
         @jax.jit
         def _train_step(p, m_s, v_s, step_num, lr_val):
             loss_v, grads = jax.value_and_grad(_stage_loss)(p)
-            new_p, new_m, new_v, gnorm = _adamw_step(p, grads, m_s, v_s, step_num, lr_val, weight_decay)
+            new_p, new_m, new_v, gnorm = adamw_step(p, grads, m_s, v_s, step_num, lr_val, weight_decay)
             return new_p, new_m, new_v, loss_v, gnorm
 
         start_loss = float("nan")
@@ -343,7 +343,7 @@ def train_unconstrained_ode(
 
     params = init_unconstrained_ode_params(cfg, jax.random.PRNGKey(seed))
     n_params = count_params(params)
-    m_opt, v_opt = _adamw_init(params)
+    m_opt, v_opt = adamw_init(params)
     global_step = 0
     stage_losses: list[tuple[int, float, float]] = []
     best_params = params
@@ -377,7 +377,7 @@ def train_unconstrained_ode(
         @jax.jit
         def _train_step(p, m_s, v_s, step_num, lr_val):
             loss_v, grads = jax.value_and_grad(_stage_loss)(p)
-            new_p, new_m, new_v, gnorm = _adamw_step(p, grads, m_s, v_s, step_num, lr_val, weight_decay)
+            new_p, new_m, new_v, gnorm = adamw_step(p, grads, m_s, v_s, step_num, lr_val, weight_decay)
             return new_p, new_m, new_v, loss_v, gnorm
 
         start_loss = float("nan")
@@ -490,7 +490,7 @@ def train_equivariant_xc_residual(
         raise ValueError("No valid `dv_xc_targets` found across datasets")
 
     params = init_equivariant_xc_params(cfg_e, jax.random.PRNGKey(seed))
-    m_opt, v_opt = _adamw_init(params)
+    m_opt, v_opt = adamw_init(params)
 
     def _mol_loss(p: dict[str, jax.Array], sp: ActiveSpaceSpec, c_b: jax.Array, res_b: jax.Array, sc_b: jax.Array) -> jax.Array:
         assert sp.aux_multipole_spec is not None
@@ -519,7 +519,7 @@ def train_equivariant_xc_residual(
             grad_acc = g if grad_acc is None else jax.tree.map(lambda a, b: a + b, grad_acc, g)
         assert grad_acc is not None
         grad_avg = jax.tree.map(lambda g: g * inv_nm, grad_acc)
-        params, m_opt, v_opt, _ = _adamw_step(params, grad_avg, m_opt, v_opt, it, lr_cur, weight_decay)
+        params, m_opt, v_opt, _ = adamw_step(params, grad_avg, m_opt, v_opt, it, lr_cur, weight_decay)
 
     final_l = float(np.mean([float(fn(params)) for fn in mol_loss_fns]))
     if verbose:

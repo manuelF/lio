@@ -27,18 +27,18 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .basis import BasisSetData, cartesian_axial_scale
-from .constants import ANG_DEG, BOHR, CARTESIAN_POWERS, INV_SQRT3
-from .cuda_ffi import cuda_ffi_available, flat_grid_basis_cuda
-from .grid import (
+from lio_jax.backends.cuda_ffi import cuda_ffi_available, flat_grid_basis_cuda
+from lio_jax.core.basis import BasisSetData, cartesian_axial_scale
+from lio_jax.core.constants import ANG_DEG, BOHR, CARTESIAN_POWERS, INV_SQRT3
+from lio_jax.grid import (
     NR2T_TABLE,
     NRT_TABLE,
     RM2T_ANGSTROM,
     GridGroup,
-    build_lebedev_grid,
     compute_becke_weight_gradient,
 )
-from .xc_pallas import (
+from lio_jax.xc.lebedev import build_lebedev_grid
+from lio_jax.xc_pallas import (
     PallasSparseXCData,
     build_pallas_sparse_data,
     can_use_pallas_sparse,
@@ -4263,3 +4263,9 @@ def compute_exact_xc_grid_forces(
     np.add.at(grad_qm, ao_basis.func_atom, f_mu_total)
     grad_qm += compute_becke_weight_gradient(dft_groups, rqm, eps_xc_per_group)
     return grad_qm
+
+
+# Public aliases for shared XC building blocks used by SCF, TD-DFT, and neural_tddft.
+eval_block_closed = _eval_block_closed
+eval_block_open = _eval_block_open
+gcorc = _gcorc

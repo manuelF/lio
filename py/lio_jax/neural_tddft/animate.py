@@ -281,7 +281,7 @@ def _eval_ao_basis_at_points_gpu(
     """Evaluate contracted Gaussian AO basis `phi(r)` of shape `(P, M)` in float32 on GPU."""
     import jax
     import jax.numpy as jnp
-    from ..constants import INV_SQRT3
+    from lio_jax.core.constants import INV_SQRT3
 
     sh_centers = rqm_bohr[ao_basis.shell_atom]
     k_max = ao_basis.shell_exps.shape[1]
@@ -361,7 +361,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
     from .model import (
         ActiveSpaceSpec,
         ModelConfig,
-        _build_sym_modes,
+        build_sym_modes,
         build_streaming_field_nodes,
         count_params,
         init_unitary_params,
@@ -374,7 +374,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         eval_pulse_waveform,
         prepare_tddft_system,
     )
-    from ..properties import compute_mulliken_charges
+    from lio_jax.properties import compute_mulliken_charges
 
     case = args.case
     out_dir = Path(args.out_dir)
@@ -444,8 +444,9 @@ def run_simulation(args: argparse.Namespace) -> Path:
     xc_mode_eff = xc_mode_arg
     q_dtype_eff = q_dtype_arg
     if case == "crambin":
-        from ..basis import load_basis_sets
-        from ..input_parser import LioConfig, read_namelist_file, read_xyz_coords
+        from lio_jax.core.basis import load_basis_sets
+        from lio_jax.core.config import LioConfig
+        from lio_jax.input_parser import read_namelist_file, read_xyz_coords
         from .model import GL_C1 as _GL_C1, GL_C2 as _GL_C2
 
         q_cache_p = out_dir / "crambin_qrij_r256_fp32.npz"
@@ -695,8 +696,9 @@ def run_simulation(args: argparse.Namespace) -> Path:
                 else f"In-Plane Qy+Qx Kick + {t_total_au * FS_PER_AU:.1f} fs Free"
             )
         elif case == "crambin":
-            from ..input_parser import LioConfig, read_namelist_file
-            from ..tddft import load_td_fields
+            from lio_jax.core.config import LioConfig
+            from lio_jax.input_parser import read_namelist_file
+            from lio_jax.tddft import load_td_fields
             cfg_p = read_namelist_file(case_dir / inp_name, LioConfig())
             pulse = PulseParams.from_lio_field_spec(load_td_fields(cfg_p, case_dir))
             pulse_desc = f"3D Optical Kick + {t_total_au * FS_PER_AU:.1f} fs Free"
@@ -850,7 +852,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         g2_mo_w = g2_mo_64.astype(work_rdtype) if g2_mo_64 is not None else None
         z_eff_64 = jnp.asarray(vib.z_eff_au, dtype=jnp.float64)
         eps_64 = space.eps.astype(jnp.float64)
-        b_sym_vis = _build_sym_modes(params, cfg).astype(work_rdtype)
+        b_sym_vis = build_sym_modes(params, cfg).astype(work_rdtype)
         rho_init_64, psi_init_64 = solve_adiabatic_ground_state_at_q(
             params, cfg, space, b_sym_vis, g_mo_64, q0_vis, g2_mo_j=g2_mo_64, is_hole=use_hole
         )
@@ -895,7 +897,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
         def _rollout_ehrenfest_vis(p_dict, hv, ef_a, ec1_a, ec12_a):
             sp_w = _rehydrate_space(hv)
-            b_sym = _build_sym_modes(p_dict, cfg).astype(work_rdtype)
+            b_sym = build_sym_modes(p_dict, cfg).astype(work_rdtype)
             mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
             cdt_w = jnp.complex64 if work_rdtype == jnp.float32 else jnp.complex128
 
@@ -1104,7 +1106,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
         def _run_pump_phase(p_dict, hv, ef_a, ec1_a, ec12_a):
             sp_w = _rehydrate_space(hv)
-            b_sym = _build_sym_modes(p_dict, cfg).astype(work_rdtype)
+            b_sym = build_sym_modes(p_dict, cfg).astype(work_rdtype)
             mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
 
             def _vpack(ef_i, ec1_i, ec12_i):
@@ -1171,7 +1173,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         def _make_free_chunk_fn(n_chunk_f: int):
             def _run_free_chunk(p_dict, hv, psi_in, mem_in):
                 sp_w = _rehydrate_space(hv)
-                b_sym = _build_sym_modes(p_dict, cfg).astype(work_rdtype)
+                b_sym = build_sym_modes(p_dict, cfg).astype(work_rdtype)
 
                 def _sub_step(c, _):
                     cn, (dip, _, _) = unitary_step_orbital(p_dict, cfg, sp_w, b_sym, occ_mask_dev, c, None, is_hole=use_hole)
@@ -1276,7 +1278,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
 
         def _rollout_with_mulliken(p_dict, hv, ef_a, ec1_a, ec12_a):
             sp_w = _rehydrate_space(hv)
-            b_sym = _build_sym_modes(p_dict, cfg).astype(work_rdtype)
+            b_sym = build_sym_modes(p_dict, cfg).astype(work_rdtype)
             mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
             q_half = (ef_a.shape[1] - 1) // 2
 

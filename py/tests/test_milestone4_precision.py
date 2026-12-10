@@ -12,14 +12,14 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from lio_jax.basis import (
+from lio_jax.core.basis import (
     build_cart_to_sph_matrix,
     cartesian_axial_scale,
     get_cart_to_sph_block,
     load_basis_sets,
     parse_gbs_file,
 )
-from lio_jax.constants import BOHR, CARTESIAN_POWERS
+from lio_jax.core.constants import BOHR, CARTESIAN_POWERS
 from lio_jax.forces import build_energy_weighted_density, compute_all_forces, compute_ri_k_forces
 from lio_jax.grid import build_dft_grid
 from lio_jax.input_parser import LioConfig, SystemGeometry

@@ -40,31 +40,33 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..basis import ANG_DEG, BasisSetData, CARTESIAN_POWERS
-from ..constants import PI32
-from ..forces import compute_all_forces
-from ..grid import build_dft_grid
-from ..integrals import (
-    _comp_axial_scales,
-    _expand_shell_pair_primitives,
-    _shell_prims_by_l,
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI32
+from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
+from lio_jax.forces import compute_all_forces
+from lio_jax.grid import build_dft_grid
+from lio_jax.integrals import (
     build_coulomb_fit_data,
     build_lr_exchange_fit_data,
     compute_dipole_integrals,
     compute_exchange_ri_k,
     compute_nuclear_repulsion,
     compute_one_electron_integrals,
-    hermite_e_1d_np,
     solve_coulomb_ri_j,
 )
-from ..tddft import _pack_real_density_jnp, _unpack_op_jnp
-from ..xc import build_xc_cache, evaluate_xc_closed, evaluate_xc_open
+from lio_jax.integrals.hermite import hermite_e_1d_np
+from lio_jax.integrals.shell_pairs import (
+    comp_axial_scales,
+    expand_shell_pair_primitives,
+    shell_prims_by_l,
+)
+from lio_jax.xc import build_xc_cache, evaluate_xc_closed, evaluate_xc_open
 from .model import (
     ActiveSpaceSpec,
     GL_C1,
     GL_C2,
     ModelConfig,
-    _build_sym_modes,
+    build_sym_modes,
     apply_lr_exchange_from_space,
     build_streaming_field_nodes,
     eval_neural_xc_potential,
@@ -207,7 +209,7 @@ def compute_overlap_grad_and_bmat(
     """
     m = ao_basis.num_functions
     b_grad = np.zeros((3, m, m), dtype=np.float64)
-    grps = _shell_prims_by_l(ao_basis, rqm)
+    grps = shell_prims_by_l(ao_basis, rqm)
 
     for l_a in (0, 1, 2):
         for l_b in range(l_a + 1):
@@ -215,7 +217,7 @@ def compute_overlap_grad_and_bmat(
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
                 continue
             same_l = l_a == l_b
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
+            pa_idx, pb_idx, sp_id, sh_a, sh_b = expand_shell_pair_primitives(ga, gb, same_l)
             num_sp = len(sh_a)
             if len(pa_idx) == 0:
                 continue
@@ -250,8 +252,8 @@ def compute_overlap_grad_and_bmat(
             ez = hermite_e_1d_np(l_a + 1, l_b + 1, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], inv_2p)
 
             pref = ca * cb * kab * (PI32 / (p * np.sqrt(p)))
-            scales_a = _comp_axial_scales(l_a, normalize)
-            scales_b = _comp_axial_scales(l_b, normalize)
+            scales_a = comp_axial_scales(l_a, normalize)
+            scales_b = comp_axial_scales(l_b, normalize)
             zeros = np.zeros_like(p)
 
             def _da(et, i: int, j: int) -> np.ndarray:
@@ -348,14 +350,14 @@ def compute_dds_berry_force(
     if float(np.max(np.abs(vel))) < 1e-16 or float(np.max(np.abs(p_imag_tot))) < 1e-16:
         return f_dds
 
-    grps = _shell_prims_by_l(ao_basis, rqm)
+    grps = shell_prims_by_l(ao_basis, rqm)
     for l_a in (0, 1, 2):
         for l_b in range(l_a + 1):
             ga, gb = grps[l_a], grps[l_b]
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
                 continue
             same_l = l_a == l_b
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
+            pa_idx, pb_idx, sp_id, sh_a, sh_b = expand_shell_pair_primitives(ga, gb, same_l)
             if len(pa_idx) == 0:
                 continue
 
@@ -408,8 +410,8 @@ def compute_dds_berry_force(
             ez = hermite_e_1d_np(l_a + 1, l_b + 1, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], inv_2p)
 
             pref = ca * cb * kab * (PI32 / (p * np.sqrt(p)))
-            scales_a = _comp_axial_scales(l_a, normalize)
-            scales_b = _comp_axial_scales(l_b, normalize)
+            scales_a = comp_axial_scales(l_a, normalize)
+            scales_b = comp_axial_scales(l_b, normalize)
             zeros = np.zeros_like(p)
 
             def _da(et, i: int, j: int) -> np.ndarray:
@@ -641,7 +643,7 @@ def _build_geometry_state(
         x_inv = np.zeros((0, 0), dtype=np.float64)
         b_grad = np.zeros((0, 0, 0), dtype=np.float64)
 
-    h_tot_ao = np.asarray(_unpack_op_jnp(jnp.asarray(h_tot_pk), sys.iu, sys.ju, sys.m), dtype=np.float64)
+    h_tot_ao = np.asarray(unpack_op_jnp(jnp.asarray(h_tot_pk), sys.iu, sys.ju, sys.m), dtype=np.float64)
     return {
         "rqm": np.array(rqm, dtype=np.float64, copy=True),
         "s_mat": s_mat,
@@ -672,11 +674,11 @@ def _eval_fock_and_energy_at_geom(
     m = sys.m
     p_re = np.real(p_ao_spin)
     p_tot = p_re[0] if not sys.open_shell else (p_re[0] + p_re[1])
-    p_tot_pk = _pack_real_density_jnp(jnp.asarray(p_tot, dtype=jnp.float64), sys.iu, sys.ju)
+    p_tot_pk = pack_real_density_jnp(jnp.asarray(p_tot, dtype=jnp.float64), sys.iu, sys.ju)
 
     # 1e + Coulomb RI-J
     e_coul_j, f_hj_pk = solve_coulomb_ri_j(gst["coulomb"], p_tot_pk, gst["h_tot_pk"], energy_only=False)
-    f_hj_ao = np.asarray(_unpack_op_jnp(f_hj_pk, sys.iu, sys.ju, m), dtype=np.float64)
+    f_hj_ao = np.asarray(unpack_op_jnp(f_hj_pk, sys.iu, sys.ju, m), dtype=np.float64)
     e_1e = float(np.sum(p_tot * gst["h_tot_ao"]))
     e_coul = float(e_coul_j)
 
@@ -1192,7 +1194,7 @@ def _eval_diabatic_geometry_point(
             evals_s = np.maximum(ev, 1e-12)
             evecs = ec
             x_l = (evecs * (1.0 / np.sqrt(evals_s))[None, :]) @ evecs.T
-        h_tot_ao = np.asarray(_unpack_op_jnp(sys.h_tot_packed, sys.iu, sys.ju, sys.m), dtype=np.float64)
+        h_tot_ao = np.asarray(unpack_op_jnp(sys.h_tot_packed, sys.iu, sys.ju, sys.m), dtype=np.float64)
         gst: dict[str, Any] = {
             "rqm": np.array(rqm, dtype=np.float64, copy=True),
             "s_mat": s0,
@@ -1543,7 +1545,7 @@ def _solve_static_cpks_screening(
 ) -> np.ndarray:
     """Compute self-consistent static active-space relaxation matrix `Sigma_act (K, K)` via batched BLAS-3 SPD CG."""
     work_rdt = jnp.float32 if cfg.precision in ("fp32", "fp32_ns64", "fp32_psi64") else jnp.float64
-    b_sym = _build_sym_modes(params, cfg).astype(work_rdt)
+    b_sym = build_sym_modes(params, cfg).astype(work_rdt)
     sqrt_w = _build_cpks_sqrt_w(space)
 
     @jax.jit
@@ -2119,7 +2121,7 @@ def _rollout_vibronic_core(
     work_cdt = jnp.complex64 if work_rdt == jnp.float32 else jnp.complex128
     state_cdt = jnp.complex64 if cfg.precision == "fp32" else jnp.complex128
     has_lr_exch = cfg.use_lr_exchange and space_has_lr_exchange(space)
-    b_sym = _build_sym_modes(params, cfg).astype(work_rdt)
+    b_sym = build_sym_modes(params, cfg).astype(work_rdt)
     dt = float(cfg.dt_macro)
     sign = float(cfg.sign)
     use_bath = float(gamma_bath_au) > 0.0
@@ -2674,7 +2676,7 @@ def rollout_vibronic_thermal_ensemble(
     )
 
     work_rdt = jnp.float32 if cfg.precision in ("fp32", "fp32_ns64", "fp32_psi64") else jnp.float64
-    b_sym = _build_sym_modes(params, cfg).astype(work_rdt)
+    b_sym = build_sym_modes(params, cfg).astype(work_rdt)
     g_mo_64 = jnp.asarray(vib.g_mo, dtype=jnp.float64)
     g2_mo_64 = jnp.asarray(vib.g2_mo, dtype=jnp.float64) if (include_anharmonic and vib.g2_mo is not None) else None
     chk_ev = max(50, n_macro // 20)

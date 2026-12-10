@@ -10,21 +10,21 @@ import numpy as np
 import pytest
 from scipy.special import hyp1f1
 
-from lio_jax.basis import load_basis_sets
-from lio_jax.boys import boys_all
-from lio_jax.grid import build_dft_grid, build_lebedev_grid
+from lio_jax.core.basis import load_basis_sets
+from lio_jax.core.timers import HierarchicalTimer
+from lio_jax.grid import build_dft_grid
 from lio_jax.input_parser import read_namelist_file, read_xyz_coords
 from lio_jax.integrals import compute_nuclear_repulsion, compute_one_electron_integrals
+from lio_jax.integrals.boys import boys_all
 from lio_jax.restart import read_restart_with_mos
-from lio_jax.timers import HierarchicalTimer
 from lio_jax.xc import (
-    _pbe_closed_pointwise,
-    _pbe_open_pointwise,
     build_xc_cache,
     evaluate_xc_closed,
     evaluate_xc_forces,
     evaluate_xc_open,
 )
+from lio_jax.xc._core_impl import _pbe_closed_pointwise, _pbe_open_pointwise
+from lio_jax.xc.lebedev import build_lebedev_grid
 from lio_jax.xc_pallas import (
     build_pallas_sparse_data,
     evaluate_pallas_xc_closed,

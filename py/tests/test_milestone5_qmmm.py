@@ -11,9 +11,9 @@ from pathlib import Path
 
 import numpy as np
 
-from lio_jax.basis import load_basis_sets
-from lio_jax.constants import BOHR
-from lio_jax.input_parser import LioConfig
+from lio_jax.core.basis import load_basis_sets
+from lio_jax.core.config import LioConfig
+from lio_jax.core.constants import BOHR
 from lio_jax.neural_tddft.mm_bath import TrajectoryMMReplayBath
 from lio_jax.qmmm_env import (
     BiomolSystem,

@@ -23,8 +23,8 @@ from jax.experimental.pallas import triton as pltriton
 import jax.numpy as jnp
 import numpy as np
 
-from .basis import BasisSetData
-from .grid import GridGroup
+from lio_jax.core.basis import BasisSetData
+from lio_jax.grid import GridGroup
 
 
 MAX_PALLAS_BASIS_BYTES: int = 5 * 1024 * 1024 * 1024  # 5 GiB Tier-2 Pallas cache cap

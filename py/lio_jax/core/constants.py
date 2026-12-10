@@ -1,10 +1,37 @@
-"""Exact physical, mathematical, and atomic constants matching LIO (constants_mod.f90)."""
+"""Exact physical, mathematical, and atomic constants matching LIO.
+
+All numerical constants match `lioamber/constants_mod.f90` so that energies,
+coordinates, and angular-momentum component ordering remain bit-compatible with
+the Fortran LIO reference engine.
+"""
 
 from __future__ import annotations
 
 import math
 
-# Mathematical constants (lioamber/constants_mod.f90)
+__all__ = [
+    "ANG_DEG",
+    "A_TO_BOHR",
+    "BOHR",
+    "CARTESIAN_POWERS",
+    "EH_TO_KJMOL",
+    "H_TO_EV",
+    "INV_SQRT15",
+    "INV_SQRT3",
+    "KJMOL_TO_EH",
+    "MASSPROT_ELEC",
+    "PI",
+    "PI32",
+    "PI5",
+    "PI52",
+    "RPI",
+    "SPH_DEG",
+    "SQRT3",
+    "SYMBOL_TO_Z",
+    "Z_TO_SYMBOL",
+]
+
+# Mathematical constants (matching lioamber/constants_mod.f90).
 PI: float = 3.14159265358979312
 PI32: float = 5.56832799683170698       # pi^(3/2)
 RPI: float = 1.77245385090551588        # sqrt(pi)
@@ -14,8 +41,9 @@ SQRT3: float = math.sqrt(3.0)
 INV_SQRT3: float = 1.0 / math.sqrt(3.0)
 INV_SQRT15: float = 1.0 / math.sqrt(15.0)
 
-# Physical conversion constants (lioamber/constants_mod.f90)
-# CRITICAL: LIO's read_coords divides Angstrom coordinates by BOHR (not * A_TO_BOHR).
+# Physical unit conversions (lioamber/constants_mod.f90).
+# Note: LIO's read_coords converts Angstrom to Bohr by dividing by BOHR
+# (rather than multiplying by A_TO_BOHR), which differs in the 12th digit.
 BOHR: float = 0.529177210903
 A_TO_BOHR: float = 1.88972612463
 MASSPROT_ELEC: float = 1822.88857149
@@ -23,11 +51,11 @@ H_TO_EV: float = 27.211396132
 EH_TO_KJMOL: float = 2625.4996394799
 KJMOL_TO_EH: float = 0.00038087988
 
-# Cartesian angular momentum components in LIO's exact internal ordering:
-# s (1): (0,0,0)
-# p (3): px=(1,0,0), py=(0,1,0), pz=(0,0,1)
-# d (6): dxx=(2,0,0), dxy=(1,1,0), dyy=(0,2,0), dxz=(1,0,1), dyz=(0,1,1), dzz=(0,0,2)
-# Generated in Fortran via: do l1 = 1, 3; do l2 = 1, l1 -> (1,1),(2,1),(2,2),(3,1),(3,2),(3,3)
+# Cartesian angular momentum powers (lx, ly, lz) in LIO's internal ordering:
+#   s (1): (0,0,0)
+#   p (3): px, py, pz
+#   d (6): dxx, dxy, dyy, dxz, dyz, dzz  (Fortran loops: l1=1..3; l2=1..l1)
+#   f (10): fxxx, fxxy, fxxz, fxyy, fxyz, fxzz, fyyy, fyyz, fyzz, fzzz
 CARTESIAN_POWERS: dict[int, tuple[tuple[int, int, int], ...]] = {
     0: ((0, 0, 0),),
     1: (
@@ -60,7 +88,7 @@ CARTESIAN_POWERS: dict[int, tuple[tuple[int, int, int], ...]] = {
 ANG_DEG: dict[int, int] = {0: 1, 1: 3, 2: 6, 3: 10}
 SPH_DEG: dict[int, int] = {0: 1, 1: 3, 2: 5, 3: 7}
 
-# Element symbols for optional symbol-based XYZ parsing or diagnostics
+# Periodic table symbol <-> atomic number lookup (Z = 1..96).
 SYMBOL_TO_Z: dict[str, int] = {
     "H": 1, "HE": 2, "LI": 3, "BE": 4, "B": 5, "C": 6, "N": 7, "O": 8, "F": 9, "NE": 10,
     "NA": 11, "MG": 12, "AL": 13, "SI": 14, "P": 15, "S": 16, "CL": 17, "AR": 18,

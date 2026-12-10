@@ -26,8 +26,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .constants import SYMBOL_TO_Z
-from .qmmm_env import COVALENT_RADII_ANG, DEFAULT_LJ_BY_Z, FF14SB_SIDECHAIN_CHARGES, _BB_CHARGES
+from lio_jax.core.constants import SYMBOL_TO_Z
+from lio_jax.env.mm_params import BB_CHARGES, DEFAULT_LJ_BY_Z, FF14SB_SIDECHAIN_CHARGES
+from lio_jax.qmmm_env import COVALENT_RADII_ANG
 
 # Exact conversion constants: internal MM-MD units are Angstrom, kcal/mol, AMU, femtoseconds (fs)
 COULOMB_KCAL_ANG_E2: float = 332.06371329919216
@@ -113,8 +114,8 @@ def _assign_ff14sb_charge(resn: str, aname: str, z: int) -> float:
     sc = FF14SB_SIDECHAIN_CHARGES.get(rn, {})
     if an in sc:
         return float(sc[an])
-    if an in _BB_CHARGES:
-        return float(_BB_CHARGES[an])
+    if an in BB_CHARGES:
+        return float(BB_CHARGES[an])
     return {1: 0.12, 6: 0.04, 7: -0.35, 8: -0.45, 15: 0.85, 16: -0.20}.get(z, 0.0)
 
 

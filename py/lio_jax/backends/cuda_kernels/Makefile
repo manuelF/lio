@@ -2,7 +2,7 @@
 # Always uses bare `nvcc` from PATH (per CLAUDE.md) with both cubin and PTX entries.
 
 NVCC      := nvcc
-PYTHON    ?= $(abspath ../../.venv/bin/python)
+PYTHON    ?= $(abspath ../../../.venv/bin/python)
 FFI_INC   := $(shell $(PYTHON) -c "import jax; print(jax.ffi.include_dir())")
 
 # Include Pascal (sm_61) + Ampere (sm_86) cubin + compute_86 PTX for forward compatibility

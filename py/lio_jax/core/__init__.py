@@ -1,0 +1,95 @@
+"""Layer-0 core data models, physical constants, basis parsing, and shared math utilities."""
+
+from __future__ import annotations
+
+from lio_jax.core.basis import (
+    BasisSetData,
+    ElementBasisBlock,
+    build_cart_to_sph_matrix,
+    cartesian_axial_scale,
+    get_cart_to_sph_block,
+    load_basis_sets,
+    parse_gbs_file,
+    resolve_liohome,
+)
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import (
+    ANG_DEG,
+    A_TO_BOHR,
+    BOHR,
+    CARTESIAN_POWERS,
+    EH_TO_KJMOL,
+    H_TO_EV,
+    INV_SQRT15,
+    INV_SQRT3,
+    KJMOL_TO_EH,
+    MASSPROT_ELEC,
+    PI,
+    PI32,
+    PI5,
+    PI52,
+    RPI,
+    SPH_DEG,
+    SQRT3,
+    SYMBOL_TO_Z,
+    Z_TO_SYMBOL,
+)
+from lio_jax.core.linalg import diag_symmetric_cpu, solve_pulay_diis_weights
+from lio_jax.core.protocols import ForceContributor, HamiltonianTerm
+from lio_jax.core.runtime import BoundedCache, configure_jax_runtime
+from lio_jax.core.symmetry import (
+    pack_lower_density,
+    pack_lower_operator,
+    pack_real_density_jnp,
+    unpack_lower_density,
+    unpack_lower_operator,
+    unpack_op_jnp,
+)
+from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord, sync_jax
+
+__all__ = [
+    "ANG_DEG",
+    "A_TO_BOHR",
+    "BOHR",
+    "BasisSetData",
+    "BoundedCache",
+    "CARTESIAN_POWERS",
+    "EH_TO_KJMOL",
+    "ElementBasisBlock",
+    "ForceContributor",
+    "H_TO_EV",
+    "HamiltonianTerm",
+    "HierarchicalTimer",
+    "INV_SQRT15",
+    "INV_SQRT3",
+    "IterTimingRecord",
+    "KJMOL_TO_EH",
+    "LioConfig",
+    "MASSPROT_ELEC",
+    "PI",
+    "PI32",
+    "PI5",
+    "PI52",
+    "RPI",
+    "SPH_DEG",
+    "SQRT3",
+    "SYMBOL_TO_Z",
+    "SystemGeometry",
+    "Z_TO_SYMBOL",
+    "build_cart_to_sph_matrix",
+    "cartesian_axial_scale",
+    "configure_jax_runtime",
+    "diag_symmetric_cpu",
+    "get_cart_to_sph_block",
+    "load_basis_sets",
+    "pack_lower_density",
+    "pack_lower_operator",
+    "pack_real_density_jnp",
+    "parse_gbs_file",
+    "resolve_liohome",
+    "solve_pulay_diis_weights",
+    "sync_jax",
+    "unpack_lower_density",
+    "unpack_lower_operator",
+    "unpack_op_jnp",
+]

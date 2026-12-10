@@ -1,0 +1,439 @@
+"""Shared real-time electronic density-matrix propagators and external field specs.
+
+Provides unitary Liouville-von Neumann propagators (real-split Hermitian BCH
+and Paterson-Stockmeyer ``cos``/``sin`` scaling-and-squaring matrix exponential),
+canonical Löwdin orthonormalizer construction, time-dependent electric field
+and atomic Fock bias envelopes, and fast RI-J Coulomb contractions shared
+across ``tddft``, ``tbdft``, and ``neural_tddft``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from lio_jax.integrals import CoulombFitData, solve_coulomb_ri_j
+
+__all__ = [
+    "TDFieldSpec",
+    "FockBiasSpec",
+    "eval_fock_bias_scale_np",
+    "eval_fock_bias_scale_jnp",
+    "eval_electric_field_jnp",
+    "build_td_canonical_on",
+    "magnus_bch_real_split",
+    "magnus_bch_real_split_batched",
+    "magnus_expm_cossin",
+    "build_dense_coulomb_matrix_if_small",
+    "solve_j_fast_td",
+]
+
+
+@dataclass
+class TDFieldSpec:
+    """Vectorized shaped external electric field table (`shape_data.f90`).
+
+    Attributes:
+        n_pulses: Number of active field pulses.
+        shape_type: Integer pulse shape codes ``(N,)`` (1..3 Gaussian, 4..5 sine, 6..7 cosine).
+        periodic: Boolean periodicity mask ``(N,)``.
+        t_start: Pulse window start times ``(N,)`` in a.u.
+        t_end: Pulse window end times ``(N,)`` in a.u.
+        t_decay: Pulse decay widths or inverse frequencies ``(N,)`` in a.u.
+        center: Pulse center times ``(N,)`` in a.u.
+        amp_xyz: Peak Cartesian electric field amplitudes ``(N, 3)`` in a.u.
+    """
+
+    n_pulses: int
+    shape_type: jax.Array   # (N,) int32
+    periodic: jax.Array     # (N,) bool
+    t_start: jax.Array      # (N,) float64
+    t_end: jax.Array        # (N,) float64
+    t_decay: jax.Array      # (N,) float64
+    center: jax.Array       # (N,) float64
+    amp_xyz: jax.Array      # (N, 3) float64
+
+
+@dataclass
+class FockBiasSpec:
+    """Löwdin-projected atomic Fock bias potential (`fockbias_subs.f90`).
+
+    Attributes:
+        active: Whether Fock bias potential is enabled.
+        v_bias_ao: AO-basis bias matrix ``(M, M)`` in Hartree.
+        is_shaped: Whether a Gaussian turn-on / turn-off envelope is applied.
+        timegrow: Envelope turn-on plateau start time in a.u.
+        timefall: Envelope turn-off plateau end time in a.u.
+        timeamp0: Gaussian edge width in a.u.
+    """
+
+    active: bool
+    v_bias_ao: jax.Array    # (M, M) float64
+    is_shaped: bool = False
+    timegrow: float = 0.0
+    timefall: float = 0.0
+    timeamp0: float = 0.01
+
+
+def eval_fock_bias_scale_np(bias: FockBiasSpec, t_au: float) -> float:
+    """Evaluate the scalar Fock-bias temporal envelope on host CPU.
+
+    Args:
+        bias: Fock bias specification.
+        t_au: Simulation time in atomic units.
+
+    Returns:
+        Dimensionless envelope scaling factor in ``[0.0, 1.0]``.
+    """
+    if not bias.active:
+        return 0.0
+    scale = 1.0
+    if bias.is_shaped:
+        amp0 = max(abs(bias.timeamp0), 1e-30)
+        if t_au <= bias.timegrow:
+            scale *= math.exp(-(((t_au - bias.timegrow) / amp0) ** 2))
+        if t_au >= bias.timefall:
+            scale *= math.exp(-(((t_au - bias.timefall) / amp0) ** 2))
+    return 0.0 if scale < 1.0e-16 else scale
+
+
+def eval_fock_bias_scale_jnp(
+    active: bool,
+    is_shaped: bool,
+    timegrow: float,
+    timefall: float,
+    timeamp0: float,
+    t_au: jax.Array,
+) -> jax.Array:
+    """Evaluate the scalar Fock-bias temporal envelope inside JAX JIT/scan.
+
+    Args:
+        active: Static flag indicating whether bias is enabled.
+        is_shaped: Static flag indicating whether a Gaussian envelope is used.
+        timegrow: Turn-on time in a.u.
+        timefall: Turn-off time in a.u.
+        timeamp0: Gaussian ramp width in a.u.
+        t_au: Current time scalar array (``float64``) in a.u.
+
+    Returns:
+        Scalar ``float64`` JAX array in ``[0.0, 1.0]``.
+    """
+    if not active:
+        return jnp.asarray(0.0, dtype=jnp.float64)
+    scale = jnp.asarray(1.0, dtype=jnp.float64)
+    if is_shaped:
+        amp0 = max(abs(timeamp0), 1e-30)
+        scale = jnp.where(
+            t_au <= timegrow,
+            scale * jnp.exp(-(((t_au - timegrow) / amp0) ** 2)),
+            scale,
+        )
+        scale = jnp.where(
+            t_au >= timefall,
+            scale * jnp.exp(-(((t_au - timefall) / amp0) ** 2)),
+            scale,
+        )
+    return jnp.where(scale < 1.0e-16, 0.0, scale)
+
+
+def eval_electric_field_jnp(field_spec: TDFieldSpec, t_au: jax.Array) -> jax.Array:
+    """Evaluate total external electric field ``(Ex, Ey, Ez)`` in a.u. at ``t_au``.
+
+    Replicates ``shape_data.f90:41-127`` inside JAX JIT/scan.
+
+    Args:
+        field_spec: Vectorized pulse table.
+        t_au: Current time scalar array (``float64``) in a.u.
+
+    Returns:
+        Electric field vector of shape ``(3,)`` (``float64``) in atomic units.
+    """
+    if field_spec.n_pulses == 0:
+        return jnp.zeros((3,), dtype=jnp.float64)
+
+    period = jnp.maximum(field_spec.t_end - field_spec.t_start, 1.0e-30)
+    tau_per = t_au - jnp.floor(t_au / period) * period
+    tau = jnp.where(field_spec.periodic, tau_per, t_au)
+    in_win = field_spec.periodic | ((t_au >= field_spec.t_start) & (t_au <= field_spec.t_end))
+
+    safe_dec = jnp.where(jnp.abs(field_spec.t_decay) > 1.0e-30, field_spec.t_decay, 1.0)
+    arg = (tau - field_spec.center) / safe_dec
+    arg_clip = jnp.clip(arg, -30.0, 30.0)
+
+    env_gauss = jnp.exp(-(arg_clip * arg_clip))
+    env_sin = jnp.sin(arg)
+    env_cos = jnp.cos(arg)
+
+    st = field_spec.shape_type
+    env = jnp.ones_like(tau)
+    env = jnp.where((st >= 1) & (st <= 3), env_gauss, env)
+    env = jnp.where((st == 4) | (st == 5), env_sin, env)
+    env = jnp.where((st == 6) | (st == 7), env_cos, env)
+    env = jnp.where(in_win, env, 0.0)
+
+    e_vec = jnp.sum(env[:, None] * field_spec.amp_xyz, axis=0)
+    return jnp.where(jnp.max(jnp.abs(e_vec)) < 1.0e-16, jnp.zeros((3,), dtype=jnp.float64), e_vec)
+
+
+def build_td_canonical_on(s_mat: np.ndarray) -> tuple[jax.Array, jax.Array]:
+    """Construct canonical orthonormalizer matrices ``X`` and ``Y`` (`TD.f90:632-716`).
+
+    Computes ``X = U diag(s^{-1/2})`` and ``Y = U diag(s^{1/2})`` from the
+    eigendecomposition of the AO overlap matrix ``S = U diag(s) U^T``, zeroing
+    linearly dependent eigenvalues below ``1e-6``.
+
+    Args:
+        s_mat: Symmetric AO overlap matrix of shape ``(M, M)``.
+
+    Returns:
+        Tuple ``(x_mat, y_mat)`` of ``float64`` JAX arrays, each shape ``(M, M)``.
+    """
+    evals, evecs = np.linalg.eigh(0.5 * (s_mat + s_mat.T))
+    keep = evals >= 1.0e-6
+    inv_sqrt = np.where(keep, 1.0 / np.sqrt(np.maximum(evals, 1.0e-30)), 0.0)
+    sqrt_s = np.where(keep, np.sqrt(np.maximum(evals, 0.0)), 0.0)
+    x_mat = evecs * inv_sqrt[None, :]
+    y_mat = evecs * sqrt_s[None, :]
+    return jnp.asarray(x_mat, dtype=jnp.float64), jnp.asarray(y_mat, dtype=jnp.float64)
+
+
+def magnus_bch_real_split(
+    f_on: jax.Array,
+    rho_old: jax.Array,
+    n_order: int,
+    dt: jax.Array,
+    fusable_mm: bool = False,
+) -> jax.Array:
+    """Propagate ``rho_old`` via exact real-split Hermitian BCH expansion.
+
+    Evaluates ``sum_{k=0}^{n_order} C_k`` with ``C_0 = rho_old`` and
+    ``C_k = +i * (dt / k) * [F, C_{k-1}]``, matching ``propagators.f90:217-278``.
+    Splitting into real/imaginary halves avoids complex GEMMs by exploiting
+    Hermiticity of ``F`` and ``C_k``.
+
+    Args:
+        f_on: Real symmetric orthonormal-basis Fock matrix ``(M, M)``, ``float64``.
+        rho_old: Hermitian complex density matrix ``(M, M)``, ``complex128``.
+        n_order: Static BCH truncation order ``NBCH``.
+        dt: Time step scalar in a.u.
+        fusable_mm: If ``True``, use elementwise broadcast reduction (fusable by
+            XLA for tiny ``M``) instead of ``jnp.matmul``.
+
+    Returns:
+        Propagated Hermitian density matrix ``(M, M)``, ``complex128``.
+    """
+    m = f_on.shape[0]
+    f_dt = f_on * dt
+    rho_re = jnp.real(rho_old)
+    rho_im = jnp.imag(rho_old)
+    c_prev = jnp.concatenate([rho_re, rho_im], axis=1)
+
+    for k in range(1, n_order + 1):
+        prod = (
+            jnp.sum(f_dt[:, :, None] * c_prev[None, :, :], axis=1)
+            if fusable_mm
+            else jnp.matmul(f_dt, c_prev)
+        )
+        a_buf = (1.0 / float(k)) * prod
+        a_r = a_buf[:, :m]
+        a_i = a_buf[:, m:]
+        r_val = -(a_i + a_i.T)
+        i_val = a_r - a_r.T
+        c_prev = jnp.concatenate([r_val, i_val], axis=1)
+        rho_re = rho_re + r_val
+        rho_im = rho_im + i_val
+
+    return rho_re + 1j * rho_im
+
+
+def magnus_bch_real_split_batched(
+    f_on_ab: jax.Array,
+    rho_old_ab: jax.Array,
+    n_order: int,
+    dt: jax.Array,
+) -> jax.Array:
+    """Propagate batched ``(2, M, M)`` open-shell densities via real-split BCH.
+
+    Args:
+        f_on_ab: Stacked ``(alpha, beta)`` Fock matrices ``(2, M, M)``, ``float64``.
+        rho_old_ab: Stacked complex density matrices ``(2, M, M)``, ``complex128``.
+        n_order: Static BCH truncation order ``NBCH``.
+        dt: Time step scalar in a.u.
+
+    Returns:
+        Propagated stacked complex density matrices ``(2, M, M)``, ``complex128``.
+    """
+    m = f_on_ab.shape[-1]
+    f_dt = f_on_ab * dt
+    rho_re = jnp.real(rho_old_ab)
+    rho_im = jnp.imag(rho_old_ab)
+    c_prev = jnp.concatenate([rho_re, rho_im], axis=2)
+
+    for k in range(1, n_order + 1):
+        prod = jnp.matmul(f_dt, c_prev)
+        a_buf = (1.0 / float(k)) * prod
+        a_r = a_buf[:, :, :m]
+        a_i = a_buf[:, :, m:]
+        r_val = -(a_i + jnp.swapaxes(a_i, -1, -2))
+        i_val = a_r - jnp.swapaxes(a_r, -1, -2)
+        c_prev = jnp.concatenate([r_val, i_val], axis=2)
+        rho_re = rho_re + r_val
+        rho_im = rho_im + i_val
+
+    return rho_re + 1j * rho_im
+
+
+def magnus_expm_cossin(
+    f_on: jax.Array,
+    rho_old: jax.Array,
+    dt: jax.Array,
+    deg: int,
+    n_sq: int,
+    fusable_mm: bool = False,
+) -> jax.Array:
+    """Evaluate ``exp(+i dt F) rho exp(-i dt F)`` via Paterson-Stockmeyer ``cos``/``sin``.
+
+    Uses real Taylor polynomials for ``cos(X)`` and ``sin(X)`` with ``n_sq``
+    angle-doubling squaring steps, preserving exact unitarity for both 2D
+    closed-shell ``(M, M)`` and 3D open-shell ``(2, M, M)`` inputs.
+
+    Args:
+        f_on: Real symmetric Fock matrix ``(M, M)`` or ``(2, M, M)``, ``float64``.
+        rho_old: Complex density matrix matching ``f_on`` shape, ``complex128``.
+        dt: Time step scalar in a.u.
+        deg: Polynomial degree tier (``<= 6``, ``<= 8``, or ``10``).
+        n_sq: Number of scaling-and-squaring angle-doubling iterations.
+        fusable_mm: If ``True``, use fusable broadcast matmul for tiny ``M``.
+
+    Returns:
+        Unitarily propagated density matrix matching ``rho_old`` shape.
+    """
+    m = f_on.shape[-1]
+    eye = jnp.eye(m, dtype=jnp.float64)
+    if f_on.ndim == 3:
+        eye = eye[None, :, :]
+
+    def _mm(a: jax.Array, b: jax.Array) -> jax.Array:
+        if fusable_mm:
+            if a.ndim == 2:
+                return jnp.sum(a[:, :, None] * b[None, :, :], axis=1)
+            return jnp.sum(a[:, :, :, None] * b[:, None, :, :], axis=2)
+        return jnp.matmul(a, b)
+
+    scale_dt = dt * (0.5 ** n_sq) if n_sq > 0 else dt
+    x = f_on * scale_dt
+    x2 = _mm(x, x)
+    x4 = _mm(x2, x2)
+    if deg <= 6:
+        c_m = eye - 0.5 * x2 + (1.0 / 24.0) * x4 - (1.0 / 720.0) * _mm(x4, x2)
+        s_m = _mm(x, eye - (1.0 / 6.0) * x2 + (1.0 / 120.0) * x4)
+    elif deg <= 8:
+        c_m = eye - 0.5 * x2 + _mm(
+            x4, (1.0 / 24.0) * eye - (1.0 / 720.0) * x2 + (1.0 / 40320.0) * x4
+        )
+        s_m = _mm(
+            x,
+            eye - (1.0 / 6.0) * x2 + _mm(
+                x4, (1.0 / 120.0) * eye - (1.0 / 5040.0) * x2 + (1.0 / 362880.0) * x4
+            ),
+        )
+    else:
+        c_m = eye - 0.5 * x2 + _mm(
+            x4,
+            (1.0 / 24.0) * eye - (1.0 / 720.0) * x2 + _mm(
+                x4, (1.0 / 40320.0) * eye - (1.0 / 3628800.0) * x2
+            ),
+        )
+        s_m = _mm(
+            x,
+            eye - (1.0 / 6.0) * x2 + _mm(
+                x4,
+                (1.0 / 120.0) * eye - (1.0 / 5040.0) * x2 + _mm(
+                    x4, (1.0 / 362880.0) * eye - (1.0 / 39916800.0) * x2
+                ),
+            ),
+        )
+
+    for _ in range(n_sq):
+        c_next = 2.0 * _mm(c_m, c_m) - eye
+        s_next = 2.0 * _mm(s_m, c_m)
+        c_m, s_m = c_next, s_next
+
+    u = c_m + 1j * s_m
+    u_h = jnp.swapaxes(jnp.conj(u), -1, -2)
+    return _mm(_mm(u, rho_old), u_h)
+
+
+def build_dense_coulomb_matrix_if_small(coulomb: CoulombFitData) -> jax.Array | None:
+    """Materialize contiguous ``(MM, Md)`` 3c tensor when ``<= 32 MiB``.
+
+    Eliminates per-step sparse gather/scatter inside tight TD-DFT loops when
+    the full packed 3-center Coulomb tensor fits comfortably in GPU L2 / VRAM.
+
+    Args:
+        coulomb: Precomputed RI-J Coulomb fit data.
+
+    Returns:
+        Contiguous ``(MM, Md)`` ``float64`` JAX array if memory footprint is at
+        most 32 MiB, otherwise ``None``.
+    """
+    mm = (coulomb.m * (coulomb.m + 1)) // 2
+    if mm * coulomb.md * 8 > 32 * 1024 * 1024:
+        return None
+    c_full = np.zeros((mm, coulomb.md), dtype=np.float64)
+    if coulomb.kkind_d.shape[0] > 0:
+        c_full[np.asarray(coulomb.kkind_d)] += np.asarray(coulomb.cool_d.T, dtype=np.float64)
+    if coulomb.kkind_s.shape[0] > 0:
+        c_full[np.asarray(coulomb.kkind_s)] += np.asarray(coulomb.cool_s.T, dtype=np.float64)
+    return jnp.asarray(c_full, dtype=jnp.float64)
+
+
+def solve_j_fast_td(
+    p_pack: jax.Array,
+    c_full: jax.Array | None,
+    coulomb: CoulombFitData,
+    h_tot: jax.Array,
+    fusable_small: bool,
+    need_energy: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute RI-J Coulomb energy and packed ``H_core + J`` matrix inside TD loops.
+
+    Uses the dense ``c_full`` tensor via BLAS-2 (or fusable broadcast reductions
+    for tiny bases) when available, falling back to sparse ``solve_coulomb_ri_j``.
+
+    Args:
+        p_pack: Packed lower-triangle density vector ``(MM,)`` (off-diagonals x2).
+        c_full: Optional dense 3-center tensor ``(MM, Md)`` from
+            :func:`build_dense_coulomb_matrix_if_small`.
+        coulomb: Sparse RI-J Coulomb fit container.
+        h_tot: Packed lower-triangle one-electron Hamiltonian ``(MM,)`` in Hartree.
+        fusable_small: Whether to prefer XLA-fusable reductions over ``jnp.dot``.
+        need_energy: Whether to compute the scalar Coulomb energy ``E_J``.
+
+    Returns:
+        Tuple ``(e_coulomb, f_hj_pack)`` where ``e_coulomb`` is a scalar
+        ``float64`` Hartree energy and ``f_hj_pack`` has shape ``(MM,)``.
+    """
+    if c_full is not None:
+        if fusable_small:
+            rc = jnp.sum(p_pack[:, None] * c_full, axis=0)
+            af = jnp.sum(coulomb.g_inv * rc[None, :], axis=1)
+            if need_energy:
+                g_af = jnp.sum(coulomb.g_mat * af[None, :], axis=1)
+                e2_v = jnp.sum(af * rc) - 0.5 * jnp.sum(af * g_af)
+            else:
+                e2_v = jnp.asarray(0.0, dtype=jnp.float64)
+            return e2_v, h_tot + jnp.sum(c_full * af[None, :], axis=1)
+        rc = jnp.dot(p_pack, c_full)
+        af = jnp.dot(coulomb.g_inv, rc)
+        e2_v = (
+            (jnp.dot(af, rc) - 0.5 * jnp.dot(af, jnp.dot(coulomb.g_mat, af)))
+            if need_energy
+            else jnp.asarray(0.0, dtype=jnp.float64)
+        )
+        return e2_v, h_tot + jnp.dot(c_full, af)
+    return solve_coulomb_ri_j(coulomb, p_pack, h_tot, energy_only=False)

@@ -67,7 +67,8 @@ from lio_jax.neural_tddft import (
     verify_tddft_gradients,
 )
 from lio_jax.neural_tddft.benchmark import _eval_ipa_for_space, evaluate_prediction
-from lio_jax.tddft import _pack_real_density_jnp, _unpack_op_jnp, load_td_fields
+from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
+from lio_jax.tddft import load_td_fields
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LIO_TEST = REPO_ROOT / "test" / "LIO_test"
@@ -176,9 +177,9 @@ def test_q_rij_exact_algebraic_parity(h2o_system):
     _, df_q = space.exact_hartree_active(dr_j[None, :, :])
 
     dr_ao = h2o_system.c_mo_a @ dr_j @ h2o_system.c_mo_a.T
-    p_pk = _pack_real_density_jnp(dr_ao, h2o_system.iu, h2o_system.ju)
+    p_pk = pack_real_density_jnp(dr_ao, h2o_system.iu, h2o_system.ju)
     _, fj_pk = solve_coulomb_ri_j(h2o_system.coulomb, p_pk, jnp.zeros_like(h2o_system.h_tot_packed), energy_only=False)
-    fj_ao = _unpack_op_jnp(fj_pk, h2o_system.iu, h2o_system.ju, h2o_system.m)
+    fj_ao = unpack_op_jnp(fj_pk, h2o_system.iu, h2o_system.ju, h2o_system.m)
     fj_mo = h2o_system.c_mo_a.T @ fj_ao @ h2o_system.c_mo_a
     assert float(jnp.max(jnp.abs(df_q[0] - fj_mo))) < 1e-7
 
@@ -972,8 +973,8 @@ def test_vibronic_anharmonicity_and_full_keff_accuracy_vs_tier1(hcl_uks_system, 
 
 
 def test_chlorophyll_sdf_parser_and_mg_basis_load():
-    from lio_jax.basis import load_basis_sets
-    from lio_jax.constants import SYMBOL_TO_Z
+    from lio_jax.core.basis import load_basis_sets
+    from lio_jax.core.constants import SYMBOL_TO_Z
     from lio_jax.neural_tddft.animate import detect_bonds_and_fragments
     from lio_jax.neural_tddft.fetch_chlorophyll import (
         align_chlorin_frame,

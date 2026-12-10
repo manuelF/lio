@@ -20,13 +20,20 @@ from typing import Callable
 import numpy as np
 from scipy.linalg import lapack as sp_lapack
 
-from .basis import BasisSetData
-from .constants import CARTESIAN_POWERS
-from .grid import GridGroup
-from .input_parser import LioConfig, SystemGeometry
-from .restart import pack_lower_density
-from .scf import SCFResult, SCFSharedInit, SCFStepLog, build_scf_shared_init, get_electron_counts, run_scf
-from .timers import HierarchicalTimer
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import CARTESIAN_POWERS
+from lio_jax.core.symmetry import pack_lower_density
+from lio_jax.core.timers import HierarchicalTimer
+from lio_jax.grid import GridGroup
+from lio_jax.scf import (
+    SCFResult,
+    SCFSharedInit,
+    SCFStepLog,
+    build_scf_shared_init,
+    get_electron_counts,
+    run_scf,
+)
 
 
 # Exact 97-element Slater-Bragg radii in Bohr (`g2g/regenerate_partition.cpp:63,100-131`)

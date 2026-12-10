@@ -14,16 +14,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..integrals import compute_exchange_ri_k, solve_coulomb_ri_j
-from ..tddft import (
-    _pack_real_density_jnp,
-    _solve_j_fast_td,
-    _unpack_op_jnp,
-)
-from ..xc import (
+from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
+from lio_jax.dynamics.propagators import solve_j_fast_td
+from lio_jax.integrals import compute_exchange_ri_k, solve_coulomb_ri_j
+from lio_jax.xc import (
     XCCache,
-    _eval_block_closed,
-    _eval_block_open,
+    eval_block_closed,
+    eval_block_open,
     evaluate_xc_closed,
     evaluate_xc_open,
 )
@@ -41,7 +38,7 @@ from .physics import (
 )
 
 
-def _make_exact_xc_evaluator(
+def make_exact_xc_evaluator(
     sys: TDDFTSystem,
     *,
     diff_safe: bool = False,
@@ -64,11 +61,11 @@ def _make_exact_xc_evaluator(
         def _safe_eval_single(ra: jax.Array, rb: jax.Array) -> tuple[jax.Array, jax.Array]:
             ra_d = ra.astype(phi4.dtype)
             if not open_shell:
-                _, v_raw = _eval_block_closed(True, False, False, ra_d, phi4, hess1, hess2, weights, **rs_kw)
+                _, v_raw = eval_block_closed(True, False, False, ra_d, phi4, hess1, hess2, weights, **rs_kw)
                 v = 0.5 * (v_raw + v_raw.T)
                 return v, jnp.zeros_like(v)
             rb_d = rb.astype(phi4.dtype)
-            _, vab = _eval_block_open(True, False, False, ra_d, rb_d, phi4, hess1, hess2, weights, **rs_kw)
+            _, vab = eval_block_open(True, False, False, ra_d, rb_d, phi4, hess1, hess2, weights, **rs_kw)
             va = 0.5 * (vab[:, :m] + vab[:, :m].T)
             vb = 0.5 * (vab[:, m:] + vab[:, m:].T)
             return va, vb
@@ -87,12 +84,12 @@ def _make_exact_xc_evaluator(
 
         def _eager_single(ra: jax.Array, rb: jax.Array) -> tuple[jax.Array, jax.Array]:
             if not open_shell:
-                _, v_raw = _eval_block_closed(
+                _, v_raw = eval_block_closed(
                     True, False, False, ra.astype(xc_dtype), phi4, hess1, hess2, weights, **rs_kw
                 )
                 v = 0.5 * (v_raw + v_raw.T)
                 return v, jnp.zeros_like(v)
-            _, vab = _eval_block_open(
+            _, vab = eval_block_open(
                 True, False, False, ra.astype(xc_dtype), rb.astype(xc_dtype), phi4, hess1, hess2, weights, **rs_kw
             )
             va = 0.5 * (vab[:, :m] + vab[:, :m].T)
@@ -126,15 +123,15 @@ def build_fock_mo_exact(
     ra_ao = sys.c_mo_a @ jnp.real(rho_mo_a) @ sys.c_mo_a.T
     if sys.open_shell:
         rb_ao = sys.c_mo_b @ jnp.real(rho_mo_b) @ sys.c_mo_b.T
-        p_pack = _pack_real_density_jnp(ra_ao + rb_ao, sys.iu, sys.ju)
+        p_pack = pack_real_density_jnp(ra_ao + rb_ao, sys.iu, sys.ju)
     else:
         rb_ao = jnp.zeros_like(ra_ao)
-        p_pack = _pack_real_density_jnp(ra_ao, sys.iu, sys.ju)
+        p_pack = pack_real_density_jnp(ra_ao, sys.iu, sys.ju)
 
-    _, f_hj_pack = _solve_j_fast_td(
+    _, f_hj_pack = solve_j_fast_td(
         p_pack, sys.c_full, sys.coulomb, sys.h_tot_packed, fusable_small, need_energy=False
     )
-    f_base_ao = _unpack_op_jnp(f_hj_pack, sys.iu, sys.ju, sys.m)
+    f_base_ao = unpack_op_jnp(f_hj_pack, sys.iu, sys.ju, sys.m)
     vxc_a, vxc_b = xc_fn(ra_ao, rb_ao)
 
     # External dipole coupling `+E(t) . D` (exact LIO convention in tddft.py:540)
@@ -241,7 +238,7 @@ def propagate_exact_tddft(
             n_sq_val += 1
         n_sq = n_sq_val
 
-    xc_fn = _make_exact_xc_evaluator(sys, diff_safe=checkpoint)
+    xc_fn = make_exact_xc_evaluator(sys, diff_safe=checkpoint)
     fusable_small = sys.m <= 32
     sign = sys.sign
     dt_half = 0.5 * dt_au

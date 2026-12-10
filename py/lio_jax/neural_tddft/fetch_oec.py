@@ -22,7 +22,7 @@ import urllib.request
 
 import numpy as np
 
-from ..constants import BOHR, Z_TO_SYMBOL
+from lio_jax.core.constants import BOHR, Z_TO_SYMBOL
 
 PDB_URL_3WU2 = "https://files.rcsb.org/download/3WU2.pdb"
 

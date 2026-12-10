@@ -22,22 +22,20 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.linalg
 
-from .basis import BasisSetData
-from .boys import boys_all
-from .constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
-from .cuda_ffi import (
+from lio_jax.backends.cuda_ffi import (
     cuda_ffi_available,
     eval_1e_2c_3c_cuda,
     eval_nonxc_forces_cuda,
 )
-from .integrals import (
-    CoulombFitData,
-    _comp_axial_scales,
-    _expand_shell_pair_primitives,
-    _shell_prims_by_l,
-    hermite_e_1d,
-    hermite_e_single_center_1d,
-    hermite_r_3d,
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
+from lio_jax.integrals import CoulombFitData
+from lio_jax.integrals.boys import boys_all
+from lio_jax.integrals.hermite import hermite_e_1d, hermite_e_single_center_1d, hermite_r_3d
+from lio_jax.integrals.shell_pairs import (
+    comp_axial_scales,
+    expand_shell_pair_primitives,
+    shell_prims_by_l,
 )
 
 MAX_GPU_FUSED_PRIM_PAIRS: int = 65_536
@@ -151,8 +149,8 @@ def get_gpu_integral_topology(
 
     n_dummy = max(int(ao_basis.shell_atom.max()) + 1, int(aux_basis.shell_atom.max()) + 1)
     r_dummy = np.zeros((n_dummy, 3), dtype=np.float64)
-    ao_grps = _shell_prims_by_l(ao_basis, r_dummy)
-    aux_grps = _shell_prims_by_l(aux_basis, r_dummy)
+    ao_grps = shell_prims_by_l(ao_basis, r_dummy)
+    aux_grps = shell_prims_by_l(aux_basis, r_dummy)
 
     ao_blocks: list[_AOPairBlock] = []
     use_cuda_ffi = cuda_ffi_available()
@@ -164,7 +162,7 @@ def get_gpu_integral_topology(
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
                 continue
             same_l = l_a == l_b
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
+            pa_idx, pb_idx, sp_id, sh_a, sh_b = expand_shell_pair_primitives(ga, gb, same_l)
             n_tot = len(pa_idx)
             if n_tot == 0:
                 continue
@@ -285,7 +283,7 @@ def get_gpu_integral_topology(
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
                 continue
             same_l = l_a == l_b
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
+            pa_idx, pb_idx, sp_id, sh_a, sh_b = expand_shell_pair_primitives(ga, gb, same_l)
             n_cd = len(pa_idx)
             if n_cd == 0:
                 continue
@@ -592,8 +590,8 @@ def _build_1e_and_coulomb_jit(topo: GPUIntegralTopology):
         for blk in topo.ao_blocks:
             l_a, l_b = blk.l_a, blk.l_b
             l_ab = l_a + l_b
-            scales_a = _comp_axial_scales(l_a, normalize)
-            scales_b = _comp_axial_scales(l_b, normalize)
+            scales_a = comp_axial_scales(l_a, normalize)
+            scales_b = comp_axial_scales(l_b, normalize)
             tuv_ab = _tuv_list(l_ab)
             tuv_idx = {k: i for i, k in enumerate(tuv_ab)}
             n_tuv = len(tuv_ab)
@@ -731,7 +729,7 @@ def _build_1e_and_coulomb_jit(topo: GPUIntegralTopology):
                     l_c = ac.l_c
                     rc_c = aux_rc_list[ac_i]
                     ec = aux_ec_list[ac_i]
-                    scales_c = _comp_axial_scales(l_c, normalize)
+                    scales_c = comp_axial_scales(l_c, normalize)
 
                     p_plus_g = p[:, None] + ac.gamma[None, :]
                     eta = (p[:, None] * ac.gamma[None, :]) / p_plus_g
@@ -822,8 +820,8 @@ def _build_1e_and_coulomb_jit(topo: GPUIntegralTopology):
             ea = hermite_e_single_center_1d(l_a, 0.5 / ab.al)
             eb = hermite_e_single_center_1d(l_b, 0.5 / ab.be)
             r_tab = _hermite_r_3d_scaled(l_a + l_b, ab.eta, rab[:, 0], rab[:, 1], rab[:, 2], ab.pref)
-            scales_a = _comp_axial_scales(l_a, normalize)
-            scales_b = _comp_axial_scales(l_b, normalize)
+            scales_a = comp_axial_scales(l_a, normalize)
+            scales_b = comp_axial_scales(l_b, normalize)
 
             cols = []
             for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
@@ -907,7 +905,7 @@ def _build_nonxc_forces_jit(topo: GPUIntegralTopology):
             l_c = ac.l_c
             rc_c_f32 = rqm[ac.at_c].astype(jnp.float32)
             ec = hermite_e_single_center_1d(l_c, 0.5 / ac.gamma)
-            scales_c = _comp_axial_scales(l_c, normalize)
+            scales_c = comp_axial_scales(l_c, normalize)
             af_c = af[ac.fc_mat]  # (K_c, deg_c)
             q_ec: dict[tuple[int, int, int], jax.Array] = {}
             for idx_c, (kx, ky, kz) in enumerate(CARTESIAN_POWERS[l_c]):
@@ -936,8 +934,8 @@ def _build_nonxc_forces_jit(topo: GPUIntegralTopology):
         for blk in topo.ao_blocks:
             l_a, l_b = blk.l_a, blk.l_b
             l_ab = l_a + l_b
-            scales_a = _comp_axial_scales(l_a, normalize)
-            scales_b = _comp_axial_scales(l_b, normalize)
+            scales_a = comp_axial_scales(l_a, normalize)
+            scales_b = comp_axial_scales(l_b, normalize)
             tuv_lo = _tuv_list(l_ab)
             tuv_hi = _tuv_list(l_ab + 1)
             idx_lo = {k: i for i, k in enumerate(tuv_lo)}
@@ -1255,8 +1253,8 @@ def _build_nonxc_forces_jit(topo: GPUIntegralTopology):
             ea = hermite_e_single_center_1d(l_a, 0.5 / ab.al)
             eb = hermite_e_single_center_1d(l_b, 0.5 / ab.be)
             r_tab = _hermite_r_3d_scaled(l_a + l_b + 1, ab.eta, rab[:, 0], rab[:, 1], rab[:, 2], ab.pref)
-            scales_a = _comp_axial_scales(l_a, normalize)
-            scales_b = _comp_axial_scales(l_b, normalize)
+            scales_a = comp_axial_scales(l_a, normalize)
+            scales_b = comp_axial_scales(l_b, normalize)
             m2c_w = m2c_sym[ab.fa_mat, ab.fb_mat] * ab.sym_fac[:, None]
 
             gx2 = jnp.zeros_like(ab.al)
@@ -1417,7 +1415,7 @@ def launch_1e_and_coulomb_fused_gpu(
         iz_j = jnp.asarray(iz, dtype=jnp.float64)
         fmm_part = None
         if rmm is not None and pc_mm is not None and len(pc_mm) >= 4096:
-            from .fmm_mm import build_mm_fmm_partition
+            from lio_jax.integrals.fmm_mm import build_mm_fmm_partition
 
             ao_flat = topo.cuda_flat[:10]
             fmm_part = build_mm_fmm_partition(
@@ -1425,8 +1423,8 @@ def launch_1e_and_coulomb_fused_gpu(
                 atmin=ao_basis.atmin,
             )
         if fmm_part is not None:
-            from .cuda_ffi import eval_vmm_fmm_far_cuda
-            from .fmm_mm import compute_ens_far_np
+            from lio_jax.backends.cuda_ffi import eval_vmm_fmm_far_cuda
+            from lio_jax.integrals.fmm_mm import compute_ens_far_np
 
             _, rmm_flat, q_flat, _ = pack_mm_flat(fmm_part.rmm_near, fmm_part.qmm_near)
             outputs = fn(rqm_j, iz_j, rmm_flat, q_flat, float(rmax))
@@ -1559,7 +1557,7 @@ def eval_nonxc_forces_fused_gpu(
         af_j = jnp.asarray(af, dtype=jnp.float64)
         fmm_part = None
         if rmm is not None and pc_mm is not None and len(pc_mm) >= 4096:
-            from .fmm_mm import build_mm_fmm_partition
+            from lio_jax.integrals.fmm_mm import build_mm_fmm_partition
 
             ao_flat = topo.cuda_flat[:10]
             fmm_part = build_mm_fmm_partition(
@@ -1567,7 +1565,7 @@ def eval_nonxc_forces_fused_gpu(
                 atmin=ao_basis.atmin,
             )
         if fmm_part is not None:
-            from .cuda_ffi import eval_frc_vmm_fmm_far_cuda
+            from lio_jax.backends.cuda_ffi import eval_frc_vmm_fmm_far_cuda
 
             _, rmm_near_flat, q_near_flat, n_near = pack_mm_flat(fmm_part.rmm_near, fmm_part.qmm_near)
             dqm_near_j, dcl_near_flat_j = fn(

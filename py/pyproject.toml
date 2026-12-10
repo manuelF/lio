@@ -26,3 +26,79 @@ include = ["lio_jax*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+indent-width = 4
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "D", "B", "UP", "RUF"]
+ignore = [
+    "E501",  # Handled incrementally across legacy modules during Phase 2-4
+    "D100",  # Enforced incrementally on newly restructured packages
+    "D104",
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.isort]
+known-first-party = ["lio_jax"]
+force-sort-within-sections = true
+
+[tool.importlinter]
+root_package = "lio_jax"
+
+[[tool.importlinter.contracts]]
+name = "Layer 0 (core) has no upward dependencies"
+type = "forbidden"
+source_modules = ["lio_jax.core"]
+forbidden_modules = [
+    "lio_jax.backends",
+    "lio_jax.integrals",
+    "lio_jax.xc",
+    "lio_jax.dynamics",
+    "lio_jax.properties",
+    "lio_jax.env",
+    "lio_jax.scf",
+    "lio_jax.forces",
+    "lio_jax.grid",
+    "lio_jax.cosx",
+    "lio_jax.gpu_integrals",
+    "lio_jax.tddft",
+    "lio_jax.tbdft",
+    "lio_jax.solvation",
+    "lio_jax.polarizable_mm",
+    "lio_jax.qmmm_env",
+    "lio_jax.mm_md",
+    "lio_jax.neural_tddft",
+    "lio_jax.cli",
+    "lio_jax.amber_server",
+]
+
+[[tool.importlinter.contracts]]
+name = "Layer 1 (backends) depends only on core"
+type = "forbidden"
+source_modules = ["lio_jax.backends"]
+forbidden_modules = [
+    "lio_jax.integrals",
+    "lio_jax.xc",
+    "lio_jax.dynamics",
+    "lio_jax.properties",
+    "lio_jax.env",
+    "lio_jax.scf",
+    "lio_jax.forces",
+    "lio_jax.grid",
+    "lio_jax.cosx",
+    "lio_jax.gpu_integrals",
+    "lio_jax.tddft",
+    "lio_jax.tbdft",
+    "lio_jax.solvation",
+    "lio_jax.polarizable_mm",
+    "lio_jax.qmmm_env",
+    "lio_jax.mm_md",
+    "lio_jax.neural_tddft",
+    "lio_jax.cli",
+    "lio_jax.amber_server",
+]

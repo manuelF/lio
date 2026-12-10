@@ -25,10 +25,11 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 
-from .basis import BasisSetData
-from .constants import BOHR, PI
-from .cuda_ffi import cuda_ffi_available, eval_cosx_forces_cuda, eval_cosx_gmat_cuda
-from .grid import RM2T_ANGSTROM, build_lebedev_grid, _orbit_a6, _orbit_b12, _orbit_c8
+from lio_jax.backends.cuda_ffi import cuda_ffi_available, eval_cosx_forces_cuda, eval_cosx_gmat_cuda
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import BOHR, PI
+from lio_jax.grid import RM2T_ANGSTROM
+from lio_jax.xc.lebedev import build_lebedev_26, build_lebedev_grid
 
 
 COSX_CHUNK_PTS = 4096
@@ -346,20 +347,6 @@ def _morton_order_3d(pts: np.ndarray) -> np.ndarray:
     return np.argsort(code, kind="stable")
 
 
-def _build_lebedev_26() -> tuple[np.ndarray, np.ndarray]:
-    """Exact 26-point octahedral Lebedev spherical quadrature (exact through L=7)."""
-    a6 = _orbit_a6()
-    b12 = _orbit_b12()
-    c8 = _orbit_c8()
-    pts = np.concatenate([a6, b12, c8], axis=0)
-    w = np.concatenate([
-        np.full(6, 4.0 * PI / 21.0, dtype=np.float64),
-        np.full(12, 16.0 * PI / 105.0, dtype=np.float64),
-        np.full(8, 9.0 * PI / 70.0, dtype=np.float64),
-    ])
-    return pts, w
-
-
 def build_cosx_csr_pairs_cuda(
     ao_basis: BasisSetData,
     rqm: np.ndarray,
@@ -520,7 +507,7 @@ def _build_cosx_grid_points(
     """Build compact 3D-Morton-sorted COSX grid `(pts, w_tot, w0_raw, home_atom)` with exact Top-48 Becke."""
     natom = len(iz)
     rm_atom = np.array([RM2T_ANGSTROM[int(z)] / (2.0 * BOHR) for z in iz], dtype=np.float64)
-    e_ang26, w_ang26 = _build_lebedev_26()
+    e_ang26, w_ang26 = build_lebedev_26()
     e_ang50, w_ang50 = (e_ang26, w_ang26) if n_ang <= 26 else build_lebedev_grid(n_ang)
 
     pts_list: list[np.ndarray] = []

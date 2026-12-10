@@ -6,40 +6,12 @@ from pathlib import Path
 
 import numpy as np
 
-
-def pack_lower_operator(mat: np.ndarray) -> np.ndarray:
-    """Pack symmetric (M, M) operator matrix into column-major lower triangle (length M*(M+1)/2)."""
-    m = mat.shape[0]
-    # Column-major lower triangle == row-major upper triangle of mat.T (= mat)
-    iu, ju = np.triu_indices(m)
-    return np.asarray(mat[ju, iu], dtype=np.float64)
-
-
-def unpack_lower_operator(vec: np.ndarray, m: int) -> np.ndarray:
-    """Unpack column-major lower-triangular operator vector into dense symmetric (M, M)."""
-    mat = np.zeros((m, m), dtype=np.float64)
-    iu, ju = np.triu_indices(m)
-    mat[ju, iu] = vec
-    mat[iu, ju] = vec
-    return mat
-
-
-def pack_lower_density(rho: np.ndarray) -> np.ndarray:
-    """Pack true symmetric density matrix P into LIO's doubled-off-diagonal packed vector."""
-    m = rho.shape[0]
-    doubled = rho * 2.0
-    doubled[np.diag_indices(m)] = np.diag(rho)
-    iu, ju = np.triu_indices(m)
-    return np.asarray(doubled[ju, iu], dtype=np.float64)
-
-
-def unpack_lower_density(vec: np.ndarray, m: int) -> np.ndarray:
-    """Unpack LIO's doubled-off-diagonal density vector into a true symmetric density matrix P."""
-    mat = unpack_lower_operator(vec, m)
-    diag = np.diag(mat).copy()
-    mat *= 0.5
-    mat[np.diag_indices(m)] = diag
-    return mat
+from lio_jax.core.symmetry import (
+    pack_lower_density,
+    pack_lower_operator,
+    unpack_lower_density,
+    unpack_lower_operator,
+)
 
 
 def read_restart(

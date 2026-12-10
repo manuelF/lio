@@ -32,12 +32,15 @@ import jax.numpy as jnp
 import numpy as np
 from scipy import linalg as sp_linalg
 from scipy.linalg import blas as sp_blas
-from scipy.linalg import lapack as sp_lapack
 
-from .basis import BasisSetData, build_cart_to_sph_matrix
-from .constants import ANG_DEG, BOHR, PI
-from .cubegen import MovieWriter
-from .dftu import (
+from lio_jax.core.basis import BasisSetData, build_cart_to_sph_matrix
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import ANG_DEG, BOHR, PI
+from lio_jax.core.linalg import diag_symmetric_cpu, solve_pulay_diis_weights
+from lio_jax.core.symmetry import pack_lower_density, unpack_lower_operator
+from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord, sync_jax
+from lio_jax.cubegen import MovieWriter
+from lio_jax.dftu import (
     HubbardUSpec,
     build_broken_symmetry_zeeman_bias,
     build_hubbard_u_spec,
@@ -47,9 +50,8 @@ from .dftu import (
     eval_dftu_open,
     eval_dftu_open_gpu,
 )
-from .grid import RM2T_ANGSTROM, build_dft_grid, build_lebedev_grid
-from .input_parser import LioConfig, SystemGeometry
-from .integrals import (
+from lio_jax.grid import RM2T_ANGSTROM, build_dft_grid
+from lio_jax.integrals import (
     CoulombFitData,
     ExchangeLRFitData,
     build_coulomb_fit_data,
@@ -62,25 +64,20 @@ from .integrals import (
     solve_coulomb_ri_j_incremental,
     solve_g_metric,
 )
-from .restart import (
-    pack_lower_density,
-    read_restart_with_mos,
-    unpack_lower_operator,
-    write_restart,
-)
-from .timers import HierarchicalTimer, IterTimingRecord, sync_jax
-from .xc import (
+from lio_jax.restart import read_restart_with_mos, write_restart
+from lio_jax.xc import (
     XCCache,
-    _eval_block_closed,
     build_flat_gpu_xc_cache,
     build_xc_cache,
     can_use_flat_gpu_xc_cache,
+    eval_block_closed,
     eval_xc_line_search_prepared,
     evaluate_xc_closed,
     evaluate_xc_open,
     prepare_xc_line_search_closed,
     prepare_xc_line_search_open,
 )
+from lio_jax.xc.lebedev import build_lebedev_grid
 
 
 CPU_LINALG_M_CUTOFF: int = 96
@@ -414,12 +411,6 @@ def build_orthogonalizer(
     return np.asarray(x_j), np.asarray(y_j)
 
 
-def _diag_fock_on_cpu(f_on_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Fast LAPACK divide-and-conquer `dsyevd` eigensolver for `M < 450`."""
-    f_sym = 0.5 * (f_on_np + f_on_np.T)
-    return sp_linalg.eigh(f_sym, check_finite=False, driver="evd")
-
-
 # ---------------------------------------------------------------------------
 # Modular GPU Kernels Mapped 1-to-1 to LIO SCF Timer Sections
 # ---------------------------------------------------------------------------
@@ -623,7 +614,7 @@ def _diag_fock_open_gpu_f32(
 
 @jax.jit
 def _moc_basechange_gpu(x_mat: jax.Array, c_on: jax.Array) -> jax.Array:
-    from .tc_linalg import tc_matmul_f64
+    from lio_jax.backends.tc_linalg import tc_matmul_f64
 
     c_ao = tc_matmul_f64(x_mat, c_on)
     signs = jnp.where(c_ao[0, :] < 0.0, -1.0, 1.0)
@@ -696,7 +687,7 @@ def _diis_commut_occ_impl(
             jnp.max(jnp.abs(comm32)).astype(jnp.float64),
             jnp.sqrt(jnp.sum(comm32 * comm32) / float(m)).astype(jnp.float64),
         )
-    from .tc_linalg import tc_matmul_f64
+    from lio_jax.backends.tc_linalg import tc_matmul_f64
 
     f_on = tc_matmul_f64(x_mat.T, tc_matmul_f64(f_ao, x_mat))
     fc = tc_matmul_f64(f_on, c_on_occ)
@@ -736,7 +727,7 @@ def _diis_commut_ao_impl(
             jnp.max(jnp.abs(comm32)).astype(jnp.float64),
             jnp.sqrt(jnp.sum(comm32 * comm32) / float(m)).astype(jnp.float64),
         )
-    from .tc_linalg import tc_matmul_f64
+    from lio_jax.backends.tc_linalg import tc_matmul_f64
 
     p_on = tc_matmul_f64(y_mat.T, tc_matmul_f64(rho_ao, y_mat))
     f_on = tc_matmul_f64(x_mat.T, tc_matmul_f64(f_ao, x_mat))
@@ -768,7 +759,7 @@ def _post_diag_spin_impl(
         rho_new = (jnp.float32(occ_f) * jnp.matmul(mo_occ32, mo_occ32.T, precision=jax.lax.Precision.HIGHEST)).astype(jnp.float64)
         mo_occ = mo_occ32.astype(jnp.float64)
     else:
-        from .tc_linalg import tc_matmul_f64
+        from lio_jax.backends.tc_linalg import tc_matmul_f64
 
         mo_occ = tc_matmul_f64(x_mat, c_on_occ)
         signs = jnp.where(mo_occ[0, :] < 0.0, -1.0, 1.0)
@@ -1625,7 +1616,7 @@ def _solve_atomic_sad_density(
             axis=1,
         )
 
-    ev0, c0 = _diag_fock_on_cpu(x_at.T @ h_at @ x_at)
+    ev0, c0 = diag_symmetric_cpu(x_at.T @ h_at @ x_at)
     ca0 = x_at @ c0
     p_at = (ca0 * _sad_build_occ(ev0, float(z))[None, :]) @ ca0.T
 
@@ -1662,7 +1653,7 @@ def _solve_atomic_sad_density(
                     f_on = sum(w_d[k] * f_hist[k] for k in range(nd))
                 except np.linalg.LinAlgError:
                     pass
-        ev, c_on = _diag_fock_on_cpu(f_on)
+        ev, c_on = diag_symmetric_cpu(f_on)
         c_ao = x_at @ c_on
         occ = _sad_build_occ(ev, float(z), temp=temp)
         p_new = (c_ao * occ[None, :]) @ c_ao.T
@@ -1763,8 +1754,8 @@ def _build_initial_density(
             f_base[np.diag_indices(m)] = h_diag
             fa_on = x_mat_np.T @ ((f_base + va_seed) @ x_mat_np)
             fb_on = x_mat_np.T @ ((f_base + vb_seed) @ x_mat_np)
-            _, ca_on = _diag_fock_on_cpu(fa_on)
-            _, cb_on = _diag_fock_on_cpu(fb_on)
+            _, ca_on = diag_symmetric_cpu(fa_on)
+            _, cb_on = diag_symmetric_cpu(fb_on)
             ca_ao = x_mat_np @ ca_on
             cb_ao = x_mat_np @ cb_on
             ca_ao *= np.where(ca_ao[0, :] < 0.0, -1.0, 1.0)[None, :]
@@ -1833,7 +1824,7 @@ def _build_initial_density(
 
     if m < GPU_EIGH_M_CROSSOVER:
         f_on_np = x_mat_np.T @ (f_guess @ x_mat_np)
-        _, c_on_np = _diag_fock_on_cpu(f_on_np)
+        _, c_on_np = diag_symmetric_cpu(f_on_np)
         c_ao_np = x_mat_np @ c_on_np
         signs = np.where(c_ao_np[0, :] < 0.0, -1.0, 1.0)
         c_ao_np = c_ao_np * signs[None, :]
@@ -1869,22 +1860,6 @@ def _build_initial_density(
     p_a = (ca_raw @ ca_raw.T) if nco > 0 else np.zeros((m, m), dtype=np.float64)
     p_b = (cb_raw @ cb_raw.T) if nco_b > 0 else np.zeros((m, m), dtype=np.float64)
     return p_a, p_b, (ca_raw if nco > 0 else None), (cb_raw if nco_b > 0 else None)
-
-
-def _solve_pulay_diis_weights(emat: np.ndarray) -> np.ndarray:
-    """Solve `(ndiist+1)x(ndiist+1)` Pulay DIIS system using exact LAPACK `dgels`."""
-    n = emat.shape[0]
-    a_mat = np.zeros((n + 1, n + 1), dtype=np.float64, order="F")
-    a_mat[:n, :n] = emat
-    a_mat[:n, n] = -1.0
-    a_mat[n, :n] = -1.0
-    rhs = np.zeros((n + 1, 1), dtype=np.float64, order="F")
-    rhs[n, 0] = -1.0
-    _, x_sol, info = sp_lapack.dgels(a_mat, rhs)
-    if info != 0:
-        x_ls, *_ = np.linalg.lstsq(a_mat, rhs[:, 0], rcond=None)
-        return x_ls[:n]
-    return np.asarray(x_sol[:n, 0], dtype=np.float64)
 
 
 def _parabolic_line_search_11(e_vals: np.ndarray) -> float:
@@ -1964,7 +1939,7 @@ def _run_scf_gpu_closed_while_jit(
     jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
 ]:
     """Zero-host-sync GPU-resident closed-shell Pulay-DIIS SCF loop (`M_on <= 96`)."""
-    from .cuda_ffi import sym_eigh_warm_cuda
+    from lio_jax.backends.cuda_ffi import sym_eigh_warm_cuda
 
     xc_dtype = phi4.dtype
     sqrt2 = math.sqrt(2.0)
@@ -1992,7 +1967,7 @@ def _run_scf_gpu_closed_while_jit(
         f_hj = jnp.zeros((m, m), dtype=jnp.float64).at[tril_i, tril_j].set(f_hj_p).at[tril_j, tril_i].set(f_hj_p)
 
         fac_xc = (mo_occ_scaled if use_mo_flag else rho_a).astype(xc_dtype)
-        e_xc, v_xc = _eval_block_closed(
+        e_xc, v_xc = eval_block_closed(
             True, need_exc_iter, use_mo_flag, fac_xc, phi4, hess1, hess2, weights,
             omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
         )
@@ -2151,7 +2126,7 @@ def _eval_j_and_xc_closed_eager_single_gpu(
     f_hj_p = h_tot_packed + jnp.matmul(af, cool_d, precision=jax.lax.Precision.HIGHEST)
     f_hj = jnp.zeros((m, m), dtype=jnp.float64).at[tril_i, tril_j].set(f_hj_p).at[tril_j, tril_i].set(f_hj_p)
 
-    e_xc, v_xc = _eval_block_closed(
+    e_xc, v_xc = eval_block_closed(
         True, need_energy, use_mo, factor_or_p, phi4, hess1, hess2, weights,
         omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
     )
@@ -2263,7 +2238,7 @@ def _run_scf_cpu_linalg_loop(
     m_on = x_mat_np.shape[1]
 
     # Zero-host-sync GPU-resident closed-shell Pulay-DIIS SCF loop (`M_on <= 96`)!
-    from .cuda_ffi import cuda_ffi_available
+    from lio_jax.backends.cuda_ffi import cuda_ffi_available
 
     if (
         use_fused_gpu_j_xc
@@ -2666,7 +2641,7 @@ def _run_scf_cpu_linalg_loop(
                     if idx_e != emin_idx:
                         emat_win[idx_e, idx_e] *= cfg.diis_bias
 
-            weights_c = _solve_pulay_diis_weights(emat_win)
+            weights_c = solve_pulay_diis_weights(emat_win)
             f_on_a = (weights_c @ fock_ring_a[slot_order].reshape(ndiist, m_on * m_on)).reshape(m_on, m_on)
             f_on_b = (
                 (weights_c @ fock_ring_b[slot_order].reshape(ndiist, m_on * m_on)).reshape(m_on, m_on)
@@ -2700,13 +2675,13 @@ def _run_scf_cpu_linalg_loop(
 
         t_diag0 = time.perf_counter()
         tmr.start("SCF - Fock Diagonalization (sum)")
-        eorbs_a, c_on_a = _diag_fock_on_cpu(f_on_a)
+        eorbs_a, c_on_a = diag_symmetric_cpu(f_on_a)
         if ls_applied:
             eorbs_a = eorbs_a.copy()
             eorbs_a[nco:] -= cfg.lvl_shift_en
         if cfg.open_shell:
             assert f_on_b is not None
-            eorbs_b, c_on_b = _diag_fock_on_cpu(f_on_b)
+            eorbs_b, c_on_b = diag_symmetric_cpu(f_on_b)
             if ls_applied:
                 eorbs_b = eorbs_b.copy()
                 eorbs_b[nco_b:] -= cfg.lvl_shift_en
@@ -2914,7 +2889,7 @@ def build_scf_shared_init(
 
     use_fused_gpu = False
     if m * aux_basis.num_functions > 4_000:
-        from .cuda_ffi import cuda_ffi_available
+        from lio_jax.backends.cuda_ffi import cuda_ffi_available
 
         if prefer_gpu_3c or (cuda_ffi_available() and use_f32_scf and not cfg.exact_xc_grid_grad):
             from .gpu_integrals import can_use_gpu_integrals
@@ -3423,7 +3398,8 @@ def run_scf(
     v_bias_a_np: np.ndarray | None = v_bias_a_override
     v_bias_b_np: np.ndarray | None = v_bias_b_override
     if cfg.fockbias_is_active:
-        from .tddft import build_fock_bias, eval_fock_bias_scale_np
+        from lio_jax.dynamics.propagators import eval_fock_bias_scale_np
+        from lio_jax.tddft import build_fock_bias
 
         bias_spec = build_fock_bias(cfg, ao_basis, s_mat, workdir_p)
         sc0 = eval_fock_bias_scale_np(bias_spec, 0.0)
@@ -4222,7 +4198,7 @@ def run_scf(
                             if idx_e != emin_idx:
                                 emat_win[idx_e, idx_e] *= cfg.diis_bias
 
-                    weights_c = _solve_pulay_diis_weights(emat_win)
+                    weights_c = solve_pulay_diis_weights(emat_win)
                     w_ring_np = np.zeros(ndiis, dtype=np.float64)
                     for idx_w, sl in enumerate(slot_order):
                         w_ring_np[sl] = weights_c[idx_w]
@@ -4294,12 +4270,12 @@ def run_scf(
                 t_diag0 = time.perf_counter()
                 tmr.start("SCF - Fock Diagonalization (sum)")
                 if use_cpu_eigh:
-                    ea_cpu, ca_cpu = _diag_fock_on_cpu(np.asarray(f_on_a))
+                    ea_cpu, ca_cpu = diag_symmetric_cpu(np.asarray(f_on_a))
                     eorbs_a_j = jnp.asarray(ea_cpu, dtype=jnp.float64)
                     c_on_a = jnp.asarray(ca_cpu, dtype=jnp.float64)
                     if cfg.open_shell:
                         assert f_on_b is not None
-                        eb_cpu, cb_cpu = _diag_fock_on_cpu(np.asarray(f_on_b))
+                        eb_cpu, cb_cpu = diag_symmetric_cpu(np.asarray(f_on_b))
                         eorbs_b_j = jnp.asarray(eb_cpu, dtype=jnp.float64)
                         c_on_b = jnp.asarray(cb_cpu, dtype=jnp.float64)
                     else:
@@ -4315,7 +4291,7 @@ def run_scf(
                     if cfg.open_shell:
                         assert f_on_b is not None
                         if f64_eigh_latched and m_on >= 1500 and (0 < nco < m_on) and (0 < nco_b < m_on):
-                            from .tc_linalg import tc_eigh_occupied_f64_gpu
+                            from lio_jax.backends.tc_linalg import tc_eigh_occupied_f64_gpu
 
                             ea_p, ca_p, ra_p = tc_eigh_occupied_f64_gpu(f_on_a, nco)
                             eb_p, cb_p, rb_p = tc_eigh_occupied_f64_gpu(f_on_b, nco_b)
@@ -4328,7 +4304,7 @@ def run_scf(
                             eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = diag_open_fn(f_on_a, f_on_b)
                     else:
                         if f64_eigh_latched and m_on >= 1500 and (0 < nco < m_on):
-                            from .tc_linalg import tc_eigh_occupied_f64_gpu
+                            from lio_jax.backends.tc_linalg import tc_eigh_occupied_f64_gpu
 
                             ea_p, ca_p, ra_p = tc_eigh_occupied_f64_gpu(f_on_a, nco)
                             if float(ra_p) < 1.0e-8:
@@ -4961,3 +4937,8 @@ def run_scf(
         exch_lr_fit=exch_lr_fit,
         exch_full_fit=exch_full_fit,
     )
+
+
+# Public aliases for shared hybrid/range-separated HF exchange evaluators.
+eval_hf_exchange_closed_gpu = _eval_hf_exchange_closed_gpu
+eval_hf_exchange_open_gpu = _eval_hf_exchange_open_gpu

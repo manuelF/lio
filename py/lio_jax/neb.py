@@ -20,12 +20,12 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from .basis import BasisSetData
-from .dftu import compute_symmetric_s_half, flip_spin_density, run_broken_symmetry_scf
-from .forces import build_energy_weighted_density, compute_all_forces
-from .input_parser import LioConfig, SystemGeometry
-from .integrals import compute_one_electron_integrals
-from .scf import SCFResult, run_scf
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.dftu import compute_symmetric_s_half, flip_spin_density, run_broken_symmetry_scf
+from lio_jax.forces import build_energy_weighted_density, compute_all_forces
+from lio_jax.integrals import compute_one_electron_integrals
+from lio_jax.scf import SCFResult, run_scf
 
 KCAL_PER_HARTREE = 627.5094740631
 EV_PER_HARTREE = 27.211386245988

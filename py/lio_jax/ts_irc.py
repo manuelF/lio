@@ -20,9 +20,9 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from .thermochem import (
+from lio_jax.properties.eckart import build_eckart_tr_basis
+from lio_jax.thermochem import (
     FREQ_AU_AMU_TO_CM1,
-    _build_eckart_tr_basis,
     analyze_vibrational_modes,
     compute_harmonic_hessian,
     get_atomic_masses,
@@ -148,7 +148,7 @@ def _internal_subspace_basis(
         return np.eye(n_dof, dtype=np.float64)
     # Build pure Cartesian (unweighted) translation & rotation basis for Cartesian P-RFO
     masses_one = np.ones((len(act),), dtype=np.float64)
-    tr_b = _build_eckart_tr_basis(coords_bohr[act], masses_one)
+    tr_b = build_eckart_tr_basis(coords_bohr[act], masses_one)
     proj = np.eye(n_dof, dtype=np.float64) - tr_b @ tr_b.T
     evals, evecs = np.linalg.eigh(0.5 * (proj + proj.T))
     return evecs[:, evals > 0.5]

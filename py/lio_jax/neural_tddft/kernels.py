@@ -41,17 +41,17 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.linalg import solve_triangular as sp_solve_triangular
 
-from ..basis import BasisSetData
-from ..constants import ANG_DEG, INV_SQRT3
-from ..grid import GridGroup, build_dft_grid
-from ..integrals import (
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import ANG_DEG, INV_SQRT3
+from lio_jax.core.symmetry import pack_real_density_jnp
+from lio_jax.grid import GridGroup, build_dft_grid
+from lio_jax.integrals import (
     CoulombFitData,
-    _direct_3c_fock_scan_gpu,
     compute_coulomb_rc,
     compute_two_center_metric_np,
+    direct_3c_fock_scan_gpu,
 )
-from ..tddft import _pack_real_density_jnp, _unpack_op_jnp
-from ..xc import _gcorc, sr_wpbe_x_density_closed_fp64
+from lio_jax.xc import gcorc, sr_wpbe_x_density_closed_fp64
 from .physics import TDDFTSystem
 
 
@@ -94,7 +94,7 @@ def _pbe_c_density_closed_fp64(rho: jax.Array, gamma: jax.Array) -> jax.Array:
     sk2 = 4.0 * fk / m_pi
     t2 = gamma / (4.0 * sk2 * rho * rho)
 
-    eclda, _ = _gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+    eclda, _ = gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
     pon = jnp.clip(-eclda * gammainv, 1e-16, 80.0)
     b = delta / jnp.expm1(pon)
     bt2 = b * t2
@@ -151,9 +151,9 @@ def _pbe_open_f_u8(u: jax.Array) -> jax.Array:
     sk2 = 4.0 * fk / m_pi
     t2 = gamma_tt / (4.0 * sk2 * g * g * rho * rho)
 
-    eu, _ = _gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
-    ep, _ = _gcorc(rtrs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
-    alfm, _ = _gcorc(rtrs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
+    eu, _ = gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+    ep, _ = gcorc(rtrs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
+    alfm, _ = gcorc(rtrs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
 
     z2 = zet * zet
     z4 = z2 * z2
@@ -208,9 +208,9 @@ def _pbe_c_open_u8(u: jax.Array) -> jax.Array:
     sk2 = 4.0 * fk / m_pi
     t2 = gamma_tt / (4.0 * sk2 * g * g * rho * rho)
 
-    eu, _ = _gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
-    ep, _ = _gcorc(rtrs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
-    alfm, _ = _gcorc(rtrs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
+    eu, _ = gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+    ep, _ = gcorc(rtrs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
+    alfm, _ = gcorc(rtrs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
 
     z2 = zet * zet
     z4 = z2 * z2
@@ -1118,7 +1118,7 @@ def _lift_aux_to_ao_potential(sys: TDDFTSystem, a_vec: np.ndarray) -> np.ndarray
         d = coul.direct
         if d.cuda_aux is not None:
             assert d.cuda_rqm is not None
-            from ..cuda_ffi import direct_3c_fock_cuda
+            from lio_jax.backends.cuda_ffi import direct_3c_fock_cuda
 
             if d.cuda_tight_pairs is not None:
                 v_hj = v_hj + direct_3c_fock_cuda(
@@ -1140,7 +1140,7 @@ def _lift_aux_to_ao_potential(sys: TDDFTSystem, a_vec: np.ndarray) -> np.ndarray
                         p_exp_sc = jnp.asarray(p_exp_sc, dtype=work_dt)
                         e_ab_sc = jnp.asarray(e_ab_sc, dtype=work_dt)
                         kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
-                    f_acc = _direct_3c_fock_scan_gpu(
+                    f_acc = direct_3c_fock_scan_gpu(
                         l_ab_max, work_dt, d.normalize,
                         d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
                         f_acc, af, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
@@ -1161,7 +1161,7 @@ def _project_ao_density_to_rc(sys: TDDFTSystem, dp_ao: np.ndarray) -> np.ndarray
     coul = sys.coulomb
     iu = sys.iu
     ju = sys.ju
-    p_pack = _pack_real_density_jnp(jnp.asarray(dp_ao, dtype=jnp.float64), iu, ju)
+    p_pack = pack_real_density_jnp(jnp.asarray(dp_ao, dtype=jnp.float64), iu, ju)
     if coul.direct is None:
         if sys.c_full is not None:
             return np.asarray(jnp.dot(sys.c_full.T, p_pack), dtype=np.float64)

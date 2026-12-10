@@ -20,7 +20,7 @@ import urllib.request
 
 import numpy as np
 
-from ..constants import SYMBOL_TO_Z
+from lio_jax.core.constants import SYMBOL_TO_Z
 
 RCSB_CLA_IDEAL_SDF_URL = "https://files.rcsb.org/ligands/download/CLA_ideal.sdf"
 RCSB_3WU2_PDB_URL = "https://files.rcsb.org/download/3WU2.pdb"

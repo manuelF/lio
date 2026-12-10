@@ -30,22 +30,24 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..constants import ANG_DEG, CARTESIAN_POWERS, PI
-from ..forces import _eval_point_charge_moments_and_grad_c, _extract_shell_pair_weights
-from ..integrals import (
-    TUV_INDEX_L4,
-    _comp_axial_scales,
-    _expand_shell_pair_primitives,
-    _scatter_shell_blocks_to_matrix,
-    _shell_prims_by_l,
-    _sum_point_charges_hermite_batched,
-    hermite_e_1d_np,
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI
+from lio_jax.integrals.hermite import TUV_INDEX_L4, hermite_e_1d_np
+from lio_jax.integrals.point_charges import (
+    eval_point_charge_moments_and_grad_c,
+    sum_point_charges_hermite_batched,
+)
+from lio_jax.integrals.shell_pairs import (
+    comp_axial_scales,
+    expand_shell_pair_primitives,
+    extract_shell_pair_weights,
+    scatter_shell_blocks_to_matrix,
+    shell_prims_by_l,
 )
 from .ehrenfest import AMU_TO_AU, KB_HARTREE_PER_K
 from .model import (
     ActiveSpaceSpec,
     ModelConfig,
-    _build_sym_modes,
+    build_sym_modes,
     build_streaming_field_nodes,
     eval_neural_xc_potential,
     unitary_step,
@@ -91,7 +93,7 @@ def build_mm_coupling_cache(
     iz_qm = np.asarray(sys.geom.iz, dtype=np.float64)
     normalize = bool(sys.cfg.norm)
     m = ao_basis.num_functions
-    grps = _shell_prims_by_l(ao_basis, rqm)
+    grps = shell_prims_by_l(ao_basis, rqm)
 
     pos_parts: list[np.ndarray] = []
     exp_parts: list[np.ndarray] = []
@@ -104,7 +106,7 @@ def build_mm_coupling_cache(
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
                 continue
             same_l = l_a == l_b
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
+            pa_idx, pb_idx, sp_id, sh_a, sh_b = expand_shell_pair_primitives(ga, gb, same_l)
             if len(pa_idx) == 0:
                 continue
             ra_all = ga["prim_pos"][pa_idx]
@@ -133,8 +135,8 @@ def build_mm_coupling_cache(
             ey = hermite_e_1d_np(l_a, l_b, p_pos[:, 1] - ra[:, 1], p_pos[:, 1] - rb[:, 1], 0.5 * inv_p)
             ez = hermite_e_1d_np(l_a, l_b, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], 0.5 * inv_p)
             pref_v = ca * cb * kab * (2.0 * PI * inv_p)
-            scales_a = _comp_axial_scales(l_a, normalize)
-            scales_b = _comp_axial_scales(l_b, normalize)
+            scales_a = comp_axial_scales(l_a, normalize)
+            scales_b = comp_axial_scales(l_b, normalize)
             deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
 
             # Precompute compact `(n_k, deg_a, deg_b, n_tuv)` Hermite tensor for O(1)-loop contract!
@@ -235,7 +237,7 @@ def compute_mm_potential_ao(
     if len(q_mm_f) == 0 or len(cache.p_exp) == 0:
         return np.zeros((m, m), dtype=np.float64)
 
-    r_all = _sum_point_charges_hermite_batched(cache.p_pos, cache.p_exp, r_mm_f, q_mm_f, l_ab_np=cache.l_ab)
+    r_all = sum_point_charges_hermite_batched(cache.p_pos, cache.p_exp, r_mm_f, q_mm_f, l_ab_np=cache.l_ab)
     v_ao = np.zeros((m, m), dtype=np.float64)
     off = 0
     for b in cache.batches:
@@ -247,7 +249,7 @@ def compute_mm_potential_ao(
         v_sp = np.zeros((b["num_sp"], b["deg_a"], b["deg_b"]), dtype=np.float64)
         np.add.at(v_sp, b["sp_k"], v_prim)
         v_blk = np.zeros((m, m), dtype=np.float64)
-        _scatter_shell_blocks_to_matrix(v_blk, v_sp, b["fa_starts"], b["fb_starts"], b["deg_a"], b["deg_b"], b["same_l"])
+        scatter_shell_blocks_to_matrix(v_blk, v_sp, b["fa_starts"], b["fb_starts"], b["deg_a"], b["deg_b"], b["same_l"])
         v_ao += v_blk
     return 0.5 * (v_ao + v_ao.T)
 
@@ -287,7 +289,7 @@ def compute_mm_potential_and_forces(
     for b in cache.batches:
         n_b = b["n"]
         n_tuv = b["n_tuv"]
-        p_sp = _extract_shell_pair_weights(
+        p_sp = extract_shell_pair_weights(
             rho_ao_tot, b["sh_a"], b["sh_b"], b["fa_starts"], b["fb_starts"], b["deg_a"], b["deg_b"], b["same_l"]
         )
         p_k = p_sp[b["sp_k"]]
@@ -295,7 +297,7 @@ def compute_mm_potential_and_forces(
         off += n_b
 
     # ONE unified GPU/CPU Hermite call for BOTH exact V_MM potential AND exact electronic grad_c!
-    r_sum56, grad_el_mm = _eval_point_charge_moments_and_grad_c(
+    r_sum56, grad_el_mm = eval_point_charge_moments_and_grad_c(
         cache.p_pos, cache.p_exp, q_mult35, r_mm_f, q_mm_f, l_ab_np=cache.l_ab
     )
 
@@ -311,7 +313,7 @@ def compute_mm_potential_and_forces(
         v_sp = np.zeros((b["num_sp"], b["deg_a"], b["deg_b"]), dtype=np.float64)
         np.add.at(v_sp, b["sp_k"], v_prim)
         v_blk = np.zeros((cache.m, cache.m), dtype=np.float64)
-        _scatter_shell_blocks_to_matrix(v_blk, v_sp, b["fa_starts"], b["fb_starts"], b["deg_a"], b["deg_b"], b["same_l"])
+        scatter_shell_blocks_to_matrix(v_blk, v_sp, b["fa_starts"], b["fb_starts"], b["deg_a"], b["deg_b"], b["same_l"])
         v_ao += v_blk
     v_ao = 0.5 * (v_ao + v_ao.T)
 
@@ -446,7 +448,7 @@ def rollout_coupled_qm_mm_tddft(
     dt_mm = dt_el * float(n_el_substeps)
     n_el_tot = n_mm_steps * n_el_substeps
     work_rdt = jnp.float32 if cfg.precision in ("fp32", "fp32_ns64", "fp32_psi64") else jnp.float64
-    b_sym = _build_sym_modes(params, cfg).astype(work_rdt)
+    b_sym = build_sym_modes(params, cfg).astype(work_rdt)
 
     if r_mm_init is None or v_mm_init is None:
         r_mm, v_mm = bath.sample_initial_state(seed=seed)

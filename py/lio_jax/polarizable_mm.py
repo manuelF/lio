@@ -28,27 +28,29 @@ import jax.numpy as jnp
 import numpy as np
 from scipy import linalg as sp_linalg
 
-from .basis import BasisSetData
-from .constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI
-from .forces import (
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI
+from lio_jax.integrals.hermite import (
     SHIFT_X_L4_TO_L5,
     SHIFT_Y_L4_TO_L5,
     SHIFT_Z_L4_TO_L5,
-    TUV_INDEX_L5,
-    TUV_LIST_L5,
-    _extract_shell_pair_weights,
-)
-from .integrals import (
     TUV_INDEX_L4,
+    TUV_INDEX_L5,
+    TUV_INDEX_L6,
     TUV_LIST_L4,
-    _comp_axial_scales,
-    _expand_shell_pair_primitives,
-    _shell_prims_by_l,
+    TUV_LIST_L5,
+    TUV_LIST_L6,
     hermite_e_1d_np,
     hermite_r_3d,
     hermite_r_3d_np,
 )
-from .solvation import TUV_INDEX_L6, TUV_LIST_L6, _precompute_ao_pair_table, _scatter_moments_to_ao
+from lio_jax.integrals.point_charges import precompute_ao_pair_table, scatter_moments_to_ao
+from lio_jax.integrals.shell_pairs import (
+    comp_axial_scales,
+    expand_shell_pair_primitives,
+    extract_shell_pair_weights,
+    shell_prims_by_l,
+)
 
 # Standard van Duijnen & Swart (JPCA 1998) exponential Thole isotropic atomic polarizabilities (Bohr^3)
 THOLE_ALPHA_BOHR3: dict[int, float] = {
@@ -451,7 +453,7 @@ def _compute_density_moments_pe(pe: PolarizableMMData, rho_tot: np.ndarray) -> n
     max_r = max((b["r_dim"] for b in pe.batches), default=35)
     q_mult = np.zeros((n_p, max(35, max_r)), dtype=np.float64)
     for b in pe.batches:
-        p_sp = _extract_shell_pair_weights(
+        p_sp = extract_shell_pair_weights(
             rho_tot, b["sh_a"], b["sh_b"], b["fa_starts"], b["fb_starts"],
             b["deg_a"], b["deg_b"], b["same_l"],
         )
@@ -462,7 +464,7 @@ def _compute_density_moments_pe(pe: PolarizableMMData, rho_tot: np.ndarray) -> n
 
 
 def _scatter_moments_to_ao_pe(pe: PolarizableMMData, m_moments: np.ndarray) -> np.ndarray:
-    return _scatter_moments_to_ao(pe, m_moments)  # type: ignore[arg-type]
+    return scatter_moments_to_ao(pe.m, pe.batches, m_moments)
 
 
 def build_polarizable_mm(
@@ -539,7 +541,7 @@ def build_polarizable_mm(
             b_mat[np.diag_indices(3 * n_pol)] += 1e-8
             chol_b = sp_linalg.cholesky(b_mat, lower=True)
 
-    p_pos, p_exp, l_ab, batches = _precompute_ao_pair_table(
+    p_pos, p_exp, l_ab, batches = precompute_ao_pair_table(
         ao_basis, rqm_arr, rmax=rmax, normalize=normalize
     )
 
@@ -585,7 +587,7 @@ def update_polarizable_mm_qm_coords(
         e_nuc = np.einsum("kn,knx->kx", pe.iz[None, :].astype(np.float64) * inv_r3_kn, diff_kn)
     else:
         e_nuc = np.zeros((n_pol, 3), dtype=np.float64)
-    p_pos, p_exp, l_ab, batches = _precompute_ao_pair_table(
+    p_pos, p_exp, l_ab, batches = precompute_ao_pair_table(
         ao_basis, rqm_arr, rmax=pe.rmax, normalize=pe.normalize
     )
     return PolarizableMMData(
@@ -980,14 +982,14 @@ def compute_polarizable_mm_forces(
     grad_mm -= np.sum(g_pair_qm, axis=1)
 
     # --- Term 2: QM Electronic - MM Induced-Dipole Gradient (exact AO Pulay + MM position) ---
-    ao_grps = _shell_prims_by_l(ao_basis, rqm)
+    ao_grps = shell_prims_by_l(ao_basis, rqm)
     for l_a in range(ao_basis.max_l + 1):
         for l_b in range(l_a + 1):
             ga, gb = ao_grps[l_a], ao_grps[l_b]
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
                 continue
             same_l = l_a == l_b
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
+            pa_idx, pb_idx, sp_id, sh_a, sh_b = expand_shell_pair_primitives(ga, gb, same_l)
             if len(pa_idx) == 0:
                 continue
             ra_all, rb_all = ga["prim_pos"][pa_idx], gb["prim_pos"][pb_idx]
@@ -1000,7 +1002,7 @@ def compute_polarizable_mm_forces(
                 continue
 
             deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
-            p_sp = _extract_shell_pair_weights(
+            p_sp = extract_shell_pair_weights(
                 rho_tot, sh_a, sh_b, ga["shell_func_start"][sh_a], gb["shell_func_start"][sh_b],
                 deg_a, deg_b, same_l,
             )
@@ -1020,8 +1022,8 @@ def compute_polarizable_mm_forces(
             ez = hermite_e_1d_np(l_a + 1, l_b, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], inv_2p)
             zeros = np.zeros_like(p)
             pref_v = ca * cb * kab * (2.0 * PI * inv_p)
-            scales_a = _comp_axial_scales(l_a, pe.normalize)
-            scales_b = _comp_axial_scales(l_b, pe.normalize)
+            scales_a = comp_axial_scales(l_a, pe.normalize)
+            scales_b = comp_axial_scales(l_b, pe.normalize)
 
             def _da(et, ip, jp, t):
                 res = 2.0 * al * et.get((ip + 1, jp, t), zeros)

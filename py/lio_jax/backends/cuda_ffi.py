@@ -15,6 +15,27 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 
+__all__ = [
+    "cuda_ffi_available",
+    "direct_3c_fock_cuda",
+    "direct_3c_rc_cuda",
+    "eval_1e_2c_3c_cuda",
+    "eval_1e_cuda",
+    "eval_2c_metric_strip_cuda",
+    "eval_3c_aux_block_cuda",
+    "eval_cosx_forces_cuda",
+    "eval_cosx_gmat_cuda",
+    "eval_frc_vmm_fmm_far_cuda",
+    "eval_nonxc_forces_cuda",
+    "eval_pc_grad_cuda",
+    "eval_pc_moments_cuda",
+    "eval_rik_3c_forces_cuda",
+    "eval_vmm_fmm_far_cuda",
+    "flat_grid_basis_cuda",
+    "sym_eigh_small_cuda",
+    "sym_eigh_warm_cuda",
+]
+
 _SO_PATH = Path(__file__).resolve().parent / "cuda_kernels" / "liblio_cuda_ffi.so"
 _REGISTERED = False
 _AVAILABLE: bool | None = None

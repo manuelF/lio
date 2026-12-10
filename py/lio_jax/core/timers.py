@@ -18,6 +18,13 @@ from typing import Any, Iterator
 
 import jax
 
+__all__ = [
+    "HierarchicalTimer",
+    "IterTimingRecord",
+    "PHASE_MAX_DEPTH",
+    "sync_jax",
+]
+
 
 PHASE_MAX_DEPTH: int = 3
 

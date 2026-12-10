@@ -22,21 +22,32 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve, solve_triangular as sp_solve_triangular
 
-from .basis import BasisSetData, cartesian_axial_scale
-from .boys import boys_all, boys_all_np
-from .constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
-from .restart import pack_lower_operator
-from .timers import HierarchicalTimer
-
-
-# Ordered list of all 35 (t, u, v) Hermite multipole tuples for t + u + v <= 4
-TUV_LIST_L4: tuple[tuple[int, int, int], ...] = tuple(
-    (t, u, tot - t - u)
-    for tot in range(5)
-    for t in range(tot + 1)
-    for u in range(tot - t + 1)
+from lio_jax.backends import cuda_ffi, tc_linalg
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
+from lio_jax.core.symmetry import pack_lower_operator
+from lio_jax.core.timers import HierarchicalTimer
+from lio_jax.integrals import fmm_mm
+from lio_jax.integrals.hermite import (
+    TUV_INDEX_L4,
+    TUV_LIST_BY_L as _TUV_LIST_BY_L,
+    TUV_LIST_L4,
+    hermite_e_1d,
+    hermite_e_1d_np,
+    hermite_e_single_center_1d,
+    hermite_e_single_center_1d_np,
+    hermite_r_3d,
+    hermite_r_3d_np,
 )
-TUV_INDEX_L4: dict[tuple[int, int, int], int] = {tuv: idx for idx, tuv in enumerate(TUV_LIST_L4)}
+from lio_jax.integrals.point_charges import (
+    sum_point_charges_hermite_batched as _sum_point_charges_hermite_batched,
+)
+from lio_jax.integrals.shell_pairs import (
+    comp_axial_scales as _comp_axial_scales,
+    expand_shell_pair_primitives as _expand_shell_pair_primitives,
+    scatter_shell_blocks_to_matrix as _scatter_shell_blocks_to_matrix,
+    shell_prims_by_l as _shell_prims_by_l,
+)
 
 
 GPU_COULOMB_VRAM_BUDGET: int = 2_000_000_000        # 2.0 GiB cap for dense (Md, N) 3c tensors
@@ -133,500 +144,6 @@ def compute_nuclear_repulsion(
     return enuc, ens
 
 
-def _comp_axial_scales(l_val: int, normalize: bool = True) -> tuple[float, ...]:
-    if not normalize or l_val < 2:
-        return (1.0,) * ANG_DEG[l_val]
-    return tuple(cartesian_axial_scale(p) for p in CARTESIAN_POWERS[l_val])
-
-
-# ---------------------------------------------------------------------------
-# Fast Vectorized CPU C/NumPy Hermite Recurrences (Zero JIT Overhead!)
-# ---------------------------------------------------------------------------
-
-def hermite_e_1d_np(
-    max_a: int,
-    max_b: int,
-    pa: np.ndarray,
-    pb: np.ndarray,
-    inv_2p: np.ndarray,
-) -> dict[tuple[int, int, int], np.ndarray]:
-    e: dict[tuple[int, int, int], np.ndarray] = {(0, 0, 0): np.ones_like(pa)}
-    for i in range(max_a):
-        for t in range(i + 2):
-            acc: np.ndarray | None = None
-            if (i, 0, t - 1) in e:
-                acc = inv_2p * e[(i, 0, t - 1)]
-            if (i, 0, t) in e:
-                term = pa * e[(i, 0, t)]
-                acc = term if acc is None else (acc + term)
-            if (i, 0, t + 1) in e:
-                term = float(t + 1) * e[(i, 0, t + 1)]
-                acc = term if acc is None else (acc + term)
-            if acc is not None:
-                e[(i + 1, 0, t)] = acc
-
-    for j in range(max_b):
-        for i in range(max_a + 1):
-            for t in range(i + j + 2):
-                acc = None
-                if (i, j, t - 1) in e:
-                    acc = inv_2p * e[(i, j, t - 1)]
-                if (i, j, t) in e:
-                    term = pb * e[(i, j, t)]
-                    acc = term if acc is None else (acc + term)
-                if (i, j, t + 1) in e:
-                    term = float(t + 1) * e[(i, j, t + 1)]
-                    acc = term if acc is None else (acc + term)
-                if acc is not None:
-                    e[(i, j + 1, t)] = acc
-    return e
-
-
-def hermite_e_single_center_1d_np(max_c: int, inv_2gamma: np.ndarray) -> dict[tuple[int, int], np.ndarray]:
-    e: dict[tuple[int, int], np.ndarray] = {(0, 0): np.ones_like(inv_2gamma)}
-    for k in range(max_c):
-        for t in range(k + 2):
-            acc: np.ndarray | None = None
-            if (k, t - 1) in e:
-                acc = inv_2gamma * e[(k, t - 1)]
-            if (k, t + 1) in e:
-                term = float(t + 1) * e[(k, t + 1)]
-                acc = term if acc is None else (acc + term)
-            if acc is not None:
-                e[(k + 1, t)] = acc
-    return e
-
-
-def hermite_r_3d_np(
-    l_max: int,
-    p: np.ndarray,
-    rx: np.ndarray,
-    ry: np.ndarray,
-    rz: np.ndarray,
-    omega: float = 0.0,
-) -> dict[tuple[int, int, int], np.ndarray]:
-    if omega > 0.0:
-        w2 = omega * omega
-        theta = w2 / (w2 + p)
-        p_eff = p * theta
-        pref0 = np.sqrt(theta)
-    else:
-        p_eff = p
-        pref0 = np.ones_like(p)
-    t_arg = p_eff * (rx * rx + ry * ry + rz * rz)
-    f_vals = boys_all_np(t_arg, l_max)
-
-    r_table: dict[tuple[int, int, int, int], np.ndarray] = {}
-    neg_2p = -2.0 * p_eff
-    pow_n = pref0.copy()
-    for n in range(l_max + 1):
-        r_table[(n, 0, 0, 0)] = pow_n * f_vals[..., n]
-        pow_n = pow_n * neg_2p
-
-    for tot in range(1, l_max + 1):
-        for n in range(l_max - tot, -1, -1):
-            for t in range(tot + 1):
-                for u in range(tot - t + 1):
-                    v = tot - t - u
-                    if t > 0:
-                        term = rx * r_table[(n + 1, t - 1, u, v)]
-                        if t > 1:
-                            term = term + float(t - 1) * r_table[(n + 1, t - 2, u, v)]
-                    elif u > 0:
-                        term = ry * r_table[(n + 1, 0, u - 1, v)]
-                        if u > 1:
-                            term = term + float(u - 1) * r_table[(n + 1, 0, u - 2, v)]
-                    else:
-                        term = rz * r_table[(n + 1, 0, 0, v - 1)]
-                        if v > 1:
-                            term = term + float(v - 1) * r_table[(n + 1, 0, 0, v - 2)]
-                    r_table[(n, t, u, v)] = term
-
-    return {
-        (t, u, tot - t - u): r_table[(0, t, u, tot - t - u)]
-        for tot in range(l_max + 1)
-        for t in range(tot + 1)
-        for u in range(tot - t + 1)
-    }
-
-
-# ---------------------------------------------------------------------------
-# JAX GPU Hermite Primitives (Single Unified Multipole + 3c GPU Kernels)
-# ---------------------------------------------------------------------------
-
-def _add_terms(a: jax.Array | None, b: jax.Array | None) -> jax.Array | None:
-    if a is None:
-        return b
-    if b is None:
-        return a
-    return a + b
-
-
-def hermite_e_1d(
-    max_a: int,
-    max_b: int,
-    pa: jax.Array,
-    pb: jax.Array,
-    inv_2p: jax.Array,
-) -> dict[tuple[int, int, int], jax.Array]:
-    e: dict[tuple[int, int, int], jax.Array] = {(0, 0, 0): jnp.ones_like(pa)}
-    for i in range(max_a):
-        for t in range(i + 2):
-            val: jax.Array | None = None
-            if (i, 0, t - 1) in e:
-                val = _add_terms(val, inv_2p * e[(i, 0, t - 1)])
-            if (i, 0, t) in e:
-                val = _add_terms(val, pa * e[(i, 0, t)])
-            if (i, 0, t + 1) in e:
-                val = _add_terms(val, float(t + 1) * e[(i, 0, t + 1)])
-            if val is not None:
-                e[(i + 1, 0, t)] = val
-
-    for j in range(max_b):
-        for i in range(max_a + 1):
-            for t in range(i + j + 2):
-                val = None
-                if (i, j, t - 1) in e:
-                    val = _add_terms(val, inv_2p * e[(i, j, t - 1)])
-                if (i, j, t) in e:
-                    val = _add_terms(val, pb * e[(i, j, t)])
-                if (i, j, t + 1) in e:
-                    val = _add_terms(val, float(t + 1) * e[(i, j, t + 1)])
-                if val is not None:
-                    e[(i, j + 1, t)] = val
-    return e
-
-
-def hermite_e_single_center_1d(max_c: int, inv_2gamma: jax.Array) -> dict[tuple[int, int], jax.Array]:
-    e: dict[tuple[int, int], jax.Array] = {(0, 0): jnp.ones_like(inv_2gamma)}
-    for k in range(max_c):
-        for t in range(k + 2):
-            val: jax.Array | None = None
-            if (k, t - 1) in e:
-                val = _add_terms(val, inv_2gamma * e[(k, t - 1)])
-            if (k, t + 1) in e:
-                val = _add_terms(val, float(t + 1) * e[(k, t + 1)])
-            if val is not None:
-                e[(k + 1, t)] = val
-    return e
-
-
-def hermite_r_3d(
-    l_max: int,
-    p: jax.Array,
-    rx: jax.Array,
-    ry: jax.Array,
-    rz: jax.Array,
-    omega: float = 0.0,
-) -> dict[tuple[int, int, int], jax.Array]:
-    if omega > 0.0:
-        w2 = jnp.asarray(omega * omega, dtype=p.dtype)
-        theta = w2 / (w2 + p)
-        p_eff = p * theta
-        pref0 = jnp.sqrt(theta)
-    else:
-        p_eff = p
-        pref0 = jnp.ones_like(p)
-    t_arg = p_eff * (rx * rx + ry * ry + rz * rz)
-    f_vals = boys_all(t_arg, l_max)
-
-    r_table: dict[tuple[int, int, int, int], jax.Array] = {}
-    neg_2p = jnp.asarray(-2.0, dtype=p.dtype) * p_eff
-    pow_n = pref0
-    for n in range(l_max + 1):
-        r_table[(n, 0, 0, 0)] = pow_n * f_vals[..., n]
-        pow_n = pow_n * neg_2p
-
-    for tot in range(1, l_max + 1):
-        for n in range(l_max - tot, -1, -1):
-            for t in range(tot + 1):
-                for u in range(tot - t + 1):
-                    v = tot - t - u
-                    if t > 0:
-                        term = rx * r_table[(n + 1, t - 1, u, v)]
-                        if t > 1:
-                            term = term + float(t - 1) * r_table[(n + 1, t - 2, u, v)]
-                    elif u > 0:
-                        term = ry * r_table[(n + 1, 0, u - 1, v)]
-                        if u > 1:
-                            term = term + float(u - 1) * r_table[(n + 1, 0, u - 2, v)]
-                    else:
-                        term = rz * r_table[(n + 1, 0, 0, v - 1)]
-                        if v > 1:
-                            term = term + float(v - 1) * r_table[(n + 1, 0, 0, v - 2)]
-                    r_table[(n, t, u, v)] = term
-
-    return {
-        (t, u, tot - t - u): r_table[(0, t, u, tot - t - u)]
-        for tot in range(l_max + 1)
-        for t in range(tot + 1)
-        for u in range(tot - t + 1)
-    }
-
-
-@partial(jax.jit, static_argnames=("l_ab_max",))
-def _sum_point_charges_hermite_gpu(
-    l_ab_max: int,
-    p_pos: jax.Array,    # (B, 3) float64
-    p_exp: jax.Array,    # (B,) float64
-    rc: jax.Array,       # (N_c, 3) float64
-    charges: jax.Array,  # (N_c,) float64
-) -> jax.Array:
-    """Bucketed GPU kernel (`l_ab_max in (2, 4)`): `-sum_C q_C R_{t,u,v}(p, P - C)` -> `(B, 10|35)`."""
-    tuv_list = TUV_LIST_L4[:10] if l_ab_max == 2 else TUV_LIST_L4
-    rx = p_pos[:, None, 0] - rc[None, :, 0]
-    ry = p_pos[:, None, 1] - rc[None, :, 1]
-    rz = p_pos[:, None, 2] - rc[None, :, 2]
-    r_tab = hermite_r_3d(l_ab_max, p_exp[:, None], rx, ry, rz)
-    cols = [-jnp.dot(r_tab[tuv], charges, precision=jax.lax.Precision.HIGHEST) for tuv in tuv_list]
-    return jnp.stack(cols, axis=-1)
-
-
-def _sum_point_charges_hermite_batched(
-    p_pos_np: np.ndarray,
-    p_exp_np: np.ndarray,
-    rc_np: np.ndarray,
-    charges_np: np.ndarray,
-    l_ab_np: np.ndarray | None = None,
-    exact_fp64: bool = False,
-) -> np.ndarray:
-    """Evaluate `(N_pairs, 35)` Hermite electrostatic moments bucketed by `l_ab <= 2` vs `> 2`."""
-    n_pairs = len(p_exp_np)
-    n_c = len(charges_np)
-    if n_pairs == 0 or n_c == 0:
-        return np.zeros((n_pairs, 35), dtype=np.float64)
-
-    # Crossover: below 60,000 pair-charge interactions, pure NumPy finishes in < 4 ms with 0 GPU launch/load!
-    if n_pairs * n_c <= 60_000:
-        rx = p_pos_np[:, None, 0] - rc_np[None, :, 0]
-        ry = p_pos_np[:, None, 1] - rc_np[None, :, 1]
-        rz = p_pos_np[:, None, 2] - rc_np[None, :, 2]
-        r_tab = hermite_r_3d_np(4, p_exp_np[:, None], rx, ry, rz)
-        out = np.empty((n_pairs, 35), dtype=np.float64)
-        for idx, tuv in enumerate(TUV_LIST_L4):
-            out[:, idx] = -np.dot(r_tab[tuv], charges_np)
-        return out
-
-    # Fast single-launch native CUDA FFI path (decoupled from prefer_gpu_3c for ANY M & ANY N_mm!)
-    if not exact_fp64:
-        from .cuda_ffi import cuda_ffi_available, eval_pc_moments_cuda
-
-        if cuda_ffi_available():
-            gran = 1024 if n_pairs >= 1024 else 128
-            n_pad = ((n_pairs + gran - 1) // gran) * gran
-            if n_pad == n_pairs:
-                pos_in = np.ascontiguousarray(p_pos_np, dtype=np.float64)
-                exp_in = np.ascontiguousarray(p_exp_np, dtype=np.float64)
-                lab_in = (
-                    np.ascontiguousarray(l_ab_np, dtype=np.int32)
-                    if l_ab_np is not None
-                    else np.full(n_pairs, 4, dtype=np.int32)
-                )
-            else:
-                pos_in = np.zeros((n_pad, 3), dtype=np.float64)
-                pos_in[:n_pairs] = p_pos_np
-                exp_in = np.ones(n_pad, dtype=np.float64)
-                exp_in[:n_pairs] = p_exp_np
-                lab_in = np.zeros(n_pad, dtype=np.int32)
-                lab_in[:n_pairs] = l_ab_np if l_ab_np is not None else 4
-            out_j = eval_pc_moments_cuda(
-                jnp.asarray(pos_in, dtype=jnp.float64),
-                jnp.asarray(exp_in, dtype=jnp.float64),
-                jnp.asarray(lab_in, dtype=jnp.int32),
-                jnp.asarray(np.ascontiguousarray(rc_np, dtype=np.float64), dtype=jnp.float64),
-                jnp.asarray(np.ascontiguousarray(charges_np, dtype=np.float64), dtype=jnp.float64),
-            )
-            return np.asarray(jax.device_get(out_j), dtype=np.float64)[:n_pairs]
-
-    # Large batch: bounded tile sizes keep Hermite workspace < 100 MiB even for 6,000+ MM/PCM charges!
-    b_blk = 1024
-    c_blk = 64 if n_c <= 64 else (128 if n_c <= 128 else 256)
-
-    # Pre-pad charge chunks
-    c_chunks = []
-    for c0 in range(0, n_c, c_blk):
-        c1 = min(c0 + c_blk, n_c)
-        cur_c = c1 - c0
-        rc_pad = np.zeros((c_blk, 3), dtype=np.float64)
-        rc_pad[:cur_c] = rc_np[c0:c1]
-        q_pad = np.zeros(c_blk, dtype=np.float64)
-        q_pad[:cur_c] = charges_np[c0:c1]
-        c_chunks.append((jnp.asarray(rc_pad), jnp.asarray(q_pad)))
-
-    out_np = np.zeros((n_pairs, 35), dtype=np.float64)
-    buckets = (
-        [(2, np.where(l_ab_np <= 2)[0]), (4, np.where(l_ab_np > 2)[0])]
-        if l_ab_np is not None
-        else [(4, np.arange(n_pairs))]
-    )
-    for l_ab_max, idx_sub in buckets:
-        n_sub = len(idx_sub)
-        if n_sub == 0:
-            continue
-        r_dim = 10 if l_ab_max == 2 else 35
-        sub_pos = p_pos_np[idx_sub]
-        sub_exp = p_exp_np[idx_sub]
-        dev_chunks: list[jax.Array] = []
-        chunk_spans: list[tuple[int, int]] = []
-        for s0 in range(0, n_sub, b_blk):
-            s1 = min(s0 + b_blk, n_sub)
-            cur_b = s1 - s0
-            pos_pad = np.zeros((b_blk, 3), dtype=np.float64)
-            pos_pad[:cur_b] = sub_pos[s0:s1]
-            exp_pad = np.ones(b_blk, dtype=np.float64)
-            exp_pad[:cur_b] = sub_exp[s0:s1]
-            pos_j = jnp.asarray(pos_pad)
-            exp_j = jnp.asarray(exp_pad)
-
-            acc_j = jnp.zeros((b_blk, r_dim), dtype=jnp.float64)
-            for rc_j, q_j in c_chunks:
-                acc_j = acc_j + _sum_point_charges_hermite_gpu(l_ab_max, pos_j, exp_j, rc_j, q_j)
-            dev_chunks.append(acc_j)
-            chunk_spans.append((s0, s1))
-
-        # Transfer fixed-shape chunks and slice tail in NumPy (zero variable-shape XLA slice/concat compiles!)
-        host_chunks = jax.device_get(dev_chunks)
-        for chunk_np, (s0, s1) in zip(host_chunks, chunk_spans):
-            out_np[idx_sub[s0:s1], :r_dim] = np.asarray(chunk_np[: s1 - s0], dtype=np.float64)
-
-    return out_np
-
-
-# ---------------------------------------------------------------------------
-# Shell-Pair Helpers & Fast 1e / Dipole / 2c / 3c Integral Assemblers
-# ---------------------------------------------------------------------------
-
-def _shell_prims_by_l(basis: BasisSetData, coords: np.ndarray) -> dict[int, dict[str, np.ndarray]]:
-    out: dict[int, dict[str, np.ndarray]] = {}
-    for lv in range(max(basis.max_l, 2) + 1):
-        sh_mask = np.where(basis.shell_l == lv)[0]
-        if len(sh_mask) == 0:
-            out[lv] = {
-                "num_shells": 0,
-                "shell_func_start": np.empty(0, dtype=np.int32),
-                "shell_atom": np.empty(0, dtype=np.int32),
-                "prim_local_sh": np.empty(0, dtype=np.int32),
-                "prim_pos": np.empty((0, 3), dtype=np.float64),
-                "prim_exp": np.empty(0, dtype=np.float64),
-                "prim_coef": np.empty(0, dtype=np.float64),
-            }
-            continue
-        local_sh_list = []
-        pos_list = []
-        exp_list = []
-        coef_list = []
-        for loc_idx, s_idx in enumerate(sh_mask):
-            np_s = int(basis.shell_nprim[s_idx])
-            at_s = int(basis.shell_atom[s_idx])
-            for p_idx in range(np_s):
-                local_sh_list.append(loc_idx)
-                pos_list.append(coords[at_s])
-                exp_list.append(basis.shell_exps[s_idx, p_idx])
-                coef_list.append(basis.shell_coefs[s_idx, p_idx])
-        out[lv] = {
-            "num_shells": len(sh_mask),
-            "shell_func_start": basis.shell_func_start[sh_mask],
-            "shell_atom": basis.shell_atom[sh_mask],
-            "prim_local_sh": np.array(local_sh_list, dtype=np.int32),
-            "prim_pos": np.array(pos_list, dtype=np.float64),
-            "prim_exp": np.array(exp_list, dtype=np.float64),
-            "prim_coef": np.array(coef_list, dtype=np.float64),
-        }
-    return out
-
-
-def _expand_shell_pair_primitives(
-    grp_a: dict[str, np.ndarray],
-    grp_b: dict[str, np.ndarray],
-    same_l: bool,
-    allowed_shell_pairs: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    na = grp_a["num_shells"]
-    nb = grp_b["num_shells"]
-    if allowed_shell_pairs is not None:
-        sh_a = allowed_shell_pairs[:, 0]
-        sh_b = allowed_shell_pairs[:, 1]
-    elif same_l:
-        ia, ib = np.tril_indices(na)
-        sh_a, sh_b = ia.astype(np.int32), ib.astype(np.int32)
-    else:
-        ia, ib = np.meshgrid(np.arange(na, dtype=np.int32), np.arange(nb, dtype=np.int32), indexing="ij")
-        sh_a, sh_b = ia.ravel(), ib.ravel()
-
-    num_sp = len(sh_a)
-    if num_sp == 0:
-        empty_i = np.empty(0, dtype=np.int32)
-        return empty_i, empty_i, empty_i, sh_a, sh_b
-
-    # Single-primitive-per-shell fast path (all auxiliary bases in LIO)
-    if len(grp_a["prim_local_sh"]) == na and len(grp_b["prim_local_sh"]) == nb:
-        return (
-            sh_a.copy(),
-            sh_b.copy(),
-            np.arange(num_sp, dtype=np.int32),
-            sh_a,
-            sh_b,
-        )
-
-    cnt_a = np.bincount(grp_a["prim_local_sh"], minlength=na).astype(np.int32)
-    cnt_b = np.bincount(grp_b["prim_local_sh"], minlength=nb).astype(np.int32)
-    off_a = np.empty(na, dtype=np.int32)
-    off_a[0] = 0
-    if na > 1:
-        off_a[1:] = np.cumsum(cnt_a[:-1])
-    off_b = np.empty(nb, dtype=np.int32)
-    off_b[0] = 0
-    if nb > 1:
-        off_b[1:] = np.cumsum(cnt_b[:-1])
-
-    na_sp = cnt_a[sh_a]
-    nb_sp = cnt_b[sh_b]
-    pairs_per_sp = na_sp * nb_sp
-    tot = int(np.sum(pairs_per_sp))
-    if tot == 0:
-        empty_i = np.empty(0, dtype=np.int32)
-        return empty_i, empty_i, empty_i, sh_a, sh_b
-
-    sp_id = np.repeat(np.arange(num_sp, dtype=np.int32), pairs_per_sp)
-    sp_start = np.empty(num_sp, dtype=np.int32)
-    sp_start[0] = 0
-    if num_sp > 1:
-        sp_start[1:] = np.cumsum(pairs_per_sp[:-1])
-    local_idx = np.arange(tot, dtype=np.int32) - np.repeat(sp_start, pairs_per_sp)
-    nb_rep = np.repeat(nb_sp, pairs_per_sp)
-    ia_loc = local_idx // nb_rep
-    ib_loc = local_idx - ia_loc * nb_rep
-    pa_idx = np.repeat(off_a[sh_a], pairs_per_sp) + ia_loc
-    pb_idx = np.repeat(off_b[sh_b], pairs_per_sp) + ib_loc
-
-    return pa_idx, pb_idx, sp_id, sh_a, sh_b
-
-
-def _scatter_shell_blocks_to_matrix(
-    mat: np.ndarray,
-    blocks: np.ndarray,
-    fa_starts: np.ndarray,
-    fb_starts: np.ndarray,
-    deg_a: int,
-    deg_b: int,
-    same_l: bool,
-) -> None:
-    if len(fa_starts) == 0:
-        return
-    ia = fa_starts[:, None, None] + np.arange(deg_a, dtype=np.int32)[None, :, None]
-    ib = fb_starts[:, None, None] + np.arange(deg_b, dtype=np.int32)[None, None, :]
-    mat[ia, ib] = blocks
-    ia_t = np.swapaxes(ia, 1, 2)
-    ib_t = np.swapaxes(ib, 1, 2)
-    blocks_t = np.swapaxes(blocks, 1, 2)
-    if same_l:
-        off = fa_starts != fb_starts
-        if np.any(off):
-            mat[ib_t[off], ia_t[off]] = blocks_t[off]
-    else:
-        mat[ib_t, ia_t] = blocks_t
-
-
 def compute_one_electron_integrals(
     ao_basis: BasisSetData,
     iz: np.ndarray,
@@ -643,8 +160,8 @@ def compute_one_electron_integrals(
     m = ao_basis.num_functions
     has_mm = rmm is not None and pc_mm is not None and len(pc_mm) > 0
     if m >= 128 and ao_basis.max_l <= 2:
-        from .cuda_ffi import cuda_ffi_available, eval_1e_cuda, eval_vmm_fmm_far_cuda
-        from .fmm_mm import build_mm_fmm_partition
+        from lio_jax.backends.cuda_ffi import cuda_ffi_available, eval_1e_cuda, eval_vmm_fmm_far_cuda
+        from lio_jax.integrals.fmm_mm import build_mm_fmm_partition
 
         if cuda_ffi_available():
             mm = (m * (m + 1)) // 2
@@ -1163,11 +680,6 @@ def _eval_3c_prim_chunk_np(
     return out
 
 
-_TUV_LIST_BY_L: dict[int, tuple[tuple[int, int, int], ...]] = {
-    1: tuple((t, u, tot - t - u) for tot in range(2) for t in range(tot + 1) for u in range(tot - t + 1)),
-    2: tuple((t, u, tot - t - u) for tot in range(3) for t in range(tot + 1) for u in range(tot - t + 1)),
-    4: TUV_LIST_L4,
-}
 _TUV_INDEX_BY_L: dict[int, dict[tuple[int, int, int], int]] = {
     k: {tuv: idx for idx, tuv in enumerate(lst)} for k, lst in _TUV_LIST_BY_L.items()
 }
@@ -1371,9 +883,7 @@ def _cho_inv_lower_tile_gpu_f64(l_diag: jax.Array) -> jax.Array:
 @jax.jit
 def _cho_trsm_from_inv_tile_gpu_f64(sub_tile: jax.Array, l_inv_t: jax.Array) -> jax.Array:
     """Tensor-Core exact FP64 right triangular solve `sub_tile @ L_kk^{-T}` via Ozaki-II."""
-    from .tc_linalg import tc_matmul_f64
-
-    return tc_matmul_f64(sub_tile, l_inv_t)
+    return tc_linalg.tc_matmul_f64(sub_tile, l_inv_t)
 
 
 @jax.jit
@@ -1381,9 +891,7 @@ def _cho_syrk_tile_gpu_f64(
     a_tile: jax.Array, l_i: jax.Array, l_j: jax.Array
 ) -> jax.Array:
     """Fixed `(blk, blk)` trailing Schur update `A_ij - L_ik @ L_jk^T` via Ozaki-II Tensor-Core FP64."""
-    from .tc_linalg import tc_matmul_f64
-
-    return a_tile - tc_matmul_f64(l_i, l_j.T)
+    return a_tile - tc_linalg.tc_matmul_f64(l_i, l_j.T)
 
 
 def _cho_factor_blocked_gpu(g_mat_np: np.ndarray, blk: int = 2048) -> np.ndarray:
@@ -1500,7 +1008,7 @@ def compute_two_center_metric_np(
     """Compute exact FP64 2-center auxiliary metric `(P | w | Q)` for `1/r` (`omega=0`) or `erf(omega*r)/r`."""
     md = aux_basis.num_functions
     if md >= 256 and aux_basis.max_l <= 2:
-        from .cuda_ffi import cuda_ffi_available, eval_2c_metric_strip_cuda
+        from lio_jax.backends.cuda_ffi import cuda_ffi_available, eval_2c_metric_strip_cuda
 
         if cuda_ffi_available():
             rqm_j = jnp.asarray(np.ascontiguousarray(rqm, dtype=np.float64), dtype=jnp.float64)
@@ -1652,7 +1160,7 @@ def build_coulomb_fit_data(
         g_inv_j = jnp.zeros((0, 0), dtype=jnp.float64)
         sync_g = g_mat_j
     elif use_cholesky_g:
-        from .cuda_ffi import cuda_ffi_available
+        from lio_jax.backends.cuda_ffi import cuda_ffi_available
 
         has_cuda = cuda_ffi_available()
         if has_cuda and md <= 5500:
@@ -1737,7 +1245,7 @@ def build_coulomb_fit_data(
     _bucket_b_map = {1: 256, 2: 256, 4: 128}
     mm_tot = (m * (m + 1)) // 2
 
-    from .cuda_ffi import cuda_ffi_available
+    from lio_jax.backends.cuda_ffi import cuda_ffi_available
 
     can_cuda_direct = (
         (not use_cpu_3c)
@@ -2698,7 +2206,7 @@ def compute_coulomb_rc(
     d = coulomb.direct
     if d.cuda_aux is not None:
         assert d.cuda_rqm is not None
-        from .cuda_ffi import direct_3c_rc_cuda
+        from lio_jax.backends.cuda_ffi import direct_3c_rc_cuda
 
         if d.cuda_tight_pairs is not None:
             rc = rc + direct_3c_rc_cuda(
@@ -2822,7 +2330,7 @@ def solve_coulomb_ri_j(
     d = coulomb.direct
     if d.cuda_aux is not None:
         assert d.cuda_rqm is not None
-        from .cuda_ffi import direct_3c_fock_cuda
+        from lio_jax.backends.cuda_ffi import direct_3c_fock_cuda
 
         mm = (coulomb.m * (coulomb.m + 1)) // 2
         if d.cuda_tight_pairs is not None:
@@ -2855,7 +2363,7 @@ def solve_coulomb_ri_j_incremental(
 
     d = coulomb.direct
     assert d.cuda_rqm is not None
-    from .cuda_ffi import direct_3c_fock_cuda
+    from lio_jax.backends.cuda_ffi import direct_3c_fock_cuda
 
     mm = (coulomb.m * (coulomb.m + 1)) // 2
     if inc_state is None:
@@ -3135,7 +2643,7 @@ def build_lr_exchange_fit_data(
             ao_basis, aux_basis, rqm, rmax=rmax, rmaxs=rmaxs, normalize=normalize, omega=0.0
         )
 
-    from .cuda_ffi import cuda_ffi_available
+    from lio_jax.backends.cuda_ffi import cuda_ffi_available
 
     # Native CUDA O(N) Seminumerical Exchange (COSX / sn-K) for large direct-3c hybrid DFT (M >= 512):
     # avoids O(N^4) aux-blocked RI-K projection & 16+ GB tensors while matching exact 4c exchange!
@@ -3147,7 +2655,7 @@ def build_lr_exchange_fit_data(
         and cuda_ffi_available()
         and (ao_basis.max_l <= 2)
     ):
-        from .cosx import build_cosx_data
+        from lio_jax.cosx import build_cosx_data
 
         iu_np, ju_np = np.triu_indices(m)
         cosx = build_cosx_data(
@@ -3203,7 +2711,7 @@ def build_lr_exchange_fit_data(
     j_dt = jnp.float32 if use_f32 else jnp.float64
     iu_np, ju_np = np.triu_indices(m)
 
-    from .cuda_ffi import cuda_ffi_available
+    from lio_jax.backends.cuda_ffi import cuda_ffi_available
 
     if (
         (coul_j.direct is not None)
@@ -3393,7 +2901,7 @@ def _compute_exchange_ri_k_direct_mo(
     c_occ: jax.Array | np.ndarray,
 ) -> jax.Array:
     """Matrix-free aux-blocked / MO-projected CUDA RI-K for arbitrary `c_occ (M, K)`."""
-    from .cuda_ffi import eval_3c_aux_block_cuda
+    from lio_jax.backends.cuda_ffi import eval_3c_aux_block_cuda
 
     assert exch_fit.direct_rqm is not None
     assert exch_fit.direct_ao_pairs is not None
@@ -3529,7 +3037,7 @@ def compute_exchange_ri_k(
         raise ValueError("Provide either `c_occ` or `rho_s` to compute_exchange_ri_k.")
 
     if exch_fit.cosx_data is not None:
-        from .cosx import evaluate_cosx_exchange
+        from lio_jax.cosx import evaluate_cosx_exchange
 
         if rho_s is not None:
             r_in = jnp.asarray(rho_s)
@@ -3602,3 +3110,9 @@ def compute_exchange_ri_k(
         blk = exch_fit.b_packed[p0:p1] if exch_fit.on_gpu else jnp.asarray(exch_fit.b_packed[p0:p1], dtype=exch_fit.work_dtype)
         k_acc = k_acc + _ri_k_chunk_rho_gpu(blk, r_j, exch_fit.iu_j, exch_fit.ju_j, m)
     return 0.5 * (k_acc + jnp.conj(k_acc.T)) if not is_real else 0.5 * (k_acc + k_acc.T)
+
+
+# Public aliases for shared RI-J / Cholesky helpers used by neural_tddft and unit tests.
+cho_factor_blocked_gpu = _cho_factor_blocked_gpu
+cho_factor_blocked_gpu_resident = _cho_factor_blocked_gpu_resident
+direct_3c_fock_scan_gpu = _direct_3c_fock_scan_gpu

@@ -12,8 +12,8 @@ import math
 import numpy as np
 import pytest
 
-from lio_jax.basis import BasisSetData, load_basis_sets
-from lio_jax.constants import BOHR, PI
+from lio_jax.core.basis import BasisSetData, load_basis_sets
+from lio_jax.core.constants import BOHR, PI
 from lio_jax.epr_nmr import (
     EE_DIPOLAR_MHZ_BOHR3,
     EPR_PREFACTOR_MHZ,
@@ -43,8 +43,8 @@ from lio_jax.spin_dynamics import (
 
 def _make_single_primitive_basis(alpha: float, l_val: int) -> BasisSetData:
     """Build a minimal normalized 1-atom, 1-shell Cartesian Gaussian basis (`s` or `p`) for exact analytic tests."""
-    from lio_jax.basis import _primitive_norm
-    from lio_jax.constants import ANG_DEG, CARTESIAN_POWERS
+    from lio_jax.core.basis import _primitive_norm
+    from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS
 
     ncomp = ANG_DEG[l_val]
     norm = _primitive_norm(alpha, l_val)

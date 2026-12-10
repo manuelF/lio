@@ -26,10 +26,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..basis import BasisSetData, build_cart_to_sph_matrix, load_basis_sets
-from ..grid import GridGroup, build_dft_grid
-from ..input_parser import LioConfig, SystemGeometry, read_namelist_file, read_xyz_coords
-from ..integrals import (
+from lio_jax.core.basis import BasisSetData, build_cart_to_sph_matrix, load_basis_sets
+from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
+from lio_jax.dynamics.propagators import (
+    TDFieldSpec,
+    build_dense_coulomb_matrix_if_small,
+    build_td_canonical_on,
+)
+from lio_jax.grid import GridGroup, build_dft_grid
+from lio_jax.input_parser import read_namelist_file, read_xyz_coords
+from lio_jax.integrals import (
     CoulombFitData,
     ExchangeLRFitData,
     build_coulomb_fit_data,
@@ -39,26 +46,18 @@ from ..integrals import (
     compute_one_electron_integrals,
     solve_coulomb_ri_j,
 )
-from ..properties import DEBYE_LIO
-from ..scf import (
+from lio_jax.properties import DEBYE_LIO
+from lio_jax.scf import (
     SCFResult,
-    _eval_hf_exchange_closed_gpu,
-    _eval_hf_exchange_open_gpu,
     build_orthogonalizer,
+    eval_hf_exchange_closed_gpu,
+    eval_hf_exchange_open_gpu,
     get_electron_counts,
     run_scf,
 )
-from ..solvation import build_pcm_cavity, eval_pcm_scf
-from ..tddft import (
-    FS_PER_AU,
-    TDFieldSpec,
-    _build_dense_coulomb_matrix_if_small,
-    _build_td_canonical_on,
-    _pack_real_density_jnp,
-    _unpack_op_jnp,
-    load_td_fields,
-)
-from ..xc import XCCache, build_xc_cache, evaluate_xc_closed, evaluate_xc_open
+from lio_jax.solvation import build_pcm_cavity, eval_pcm_scf
+from lio_jax.tddft import FS_PER_AU, load_td_fields
+from lio_jax.xc import XCCache, build_xc_cache, evaluate_xc_closed, evaluate_xc_open
 
 HARTREE_TO_EV: float = 27.211386245988
 
@@ -399,7 +398,7 @@ def build_tddft_system(
         y_mat_j = jnp.asarray(y_mat_np, dtype=jnp.float64)
         m = int(x_mat_np.shape[1])
     else:
-        x_mat_j, y_mat_j = _build_td_canonical_on(s_mat_np)
+        x_mat_j, y_mat_j = build_td_canonical_on(s_mat_np)
         y_mat_np = np.asarray(y_mat_j, dtype=np.float64)
         m = m_ao
 
@@ -407,15 +406,15 @@ def build_tddft_system(
     iu_j = jnp.asarray(iu_np, dtype=jnp.int32)
     ju_j = jnp.asarray(ju_np, dtype=jnp.int32)
     h_tot_j = jnp.asarray(h_tot_packed_np, dtype=jnp.float64)
-    c_full_j = _build_dense_coulomb_matrix_if_small(coulomb)
+    c_full_j = build_dense_coulomb_matrix_if_small(coulomb)
 
     # Build exact converged Fock on the TD grid so [F0, rho0] = 0 exactly on the TD grid!
     ra_j = jnp.asarray(ra_scf_np, dtype=jnp.float64)
     rb_j = jnp.asarray(rb_scf_np, dtype=jnp.float64)
     p_tot_j = ra_j + rb_j if cfg.open_shell else ra_j
-    p_pack0 = _pack_real_density_jnp(p_tot_j, iu_j, ju_j)
+    p_pack0 = pack_real_density_jnp(p_tot_j, iu_j, ju_j)
     _, f_hj_pack = solve_coulomb_ri_j(coulomb, p_pack0, h_tot_j, energy_only=False)
-    f_hj_ao = _unpack_op_jnp(f_hj_pack, iu_j, ju_j, m_ao)
+    f_hj_ao = unpack_op_jnp(f_hj_pack, iu_j, ju_j, m_ao)
 
     # Add equilibrium SWIG C-PCM ground-state reaction field when enabled
     if cfg.pcm_enable and pcm_cavity is not None:
@@ -427,7 +426,7 @@ def build_tddft_system(
     if cfg.open_shell:
         _, vxc_a, vxc_b = evaluate_xc_open(xc_cache, ra_j, rb_j, need_fock=True, need_energy=False)
         assert vxc_a is not None and vxc_b is not None
-        _, ka_j, kb_j = _eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_j, rb_j)
+        _, ka_j, kb_j = eval_hf_exchange_open_gpu(cfg, exch_full_fit, exch_lr_fit, ra_j, rb_j)
         if ka_j is not None and kb_j is not None:
             vxc_a = vxc_a - ka_j
             vxc_b = vxc_b - kb_j
@@ -436,7 +435,7 @@ def build_tddft_system(
     else:
         _, vxc_a = evaluate_xc_closed(xc_cache, ra_j, need_fock=True, need_energy=False)
         assert vxc_a is not None
-        _, ka_j = _eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, ra_j)
+        _, ka_j = eval_hf_exchange_closed_gpu(cfg, exch_full_fit, exch_lr_fit, ra_j)
         if ka_j is not None:
             vxc_a = vxc_a - ka_j
         f0_ao_a = 0.5 * ((f_hj_ao + vxc_a) + (f_hj_ao + vxc_a).T)

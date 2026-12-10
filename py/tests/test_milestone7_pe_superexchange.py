@@ -6,8 +6,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from lio_jax.basis import load_basis_sets
-from lio_jax.constants import BOHR
+from lio_jax.core.basis import load_basis_sets
+from lio_jax.core.constants import BOHR
 from lio_jax.forces import build_energy_weighted_density, compute_all_forces
 from lio_jax.input_parser import LioConfig, SystemGeometry
 from lio_jax.polarizable_mm import (

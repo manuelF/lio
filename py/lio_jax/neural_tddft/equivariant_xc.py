@@ -35,10 +35,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..basis import BasisSetData
-from ..constants import INV_SQRT3
-from ..integrals import compute_coulomb_rc, solve_g_metric
-from ..tddft import _pack_real_density_jnp
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import INV_SQRT3
+from lio_jax.core.symmetry import pack_real_density_jnp
+from lio_jax.integrals import compute_coulomb_rc, solve_g_metric
 from .kernels import get_rij_metric_factor
 from .physics import TDDFTSystem
 
@@ -254,11 +254,11 @@ def build_aux_multipole_spec(
 
     # Compute exact SCF equilibrium auxiliary density coefficients `a0 (S, Md) = G^{-1} B rho0`
     ra0_ao = sys.c_mo_a @ jnp.real(sys.rho0_mo_a) @ sys.c_mo_a.T
-    p_pack_a = _pack_real_density_jnp(ra0_ao, sys.iu, sys.ju)
+    p_pack_a = pack_real_density_jnp(ra0_ao, sys.iu, sys.ju)
     a0_a = solve_g_metric(sys.coulomb, compute_coulomb_rc(sys.coulomb, p_pack_a))
     if sys.open_shell:
         rb0_ao = sys.c_mo_b @ jnp.real(sys.rho0_mo_b) @ sys.c_mo_b.T
-        p_pack_b = _pack_real_density_jnp(rb0_ao, sys.iu, sys.ju)
+        p_pack_b = pack_real_density_jnp(rb0_ao, sys.iu, sys.ju)
         a0_b = solve_g_metric(sys.coulomb, compute_coulomb_rc(sys.coulomb, p_pack_b))
         a0_spin = jnp.stack([a0_a, a0_b], axis=0)
     else:

@@ -27,22 +27,33 @@ import numpy as np
 from scipy import linalg as sp_linalg
 from scipy.special import erf as sp_erf
 
-from .basis import BasisSetData
-from .constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI, RPI
-from .forces import _eval_point_charge_moments_and_grad_c, _extract_shell_pair_weights
-from .grid import build_lebedev_grid
-from .integrals import (
+from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI, RPI
+from lio_jax.integrals.hermite import (
+    SHIFT_X_L4_TO_L5,
+    SHIFT_Y_L4_TO_L5,
+    SHIFT_Z_L4_TO_L5,
     TUV_INDEX_L4,
+    TUV_INDEX_L5,
     TUV_LIST_L4,
-    _comp_axial_scales,
-    _expand_shell_pair_primitives,
-    _scatter_shell_blocks_to_matrix,
-    _shell_prims_by_l,
-    _sum_point_charges_hermite_batched,
+    TUV_LIST_L6,
     hermite_e_1d_np,
     hermite_r_3d,
     hermite_r_3d_np,
 )
+from lio_jax.integrals.point_charges import (
+    eval_point_charge_moments_and_grad_c,
+    precompute_ao_pair_table,
+    scatter_moments_to_ao,
+    sum_point_charges_hermite_batched,
+)
+from lio_jax.integrals.shell_pairs import (
+    comp_axial_scales,
+    expand_shell_pair_primitives,
+    extract_shell_pair_weights,
+    shell_prims_by_l,
+)
+from lio_jax.xc.lebedev import build_lebedev_grid
 
 # Standard Bondi / UFF van der Waals radii (Angstrom) for Z = 1..54 (fallback 2.0 A for heavier Z)
 VDW_RADII_ANG: dict[int, float] = {
@@ -127,123 +138,6 @@ def _eval_switching_weights(
     # Exclude self atom J == I(i)
     h[np.arange(k_pts), s_atom] = 1.0
     return np.prod(h, axis=1)
-
-
-TUV_LIST_L6: tuple[tuple[int, int, int], ...] = tuple(
-    (t, u, tot - t - u)
-    for tot in range(7)
-    for t in range(tot + 1)
-    for u in range(tot - t + 1)
-)
-TUV_INDEX_L6: dict[tuple[int, int, int], int] = {tuv: idx for idx, tuv in enumerate(TUV_LIST_L6)}
-
-
-def _precompute_ao_pair_table(
-    ao_basis: BasisSetData,
-    rqm: np.ndarray,
-    *,
-    rmax: float = 16.0,
-    normalize: bool = True,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
-    """Build AO Gaussian-pair Hermite expansion table (identical convention to `mm_bath.py`)."""
-    grps = _shell_prims_by_l(ao_basis, rqm)
-    pos_parts: list[np.ndarray] = []
-    exp_parts: list[np.ndarray] = []
-    lab_parts: list[np.ndarray] = []
-    batches: list[dict[str, Any]] = []
-    offset = 0
-
-    for l_a in range(ao_basis.max_l + 1):
-        for l_b in range(l_a + 1):
-            ga, gb = grps[l_a], grps[l_b]
-            if ga["num_shells"] == 0 or gb["num_shells"] == 0:
-                continue
-            same_l = l_a == l_b
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
-            if len(pa_idx) == 0:
-                continue
-            ra_all = ga["prim_pos"][pa_idx]
-            rb_all = gb["prim_pos"][pb_idx]
-            al_all = ga["prim_exp"][pa_idx]
-            be_all = gb["prim_exp"][pb_idx]
-            p_all = al_all + be_all
-            inv_p_all = 1.0 / p_all
-            mu_d2_all = (al_all * be_all * inv_p_all) * np.sum((ra_all - rb_all) ** 2, axis=-1)
-            keep = np.where(mu_d2_all < rmax)[0]
-            if len(keep) == 0:
-                continue
-
-            ra = ra_all[keep]
-            rb = rb_all[keep]
-            al = al_all[keep]
-            be = be_all[keep]
-            ca = ga["prim_coef"][pa_idx[keep]]
-            cb = gb["prim_coef"][pb_idx[keep]]
-            p = p_all[keep]
-            inv_p = inv_p_all[keep]
-            kab = np.exp(-mu_d2_all[keep])
-            p_pos = (al[:, None] * ra + be[:, None] * rb) * inv_p[:, None]
-
-            ex = hermite_e_1d_np(l_a, l_b, p_pos[:, 0] - ra[:, 0], p_pos[:, 0] - rb[:, 0], 0.5 * inv_p)
-            ey = hermite_e_1d_np(l_a, l_b, p_pos[:, 1] - ra[:, 1], p_pos[:, 1] - rb[:, 1], 0.5 * inv_p)
-            ez = hermite_e_1d_np(l_a, l_b, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], 0.5 * inv_p)
-
-            deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
-            scales_a = _comp_axial_scales(l_a, normalize)
-            scales_b = _comp_axial_scales(l_b, normalize)
-            pref_v = ca * cb * kab * (2.0 * PI * inv_p)
-            r_dim = 10 if (l_a + l_b) <= 2 else (35 if (l_a + l_b) <= 4 else 84)
-
-            # Precompute Hermite expansion tensor `e_tab` of shape `(n_keep, deg_a, deg_b, r_dim)`
-            e_mat = np.zeros((len(keep), deg_a, deg_b, r_dim), dtype=np.float64)
-            zeros = np.zeros(len(keep), dtype=np.float64)
-            for ia_c, (ix, iy, iz_c) in enumerate(CARTESIAN_POWERS[l_a]):
-                sa = scales_a[ia_c]
-                for ib_c, (jx, jy, jz_c) in enumerate(CARTESIAN_POWERS[l_b]):
-                    w_ab = pref_v * (sa * scales_b[ib_c])
-                    for t in range(ix + jx + 1):
-                        ext = ex.get((ix, jx, t), zeros)
-                        for u in range(iy + jy + 1):
-                            eyu = ey.get((iy, jy, u), zeros)
-                            for v in range(iz_c + jz_c + 1):
-                                ezv = ez.get((iz_c, jz_c, v), zeros)
-                                e_mat[:, ia_c, ib_c, TUV_INDEX_L6[(t, u, v)]] = w_ab * ext * eyu * ezv
-
-            n_k = len(keep)
-            pos_parts.append(p_pos)
-            exp_parts.append(p)
-            lab_parts.append(np.full(n_k, l_a + l_b, dtype=np.int32))
-            batches.append({
-                "l_a": l_a,
-                "l_b": l_b,
-                "same_l": same_l,
-                "offset": offset,
-                "n_keep": n_k,
-                "r_dim": r_dim,
-                "deg_a": deg_a,
-                "deg_b": deg_b,
-                "sp_k": sp_id[keep],
-                "sh_a": sh_a,
-                "sh_b": sh_b,
-                "fa_starts": ga["shell_func_start"][sh_a],
-                "fb_starts": gb["shell_func_start"][sh_b],
-                "e_mat": e_mat,
-            })
-            offset += n_k
-
-    if not pos_parts:
-        return (
-            np.zeros((0, 3), dtype=np.float64),
-            np.zeros((0,), dtype=np.float64),
-            np.zeros((0,), dtype=np.int32),
-            [],
-        )
-    return (
-        np.concatenate(pos_parts, axis=0),
-        np.concatenate(exp_parts, axis=0),
-        np.concatenate(lab_parts, axis=0),
-        batches,
-    )
 
 
 @partial(jax.jit, static_argnames=("l_ab_max",))
@@ -517,7 +411,7 @@ def build_pcm_cavity(
     r_kn = np.sqrt(np.sum(d_kn * d_kn, axis=-1))
     phi_nuc = np.sum(iz_arr[None, :].astype(np.float64) / np.maximum(r_kn, 1e-12), axis=1)
 
-    p_pos, p_exp, l_ab, batches = _precompute_ao_pair_table(
+    p_pos, p_exp, l_ab, batches = precompute_ao_pair_table(
         ao_basis, rqm_arr, rmax=rmax, normalize=normalize
     )
 
@@ -558,7 +452,7 @@ def _compute_density_moments(pcm: PCMCavityData, rho_tot: np.ndarray) -> np.ndar
     max_r = max((b["r_dim"] for b in pcm.batches), default=35)
     q_mult = np.zeros((n_p, max(35, max_r)), dtype=np.float64)
     for b in pcm.batches:
-        p_sp = _extract_shell_pair_weights(
+        p_sp = extract_shell_pair_weights(
             rho_tot, b["sh_a"], b["sh_b"], b["fa_starts"], b["fb_starts"],
             b["deg_a"], b["deg_b"], b["same_l"],
         )
@@ -566,23 +460,6 @@ def _compute_density_moments(pcm: PCMCavityData, rho_tot: np.ndarray) -> np.ndar
         q_blk = np.einsum("kab,kabr->kr", p_k, b["e_mat"])
         q_mult[b["offset"] : b["offset"] + b["n_keep"], : b["r_dim"]] = q_blk
     return q_mult
-
-
-def _scatter_moments_to_ao(pcm: PCMCavityData, m_moments: np.ndarray) -> np.ndarray:
-    """Scatter `(N_p, 35)` Hermite electrostatic moments back into symmetric `(M, M)` AO Fock matrix."""
-    v_ao = np.zeros((pcm.m, pcm.m), dtype=np.float64)
-    for b in pcm.batches:
-        m_blk = m_moments[b["offset"] : b["offset"] + b["n_keep"], : b["r_dim"]]
-        # Contract over r_dim -> (n_keep, deg_a, deg_b)
-        v_prim = np.einsum("kr,kabr->kab", m_blk, b["e_mat"])
-        # Sum primitives belonging to the same shell pair
-        n_sp = len(b["sh_a"])
-        v_sp = np.zeros((n_sp, b["deg_a"], b["deg_b"]), dtype=np.float64)
-        np.add.at(v_sp, b["sp_k"], v_prim)
-        _scatter_shell_blocks_to_matrix(
-            v_ao, v_sp, b["fa_starts"], b["fb_starts"], b["deg_a"], b["deg_b"], b["same_l"]
-        )
-    return 0.5 * (v_ao + v_ao.T)
 
 
 def solve_pcm_charges(pcm: PCMCavityData, phi: np.ndarray, *, optical: bool = False) -> np.ndarray:
@@ -600,7 +477,7 @@ def _sum_pcm_moments(pcm: PCMCavityData, q_vec: np.ndarray) -> np.ndarray:
     n_c = len(q_vec)
     max_lab = int(np.max(pcm.l_ab)) if n_p > 0 else 0
     if n_p * n_c <= 60_000 and max_lab <= 4:
-        return _sum_point_charges_hermite_batched(pcm.p_pos, pcm.p_exp, pcm.s_pos, q_vec, l_ab_np=pcm.l_ab)
+        return sum_point_charges_hermite_batched(pcm.p_pos, pcm.p_exp, pcm.s_pos, q_vec, l_ab_np=pcm.l_ab)
 
     out_cols = len(TUV_LIST_L6) if max_lab > 4 else 35
     out = np.zeros((n_p, out_cols), dtype=np.float64)
@@ -658,7 +535,7 @@ def eval_pcm_scf(
         return e_pcm, None, q_pcm
 
     m_mom = _sum_pcm_moments(pcm, q_pcm)
-    v_pcm = _scatter_moments_to_ao(pcm, m_mom)
+    v_pcm = scatter_moments_to_ao(pcm.m, pcm.batches, m_mom)
     return e_pcm, v_pcm, q_pcm
 
 
@@ -673,7 +550,7 @@ def eval_pcm_td_response(pcm: PCMCavityData, delta_rho_tot: np.ndarray) -> np.nd
     )
     dq = solve_pcm_charges(pcm, dphi, optical=True)
     m_mom = _sum_pcm_moments(pcm, dq)
-    return _scatter_moments_to_ao(pcm, m_mom)
+    return scatter_moments_to_ao(pcm.m, pcm.batches, m_mom)
 
 
 def eval_pcm_clr_correction(
@@ -750,7 +627,7 @@ def compute_pcm_forces(
 
     # --- Term 2: Electronic-Cavity Electrostatic Gradient q^T (dPhi_elec / dR)|_rho ---
     # Reuse LIO's exact Hermite point-charge force assembly (both AO-center grad & cavity-point grad!)
-    ao_grps = _shell_prims_by_l(ao_basis, rqm)
+    ao_grps = shell_prims_by_l(ao_basis, rqm)
     nuc_pos_p, nuc_exp_p, nuc_q35_p = [], [], []
     nuc_qx56_p, nuc_qy56_p, nuc_qz56_p = [], [], []
     nuc_ata_p, nuc_atb_p, nuc_lab_p = [], [], []
@@ -761,7 +638,7 @@ def compute_pcm_forces(
             if ga["num_shells"] == 0 or gb["num_shells"] == 0:
                 continue
             same_l = l_a == l_b
-            pa_idx, pb_idx, sp_id, sh_a, sh_b = _expand_shell_pair_primitives(ga, gb, same_l)
+            pa_idx, pb_idx, sp_id, sh_a, sh_b = expand_shell_pair_primitives(ga, gb, same_l)
             if len(pa_idx) == 0:
                 continue
             ra_all, rb_all = ga["prim_pos"][pa_idx], gb["prim_pos"][pb_idx]
@@ -774,7 +651,7 @@ def compute_pcm_forces(
                 continue
 
             deg_a, deg_b = ANG_DEG[l_a], ANG_DEG[l_b]
-            p_sp = _extract_shell_pair_weights(
+            p_sp = extract_shell_pair_weights(
                 rho_tot, sh_a, sh_b, ga["shell_func_start"][sh_a], gb["shell_func_start"][sh_b],
                 deg_a, deg_b, same_l,
             )
@@ -794,8 +671,8 @@ def compute_pcm_forces(
             ez = hermite_e_1d_np(l_a + 1, l_b, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], inv_2p)
             zeros = np.zeros_like(p)
             pref_v = ca * cb * kab * (2.0 * PI * inv_p)
-            scales_a = _comp_axial_scales(l_a, pcm.normalize)
-            scales_b = _comp_axial_scales(l_b, pcm.normalize)
+            scales_a = comp_axial_scales(l_a, pcm.normalize)
+            scales_b = comp_axial_scales(l_b, pcm.normalize)
 
             def _da(et, ip, jp, t):
                 res = 2.0 * al * et.get((ip + 1, jp, t), zeros)
@@ -803,7 +680,6 @@ def compute_pcm_forces(
                     res = res - float(ip) * et.get((ip - 1, jp, t), zeros)
                 return res
 
-            from .forces import TUV_INDEX_L5
 
             if l_a + l_b <= 4:
                 q35 = np.zeros((len(keep), 35), dtype=np.float64)
@@ -909,7 +785,6 @@ def compute_pcm_forces(
                 np.add.at(grad, s_atom, grs_h)
 
     if nuc_exp_p:
-        from .forces import SHIFT_X_L4_TO_L5, SHIFT_Y_L4_TO_L5, SHIFT_Z_L4_TO_L5
 
         all_pos = np.concatenate(nuc_pos_p, axis=0)
         all_exp = np.concatenate(nuc_exp_p, axis=0)
@@ -921,7 +796,7 @@ def compute_pcm_forces(
         all_atb = np.concatenate(nuc_atb_p, axis=0)
         all_lab = np.concatenate(nuc_lab_p, axis=0)
 
-        r_sum, grad_s = _eval_point_charge_moments_and_grad_c(
+        r_sum, grad_s = eval_point_charge_moments_and_grad_c(
             all_pos, all_exp, all_q35, s_pos, q_pcm, l_ab_np=all_lab
         )
         # AO-center derivatives: grad_A = sum_{tuv} qdx R_{tuv}; grad_B = -grad_A - grad_C(per pair)

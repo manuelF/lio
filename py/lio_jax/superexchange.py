@@ -23,7 +23,7 @@ from typing import Any
 import numpy as np
 from scipy import linalg as sp_linalg
 
-from .basis import BasisSetData
+from lio_jax.core.basis import BasisSetData
 
 HARTREE_TO_EV = 27.211386245988
 EV_TO_CM1 = 8065.54429

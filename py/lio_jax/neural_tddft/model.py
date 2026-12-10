@@ -39,9 +39,10 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.linalg import solve_triangular as sp_solve_triangular
 
-from ..constants import CARTESIAN_POWERS, PI5
-from ..integrals import _TUV_LIST_BY_L, _comp_axial_scales, hermite_r_3d
-from ..properties import DEBYE_LIO
+from lio_jax.core.constants import CARTESIAN_POWERS, PI5
+from lio_jax.integrals.hermite import TUV_LIST_BY_L, hermite_r_3d
+from lio_jax.integrals.shell_pairs import comp_axial_scales
+from lio_jax.properties import DEBYE_LIO
 
 from .equivariant_xc import (
     AuxMultipoleSpec,
@@ -141,8 +142,8 @@ def _direct_3c_rc_batch_gpu(
     rc_d: jax.Array, g_d: jax.Array, cc_d: jax.Array, psh_d: jax.Array,
 ) -> jax.Array:
     """Matrix-free GPU batched direct-3c contraction `B[l, k] = sum_{mu,nu} (mu nu | l) C_{mu,a_k} C_{nu,b_k}`."""
-    tuv_list = _TUV_LIST_BY_L[l_ab_max]
-    scales_d = _comp_axial_scales(2, normalize)
+    tuv_list = TUV_LIST_BY_L[l_ab_max]
+    scales_d = comp_axial_scales(2, normalize)
     md_s = n_sh_s if has_s else 0
     md_p = 3 * n_sh_p if has_p else 0
     md_d = 6 * n_sh_d if has_d else 0
@@ -328,9 +329,9 @@ def _build_active_q_rij(
 
             if d.cuda_aux is not None:
                 assert d.cuda_rqm is not None
-                from ..cuda_ffi import eval_3c_aux_block_cuda
-                from ..forces import _proj_3c_vbv_chunk_gpu
-                from ..integrals import build_aux_shell_blocks_cuda
+                from lio_jax.backends.cuda_ffi import eval_3c_aux_block_cuda
+                from lio_jax.integrals import build_aux_shell_blocks_cuda
+                from lio_jax.integrals.shell_pairs import proj_3c_vbv_chunk_gpu
 
                 m = sys.ao_basis.num_functions
                 mm = (m * (m + 1)) // 2
@@ -350,7 +351,7 @@ def _build_active_q_rij(
                             m_funcs=m, mm=mm, p_blk=p_blk_fixed, normalize=d.normalize,
                         )
                     proj_blk = np.asarray(
-                        jax.device_get(_proj_3c_vbv_chunk_gpu(j_blk, c_act_j, iu_j, ju_j, pi_all_j, pj_all_j, m)),
+                        jax.device_get(proj_3c_vbv_chunk_gpu(j_blk, c_act_j, iu_j, ju_j, pi_all_j, pj_all_j, m)),
                         dtype=q_dtype,
                     )
                     b_full_np[p0:p1] = proj_blk[:ck]
@@ -1121,7 +1122,7 @@ def init_unitary_params(cfg: ModelConfig, key: jax.Array) -> dict[str, Any]:
     return params
 
 
-def _build_sym_modes(params: dict[str, Any], cfg: ModelConfig) -> jax.Array:
+def build_sym_modes(params: dict[str, Any], cfg: ModelConfig) -> jax.Array:
     if cfg.k_modes == 0:
         return jnp.zeros((cfg.n_spin, 0, cfg.r_dim, cfg.r_dim), dtype=jnp.float64)
     if cfg.factored_rank > 0:
@@ -1795,7 +1796,7 @@ def rollout_unitary_neural_tddft(
     state_dtype = jnp.complex64 if cfg.precision == "fp32" else jnp.complex128
     work_rdtype = jnp.float32 if cfg.precision in ("fp32", "fp32_ns64", "fp32_psi64") else jnp.float64
     mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64) if mem_init is None else mem_init
-    b_sym = _build_sym_modes(params, cfg).astype(work_rdtype)
+    b_sym = build_sym_modes(params, cfg).astype(work_rdtype)
 
     if cfg.precision == "fp32_psi64":
         if rho_init is None:
@@ -1860,7 +1861,7 @@ def rollout_unitary_streaming_field(
     work_rdtype = jnp.float32 if cfg.precision in ("fp32", "fp32_ns64", "fp32_psi64") else jnp.float64
     rho0 = space.rho0.astype(state_dtype)
     mem0 = jnp.zeros((max(1, cfg.d_mem),), dtype=jnp.float64)
-    b_sym = _build_sym_modes(params, cfg).astype(work_rdtype)
+    b_sym = build_sym_modes(params, cfg).astype(work_rdtype)
     q_half = (e_full_nodes.shape[1] - 1) // 2
     dt = cfg.dt_macro
     sign = cfg.sign

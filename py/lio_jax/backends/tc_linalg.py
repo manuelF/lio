@@ -21,6 +21,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+__all__ = [
+    "tc_eigh_occupied_f64_gpu",
+    "tc_matmul_f64",
+    "tc_matmul_f64_jit",
+]
+
 
 # 16 pairwise-coprime moduli <= 256 (product M_prod has 125 bits -> holds 2*52 + log2(32768) = 119 bits)
 _OZ2_MODS: tuple[int, ...] = (
@@ -153,7 +159,22 @@ def _ozaki2_crt_gemm_impl(a: jax.Array, b: jax.Array) -> jax.Array:
 
 
 def tc_matmul_f64(a: jax.Array, b: jax.Array) -> jax.Array:
-    """Drop-in exact FP64 `a @ b` accelerated by INT8 Tensor-Core Ozaki-II CRT for large matrices."""
+    """Computes exact FP64 `a @ b` using INT8 Tensor-Core Ozaki-II CRT for large matrices.
+
+    Automatically dispatches to the 16-modulus Chinese Remainder Theorem INT8
+    Tensor-Core matmul when `M * N * K >= 1e9` and `K <= 32768` (`< 1e-14`
+    relative accuracy at 5-10x native consumer-GPU FP64 speed), and passes
+    smaller products through to exact native FP64 `jnp.matmul(..., HIGHEST)`.
+    For very large products (`M * N > 1.6e7`), splits `b` into two 32-aligned
+    column strips to bound intermediate CRT memory.
+
+    Args:
+      a: Left matrix of shape `(M, K)`, convertible to `float64`.
+      b: Right matrix of shape `(K, N)`, convertible to `float64`.
+
+    Returns:
+      Exact matrix product `a @ b` of shape `(M, N)`, dtype `float64`.
+    """
     m_r, k_d = int(a.shape[0]), int(a.shape[1])
     n_c = int(b.shape[1])
     if (m_r * n_c * k_d >= _OZ2_MIN_FLOPS) and (k_d <= 32768):
@@ -185,11 +206,28 @@ def tc_eigh_occupied_f64_gpu(
     f_on: jax.Array,
     nocc: int,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Mixed-precision `ssyevd` + 1-step exact FP64 Rayleigh-Ritz occupied polish via Tensor-Core FP64.
+    """Computes exact FP64 occupied eigenpairs via FP32 ssyevd + Rayleigh-Ritz polish.
 
-    Returns `(eorbs_full_f64, c_on_full_f64, res_norm)` where:
-      - `eorbs_full_f64[:nocc]` and `c_on_full_f64[:, :nocc]` are exact FP64 (`< 1e-12`) occupied MOs
-      - `res_norm` is `max|F C_occ - C_occ diag(eo)|` so callers can verify convergence or fall back.
+    Solves the full spectrum in FP32 (`ssyevd`) to seed the occupied/virtual
+    partition, orthonormalizes `C_occ` in exact FP64 via Cholesky, forms the
+    exact orthogonal-complement residual `R = (I - C C^T) F C` via `tc_matmul_f64`,
+    applies one first-order occupied-virtual perturbation update in FP32, and
+    finishes with exact FP64 Cholesky orthonormalization and canonicalization.
+
+    Args:
+      f_on: Symmetric orthonormal-basis Fock matrix of shape `(N, N)`, dtype
+        `float64`, in Hartree.
+      nocc: Number of occupied molecular orbitals (`0 <= nocc <= N`).
+
+    Returns:
+      A 3-tuple `(eorbs, c_on, res_norm)` where:
+        - `eorbs`: Eigenvalues of shape `(N,)`, dtype `float64`, in Hartree
+          (`[:nocc]` exact FP64; `[nocc:]` FP32-cast).
+        - `c_on`: Eigenvector columns of shape `(N, N)`, dtype `float64`
+          (`[:, :nocc]` orthonormal and canonical to FP64 precision).
+        - `res_norm`: Scalar `float64` maximum eigenpair residual
+          `max|F C_occ - C_occ diag(eorbs[:nocc])|` in Hartree, or `1.0` when
+          the HOMO-LUMO gap (`<= 2e-3 Ha`) or ordering guard requests fallback.
     """
     n = int(f_on.shape[0])
     f_sym = 0.5 * (f_on + f_on.T)
