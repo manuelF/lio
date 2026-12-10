@@ -185,3 +185,46 @@ def test_onthefly_residual_bf16_and_dual_grid(open_shell: bool) -> None:
         assert rel_a < 2.0e-2
         assert rel_b < 2.0e-2
         assert abs(float(e_st - e1_f)) < 5.0e-5
+
+
+@pytest.mark.skipif(jax.default_backend() != "gpu", reason="Pallas Triton GPU backend required")
+@pytest.mark.parametrize("open_shell", [False, True])
+def test_pbe_ibp_fp32_matches_fp64(open_shell: bool) -> None:
+    """Native FP32 PBE IBP evaluator matches exact FP64 energy & potential."""
+    from lio_jax.core.config import LioConfig
+    from lio_jax.interfaces.input_parser import SystemGeometry
+    from lio_jax.scf import run_scf
+
+    iz = np.array([8, 1, 1], dtype=np.int32)
+    rqm = np.array([[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0]], dtype=np.float64) * ANG_TO_BOHR
+    cfg = LioConfig(
+        natom=3, nsol=0, charge=1 if open_shell else 0, nunp=1 if open_shell else 0,
+        open_shell=open_shell, igrid=2, igrid2=2, iexch=9,
+        basis_set="6-31G*", fitting_set="DGauss A2 DFT Coulomb Fitting",
+    )
+    geom = SystemGeometry(
+        iz=iz, rqm=rqm, rmm=np.zeros((0, 3)), pc_mm=np.zeros((0,)), geom_center=np.zeros(3),
+    )
+    ao_b, aux_b = load_basis_sets(iz, cfg.basis_set, cfg.fitting_set)
+    scf_res = run_scf(cfg, geom, ao_b, aux_b)
+    p0_a = jnp.asarray(scf_res.rho_a, dtype=jnp.float64)
+    p0_b = jnp.asarray(scf_res.rho_b, dtype=jnp.float64) if open_shell else None
+    groups = build_dft_grid(geom.iz, geom.rqm, ao_b, igrid=2, gpu_float32_becke=True)
+    otf = build_onthefly_xc_data(groups, ao_b, geom.rqm, normalize=True)
+
+    ibp64 = get_pbe_ibp_fn(open_shell, 0.0, 0.0, 0.0, use_float32=False)
+    ibp32 = get_pbe_ibp_fn(open_shell, 0.0, 0.0, 0.0, use_float32=True)
+    if not open_shell:
+        e64, v64 = evaluate_onthefly_xc_closed(otf, ibp64, p0_a)
+        e32, v32 = evaluate_onthefly_xc_closed(otf, ibp32, p0_a)
+        assert v64 is not None and v32 is not None
+        assert abs(float(e32 - e64)) < 5.0e-6
+        assert float(jnp.max(jnp.abs(v32 - v64))) < 5.0e-6
+    else:
+        assert p0_b is not None
+        e64, va64, vb64 = evaluate_onthefly_xc_open(otf, ibp64, p0_a, p0_b)
+        e32, va32, vb32 = evaluate_onthefly_xc_open(otf, ibp32, p0_a, p0_b)
+        assert va64 is not None and vb64 is not None and va32 is not None and vb32 is not None
+        assert abs(float(e32 - e64)) < 5.0e-6
+        assert float(jnp.max(jnp.abs(va32 - va64))) < 5.0e-6
+        assert float(jnp.max(jnp.abs(vb32 - vb64))) < 5.0e-6

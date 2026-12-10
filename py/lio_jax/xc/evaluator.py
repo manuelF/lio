@@ -685,7 +685,10 @@ def evaluate_xc_closed(
 
     if cache.mode == "pallas_onthefly":
         assert cache.onthefly_data is not None
-        ibp_fn_c = get_pbe_ibp_fn(False, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
+        ibp_fn_c = get_pbe_ibp_fn(
+            False, cache.omega_rs, cache.hf_alpha, cache.hf_beta,
+            use_float32=(cache.dtype == jnp.float32),
+        )
         return evaluate_onthefly_xc_closed(
             cache.onthefly_data,
             ibp_fn_c,
@@ -809,7 +812,10 @@ def evaluate_xc_open(
 
     if cache.mode == "pallas_onthefly":
         assert cache.onthefly_data is not None
-        ibp_fn_o = get_pbe_ibp_fn(True, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
+        ibp_fn_o = get_pbe_ibp_fn(
+            True, cache.omega_rs, cache.hf_alpha, cache.hf_beta,
+            use_float32=(cache.dtype == jnp.float32),
+        )
         return evaluate_onthefly_xc_open(
             cache.onthefly_data,
             ibp_fn_o,

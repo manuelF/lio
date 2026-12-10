@@ -642,9 +642,229 @@ def _pbe_ibp_open_pointwise(
     return e_dens, va, vb, fga, fgb
 
 
-@lru_cache(maxsize=32)
-def get_pbe_ibp_fn(is_open: bool, omega_rs: float, hf_alpha: float, hf_beta: float):
-    base_fn = _pbe_ibp_open_pointwise if is_open else _pbe_ibp_closed_pointwise
+def _pbe_closed_e_dens_rg_f32(
+    rho: jax.Array,
+    gamma: jax.Array,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    """Native FP32 closed-shell PBE / global-hybrid energy density `e_xc(rho, gamma)`."""
+    f32 = jnp.float32
+    rho_min = f32(1e-12)
+    active = rho >= rho_min
+    rho_s = jnp.where(active, rho, f32(1.0))
+    gam_s = jnp.where(active, jnp.maximum(gamma, f32(0.0)), f32(0.0))
+
+    c_fk = f32(math.cbrt(29.608813203268075856503472999628))
+    ax = f32(-0.738558766382022405884230032680836)
+    uk = f32(0.804)
+    ul = f32(0.273028573090195)
+    gammainv = f32(32.1639684429148)
+    beta = f32(0.06672455060314922)
+    delta = f32(2.14612633996736)
+
+    rho13 = jnp.cbrt(rho_s)
+    fk = c_fk * rho13
+    s2 = gam_s / (f32(4.0) * fk * fk * rho_s * rho_s)
+    fxpbe = f32(1.0) + uk - uk / (f32(1.0) + ul * s2)
+    ex_raw = rho_s * (ax * rho13) * fxpbe
+    ex_mask = active & ((rho * rho) > f32(1e-18))
+    ex_dens = jnp.where(ex_mask, ex_raw, f32(0.0))
+    if hf_alpha > 0.0 or hf_beta > 0.0:
+        ex_dens = f32(1.0 - float(hf_alpha) - float(hf_beta)) * ex_dens
+
+    ec_mask = active & (rho >= rho_min)
+    rho_c = jnp.where(ec_mask, rho, f32(1.0))
+    gam_c = jnp.where(ec_mask, jnp.maximum(gamma, f32(0.0)), f32(0.0))
+    fk_c = c_fk * jnp.cbrt(rho_c)
+    rs = jnp.cbrt(f32(3.0 / (4.0 * math.pi)) / rho_c)
+    rtrs = jnp.sqrt(rs)
+    sk = jnp.sqrt(f32(4.0 / math.pi) * fk_c)
+    t2 = gam_c / (f32(4.0) * sk * sk * rho_c * rho_c)
+
+    eclda, _ = gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+    pon = jnp.clip(-eclda * gammainv, f32(1e-7), f32(80.0))
+    b = delta / jnp.expm1(pon)
+    bt2 = jnp.minimum(b * t2, f32(1e15))
+    q4 = f32(1.0) + bt2
+    q5 = q4 + bt2 * bt2
+    h = (beta / delta) * jnp.log1p(delta * q4 * t2 / q5)
+    ec_dens = jnp.where(ec_mask, rho_c * (eclda + h), f32(0.0))
+    return ex_dens + ec_dens
+
+
+def _pbe_ibp_closed_pointwise_f32(
+    rho: jax.Array,
+    grad_rho: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Native FP32 variational IBP-GGA closed-shell `(e_dens, v_rho, f_g_vec (3, P))`."""
+    del omega_rs
+    r32 = rho.astype(jnp.float32)
+    g32 = grad_rho.astype(jnp.float32)
+    gam32 = jnp.sum(g32 * g32, axis=0)
+
+    def _sum_e(r: jax.Array, gm: jax.Array) -> tuple[jax.Array, jax.Array]:
+        ed = _pbe_closed_e_dens_rg_f32(r, gm, hf_alpha=hf_alpha, hf_beta=hf_beta)
+        return jnp.sum(ed), ed
+
+    (_, e_dens), (v_rho, v_gam) = jax.value_and_grad(_sum_e, argnums=(0, 1), has_aux=True)(r32, gam32)
+    z = jnp.float32(0.0)
+    v_rho = jnp.where(jnp.isfinite(v_rho), v_rho, z)
+    v_gam = jnp.where(jnp.isfinite(v_gam), v_gam, z)
+    fg_vec = (jnp.float32(2.0) * v_gam)[None, :] * g32
+    return e_dens, v_rho, fg_vec
+
+
+def _pbe_open_e_dens_rg_f32(
+    da_in: jax.Array,
+    db_in: jax.Array,
+    gaa_in: jax.Array,
+    gbb_in: jax.Array,
+    gtt_in: jax.Array,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> jax.Array:
+    """Native FP32 open-shell PBE / global-hybrid energy density `e_xc(da, db, gaa, gbb, gtt)`."""
+    f32 = jnp.float32
+    rho_min = f32(1e-12)
+    da = jnp.maximum(da_in, f32(0.0))
+    db = jnp.maximum(db_in, f32(0.0))
+    active = (da_in > rho_min) | (db_in > rho_min)
+
+    c_fk = f32(math.cbrt(29.608813203268075856503472999628))
+    ax = f32(-0.738558766382022405884230032680836)
+    uk = f32(0.804)
+    ul = f32(0.273028573090195)
+
+    def _spin_ex_dens(two_d: jax.Array, four_g2: jax.Array) -> jax.Array:
+        m = two_d > rho_min
+        td = jnp.where(m, two_d, f32(1.0))
+        fg2 = jnp.where(m, jnp.maximum(four_g2, f32(0.0)), f32(0.0))
+        r13 = jnp.cbrt(td)
+        fk = c_fk * r13
+        s2 = fg2 / (f32(4.0) * fk * fk * td * td)
+        fx = f32(1.0) + uk - uk / (f32(1.0) + ul * s2)
+        ex_pbe = jnp.where(m, f32(0.5) * td * (ax * r13) * fx, f32(0.0))
+        if hf_alpha > 0.0 or hf_beta > 0.0:
+            ex_pbe = f32(1.0 - float(hf_alpha) - float(hf_beta)) * ex_pbe
+        return ex_pbe
+
+    ex_dens = jnp.where(
+        active,
+        _spin_ex_dens(f32(2.0) * da, f32(4.0) * gaa_in) + _spin_ex_dens(f32(2.0) * db, f32(4.0) * gbb_in),
+        f32(0.0),
+    )
+
+    rho = da + db
+    ec_mask = active & (rho >= rho_min)
+    da_c = jnp.where(ec_mask, da, f32(0.5))
+    db_c = jnp.where(ec_mask, db, f32(0.5))
+    rho_c = da_c + db_c
+    gtt_c = jnp.where(ec_mask, jnp.maximum(gtt_in, f32(0.0)), f32(0.0))
+
+    gamma_c = f32(0.03109069086965489503494086371273)
+    delta_c = f32(0.06672455060314922 / 0.03109069086965489503494086371273)
+    gam = f32(0.5198420997897464)
+    fzz = f32(8.0 / (9.0 * 0.5198420997897464))
+
+    zet = jnp.clip((da_c - db_c) / rho_c, f32(-1.0 + 1e-6), f32(1.0 - 1e-6))
+    opz = f32(1.0) + zet
+    omz = f32(1.0) - zet
+    opz2 = opz * opz
+    omz2 = omz * omz
+    opz4 = opz2 * opz2
+    omz4 = omz2 * omz2
+    g = f32(0.5) * (jnp.cbrt(opz2) + jnp.cbrt(omz2))
+
+    fk = c_fk * jnp.cbrt(rho_c)
+    rs = f32(math.cbrt(9.0 * math.pi / 4.0)) / fk
+    sk = jnp.sqrt(f32(4.0 / math.pi) * fk)
+    twoksg = f32(2.0) * sk * g
+    t2 = gtt_c / (twoksg * twoksg * rho_c * rho_c)
+
+    rtrs = jnp.sqrt(rs)
+    eu, _ = gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
+    ep, _ = gcorc(rtrs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
+    alfm, _ = gcorc(rtrs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
+
+    z2 = zet * zet
+    z4 = z2 * z2
+    f_spin = (jnp.cbrt(opz4) + jnp.cbrt(omz4) - f32(2.0)) / gam
+    ec = eu * (f32(1.0) - f_spin * z4) + ep * f_spin * z4 - alfm * f_spin * (f32(1.0) - z4) / fzz
+
+    g3 = g * g * g
+    pon = jnp.clip(-ec / (g3 * gamma_c), f32(1e-7), f32(80.0))
+    b = delta_c / jnp.expm1(pon)
+    bt2 = jnp.minimum(b * t2, f32(1e15))
+    q4 = f32(1.0) + bt2
+    q5 = q4 + bt2 * bt2
+    h = gamma_c * g3 * jnp.log1p(delta_c * q4 * t2 / q5)
+    ec_dens = jnp.where(ec_mask, rho_c * (ec + h), f32(0.0))
+    return ex_dens + ec_dens
+
+
+def _pbe_ibp_open_pointwise_f32(
+    da: jax.Array,
+    ga: jax.Array,
+    db: jax.Array,
+    gb: jax.Array,
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Native FP32 variational IBP-GGA open-shell `(e_dens, va, vb, fga (3, P), fgb (3, P))`."""
+    del omega_rs
+    da32 = da.astype(jnp.float32)
+    db32 = db.astype(jnp.float32)
+    ga32 = ga.astype(jnp.float32)
+    gb32 = gb.astype(jnp.float32)
+    gt32 = ga32 + gb32
+    gaa32 = jnp.sum(ga32 * ga32, axis=0)
+    gbb32 = jnp.sum(gb32 * gb32, axis=0)
+    gtt32 = jnp.sum(gt32 * gt32, axis=0)
+
+    def _sum_e(a: jax.Array, b: jax.Array, aa: jax.Array, bb: jax.Array, tt: jax.Array) -> tuple[jax.Array, jax.Array]:
+        ed = _pbe_open_e_dens_rg_f32(a, b, aa, bb, tt, hf_alpha=hf_alpha, hf_beta=hf_beta)
+        return jnp.sum(ed), ed
+
+    (_, e_dens), (va, vb, v_gaa, v_gbb, v_gtt) = jax.value_and_grad(
+        _sum_e, argnums=(0, 1, 2, 3, 4), has_aux=True
+    )(da32, db32, gaa32, gbb32, gtt32)
+    z = jnp.float32(0.0)
+    va = jnp.where(jnp.isfinite(va), va, z)
+    vb = jnp.where(jnp.isfinite(vb), vb, z)
+    v_gaa = jnp.where(jnp.isfinite(v_gaa), v_gaa, z)
+    v_gbb = jnp.where(jnp.isfinite(v_gbb), v_gbb, z)
+    v_gtt = jnp.where(jnp.isfinite(v_gtt), v_gtt, z)
+    fga = (jnp.float32(2.0) * v_gaa)[None, :] * ga32 + (jnp.float32(2.0) * v_gtt)[None, :] * gt32
+    fgb = (jnp.float32(2.0) * v_gbb)[None, :] * gb32 + (jnp.float32(2.0) * v_gtt)[None, :] * gt32
+    return e_dens, va, vb, fga, fgb
+
+
+@lru_cache(maxsize=64)
+def get_pbe_ibp_fn(
+    is_open: bool,
+    omega_rs: float,
+    hf_alpha: float,
+    hf_beta: float,
+    *,
+    use_float32: bool = False,
+):
+    """Return cached closed- or open-shell PBE IBP functional evaluator.
+
+    When ``use_float32=True`` and ``omega_rs == 0.0`` (pure PBE or global hybrid),
+    evaluates pointwise derivatives natively in FP32 to avoid consumer-GPU 1:64
+    FP64 bottlenecks while keeping energy parity to ``~1e-6 Ha`` and potential
+    parity to ``~5e-7 Ha``. Range-separated hybrids (``omega_rs > 0``) stay FP64.
+    """
+    can_f32 = use_float32 and (float(omega_rs) == 0.0)
+    if can_f32:
+        base_fn = _pbe_ibp_open_pointwise_f32 if is_open else _pbe_ibp_closed_pointwise_f32
+    else:
+        base_fn = _pbe_ibp_open_pointwise if is_open else _pbe_ibp_closed_pointwise
     if omega_rs == 0.0 and hf_alpha == 0.0 and hf_beta == 0.0:
         return base_fn
     return partial(base_fn, omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta))

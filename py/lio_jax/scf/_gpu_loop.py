@@ -228,6 +228,8 @@ def run_scf_gpu_loop(
     rho_diff = 1.0e10
     scf_prev_was_diis = False
     hl_gap = 10.0
+    last_hl_gap = 10.0
+    tc_eigh_ok = True
     diis_started = False
     bdiis_started = False
 
@@ -1026,7 +1028,14 @@ def run_scf_gpu_loop(
                     f64_eigh_latched = True
                 if cfg.open_shell:
                     assert f_on_b is not None
-                    if f64_eigh_latched and m_on >= 1500 and (0 < nco < m_on) and (0 < nco_b < m_on):
+                    if (
+                        f64_eigh_latched
+                        and tc_eigh_ok
+                        and (last_hl_gap > 3.0e-3)
+                        and (m_on >= 450)
+                        and (0 < nco < m_on)
+                        and (0 < nco_b < m_on)
+                    ):
                         from lio_jax.backends.tc_linalg import tc_eigh_occupied_f64_gpu
 
                         ea_p, ca_p, ra_p = tc_eigh_occupied_f64_gpu(f_on_a, nco)
@@ -1034,18 +1043,26 @@ def run_scf_gpu_loop(
                         if max(float(ra_p), float(rb_p)) < 1.0e-8:
                             eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = ea_p, ca_p, eb_p, cb_p
                         else:
+                            tc_eigh_ok = False
                             eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = diag_fock_open_gpu(f_on_a, f_on_b)
                     else:
                         diag_open_fn = diag_fock_open_gpu if f64_eigh_latched else diag_fock_open_gpu_f32
                         eorbs_a_j, c_on_a, eorbs_b_j, c_on_b = diag_open_fn(f_on_a, f_on_b)
                 else:
-                    if f64_eigh_latched and m_on >= 1500 and (0 < nco < m_on):
+                    if (
+                        f64_eigh_latched
+                        and tc_eigh_ok
+                        and (last_hl_gap > 3.0e-3)
+                        and (m_on >= 450)
+                        and (0 < nco < m_on)
+                    ):
                         from lio_jax.backends.tc_linalg import tc_eigh_occupied_f64_gpu
 
                         ea_p, ca_p, ra_p = tc_eigh_occupied_f64_gpu(f_on_a, nco)
                         if float(ra_p) < 1.0e-8:
                             eorbs_a_j, c_on_a = ea_p, ca_p
                         else:
+                            tc_eigh_ok = False
                             eorbs_a_j, c_on_a = diag_fock_on_gpu(f_on_a)
                     else:
                         diag_fn = diag_fock_on_gpu if f64_eigh_latched else diag_fock_on_gpu_f32
@@ -1091,8 +1108,9 @@ def run_scf_gpu_loop(
 
         stats_np = np.asarray(stats_j, dtype=np.float64)
         rho_diff = float(stats_np[0])
+        last_hl_gap = float(stats_np[1])
         if cfg.level_shift:
-            hl_gap = float(stats_np[1])
+            hl_gap = last_hl_gap
         tmr.pause("Density build")
         rec.dens_s = time.perf_counter() - t_dens0
 

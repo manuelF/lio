@@ -34,9 +34,11 @@ from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
 from lio_jax.core.timers import HierarchicalTimer, sync_jax
 from lio_jax.dynamics.propagators import (
     FS_PER_AU,
+    PreconditionedRIJData,
     TDFieldSpec,
     build_dense_coulomb_matrix_if_small,
     build_fock_bias,
+    build_preconditioned_rij_fp16,
     build_td_canonical_on,
     cocc_residual_to_ao_density_fp32,
     eval_electric_field_jnp,
@@ -47,6 +49,7 @@ from lio_jax.dynamics.propagators import (
     magnus_expm_cossin,
     orthonormalize_cocc_ns_f64,
     solve_j_fast_td,
+    solve_j_residual_fp16_td,
     strang_ip_cocc_mixed_fp32,
 )
 from lio_jax.integrals import (
@@ -925,7 +928,7 @@ def run_tddft(
                 p0_ao_a = jnp.asarray(2.0 * (c_ao_init @ c_ao_init.T), dtype=jnp.float64)
                 p0_ao_b = jnp.zeros((m, m), dtype=jnp.float64)
                 p0_pk = pack_real_density_jnp(p0_ao_a, iu_j, ju_j)
-                _, f_hj0_pk = solve_j_fast_td(p0_pk, c_full_j, coulomb, h_tot_j, False, need_energy=False)
+                e2_0_ref, f_hj0_pk = solve_j_fast_td(p0_pk, c_full_j, coulomb, h_tot_j, False, need_energy=True)
                 exc0_fine, vxc0_a_opt = evaluate_xc_closed(xc_cache, p0_ao_a, need_fock=True, need_energy=True)
                 assert vxc0_a_opt is not None
                 vxc0_a = vxc0_a_opt
@@ -961,7 +964,7 @@ def run_tddft(
                 p0_ao_a = jnp.asarray(ca_ao_init @ ca_ao_init.T, dtype=jnp.float64)
                 p0_ao_b = jnp.asarray(cb_ao_init @ cb_ao_init.T, dtype=jnp.float64)
                 p0_pk = pack_real_density_jnp(p0_ao_a + p0_ao_b, iu_j, ju_j)
-                _, f_hj0_pk = solve_j_fast_td(p0_pk, c_full_j, coulomb, h_tot_j, False, need_energy=False)
+                e2_0_ref, f_hj0_pk = solve_j_fast_td(p0_pk, c_full_j, coulomb, h_tot_j, False, need_energy=True)
                 exc0_fine, vxc0_a_opt, vxc0_b_opt = evaluate_xc_open(
                     xc_cache, p0_ao_a, p0_ao_b, need_fock=True, need_energy=True,
                 )
@@ -1046,7 +1049,9 @@ def run_tddft(
 
             if otf_resid is not None:
                 if not cfg.open_shell:
-                    ibp_td_c = get_pbe_ibp_fn(False, xc_cache.omega_rs, xc_cache.hf_alpha, xc_cache.hf_beta)
+                    ibp_td_c = get_pbe_ibp_fn(
+                        False, xc_cache.omega_rs, xc_cache.hf_alpha, xc_cache.hf_beta, use_float32=True,
+                    )
                     resid_xc_state = prepare_residual_xc_closed(otf_resid, ibp_td_c, p0_ao_a)
 
                     def _cocc_xc_closed(ra_r: jax.Array, rb_r: jax.Array, need_e: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -1068,7 +1073,9 @@ def run_tddft(
 
                     _cocc_xc_fn = _cocc_xc_closed
                 else:
-                    ibp_td_o = get_pbe_ibp_fn(True, xc_cache.omega_rs, xc_cache.hf_alpha, xc_cache.hf_beta)
+                    ibp_td_o = get_pbe_ibp_fn(
+                        True, xc_cache.omega_rs, xc_cache.hf_alpha, xc_cache.hf_beta, use_float32=True,
+                    )
                     resid_xc_state = prepare_residual_xc_open(otf_resid, ibp_td_o, p0_ao_a, p0_ao_b)
 
                     def _cocc_xc_open(ra_r: jax.Array, rb_r: jax.Array, need_e: bool) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -1102,6 +1109,14 @@ def run_tddft(
                     return p_ao_cur, p0_ao_b, pack_real_density_jnp(p_ao_cur, iu_j, ju_j)
                 return p_ao_cur[0], p_ao_cur[1], pack_real_density_jnp(p_ao_cur[0] + p_ao_cur[1], iu_j, ju_j)
 
+            # Preconditioned FP16 residual RI-J (B = G^{-1/2} C) cuts DRAM traffic ~2.8x
+            # on long large-M runs without G^{-1} condition-number amplification.
+            precond_rij: PreconditionedRIJData | None = (
+                build_preconditioned_rij_fp16(coulomb, p0_pk, e2_0_ref, f_hj0_pk)
+                if (c_full_j is None and ntdstep_actual >= 300)
+                else None
+            )
+
             def _build_df_mo_cocc(
                 p_pk: jax.Array,
                 ra_r: jax.Array,
@@ -1109,7 +1124,10 @@ def run_tddft(
                 t_au: jax.Array,
                 need_energies: bool,
             ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-                e2, f_hj_pack = solve_j_fast_td(p_pk, c_full_j, coulomb, h_tot_j, False, need_energy=need_energies)
+                if precond_rij is not None:
+                    e2, f_hj_pack = solve_j_residual_fp16_td(p_pk, precond_rij, need_energy=need_energies)
+                else:
+                    e2, f_hj_pack = solve_j_fast_td(p_pk, c_full_j, coulomb, h_tot_j, False, need_energy=need_energies)
                 exc_v, v_xc_a, v_xc_b = _cocc_xc_fn(ra_r, rb_r, need_exc_td and need_energies)
                 exc_out = exc_v if (need_exc_td and need_energies) else jnp.asarray(0.0, dtype=jnp.float64)
                 f_base = unpack_op_jnp(f_hj_pack, iu_j, ju_j, m)
@@ -1157,7 +1175,7 @@ def run_tddft(
                     ndf1a = jnp.where(istep == 185, df_mo, df1a)
                     ndf1b = jnp.where(istep == 195, df_mo, df1b)
                     next_cr, next_ci = strang_ip_cocc_mixed_fp32(
-                        df_mo, c_re, c_im, ph_half_w, ph_col_w, dt_warm32, order=6,
+                        df_mo, c_re, c_im, ph_half_w, ph_col_w, dt_warm32, order=4,
                     )
                     next_ra, next_rb, next_pk = _cocc_to_density(next_cr, next_ci)
                     dip_after = _dipole_debye_td(next_pk, dip_packed_j, u_nuc_j, dip_factor, False)
@@ -1193,12 +1211,12 @@ def run_tddft(
 
                     df3 = jnp.float32(1.75) * df1b - jnp.float32(0.75) * df1a
                     cr_p, ci_p = strang_ip_cocc_mixed_fp32(
-                        df3, c_re, c_im, ph_half_p, ph_col_p, dt_pred32, order=6,
+                        df3, c_re, c_im, ph_half_p, ph_col_p, dt_pred32, order=4,
                     )
                     pa_p, pb_p, pk_p = _cocc_to_density(cr_p, ci_p)
                     _, _, _, df_mid = _build_df_mo_cocc(pk_p, pa_p, pb_p, t_au, need_energies=False)
                     cr_n, ci_n = strang_ip_cocc_mixed_fp32(
-                        df_mid, c_re, c_im, ph_half_c, ph_col_c, dt_corr32, order=6,
+                        df_mid, c_re, c_im, ph_half_c, ph_col_c, dt_corr32, order=4,
                     )
                     pa_n, pb_n, pk_n = _cocc_to_density(cr_n, ci_n)
                     dip_after = _dipole_debye_td(pk_n, dip_packed_j, u_nuc_j, dip_factor, False)

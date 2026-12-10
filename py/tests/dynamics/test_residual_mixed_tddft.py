@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -144,3 +145,64 @@ def test_residual_mixed_fp32_matches_exact_fp64_ill_conditioned_core(open_shell:
         assert float(np.max(np.abs(np.asarray(c_im[1, :, nco_b:])))) == 0.0
         rel_err = np.linalg.norm(p_mix - p_ref) / np.linalg.norm(p_ref - np.asarray(p0_ao))
         assert rel_err < 3e-3, f"Open-shell residual density rel_err={rel_err:.3e}"
+
+
+def test_preconditioned_rij_fp16_matches_exact() -> None:
+    """Preconditioned B = G^{-1/2} C FP16 residual RI-J matches exact Dunlap J and E_J."""
+    from lio_jax.dynamics.propagators import (
+        build_preconditioned_rij_fp16,
+        solve_j_fast_td,
+        solve_j_residual_fp16_td,
+    )
+    from lio_jax.integrals.coulomb_ri import CoulombFitData
+
+    rng = np.random.default_rng(123)
+    m, md = 24, 48
+    mm = m * (m + 1) // 2
+    nd, ns = 120, 140
+    idx = rng.permutation(mm)
+    kk_d = jnp.asarray(idx[:nd], dtype=jnp.int32)
+    kk_s = jnp.asarray(idx[nd : nd + ns], dtype=jnp.int32)
+
+    # Construct moderately ill-conditioned SPD metric G (cond = 1e4)
+    q, _ = np.linalg.qr(rng.standard_normal((md, md)))
+    evals = np.geomspace(1.0e-4, 1.0, md)
+    g_mat = (q * evals) @ q.T
+    g_inv = (q * (1.0 / evals)) @ q.T
+    cool_d = jnp.asarray(rng.standard_normal((md, nd)) * 0.5, dtype=jnp.float64)
+    cool_s = jnp.asarray(rng.standard_normal((md, ns)) * 0.1, dtype=jnp.float32)
+
+    coul = CoulombFitData(
+        m=m,
+        md=md,
+        cool_d=cool_d,
+        kkind_d=kk_d,
+        cool_s=cool_s,
+        kkind_s=kk_s,
+        g_mat=jnp.asarray(g_mat, dtype=jnp.float64),
+        g_inv=jnp.asarray(g_inv, dtype=jnp.float64),
+        is_dense_ordered=False,
+        use_cholesky_g=False,
+    )
+    h_tot = jnp.asarray(rng.standard_normal((mm,)), dtype=jnp.float64)
+    p0 = jnp.asarray(rng.standard_normal((mm,)) * 0.2, dtype=jnp.float64)
+    dp = jnp.asarray(rng.standard_normal((mm,)) * 1.0e-3, dtype=jnp.float64)
+
+    e0, f0 = solve_j_fast_td(p0, None, coul, h_tot, False, need_energy=True)
+    e1_ref, f1_ref = solve_j_fast_td(p0 + dp, None, coul, h_tot, False, need_energy=True)
+    precond = build_preconditioned_rij_fp16(coul, p0, e0, f0)
+    assert precond is not None
+
+    # Exact zero-dP identity
+    ez, fz = jax.jit(lambda p: solve_j_residual_fp16_td(p, precond, need_energy=True))(p0)
+    assert float(jnp.max(jnp.abs(fz - f0))) == 0.0
+    assert abs(float(ez - e0)) == 0.0
+
+    # Perturbed dJ and E_J accuracy without G^{-1} amplification
+    e1_fp16, f1_fp16 = jax.jit(lambda p: solve_j_residual_fp16_td(p, precond, need_energy=True))(p0 + dp)
+    dj_ref = f1_ref - f0
+    dj_fp16 = f1_fp16 - f0
+    rel_dj = float(jnp.linalg.norm(dj_fp16 - dj_ref) / jnp.linalg.norm(dj_ref))
+    rel_de = abs(float((e1_fp16 - e0) - (e1_ref - e0))) / abs(float(e1_ref - e0))
+    assert rel_dj < 1.5e-3, f"Preconditioned FP16 RI-J rel_dj={rel_dj:.3e}"
+    assert rel_de < 1.5e-3, f"Preconditioned FP16 RI-J rel_de={rel_de:.3e}"
