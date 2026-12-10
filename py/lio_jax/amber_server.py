@@ -46,6 +46,26 @@ OP_ERR = 0xFFFFFFFF
 # Exact Angstrom->Bohr divisor used in lioamber/SCF_exter.f90:48,58
 AMBER_LIO_BOHR = 0.529177
 
+# 3rd-order (4-point) Lagrange polynomial density extrapolation weights for BOMD
+# Combined with McWeeny orthogonal purification in S(R_n) inside `run_scf`
+# (preserves exact idempotency P S P = occ * P and electron count Tr(P S) = N_elec).
+MD_DENSITY_EXTRAP_WEIGHTS: dict[int, tuple[float, ...]] = {
+    1: (1.0,),
+    2: (2.0, -1.0),
+    3: (3.0, -3.0, 1.0),
+    4: (4.0, -6.0, 4.0, -1.0),
+}
+
+# Exact time-reversible Kolafa (2004) Table I ASPC predictor weights B_m (k = 0..4, N = 1..6)
+KOLAFA_ASPC_WEIGHTS: dict[int, tuple[float, ...]] = {
+    1: (1.0,),
+    2: (2.0, -1.0),
+    3: (2.5, -2.0, 0.5),
+    4: (14.0 / 5.0, -14.0 / 5.0, 6.0 / 5.0, -1.0 / 5.0),
+    5: (3.0, -24.0 / 7.0, 27.0 / 14.0, -4.0 / 7.0, 1.0 / 14.0),
+    6: (22.0 / 7.0, -55.0 / 14.0, 55.0 / 21.0, -22.0 / 21.0, 5.0 / 21.0, -1.0 / 42.0),
+}
+
 
 def _read_exact(fd: int, n: int) -> bytes:
     if n == 0:
@@ -102,6 +122,7 @@ class AmberLioServer:
 
         self.step_count: int = 0
         self.rho_history: list[tuple[np.ndarray, np.ndarray | None]] = []
+        self.ps_history: list[tuple[np.ndarray, np.ndarray | None]] = []
         self.last_geom: SystemGeometry | None = None
         self.last_scf: SCFResult | None = None
         self.cached_dxyzqm: np.ndarray | None = None
@@ -288,26 +309,33 @@ class AmberLioServer:
             self.timer.pause("ECP_full")
         self.v_ecp_packed = v_ecp_packed
 
-        # Extrapolate initial density guess from recent converged BOMD steps
-        # (2nd-order Pulay/Niklasson extrapolation; SCF still converges to exact cfg.told!)
+        # Extrapolate AO density via 3rd-order (4-point) Lagrange polynomial and purify in
+        # the new geometry's overlap metric S(R_n) via guarded McWeeny orthogonal purification!
         guess_rho: tuple[np.ndarray, np.ndarray | None] | None = None
-        if len(self.rho_history) >= 3:
-            r1a, r1b = self.rho_history[-1]
-            r2a, r2b = self.rho_history[-2]
-            r3a, r3b = self.rho_history[-3]
-            ga = 3.0 * r1a - 3.0 * r2a + r3a
-            gb = (3.0 * r1b - 3.0 * r2b + r3b) if (r1b is not None and r2b is not None and r3b is not None) else None
-            guess_rho = (ga, gb)
-        elif len(self.rho_history) == 2:
-            r1a, r1b = self.rho_history[-1]
-            r2a, r2b = self.rho_history[-2]
-            ga = 2.0 * r1a - r2a
-            gb = (2.0 * r1b - r2b) if (r1b is not None and r2b is not None) else None
-            guess_rho = (ga, gb)
-        elif len(self.rho_history) == 1:
-            guess_rho = self.rho_history[-1]
+        n_hist = len(self.rho_history)
+        if n_hist >= 1:
+            n_use = min(n_hist, 4)
+            weights = MD_DENSITY_EXTRAP_WEIGHTS[n_use]
+            ra0, rb0 = self.rho_history[-1]
+            ra_pred = weights[0] * ra0
+            has_beta = rb0 is not None
+            rb_pred = (weights[0] * rb0) if has_beta else None
+            for idx_k in range(1, n_use):
+                rak, rbk = self.rho_history[-1 - idx_k]
+                wk = weights[idx_k]
+                ra_pred = ra_pred + wk * rak
+                if has_beta and rb_pred is not None and rbk is not None:
+                    rb_pred = rb_pred + wk * rbk
+                else:
+                    has_beta = False
+                    rb_pred = None
+            guess_rho = (ra_pred, rb_pred)
 
-        def _solve_scf(init_rho: tuple[np.ndarray, np.ndarray | None] | None) -> SCFResult:
+        def _solve_scf(
+            *,
+            init_rho: tuple[np.ndarray, np.ndarray | None] | None = None,
+            init_ps: tuple[np.ndarray, np.ndarray | None] | None = None,
+        ) -> SCFResult:
             return run_scf(
                 self.cfg,
                 geom,
@@ -316,17 +344,18 @@ class AmberLioServer:
                 workdir=self.workdir,
                 v_ecp_packed=v_ecp_packed,
                 init_rho_override=init_rho,
+                init_ps_override=init_ps,
                 prefer_gpu_3c=True,
                 timer=self.timer,
             )
 
-        result = _solve_scf(guess_rho)
+        result = _solve_scf(init_rho=guess_rho)
         if (not result.converged) and len(self.rho_history) >= 2:
-            # Fallback 1: 0th-order previous density
-            result = _solve_scf(self.rho_history[-1])
+            # Fallback 1: 0th-order previous AO density purified in new metric
+            result = _solve_scf(init_rho=self.rho_history[-1])
         if (not result.converged) and (guess_rho is not None):
             # Fallback 2: fresh initial guess
-            result = _solve_scf(None)
+            result = _solve_scf()
 
         self.last_scf = result
         if result.converged:
@@ -336,8 +365,15 @@ class AmberLioServer:
                     result.rho_b.copy() if result.rho_b is not None else None,
                 )
             )
-            if len(self.rho_history) > 3:
+            if len(self.rho_history) > 4:
                 self.rho_history.pop(0)
+            if result.s_mat is not None:
+                s_cur = result.s_mat
+                qa_cur = result.rho_a @ s_cur
+                qb_cur = (result.rho_b @ s_cur) if result.rho_b is not None else None
+                self.ps_history.append((qa_cur, qb_cur))
+                if len(self.ps_history) > 6:
+                    self.ps_history.pop(0)
 
         # Optional post-SCF properties / restart / TD-DFT
         nco, nco_b = get_electron_counts(

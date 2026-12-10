@@ -548,6 +548,7 @@ def _pack_sparse_groups(
     m_cap: int = M_SPARSE_CAP,
     s_cap: int = S_SPARSE_CAP,
     cache_rad: bool = True,
+    max_rad_bytes: int | None = None,
 ) -> SparseXCTier:
     """Greedily pack spatially adjacent `sparse_groups` into `(P=tile_pts, M=m_cap, S=s_cap)` tiles."""
     pieces: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
@@ -643,7 +644,9 @@ def _pack_sparse_groups(
     sp_ctr_j = jnp.asarray(sp_ctr_np, dtype=dtype)
     sp_exp_j = jnp.asarray(sp_exp_np, dtype=dtype)
     sp_cof_j = jnp.asarray(sp_cof_np, dtype=dtype)
-    if cache_rad:
+    actual_rad_bytes = n_tiles * 3 * tile_pts * s_cap * np.dtype(np_dtype).itemsize
+    do_cache_rad = cache_rad and (max_rad_bytes is None or actual_rad_bytes <= max_rad_bytes)
+    if do_cache_rad:
         sp_rad_j: jax.Array | None = _precompute_sparse_radial_tiles(
             dtype, sp_pts_j, sp_ctr_j, sp_exp_j, sp_cof_j
         )
@@ -679,6 +682,7 @@ def build_xc_cache(
     omega_rs: float = 0.0,
     hf_alpha: float = 0.0,
     hf_beta: float = 0.0,
+    force_ibp: bool = False,
 ) -> XCCache:
     """Build hardware-optimal Tier-1 (Eager L2/VRAM) or Tier-2 (Sparse+Core) `XCCache`."""
     rs_kw = {"omega_rs": float(omega_rs), "hf_alpha": float(hf_alpha), "hf_beta": float(hf_beta)}
@@ -778,8 +782,8 @@ def build_xc_cache(
             **rs_kw,
         )
 
-    if (not has_f_shells) and can_use_pallas_sparse(groups, use_float32):
-        p_data = build_pallas_sparse_data(groups, ao_basis, rqm, normalize=normalize)
+    if (not has_f_shells) and can_use_pallas_sparse(groups, use_float32, allow_ibp=True):
+        p_data = build_pallas_sparse_data(groups, ao_basis, rqm, normalize=normalize, force_ibp=force_ibp)
         empty_pts = jnp.zeros((0, SCAN_BLOCK_PTS, 3), dtype=dtype)
         empty_w = jnp.zeros((0, SCAN_BLOCK_PTS), dtype=dtype)
         return XCCache(
@@ -815,7 +819,7 @@ def build_xc_cache(
         core_groups = [g for g in groups if len(g.func_indices) > 0]
 
     sparse_tiers_list: list[SparseXCTier] = []
-    rem_rad_bytes = 4_200_000_000 if m <= 4000 else 0
+    rem_rad_bytes = 2_200_000_000 if m <= 4000 else 0
     for grp_list, t_pts, m_c, s_c in (
         (sparse_groups_1, SPARSE_TILE_PTS, M_SPARSE_CAP, S_SPARSE_CAP),
         (sparse_groups_2, tile_pts2, m_cap2, s_cap2),
@@ -830,6 +834,7 @@ def build_xc_cache(
         tier = _pack_sparse_groups(
             grp_list, ao_basis, rqm, normalize, dtype, np_dtype,
             tile_pts=t_pts, m_cap=m_c, s_cap=s_c, cache_rad=can_cache_rad,
+            max_rad_bytes=rem_rad_bytes,
         )
         if can_cache_rad and tier.rad is not None:
             rem_rad_bytes -= int(tier.rad.size) * elem_bytes
@@ -1911,6 +1916,77 @@ def _get_pbe_pointwise_fn(is_open: bool, omega_rs: float, hf_alpha: float, hf_be
     return partial(base_fn, omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta))
 
 
+def _pbe_ibp_closed_pointwise(
+    rho: jax.Array,
+    grad_rho: jax.Array,  # (3, P)
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Exact variational IBP-GGA closed-shell `(e_dens, v_rho, f_g_vec (3, P))` via FP64 autodiff."""
+    rho64 = rho.astype(jnp.float64)
+    g64 = grad_rho.astype(jnp.float64)
+    gam64 = jnp.sum(g64 * g64, axis=0)
+
+    def _sum_e(r: jax.Array, gm: jax.Array) -> tuple[jax.Array, jax.Array]:
+        ed = _pbe_closed_e_dens_rg_fp64(
+            r, gm, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+        )
+        return jnp.sum(ed), ed
+
+    (_, e_dens), (v_rho, v_gam) = jax.value_and_grad(_sum_e, argnums=(0, 1), has_aux=True)(rho64, gam64)
+    v_rho = jnp.where(jnp.isfinite(v_rho), v_rho, 0.0)
+    v_gam = jnp.where(jnp.isfinite(v_gam), v_gam, 0.0)
+    fg_vec = (2.0 * v_gam)[None, :] * g64
+    return e_dens, v_rho, fg_vec
+
+
+def _pbe_ibp_open_pointwise(
+    da: jax.Array,
+    ga: jax.Array,  # (3, P)
+    db: jax.Array,
+    gb: jax.Array,  # (3, P)
+    omega_rs: float = 0.0,
+    hf_alpha: float = 0.0,
+    hf_beta: float = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Exact variational IBP-GGA open-shell `(e_dens, va, vb, fga (3, P), fgb (3, P))` via FP64 autodiff."""
+    da64 = da.astype(jnp.float64)
+    db64 = db.astype(jnp.float64)
+    ga64 = ga.astype(jnp.float64)
+    gb64 = gb.astype(jnp.float64)
+    gt64 = ga64 + gb64
+    gaa64 = jnp.sum(ga64 * ga64, axis=0)
+    gbb64 = jnp.sum(gb64 * gb64, axis=0)
+    gtt64 = jnp.sum(gt64 * gt64, axis=0)
+
+    def _sum_e(a: jax.Array, b: jax.Array, aa: jax.Array, bb: jax.Array, tt: jax.Array) -> tuple[jax.Array, jax.Array]:
+        ed = _pbe_open_e_dens_rg_fp64(
+            a, b, aa, bb, tt, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+        )
+        return jnp.sum(ed), ed
+
+    (_, e_dens), (va, vb, v_gaa, v_gbb, v_gtt) = jax.value_and_grad(
+        _sum_e, argnums=(0, 1, 2, 3, 4), has_aux=True
+    )(da64, db64, gaa64, gbb64, gtt64)
+    va = jnp.where(jnp.isfinite(va), va, 0.0)
+    vb = jnp.where(jnp.isfinite(vb), vb, 0.0)
+    v_gaa = jnp.where(jnp.isfinite(v_gaa), v_gaa, 0.0)
+    v_gbb = jnp.where(jnp.isfinite(v_gbb), v_gbb, 0.0)
+    v_gtt = jnp.where(jnp.isfinite(v_gtt), v_gtt, 0.0)
+    fga = (2.0 * v_gaa)[None, :] * ga64 + (2.0 * v_gtt)[None, :] * gt64
+    fgb = (2.0 * v_gbb)[None, :] * gb64 + (2.0 * v_gtt)[None, :] * gt64
+    return e_dens, va, vb, fga, fgb
+
+
+@lru_cache(maxsize=32)
+def _get_pbe_ibp_fn(is_open: bool, omega_rs: float, hf_alpha: float, hf_beta: float):
+    base_fn = _pbe_ibp_open_pointwise if is_open else _pbe_ibp_closed_pointwise
+    if omega_rs == 0.0 and hf_alpha == 0.0 and hf_beta == 0.0:
+        return base_fn
+    return partial(base_fn, omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta))
+
+
 # ---------------------------------------------------------------------------
 # Coalesced 2D `cublasSgemm` Occupied-MO & 4-Channel Density Contractions
 # ---------------------------------------------------------------------------
@@ -2657,6 +2733,7 @@ def evaluate_xc_closed(
     if cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
         pbe_fn = _get_pbe_pointwise_fn(False, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
+        ibp_fn = _get_pbe_ibp_fn(False, cache.omega_rs, cache.hf_alpha, cache.hf_beta) if cache.pallas_data.ibp_mode else None
         return evaluate_pallas_xc_closed(
             cache.pallas_data,
             pbe_fn,
@@ -2665,6 +2742,7 @@ def evaluate_xc_closed(
             need_energy=need_energy,
             mo_occ=mo_occ,
             dot_prec=dot_prec,
+            ibp_closed_fn=ibp_fn,
         )
 
     use_mo = mo_occ is not None and mo_occ.shape[1] > 0
@@ -2746,6 +2824,7 @@ def evaluate_xc_open(
     if cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
         pbe_fn = _get_pbe_pointwise_fn(True, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
+        ibp_fn = _get_pbe_ibp_fn(True, cache.omega_rs, cache.hf_alpha, cache.hf_beta) if cache.pallas_data.ibp_mode else None
         return evaluate_pallas_xc_open(
             cache.pallas_data,
             pbe_fn,
@@ -2756,6 +2835,7 @@ def evaluate_xc_open(
             mo_occ_a=mo_occ_a,
             mo_occ_b=mo_occ_b,
             dot_prec=dot_prec,
+            ibp_open_fn=ibp_fn,
         )
 
     use_mo = (
@@ -3678,11 +3758,13 @@ def evaluate_xc_forces(
     elif cache.mode == "pallas_sparse":
         assert cache.pallas_data is not None
         pbe_fn = _get_pbe_pointwise_fn(rb_j is not None, cache.omega_rs, cache.hf_alpha, cache.hf_beta)
+        ibp_fn = _get_pbe_ibp_fn(rb_j is not None, cache.omega_rs, cache.hf_alpha, cache.hf_beta) if cache.pallas_data.ibp_mode else None
         f_mu_j = evaluate_pallas_xc_forces(
             cache.pallas_data,
             pbe_fn,
             ra_j,
             rb_j,
+            ibp_fn=ibp_fn,
         )
     else:
         f_mu_j = jnp.zeros((cache.m, 3), dtype=jnp.float64)

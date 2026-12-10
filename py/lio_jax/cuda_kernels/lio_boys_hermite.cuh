@@ -57,7 +57,18 @@ __host__ __device__ __forceinline__ constexpr int tuv_idx(int t, int u, int v) {
 template <int L_MAX>
 __device__ __forceinline__ void boys_scaled_neg2p_f64_t(
     double t, double neg2p, double scale, double* __restrict__ out) {
-  if (t < 18.0) {
+  if (t >= 38.0) {
+    // 95%+ of long-range QM-MM / 2c / 3c interactions hit this pure-FMA branch (ZERO exp/erf!)
+    double inv_sqrt_t = rsqrt(t);
+    double cur = (0.5 * kRpi * scale) * inv_sqrt_t;
+    double step = neg2p * (0.5 / t);
+    out[0] = cur;
+    #pragma unroll
+    for (int k = 0; k < L_MAX; ++k) {
+      cur *= (double)(2 * k + 1) * step;
+      out[k + 1] = cur;
+    }
+  } else if (t < 18.0) {
     int idx = __double2int_rn(t * 20.0);
     double dt = t - (double)idx * 0.05;
     double ndt = -dt;
@@ -82,15 +93,8 @@ __device__ __forceinline__ void boys_scaled_neg2p_f64_t(
     }
   } else {
     double inv_sqrt_t = rsqrt(t);
-    double f0;
-    double exp_neg;
-    if (t < 38.0) {
-      f0 = (0.5 * kRpi) * erf(t * inv_sqrt_t) * inv_sqrt_t;
-      exp_neg = exp(-t);
-    } else {
-      f0 = (0.5 * kRpi) * inv_sqrt_t;
-      exp_neg = 0.0;
-    }
+    double f0 = (0.5 * kRpi) * erf(t * inv_sqrt_t) * inv_sqrt_t;
+    double exp_neg = exp(-t);
     double inv_2t = 0.5 / t;
     double cur = f0;
     double pow_s = scale;

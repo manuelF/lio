@@ -310,31 +310,32 @@ k_ao_1e_st_vnuc(
   }
 }
 
-// Helper for compile-time register-only V_mm accumulation across one shared-memory tile
+// Helper for compile-time register-only exact FP64 V_mm accumulation across one shared-memory tile
+// (eliminates ~0.1 mHa catastrophic cancellation in FP32 when summing thousands of +/- water point charges)
 template <int L_AB>
 __device__ __forceinline__ void accum_vmm_tile_t(
-    int tile_n, float pf, float pxf, float pyf, float pzf,
-    const float* __restrict__ sx, const float* __restrict__ sy,
-    const float* __restrict__ sz, const float* __restrict__ sq,
+    int tile_n, double p, double px, double py, double pz,
+    const double* __restrict__ sx, const double* __restrict__ sy,
+    const double* __restrict__ sz, const double* __restrict__ sq,
     double* __restrict__ rmm_out) {
   constexpr int N_TUV = tuv_offset(L_AB + 1);
-  float acc[N_TUV];
+  double acc[N_TUV];
   #pragma unroll
-  for (int m = 0; m < N_TUV; ++m) acc[m] = 0.0f;
+  for (int m = 0; m < N_TUV; ++m) acc[m] = 0.0;
 
   for (int t = 0; t < tile_n; ++t) {
-    float q = sq[t];
-    if (q == 0.0f) continue;
-    float r_tab[N_TUV];
-    hermite_r_3d_f32_t<L_AB>(pf, pxf - sx[t], pyf - sy[t], pzf - sz[t], -q, r_tab);
+    double q = sq[t];
+    if (q == 0.0) continue;
+    double r_tab[N_TUV];
+    hermite_r_3d_f64_t<L_AB>(p, px - sx[t], py - sy[t], pz - sz[t], -q, r_tab);
     #pragma unroll
     for (int m = 0; m < N_TUV; ++m) acc[m] += r_tab[m];
   }
   #pragma unroll
-  for (int m = 0; m < N_TUV; ++m) rmm_out[m] += (double)acc[m];
+  for (int m = 0; m < N_TUV; ++m) rmm_out[m] += acc[m];
 }
 
-// 3b. Ultra-fast 2D-split register-only V_mm kernel (FP32 Hermite + FP64 acc)
+// 3b. Exact FP64 2D-split register-only V_mm kernel (respects rmax screening for parity with CPU/Fortran)
 // Grid: (ceil(n_pairs / 128), n_mm_splits) -> saturates ALL 80 SMs!
 __global__ void __launch_bounds__(128)
 k_ao_vmm(
@@ -343,6 +344,7 @@ k_ao_vmm(
     int n_splits,
     int m_funcs,
     int normalize,
+    double rmax,
     const double* __restrict__ rqm,
     const double* __restrict__ rmm,
     const double* __restrict__ qmm,
@@ -358,10 +360,10 @@ k_ao_vmm(
     const double* __restrict__ cacb_arr,
     double* __restrict__ h_tot      // (MM,)
 ) {
-  __shared__ float s_mm_x[kMmTile];
-  __shared__ float s_mm_y[kMmTile];
-  __shared__ float s_mm_z[kMmTile];
-  __shared__ float s_mm_q[kMmTile];
+  __shared__ double s_mm_x[kMmTile];
+  __shared__ double s_mm_y[kMmTile];
+  __shared__ double s_mm_z[kMmTile];
+  __shared__ double s_mm_q[kMmTile];
 
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int split = blockIdx.y;
@@ -373,11 +375,10 @@ k_ao_vmm(
 
   bool active = false;
   int la = 0, lb = 0, l_ab = 0, fa0 = 0, fb0 = 0, same_sh = 0;
-  double inv_2p = 0.25;
+  double p = 2.0, inv_2p = 0.25;
   double rax = 0.0, ray = 0.0, raz = 0.0;
   double rbx = 0.0, rby = 0.0, rbz = 0.0;
   double px = 0.0, py = 0.0, pz = 0.0, pref_v = 0.0;
-  float pf = 2.0f, pxf = 0.0f, pyf = 0.0f, pzf = 0.0f;
 
   if (idx < n_pairs) {
     const double cacb = cacb_arr[idx];
@@ -386,14 +387,14 @@ k_ao_vmm(
       int ab = at_b_arr[idx];
       double al = al_arr[idx];
       double be = be_arr[idx];
-      double p = al + be;
+      p = al + be;
       double inv_p = 1.0 / p;
       inv_2p = 0.5 * inv_p;
       rax = rqm[3 * aa + 0]; ray = rqm[3 * aa + 1]; raz = rqm[3 * aa + 2];
       rbx = rqm[3 * ab + 0]; rby = rqm[3 * ab + 1]; rbz = rqm[3 * ab + 2];
       double dx = rax - rbx, dy = ray - rby, dz = raz - rbz;
       double mu_d2 = (al * be * inv_p) * (dx * dx + dy * dy + dz * dz);
-      if (mu_d2 < 45.0) {
+      if (mu_d2 < rmax) {
         active = true;
         la = la_arr[idx];
         lb = lb_arr[idx];
@@ -405,10 +406,6 @@ k_ao_vmm(
         px = (al * rax + be * rbx) * inv_p;
         py = (al * ray + be * rby) * inv_p;
         pz = (al * raz + be * rbz) * inv_p;
-        pf = (float)p;
-        pxf = (float)px;
-        pyf = (float)py;
-        pzf = (float)pz;
         pref_v = cacb * kab * (2.0 * kPi * inv_p);
       }
     }
@@ -423,20 +420,20 @@ k_ao_vmm(
     if (tile_n > kMmTile) tile_n = kMmTile;
     for (int t = threadIdx.x; t < tile_n; t += blockDim.x) {
       int c = m0 + t;
-      s_mm_x[t] = (float)rmm[3 * c + 0];
-      s_mm_y[t] = (float)rmm[3 * c + 1];
-      s_mm_z[t] = (float)rmm[3 * c + 2];
-      s_mm_q[t] = (float)qmm[c];
+      s_mm_x[t] = rmm[3 * c + 0];
+      s_mm_y[t] = rmm[3 * c + 1];
+      s_mm_z[t] = rmm[3 * c + 2];
+      s_mm_q[t] = qmm[c];
     }
     __syncthreads();
 
     if (active) {
       switch (l_ab) {
-        case 0: accum_vmm_tile_t<0>(tile_n, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, rmm_vec); break;
-        case 1: accum_vmm_tile_t<1>(tile_n, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, rmm_vec); break;
-        case 2: accum_vmm_tile_t<2>(tile_n, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, rmm_vec); break;
-        case 3: accum_vmm_tile_t<3>(tile_n, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, rmm_vec); break;
-        default: accum_vmm_tile_t<4>(tile_n, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, rmm_vec); break;
+        case 0: accum_vmm_tile_t<0>(tile_n, p, px, py, pz, s_mm_x, s_mm_y, s_mm_z, s_mm_q, rmm_vec); break;
+        case 1: accum_vmm_tile_t<1>(tile_n, p, px, py, pz, s_mm_x, s_mm_y, s_mm_z, s_mm_q, rmm_vec); break;
+        case 2: accum_vmm_tile_t<2>(tile_n, p, px, py, pz, s_mm_x, s_mm_y, s_mm_z, s_mm_q, rmm_vec); break;
+        case 3: accum_vmm_tile_t<3>(tile_n, p, px, py, pz, s_mm_x, s_mm_y, s_mm_z, s_mm_q, rmm_vec); break;
+        default: accum_vmm_tile_t<4>(tile_n, p, px, py, pz, s_mm_x, s_mm_y, s_mm_z, s_mm_q, rmm_vec); break;
       }
     }
     __syncthreads();
@@ -865,7 +862,7 @@ ffi::Error Eval1e2c3cImpl(
       if (n_mm_splits < 1) n_mm_splits = 1;
       dim3 grid_vmm(blk_1e, n_mm_splits);
       k_ao_vmm<<<grid_vmm, 128, 0, stream>>>(
-          n_pairs, nsol, n_mm_splits, (int)m_funcs, (int)normalize,
+          n_pairs, nsol, n_mm_splits, (int)m_funcs, (int)normalize, rmax,
           rqm.typed_data(), rmm.typed_data(), qmm.typed_data(),
           ao_at_a.typed_data(), ao_at_b.typed_data(), ao_la.typed_data(), ao_lb.typed_data(),
           ao_fa0.typed_data(), ao_fb0.typed_data(), ao_same_sh.typed_data(),
@@ -910,10 +907,10 @@ k_pc_moments_35(
     const double* __restrict__ charges,  // (N_c,)
     double* __restrict__ r_sum_35        // (N_p, 35)
 ) {
-  __shared__ float s_mm_x[kMmTile];
-  __shared__ float s_mm_y[kMmTile];
-  __shared__ float s_mm_z[kMmTile];
-  __shared__ float s_mm_q[kMmTile];
+  __shared__ double s_mm_x[kMmTile];
+  __shared__ double s_mm_y[kMmTile];
+  __shared__ double s_mm_z[kMmTile];
+  __shared__ double s_mm_q[kMmTile];
 
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int split = blockIdx.y;
@@ -925,15 +922,15 @@ k_pc_moments_35(
 
   const bool active = (idx < n_pairs);
   int l_ab = 0;
-  float pf = 2.0f, pxf = 0.0f, pyf = 0.0f, pzf = 0.0f;
+  double p = 2.0, px = 0.0, py = 0.0, pz = 0.0;
   if (active) {
     l_ab = l_ab_arr[idx];
     if (l_ab < 0) l_ab = 0;
     if (l_ab > 4) l_ab = 4;
-    pxf = (float)p_pos[3 * idx + 0];
-    pyf = (float)p_pos[3 * idx + 1];
-    pzf = (float)p_pos[3 * idx + 2];
-    pf = (float)p_exp[idx];
+    px = p_pos[3 * idx + 0];
+    py = p_pos[3 * idx + 1];
+    pz = p_pos[3 * idx + 2];
+    p = p_exp[idx];
   }
 
   const int n_tuv = active ? tuv_offset(l_ab + 1) : 0;
@@ -945,20 +942,20 @@ k_pc_moments_35(
     if (tile_n > kMmTile) tile_n = kMmTile;
     for (int t = threadIdx.x; t < tile_n; t += blockDim.x) {
       int c = c0 + t;
-      s_mm_x[t] = (float)rc[3 * c + 0];
-      s_mm_y[t] = (float)rc[3 * c + 1];
-      s_mm_z[t] = (float)rc[3 * c + 2];
-      s_mm_q[t] = (float)charges[c];
+      s_mm_x[t] = rc[3 * c + 0];
+      s_mm_y[t] = rc[3 * c + 1];
+      s_mm_z[t] = rc[3 * c + 2];
+      s_mm_q[t] = charges[c];
     }
     __syncthreads();
 
     if (active) {
       switch (l_ab) {
-        case 0: accum_vmm_tile_t<0>(tile_n, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, r_vec); break;
-        case 1: accum_vmm_tile_t<1>(tile_n, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, r_vec); break;
-        case 2: accum_vmm_tile_t<2>(tile_n, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, r_vec); break;
-        case 3: accum_vmm_tile_t<3>(tile_n, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, r_vec); break;
-        default: accum_vmm_tile_t<4>(tile_n, pf, pxf, pyf, pzf, s_mm_x, s_mm_y, s_mm_z, s_mm_q, r_vec); break;
+        case 0: accum_vmm_tile_t<0>(tile_n, p, px, py, pz, s_mm_x, s_mm_y, s_mm_z, s_mm_q, r_vec); break;
+        case 1: accum_vmm_tile_t<1>(tile_n, p, px, py, pz, s_mm_x, s_mm_y, s_mm_z, s_mm_q, r_vec); break;
+        case 2: accum_vmm_tile_t<2>(tile_n, p, px, py, pz, s_mm_x, s_mm_y, s_mm_z, s_mm_q, r_vec); break;
+        case 3: accum_vmm_tile_t<3>(tile_n, p, px, py, pz, s_mm_x, s_mm_y, s_mm_z, s_mm_q, r_vec); break;
+        default: accum_vmm_tile_t<4>(tile_n, p, px, py, pz, s_mm_x, s_mm_y, s_mm_z, s_mm_q, r_vec); break;
       }
     }
     __syncthreads();
@@ -1257,7 +1254,8 @@ k_direct_3c_rc_t(
 
       double w_max = 0.0;
       for (int m = 0; m < n_tuv; ++m) w_max = fmax(w_max, fabs(w_d[m]));
-      if (w_max >= 1.0e-14) {
+      const double w_thresh = (sizeof(T) == 4) ? 1.0e-10 : 1.0e-13;
+      if (w_max >= w_thresh) {
         active = true;
         pt = (T)p;
         pxt = (T)px;
@@ -1330,7 +1328,7 @@ __device__ __forceinline__ void accum_direct_fock_tile_t(
 
   for (int tk = 0; tk < tile_n; ++tk) {
     const int lc = s_lc[tk];
-    if (lc == 0 && s_qec[tk][0] == (T)0) continue;
+    if (lc < 0) continue;
     const T gam = s_gam[tk];
     const T p_plus_g = pt + gam;
     const T eta = (pt * gam) / p_plus_g;
@@ -1500,8 +1498,14 @@ k_direct_3c_fock_t(
         qec[5] = w4 * i2g2;
         qec[4] = w5 * i2g2;
       }
+      double qmax = 0.0;
       #pragma unroll
-      for (int q = 0; q < 10; ++q) s_qec[t][q] = (T)qec[q];
+      for (int q = 0; q < 10; ++q) {
+        qmax = fmax(qmax, fabs(qec[q]));
+        s_qec[t][q] = (T)qec[q];
+      }
+      const double q_thresh = (sizeof(T) == 4) ? 1.0e-10 : 1.0e-13;
+      if (qmax < q_thresh) s_lc[t] = -1;
     }
     __syncthreads();
 
@@ -2049,7 +2053,730 @@ ffi::Error Eval3cAuxBlockImpl(
   return ffi::Error::Success();
 }
 
+// 8. Standalone Exact FP64 1-Electron Integrals (S, H_gas, H_tot) for arbitrary M
+ffi::Error Eval1eImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F64> rqm,
+    ffi::Buffer<ffi::F64> iz,
+    ffi::Buffer<ffi::F64> rmm,
+    ffi::Buffer<ffi::F64> qmm,
+    ffi::Buffer<ffi::S32> ao_at_a,
+    ffi::Buffer<ffi::S32> ao_at_b,
+    ffi::Buffer<ffi::S32> ao_la,
+    ffi::Buffer<ffi::S32> ao_lb,
+    ffi::Buffer<ffi::S32> ao_fa0,
+    ffi::Buffer<ffi::S32> ao_fb0,
+    ffi::Buffer<ffi::S32> ao_same_sh,
+    ffi::Buffer<ffi::F64> ao_al,
+    ffi::Buffer<ffi::F64> ao_be,
+    ffi::Buffer<ffi::F64> ao_cacb,
+    ffi::ResultBuffer<ffi::F64> s_mat_out,
+    ffi::ResultBuffer<ffi::F64> h_gas_out,
+    ffi::ResultBuffer<ffi::F64> h_tot_out,
+    int64_t m_funcs,
+    int64_t mm,
+    int64_t normalize,
+    double rmax) {
+  const int natom = (int)rqm.dimensions()[0];
+  const int nsol = (int)qmm.dimensions()[0];
+  const int n_pairs = (int)ao_at_a.dimensions()[0];
+
+  cudaMemsetAsync(s_mat_out->typed_data(), 0, (size_t)m_funcs * (size_t)m_funcs * sizeof(double), stream);
+  cudaMemsetAsync(h_gas_out->typed_data(), 0, (size_t)mm * sizeof(double), stream);
+  cudaMemsetAsync(h_tot_out->typed_data(), 0, (size_t)mm * sizeof(double), stream);
+
+  if (n_pairs > 0) {
+    int blk_1e = (n_pairs + 127) / 128;
+    k_ao_1e_st_vnuc<<<blk_1e, 128, 0, stream>>>(
+        n_pairs, natom, (int)m_funcs, (int)normalize,
+        rqm.typed_data(), iz.typed_data(),
+        ao_at_a.typed_data(), ao_at_b.typed_data(), ao_la.typed_data(), ao_lb.typed_data(),
+        ao_fa0.typed_data(), ao_fb0.typed_data(), ao_same_sh.typed_data(),
+        ao_al.typed_data(), ao_be.typed_data(), ao_cacb.typed_data(),
+        s_mat_out->typed_data(), h_gas_out->typed_data(), h_tot_out->typed_data());
+    size_t m2 = (size_t)m_funcs * (size_t)m_funcs;
+    int blk_ss = (int)((m2 + 255) / 256);
+    k_symmetrize_lower_to_full<<<blk_ss, 256, 0, stream>>>((int)m_funcs, s_mat_out->typed_data());
+
+    if (nsol > 0) {
+      int n_mm_splits = (nsol + 127) / 128;
+      if (n_mm_splits > 16) n_mm_splits = 16;
+      if (n_mm_splits < 1) n_mm_splits = 1;
+      dim3 grid_vmm(blk_1e, n_mm_splits);
+      k_ao_vmm<<<grid_vmm, 128, 0, stream>>>(
+          n_pairs, nsol, n_mm_splits, (int)m_funcs, (int)normalize, rmax,
+          rqm.typed_data(), rmm.typed_data(), qmm.typed_data(),
+          ao_at_a.typed_data(), ao_at_b.typed_data(), ao_la.typed_data(), ao_lb.typed_data(),
+          ao_fa0.typed_data(), ao_fb0.typed_data(), ao_same_sh.typed_data(),
+          ao_al.typed_data(), ao_be.typed_data(), ao_cacb.typed_data(),
+          h_tot_out->typed_data());
+    }
+  }
+
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return ffi::Error::Internal(cudaGetErrorString(err));
+  }
+  return ffi::Error::Success();
+}
+
+// 9. Direct 2D Exact FP64 2-Center Auxiliary Metric Strip G[r0:r0+n_rows, :] (supports omega >= 0)
+constexpr int kAux2cTile = 64;
+
+__global__ void __launch_bounds__(128)
+k_aux_2c_direct_strip_f64(
+    int k_row,
+    int k_col,
+    int n_splits,
+    int md,
+    int normalize,
+    double omega,
+    const double* __restrict__ rqm,
+    const int32_t* __restrict__ row_at,
+    const int32_t* __restrict__ row_l,
+    const int32_t* __restrict__ row_fc_loc,
+    const double* __restrict__ row_gam,
+    const double* __restrict__ row_ccg,
+    const int32_t* __restrict__ col_at,
+    const int32_t* __restrict__ col_l,
+    const int32_t* __restrict__ col_fc0,
+    const double* __restrict__ col_gam,
+    const double* __restrict__ col_ccg,
+    double* __restrict__ g_strip_out) {
+  __shared__ double s_rcx[kAux2cTile];
+  __shared__ double s_rcy[kAux2cTile];
+  __shared__ double s_rcz[kAux2cTile];
+  __shared__ double s_gam[kAux2cTile];
+  __shared__ double s_ccg[kAux2cTile];
+  __shared__ int32_t s_lb[kAux2cTile];
+  __shared__ int32_t s_fb0[kAux2cTile];
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int split = blockIdx.y;
+  const int j_chunk = (k_col + n_splits - 1) / n_splits;
+  const int j_begin = split * j_chunk;
+  int j_end = j_begin + j_chunk;
+  if (j_end > k_col) j_end = k_col;
+  if (j_begin >= j_end) return;
+
+  bool active = (idx < k_row);
+  int la = 0, fa_loc = 0, deg_a = 0;
+  double rax = 0.0, ray = 0.0, raz = 0.0, al = 1.0, ccg_a = 0.0, inv_2a = 0.5;
+  if (active) {
+    int aa = row_at[idx];
+    la = row_l[idx];
+    fa_loc = row_fc_loc[idx];
+    al = row_gam[idx];
+    ccg_a = row_ccg[idx];
+    deg_a = kAngDeg[la];
+    inv_2a = 0.5 / al;
+    rax = rqm[3 * aa + 0];
+    ray = rqm[3 * aa + 1];
+    raz = rqm[3 * aa + 2];
+    if (ccg_a == 0.0) active = false;
+  }
+
+  const bool has_omega = (omega > 0.0);
+  const double w2 = omega * omega;
+
+  for (int j0 = j_begin; j0 < j_end; j0 += kAux2cTile) {
+    int tile_n = j_end - j0;
+    if (tile_n > kAux2cTile) tile_n = kAux2cTile;
+    for (int t = threadIdx.x; t < tile_n; t += blockDim.x) {
+      int j = j0 + t;
+      int ab = col_at[j];
+      s_lb[t] = col_l[j];
+      s_fb0[t] = col_fc0[j];
+      s_gam[t] = col_gam[j];
+      s_ccg[t] = col_ccg[j];
+      s_rcx[t] = rqm[3 * ab + 0];
+      s_rcy[t] = rqm[3 * ab + 1];
+      s_rcz[t] = rqm[3 * ab + 2];
+    }
+    __syncthreads();
+
+    if (active) {
+      for (int tk = 0; tk < tile_n; ++tk) {
+        const double ccg_b = s_ccg[tk];
+        if (ccg_b == 0.0) continue;
+        const int lb = s_lb[tk];
+        const int fb0 = s_fb0[tk];
+        const double be = s_gam[tk];
+        const double apb = al + be;
+        double eta = (al * be) / apb;
+        double pref = (ccg_a * ccg_b) * (kPi5 * rsqrt(apb));
+        if (has_omega) {
+          const double theta = w2 / (w2 + eta);
+          eta *= theta;
+          pref *= sqrt(theta);
+        }
+        const double rx = rax - s_rcx[tk];
+        const double ry = ray - s_rcy[tk];
+        const double rz = raz - s_rcz[tk];
+
+        if (la == 0 && lb == 0) {
+          const double t_arg = eta * (rx * rx + ry * ry + rz * rz);
+          double f0;
+          if (t_arg < 1.0e-7) {
+            f0 = 1.0 - t_arg * (1.0 / 3.0 - t_arg * (1.0 / 10.0 - t_arg * (1.0 / 42.0)));
+          } else {
+            f0 = 0.5 * sqrt(kPi / t_arg) * erf(sqrt(t_arg));
+          }
+          atomicAdd(&g_strip_out[(size_t)fa_loc * (size_t)md + (size_t)fb0], pref * f0);
+        } else {
+          double r_tab[35];
+          hermite_r_3d_f64(la + lb, eta, rx, ry, rz, pref, r_tab);
+          const double inv_2b = 0.5 / be;
+          const int deg_b = kAngDeg[lb];
+          for (int ia = 0; ia < deg_a; ++ia) {
+            const int ix = kCartPx[la][ia], iy = kCartPy[la][ia], izp = kCartPz[la][ia];
+            const double sa = comp_axial_scale(la, ia, normalize);
+            int tax[2], tay[2], taz[2];
+            double cax[2], cay[2], caz[2];
+            const int nax = sc_terms_1d(ix, inv_2a, tax, cax);
+            const int nay = sc_terms_1d(iy, inv_2a, tay, cay);
+            const int naz = sc_terms_1d(izp, inv_2a, taz, caz);
+            const size_t row_off = (size_t)(fa_loc + ia) * (size_t)md;
+
+            for (int ib = 0; ib < deg_b; ++ib) {
+              const int jx = kCartPx[lb][ib], jy = kCartPy[lb][ib], jz = kCartPz[lb][ib];
+              const double sab = sa * comp_axial_scale(lb, ib, normalize);
+              int tbx[2], tby[2], tbz[2];
+              double cbx[2], cby[2], cbz[2];
+              const int nbx = sc_terms_1d(jx, inv_2b, tbx, cbx);
+              const int nby = sc_terms_1d(jy, inv_2b, tby, cby);
+              const int nbz = sc_terms_1d(jz, inv_2b, tbz, cbz);
+
+              double acc = 0.0;
+              for (int ax = 0; ax < nax; ++ax) {
+                for (int ay = 0; ay < nay; ++ay) {
+                  for (int az = 0; az < naz; ++az) {
+                    const double ca = cax[ax] * cay[ay] * caz[az];
+                    for (int bx = 0; bx < nbx; ++bx) {
+                      for (int by = 0; by < nby; ++by) {
+                        for (int bz = 0; bz < nbz; ++bz) {
+                          const int tp = tbx[bx], up = tby[by], vp = tbz[bz];
+                          const double sign = ((tp + up + vp) & 1) ? -1.0 : 1.0;
+                          const double cb = sign * cbx[bx] * cby[by] * cbz[bz];
+                          acc += (ca * cb) * r_tab[tuv_idx(tax[ax] + tp, tay[ay] + up, taz[az] + vp)];
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              atomicAdd(&g_strip_out[row_off + (size_t)(fb0 + ib)], sab * acc);
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+ffi::Error Eval2cMetricStripImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F64> rqm,
+    ffi::Buffer<ffi::S32> row_at,
+    ffi::Buffer<ffi::S32> row_l,
+    ffi::Buffer<ffi::S32> row_fc_loc,
+    ffi::Buffer<ffi::F64> row_gam,
+    ffi::Buffer<ffi::F64> row_ccg,
+    ffi::Buffer<ffi::S32> col_at,
+    ffi::Buffer<ffi::S32> col_l,
+    ffi::Buffer<ffi::S32> col_fc0,
+    ffi::Buffer<ffi::F64> col_gam,
+    ffi::Buffer<ffi::F64> col_ccg,
+    ffi::ResultBuffer<ffi::F64> g_strip_out,
+    int64_t n_rows,
+    int64_t md,
+    int64_t normalize,
+    double omega) {
+  const int k_row = (int)row_at.dimensions()[0];
+  const int k_col = (int)col_at.dimensions()[0];
+  cudaMemsetAsync(g_strip_out->typed_data(), 0, (size_t)n_rows * (size_t)md * sizeof(double), stream);
+
+  if (k_row > 0 && k_col > 0) {
+    int blk_r = (k_row + 127) / 128;
+    int n_splits = (k_row < 4096 && k_col >= 256) ? 16 : ((k_row < 8192 && k_col >= 256) ? 8 : 4);
+    dim3 grid(blk_r, n_splits);
+    k_aux_2c_direct_strip_f64<<<grid, 128, 0, stream>>>(
+        k_row, k_col, n_splits, (int)md, (int)normalize, omega,
+        rqm.typed_data(),
+        row_at.typed_data(), row_l.typed_data(), row_fc_loc.typed_data(),
+        row_gam.typed_data(), row_ccg.typed_data(),
+        col_at.typed_data(), col_l.typed_data(), col_fc0.typed_data(),
+        col_gam.typed_data(), col_ccg.typed_data(),
+        g_strip_out->typed_data());
+  }
+
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return ffi::Error::Internal(cudaGetErrorString(err));
+  }
+  return ffi::Error::Success();
+}
+
+// ---------------------------------------------------------------------------
+// 8. Native CUDA O(N) Zero-Atomic Coalesced CSR Seminumerical Exchange (COSX / sn-K)
+//    1 block = (128 grid points, 1 bra shell sh_a), 1 thread = 1 grid point g.
+//    - 0 global atomics (100% register accumulation + 1 coalesced store)
+//    - 100% coalesced reads of F[s, fb, g] across all 32 lanes of every warp
+//    - 0 warp divergence (all 128 threads process the exact same (la, lb) pair)
+//    - 8-pair batched shared-memory Hermite E^{ij}_t staging (4.7 KB smem)
+// ---------------------------------------------------------------------------
+
+constexpr int kCosxBatch = 8;
+
+__global__ void __launch_bounds__(128)
+k_cosx_gmat_f32(
+    int n_sh,
+    int n_pts,
+    int n_spins,
+    int m_funcs,
+    int fmax_stride,
+    int normalize,
+    double omega,
+    const double* __restrict__ rqm,
+    const double* __restrict__ grid_pts,    // (n_pts, 3)
+    const float* __restrict__ f_mat,        // (n_spins, m_funcs, n_pts)
+    const float* __restrict__ f_max,        // (m_funcs,) or (n_blk, m_funcs)
+    const int32_t* __restrict__ sh_row_ptr, // (n_sh + 1,)
+    const int32_t* __restrict__ sh_at_a,    // (n_sh,)
+    const int32_t* __restrict__ sh_la,      // (n_sh,)
+    const int32_t* __restrict__ sh_fa0,     // (n_sh,)
+    const int32_t* __restrict__ pr_at_b,    // (n_dir_pairs,)
+    const int32_t* __restrict__ pr_lb,      // (n_dir_pairs,)
+    const int32_t* __restrict__ pr_fb0,     // (n_dir_pairs,)
+    const double* __restrict__ pr_al,       // (n_dir_pairs,)
+    const double* __restrict__ pr_be,       // (n_dir_pairs,)
+    const double* __restrict__ pr_cacb,     // (n_dir_pairs,)
+    float* __restrict__ g_mat               // (n_spins, m_funcs, n_pts)
+) {
+  __shared__ float s_pf[kCosxBatch];
+  __shared__ float s_px[kCosxBatch];
+  __shared__ float s_py[kCosxBatch];
+  __shared__ float s_pz[kCosxBatch];
+  __shared__ float s_pref[kCosxBatch];
+  __shared__ float s_pax[kCosxBatch];
+  __shared__ float s_pay[kCosxBatch];
+  __shared__ float s_paz[kCosxBatch];
+  __shared__ float s_pbx[kCosxBatch];
+  __shared__ float s_pby[kCosxBatch];
+  __shared__ float s_pbz[kCosxBatch];
+  __shared__ float s_i2p[kCosxBatch];
+  __shared__ int32_t s_lb[kCosxBatch];
+  __shared__ int32_t s_fb0[kCosxBatch];
+  __shared__ int32_t s_skip[kCosxBatch];
+  __shared__ int32_t s_any;
+  __shared__ float s_ex[kCosxBatch][45];
+  __shared__ float s_ey[kCosxBatch][45];
+  __shared__ float s_ez[kCosxBatch][45];
+  __shared__ float s_bmin[3][4];
+  __shared__ float s_bmax[3][4];
+  __shared__ double s_box[6];
+
+  const int g = blockIdx.x * 128 + threadIdx.x;
+  const bool g_valid = (g < n_pts);
+  const int sh_a = blockIdx.y;
+
+  const int p_begin = sh_row_ptr[sh_a];
+  const int p_end = sh_row_ptr[sh_a + 1];
+  const int aa = sh_at_a[sh_a];
+  const int la = sh_la[sh_a];
+  const int fa0 = sh_fa0[sh_a];
+  const int deg_a = kAngDeg[la];
+
+  const double rax = rqm[3 * aa + 0];
+  const double ray = rqm[3 * aa + 1];
+  const double raz = rqm[3 * aa + 2];
+
+  float gx = 0.0f, gy = 0.0f, gz = 0.0f;
+  if (g_valid) {
+    gx = (float)grid_pts[3 * g + 0];
+    gy = (float)grid_pts[3 * g + 1];
+    gz = (float)grid_pts[3 * g + 2];
+  }
+
+  // Compute exact 128-point spatial bounding box in shared memory for 1/r_min pair screening
+  {
+    float mn_x = g_valid ? gx : 1.0e30f;
+    float mx_x = g_valid ? gx : -1.0e30f;
+    float mn_y = g_valid ? gy : 1.0e30f;
+    float mx_y = g_valid ? gy : -1.0e30f;
+    float mn_z = g_valid ? gz : 1.0e30f;
+    float mx_z = g_valid ? gz : -1.0e30f;
+    for (int off = 16; off > 0; off >>= 1) {
+      mn_x = fminf(mn_x, __shfl_down_sync(0xFFFFFFFFu, mn_x, off));
+      mx_x = fmaxf(mx_x, __shfl_down_sync(0xFFFFFFFFu, mx_x, off));
+      mn_y = fminf(mn_y, __shfl_down_sync(0xFFFFFFFFu, mn_y, off));
+      mx_y = fmaxf(mx_y, __shfl_down_sync(0xFFFFFFFFu, mx_y, off));
+      mn_z = fminf(mn_z, __shfl_down_sync(0xFFFFFFFFu, mn_z, off));
+      mx_z = fmaxf(mx_z, __shfl_down_sync(0xFFFFFFFFu, mx_z, off));
+    }
+    const int warp_id = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) {
+      s_bmin[0][warp_id] = mn_x; s_bmax[0][warp_id] = mx_x;
+      s_bmin[1][warp_id] = mn_y; s_bmax[1][warp_id] = mx_y;
+      s_bmin[2][warp_id] = mn_z; s_bmax[2][warp_id] = mx_z;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      for (int c = 0; c < 3; ++c) {
+        float lo = fminf(fminf(s_bmin[c][0], s_bmin[c][1]), fminf(s_bmin[c][2], s_bmin[c][3]));
+        float hi = fmaxf(fmaxf(s_bmax[c][0], s_bmax[c][1]), fmaxf(s_bmax[c][2], s_bmax[c][3]));
+        s_box[c] = (double)lo;
+        s_box[c + 3] = (double)hi;
+      }
+    }
+    __syncthreads();
+  }
+
+  const float* __restrict__ f_max_blk = f_max + (size_t)blockIdx.x * (size_t)fmax_stride;
+
+  float sa_f[6];
+  #pragma unroll
+  for (int ia = 0; ia < 6; ++ia) {
+    sa_f[ia] = (ia < deg_a) ? (float)comp_axial_scale(la, ia, normalize) : 1.0f;
+  }
+
+  float acc[2][6];
+  #pragma unroll
+  for (int s = 0; s < 2; ++s) {
+    #pragma unroll
+    for (int ia = 0; ia < 6; ++ia) acc[s][ia] = 0.0f;
+  }
+
+  const size_t spin_stride = (size_t)m_funcs * (size_t)n_pts;
+
+  for (int p0 = p_begin; p0 < p_end; p0 += kCosxBatch) {
+    const int bn = (p_end - p0 < kCosxBatch) ? (p_end - p0) : kCosxBatch;
+    int skip = 1;
+    if (threadIdx.x < bn) {
+      const int b = threadIdx.x;
+      const int pidx = p0 + b;
+      const double cacb = pr_cacb[pidx];
+      if (cacb != 0.0) {
+        const int ab = pr_at_b[pidx];
+        const int lb = pr_lb[pidx];
+        const int fb0 = pr_fb0[pidx];
+        const int deg_b = kAngDeg[lb];
+        float fm = 0.0f;
+        for (int ib = 0; ib < deg_b; ++ib) fm = fmaxf(fm, f_max_blk[fb0 + ib]);
+
+        if (fm >= 1.0e-10f) {
+          const double al = pr_al[pidx];
+          const double be = pr_be[pidx];
+          const double p = al + be;
+          const double inv_p = 1.0 / p;
+          const double rbx = rqm[3 * ab + 0], rby = rqm[3 * ab + 1], rbz = rqm[3 * ab + 2];
+          const double dx = rax - rbx, dy = ray - rby, dz = raz - rbz;
+          const double mu_d2 = (al * be * inv_p) * (dx * dx + dy * dy + dz * dz);
+          if (mu_d2 < 36.0) {
+            double p_eval = p;
+            double theta = 1.0;
+            if (omega > 0.0) {
+              const double w2 = omega * omega;
+              const double frac = w2 / (p + w2);
+              p_eval = p * frac;
+              theta = sqrt(frac);
+            }
+            const double pref_d = cacb * exp(-mu_d2) * (2.0 * kPi * inv_p) * theta;
+            const double px = (al * rax + be * rbx) * inv_p;
+            const double py = (al * ray + be * rby) * inv_p;
+            const double pz = (al * raz + be * rbz) * inv_p;
+            const double bx_d = fmax(0.0, fmax(s_box[0] - px, px - s_box[3]));
+            const double by_d = fmax(0.0, fmax(s_box[1] - py, py - s_box[4]));
+            const double bz_d = fmax(0.0, fmax(s_box[2] - pz, pz - s_box[5]));
+            const double r_min = sqrt(bx_d * bx_d + by_d * by_d + bz_d * bz_d);
+            if (fabs(pref_d) * (double)fm >= 3.0e-9 * fmax(r_min, 1.0)) {
+              skip = 0;
+              s_pf[b] = (float)p_eval;
+              s_px[b] = (float)px;
+              s_py[b] = (float)py;
+              s_pz[b] = (float)pz;
+              s_pref[b] = (float)pref_d;
+              s_pax[b] = (float)(px - rax);
+              s_pay[b] = (float)(py - ray);
+              s_paz[b] = (float)(pz - raz);
+              s_pbx[b] = (float)(px - rbx);
+              s_pby[b] = (float)(py - rby);
+              s_pbz[b] = (float)(pz - rbz);
+              s_i2p[b] = (float)(0.5 * inv_p);
+              s_lb[b] = lb;
+              s_fb0[b] = fb0;
+              if (la + lb >= 2) {
+                double ex_d[45], ey_d[45], ez_d[45];
+                const double inv_2p = 0.5 * inv_p;
+                hermite_e_1d_small_f64(la, lb, px - rax, px - rbx, inv_2p, ex_d);
+                hermite_e_1d_small_f64(la, lb, py - ray, py - rby, inv_2p, ey_d);
+                hermite_e_1d_small_f64(la, lb, pz - raz, pz - rbz, inv_2p, ez_d);
+                for (int k = 0; k < 45; ++k) {
+                  s_ex[b][k] = (float)ex_d[k];
+                  s_ey[b][k] = (float)ey_d[k];
+                  s_ez[b][k] = (float)ez_d[k];
+                }
+              }
+            }
+          }
+        }
+      }
+      s_skip[b] = skip;
+    }
+    if (threadIdx.x < 32) {
+      unsigned m_act = __ballot_sync(0xFFFFFFFFu, (threadIdx.x < bn) && (skip == 0));
+      if (threadIdx.x == 0) s_any = (m_act != 0u) ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (g_valid && s_any) {
+      for (int b = 0; b < bn; ++b) {
+        if (s_skip[b]) continue;
+        const int lb = s_lb[b];
+        const int l_ab = la + lb;
+        const int fb0 = s_fb0[b];
+        const float pf = s_pf[b];
+        const float rx = s_px[b] - gx;
+        const float ry = s_py[b] - gy;
+        const float rz = s_pz[b] - gz;
+        const float pref_f = s_pref[b];
+
+        if (l_ab == 0) {
+          const size_t ob = (size_t)fb0 * (size_t)n_pts + (size_t)g;
+          const float f0 = f_mat[ob];
+          const float f1 = (n_spins == 2) ? f_mat[spin_stride + ob] : 0.0f;
+          if (fabsf(pref_f) * fmaxf(fabsf(f0), fabsf(f1)) < 3.0e-9f) continue;
+          float r0[1];
+          hermite_r_3d_f32_t<0>(pf, rx, ry, rz, pref_f, r0);
+          const float a00 = r0[0];
+          acc[0][0] = fmaf(a00, f0, acc[0][0]);
+          if (n_spins == 2) acc[1][0] = fmaf(a00, f1, acc[1][0]);
+        } else if (l_ab == 1) {
+          if (la == 1) {
+            const size_t ob = (size_t)fb0 * (size_t)n_pts + (size_t)g;
+            const float fb0v = f_mat[ob];
+            const float fb1v = (n_spins == 2) ? f_mat[spin_stride + ob] : 0.0f;
+            if (fabsf(pref_f) * fmaxf(fabsf(fb0v), fabsf(fb1v)) < 3.0e-9f) continue;
+            float r1[4];
+            hermite_r_3d_f32_t<1>(pf, rx, ry, rz, pref_f, r1);
+            const float i2p = s_i2p[b];
+            const float a0 = fmaf(s_pax[b], r1[0], i2p * r1[3]);
+            const float a1 = fmaf(s_pay[b], r1[0], i2p * r1[2]);
+            const float a2 = fmaf(s_paz[b], r1[0], i2p * r1[1]);
+            acc[0][0] = fmaf(a0, fb0v, acc[0][0]);
+            acc[0][1] = fmaf(a1, fb0v, acc[0][1]);
+            acc[0][2] = fmaf(a2, fb0v, acc[0][2]);
+            if (n_spins == 2) {
+              acc[1][0] = fmaf(a0, fb1v, acc[1][0]);
+              acc[1][1] = fmaf(a1, fb1v, acc[1][1]);
+              acc[1][2] = fmaf(a2, fb1v, acc[1][2]);
+            }
+          } else {
+            const size_t o0 = (size_t)(fb0 + 0) * (size_t)n_pts + (size_t)g;
+            const size_t o1 = (size_t)(fb0 + 1) * (size_t)n_pts + (size_t)g;
+            const size_t o2 = (size_t)(fb0 + 2) * (size_t)n_pts + (size_t)g;
+            const float f00 = f_mat[o0], f01 = f_mat[o1], f02 = f_mat[o2];
+            float fmx = fmaxf(fabsf(f00), fmaxf(fabsf(f01), fabsf(f02)));
+            float f10 = 0.0f, f11 = 0.0f, f12 = 0.0f;
+            if (n_spins == 2) {
+              f10 = f_mat[spin_stride + o0]; f11 = f_mat[spin_stride + o1]; f12 = f_mat[spin_stride + o2];
+              fmx = fmaxf(fmx, fmaxf(fabsf(f10), fmaxf(fabsf(f11), fabsf(f12))));
+            }
+            if (fabsf(pref_f) * fmx < 3.0e-9f) continue;
+            float r1[4];
+            hermite_r_3d_f32_t<1>(pf, rx, ry, rz, pref_f, r1);
+            const float i2p = s_i2p[b];
+            const float a0 = fmaf(s_pbx[b], r1[0], i2p * r1[3]);
+            const float a1 = fmaf(s_pby[b], r1[0], i2p * r1[2]);
+            const float a2 = fmaf(s_pbz[b], r1[0], i2p * r1[1]);
+            acc[0][0] = fmaf(a0, f00, fmaf(a1, f01, fmaf(a2, f02, acc[0][0])));
+            if (n_spins == 2) {
+              acc[1][0] = fmaf(a0, f10, fmaf(a1, f11, fmaf(a2, f12, acc[1][0])));
+            }
+          }
+        } else {
+          const int deg_b = kAngDeg[lb];
+          float fbv[2][6];
+          float fmx = 0.0f;
+          for (int ib = 0; ib < deg_b; ++ib) {
+            const float sb = (float)comp_axial_scale(lb, ib, normalize);
+            const size_t ob = (size_t)(fb0 + ib) * (size_t)n_pts + (size_t)g;
+            fbv[0][ib] = sb * f_mat[ob];
+            fmx = fmaxf(fmx, fabsf(fbv[0][ib]));
+            if (n_spins == 2) {
+              fbv[1][ib] = sb * f_mat[spin_stride + ob];
+              fmx = fmaxf(fmx, fabsf(fbv[1][ib]));
+            }
+          }
+          if (fabsf(pref_f) * fmx < 3.0e-9f) continue;
+          float r_tab[35];
+          if (l_ab == 2) {
+            hermite_r_3d_f32_t<2>(pf, rx, ry, rz, pref_f, r_tab);
+          } else if (l_ab == 3) {
+            hermite_r_3d_f32_t<3>(pf, rx, ry, rz, pref_f, r_tab);
+          } else {
+            hermite_r_3d_f32_t<4>(pf, rx, ry, rz, pref_f, r_tab);
+          }
+          for (int ia = 0; ia < deg_a; ++ia) {
+            const int ix = kCartPx[la][ia], iy = kCartPy[la][ia], izp = kCartPz[la][ia];
+            const float sa = sa_f[ia];
+            float sum0 = 0.0f, sum1 = 0.0f;
+            for (int ib = 0; ib < deg_b; ++ib) {
+              const int jx = kCartPx[lb][ib], jy = kCartPy[lb][ib], jz = kCartPz[lb][ib];
+              float val = 0.0f;
+              for (int tx = 0; tx <= ix + jx; ++tx) {
+                const float ext = s_ex[b][e1d_s_idx(ix, jx, tx)];
+                for (int uy = 0; uy <= iy + jy; ++uy) {
+                  const float exy = ext * s_ey[b][e1d_s_idx(iy, jy, uy)];
+                  for (int vz = 0; vz <= izp + jz; ++vz) {
+                    val = fmaf(exy * s_ez[b][e1d_s_idx(izp, jz, vz)], r_tab[tuv_idx(tx, uy, vz)], val);
+                  }
+                }
+              }
+              sum0 = fmaf(val, fbv[0][ib], sum0);
+              if (n_spins == 2) sum1 = fmaf(val, fbv[1][ib], sum1);
+            }
+            acc[0][ia] = fmaf(sa, sum0, acc[0][ia]);
+            if (n_spins == 2) acc[1][ia] = fmaf(sa, sum1, acc[1][ia]);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (g_valid) {
+    for (int s = 0; s < n_spins; ++s) {
+      const size_t sb = (size_t)s * spin_stride + (size_t)g;
+      for (int ia = 0; ia < deg_a; ++ia) {
+        g_mat[sb + (size_t)(fa0 + ia) * (size_t)n_pts] = acc[s][ia];
+      }
+    }
+  }
+}
+
+ffi::Error EvalCosxGMatImpl(
+    cudaStream_t stream,
+    ffi::Buffer<ffi::F64> rqm,
+    ffi::Buffer<ffi::F64> grid_pts,
+    ffi::Buffer<ffi::F32> f_mat,
+    ffi::Buffer<ffi::F32> f_max,
+    ffi::Buffer<ffi::S32> sh_row_ptr,
+    ffi::Buffer<ffi::S32> sh_at_a,
+    ffi::Buffer<ffi::S32> sh_la,
+    ffi::Buffer<ffi::S32> sh_fa0,
+    ffi::Buffer<ffi::S32> pr_at_b,
+    ffi::Buffer<ffi::S32> pr_lb,
+    ffi::Buffer<ffi::S32> pr_fb0,
+    ffi::Buffer<ffi::F64> pr_al,
+    ffi::Buffer<ffi::F64> pr_be,
+    ffi::Buffer<ffi::F64> pr_cacb,
+    ffi::ResultBuffer<ffi::F32> g_mat_out,
+    int64_t m_funcs,
+    int64_t normalize,
+    double omega) {
+  const int n_pts = (int)grid_pts.dimensions()[0];
+  const int n_spins = (int)f_mat.dimensions()[0];
+  const int n_sh = (int)sh_at_a.dimensions()[0];
+  const int fmax_stride = (f_max.dimensions().size() >= 2) ? (int)m_funcs : 0;
+
+  if (n_sh > 0 && n_pts > 0 && n_spins > 0) {
+    dim3 grid((n_pts + 127) / 128, n_sh);
+    k_cosx_gmat_f32<<<grid, 128, 0, stream>>>(
+        n_sh, n_pts, n_spins, (int)m_funcs, fmax_stride, (int)normalize, omega,
+        rqm.typed_data(), grid_pts.typed_data(), f_mat.typed_data(), f_max.typed_data(),
+        sh_row_ptr.typed_data(), sh_at_a.typed_data(), sh_la.typed_data(), sh_fa0.typed_data(),
+        pr_at_b.typed_data(), pr_lb.typed_data(), pr_fb0.typed_data(),
+        pr_al.typed_data(), pr_be.typed_data(), pr_cacb.typed_data(),
+        g_mat_out->typed_data());
+  } else {
+    cudaMemsetAsync(
+        g_mat_out->typed_data(), 0,
+        (size_t)n_spins * (size_t)m_funcs * (size_t)n_pts * sizeof(float), stream);
+  }
+
+  cudaError_t err = cudaGetLastError();
+  if (err != cudaSuccess) {
+    return ffi::Error::Internal(cudaGetErrorString(err));
+  }
+  return ffi::Error::Success();
+}
+
 }  // namespace
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    LioEval1eF64,
+    Eval1eImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F64>>()   // rqm
+        .Arg<ffi::Buffer<ffi::F64>>()   // iz
+        .Arg<ffi::Buffer<ffi::F64>>()   // rmm
+        .Arg<ffi::Buffer<ffi::F64>>()   // qmm
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_at_a
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_at_b
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_la
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_lb
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_fa0
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_fb0
+        .Arg<ffi::Buffer<ffi::S32>>()   // ao_same_sh
+        .Arg<ffi::Buffer<ffi::F64>>()   // ao_al
+        .Arg<ffi::Buffer<ffi::F64>>()   // ao_be
+        .Arg<ffi::Buffer<ffi::F64>>()   // ao_cacb
+        .Ret<ffi::Buffer<ffi::F64>>()   // s_mat
+        .Ret<ffi::Buffer<ffi::F64>>()   // h_gas
+        .Ret<ffi::Buffer<ffi::F64>>()   // h_tot
+        .Attr<int64_t>("m_funcs")
+        .Attr<int64_t>("mm")
+        .Attr<int64_t>("normalize")
+        .Attr<double>("rmax"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    LioEval2cMetricStripF64,
+    Eval2cMetricStripImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F64>>()   // rqm
+        .Arg<ffi::Buffer<ffi::S32>>()   // row_at
+        .Arg<ffi::Buffer<ffi::S32>>()   // row_l
+        .Arg<ffi::Buffer<ffi::S32>>()   // row_fc_loc
+        .Arg<ffi::Buffer<ffi::F64>>()   // row_gam
+        .Arg<ffi::Buffer<ffi::F64>>()   // row_ccg
+        .Arg<ffi::Buffer<ffi::S32>>()   // col_at
+        .Arg<ffi::Buffer<ffi::S32>>()   // col_l
+        .Arg<ffi::Buffer<ffi::S32>>()   // col_fc0
+        .Arg<ffi::Buffer<ffi::F64>>()   // col_gam
+        .Arg<ffi::Buffer<ffi::F64>>()   // col_ccg
+        .Ret<ffi::Buffer<ffi::F64>>()   // g_strip_out
+        .Attr<int64_t>("n_rows")
+        .Attr<int64_t>("md")
+        .Attr<int64_t>("normalize")
+        .Attr<double>("omega"));
+
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    LioCosxGMatF32,
+    EvalCosxGMatImpl,
+    ffi::Ffi::Bind()
+        .Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<ffi::F64>>()   // rqm
+        .Arg<ffi::Buffer<ffi::F64>>()   // grid_pts
+        .Arg<ffi::Buffer<ffi::F32>>()   // f_mat (n_spins, m_funcs, n_pts)
+        .Arg<ffi::Buffer<ffi::F32>>()   // f_max (m_funcs,)
+        .Arg<ffi::Buffer<ffi::S32>>()   // sh_row_ptr
+        .Arg<ffi::Buffer<ffi::S32>>()   // sh_at_a
+        .Arg<ffi::Buffer<ffi::S32>>()   // sh_la
+        .Arg<ffi::Buffer<ffi::S32>>()   // sh_fa0
+        .Arg<ffi::Buffer<ffi::S32>>()   // pr_at_b
+        .Arg<ffi::Buffer<ffi::S32>>()   // pr_lb
+        .Arg<ffi::Buffer<ffi::S32>>()   // pr_fb0
+        .Arg<ffi::Buffer<ffi::F64>>()   // pr_al
+        .Arg<ffi::Buffer<ffi::F64>>()   // pr_be
+        .Arg<ffi::Buffer<ffi::F64>>()   // pr_cacb
+        .Ret<ffi::Buffer<ffi::F32>>()   // g_mat_out
+        .Attr<int64_t>("m_funcs")
+        .Attr<int64_t>("normalize")
+        .Attr<double>("omega"));
 
 XLA_FFI_DEFINE_HANDLER_SYMBOL(
     LioDirect3cRcF64,

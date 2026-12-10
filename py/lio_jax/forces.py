@@ -1600,6 +1600,7 @@ def compute_all_forces(
     mo_occ_a: np.ndarray | None = None,
     mo_occ_b: np.ndarray | None = None,
     exch_full_fit: Any = None,
+    exch_lr_fit: Any = None,
     timer: HierarchicalTimer | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute analytical gradients `(dxyzqm (natom, 3), dxyzcl (nsol, 3))` in Hartree/Bohr."""
@@ -1618,6 +1619,46 @@ def compute_all_forces(
         from .dftu import compute_dftu_pulay_matrix
 
         neg_w = neg_w + compute_dftu_pulay_matrix(hubbard_u_spec, rho_a, rho_b)
+
+    # Pre-evaluate COSX exchange forces so its exact overlap-fit dS term folds directly into neg_w!
+    dxyzqm_cosx = np.zeros((natom, 3), dtype=np.float64)
+    cosx_handled_full = False
+    cosx_handled_lr = False
+    spin_exch_fac = 0.25 if rho_b is None else 0.50
+    if (
+        xc_cache_final.hf_alpha > 0.0
+        and exch_full_fit is not None
+        and getattr(exch_full_fit, "cosx_data", None) is not None
+    ):
+        from .cosx import compute_cosx_forces
+
+        g_c, ws_c = compute_cosx_forces(
+            exch_full_fit.cosx_data,
+            rho_a,
+            rho_b,
+            hf_scale=spin_exch_fac * float(xc_cache_final.hf_alpha),
+            include_grid_shift=True,
+        )
+        dxyzqm_cosx += g_c
+        neg_w = neg_w + ws_c
+        cosx_handled_full = True
+    if (
+        xc_cache_final.hf_beta > 0.0
+        and exch_lr_fit is not None
+        and getattr(exch_lr_fit, "cosx_data", None) is not None
+    ):
+        from .cosx import compute_cosx_forces
+
+        g_c, ws_c = compute_cosx_forces(
+            exch_lr_fit.cosx_data,
+            rho_a,
+            rho_b,
+            hf_scale=spin_exch_fac * float(xc_cache_final.hf_beta),
+            include_grid_shift=True,
+        )
+        dxyzqm_cosx += g_c
+        neg_w = neg_w + ws_c
+        cosx_handled_lr = True
     z_f64 = iz.astype(np.float64)
 
     # Fast fused pure-GPU path for persistent MD/AMBER trajectories & chunked CUDA FFI (`s, p, 6d`)
@@ -2496,8 +2537,12 @@ def compute_all_forces(
             mo_occ_b=mo_occ_b,
         )
 
-    # 4b. Optional Exact Hybrid / Range-Separated RI-K Exchange Gradient (`PBE0` / `CAM-PBE` / `LC-wPBE`)
-    if xc_cache_final.hf_alpha > 0.0 or xc_cache_final.hf_beta > 0.0:
+    # 4b. Optional Exact Hybrid / Range-Separated Exchange Gradient (`COSX` or `RI-K`)
+    if cosx_handled_full or cosx_handled_lr:
+        dxyzqm += dxyzqm_cosx
+    rem_alpha = 0.0 if cosx_handled_full else float(xc_cache_final.hf_alpha)
+    rem_beta = 0.0 if cosx_handled_lr else float(xc_cache_final.hf_beta)
+    if rem_alpha > 0.0 or rem_beta > 0.0:
         dxyzqm += compute_ri_k_forces(
             ao_basis,
             aux_basis,
@@ -2506,8 +2551,8 @@ def compute_all_forces(
             rho_a,
             rho_b,
             omega_rs=xc_cache_final.omega_rs,
-            hf_alpha=xc_cache_final.hf_alpha,
-            hf_beta=xc_cache_final.hf_beta,
+            hf_alpha=rem_alpha,
+            hf_beta=rem_beta,
             rmax=rmax,
             normalize=normalize,
             exch_full_fit=exch_full_fit,

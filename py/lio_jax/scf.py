@@ -21,6 +21,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
+import gc
 import math
 from pathlib import Path
 import time
@@ -30,6 +31,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from scipy import linalg as sp_linalg
+from scipy.linalg import blas as sp_blas
 from scipy.linalg import lapack as sp_lapack
 
 from .basis import BasisSetData, build_cart_to_sph_matrix
@@ -57,6 +59,7 @@ from .integrals import (
     compute_nuclear_repulsion,
     compute_one_electron_integrals,
     solve_coulomb_ri_j,
+    solve_coulomb_ri_j_incremental,
     solve_g_metric,
 )
 from .restart import (
@@ -181,6 +184,7 @@ class SCFSharedInit:
     hubbard_u_spec: HubbardUSpec | None = None
     pcm_cavity: Any = None
     polarizable_mm: Any = None
+    xc_is_coarse: bool = False
 
 
 def _eval_hf_exchange_closed_gpu(
@@ -233,14 +237,24 @@ def _eval_hf_exchange_open_gpu(
     kb_tot: jax.Array | None = None
     if has_full:
         assert exch_full_fit is not None
-        ka_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
-        kb_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_b, rho_s=None if cur_mo_b is not None else rho_b)
+        if exch_full_fit.cosx_data is not None:
+            from .cosx import evaluate_cosx_exchange
+
+            ka_f, kb_f = evaluate_cosx_exchange(exch_full_fit.cosx_data, rho_a, rho_b)
+        else:
+            ka_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
+            kb_f = compute_exchange_ri_k(exch_full_fit, c_occ=cur_mo_b, rho_s=None if cur_mo_b is not None else rho_b)
         ka_tot = float(cfg.hf_alpha) * ka_f
         kb_tot = float(cfg.hf_alpha) * kb_f
     if has_lr:
         assert exch_lr_fit is not None
-        ka_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
-        kb_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_b, rho_s=None if cur_mo_b is not None else rho_b)
+        if exch_lr_fit.cosx_data is not None:
+            from .cosx import evaluate_cosx_exchange
+
+            ka_l, kb_l = evaluate_cosx_exchange(exch_lr_fit.cosx_data, rho_a, rho_b)
+        else:
+            ka_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_a, rho_s=None if cur_mo_a is not None else rho_a)
+            kb_l = compute_exchange_ri_k(exch_lr_fit, c_occ=cur_mo_b, rho_s=None if cur_mo_b is not None else rho_b)
         ta = float(cfg.hf_beta) * ka_l
         tb = float(cfg.hf_beta) * kb_l
         ka_tot = ta if ka_tot is None else (ka_tot + ta)
@@ -768,7 +782,7 @@ def _diis_commut_occ_host_gpu(
     use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     f_on, comm, max_e, avg_e = _diis_commut_occ_impl(f_ao, c_on_occ, occ_f, x_mat, use_f32=use_f32)
-    return f_on.astype(jnp.float64), comm.astype(jnp.float64), jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
+    return f_on.astype(jnp.float64), comm.astype(jnp.float32), jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
 
 
 @partial(jax.jit, static_argnames=("use_f32",))
@@ -783,7 +797,7 @@ def _diis_commut_ao_host_gpu(
     use_f32: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     f_on, comm, max_e, avg_e = _diis_commut_ao_impl(f_ao, rho_ao, x_mat, y_mat, use_f32=use_f32)
-    return f_on.astype(jnp.float64), comm.astype(jnp.float64), jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
+    return f_on.astype(jnp.float64), comm.astype(jnp.float32), jnp.stack([e1_j, e2_j, exc_j, max_e, avg_e])
 
 
 @partial(jax.jit, static_argnames=("use_f32",), donate_argnames=("fock_ring_a", "err_ring_a"))
@@ -1894,6 +1908,7 @@ def _run_scf_gpu_closed_while_jit(
     hess1: jax.Array,          # (3, P, M) xc_dtype
     hess2: jax.Array,          # (3, P, M) xc_dtype
     weights: jax.Array,        # (P,) xc_dtype
+    warm_guess: jax.Array,     # bool scalar (enable instant DIIS at niter=2 in quadratic basin)
 ) -> tuple[
     jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
     jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
@@ -1952,9 +1967,9 @@ def _run_scf_gpu_closed_while_jit(
 
         # 4. DIIS vs Fock damping decision
         if conver_method == 2:
-            diis_on = niter > 2
+            diis_on = (niter > 2) | (warm_guess & (niter == 2) & (diis_error < 0.05))
         else:
-            diis_on = (niter > 2) & (rho_diff < good_cut)
+            diis_on = ((niter > 2) & (rho_diff < good_cut)) | (warm_guess & (niter == 2) & (diis_error < 0.05))
         cur_energy_rise = jnp.where(niter > 1, e_iter - evieja, 0.0)
         diis_on = jnp.where(scf_prev_was_diis & (rho_diff < 0.1) & (cur_energy_rise > 10.0), False, diis_on)
         scf_prev_was_diis = diis_on
@@ -2119,6 +2134,7 @@ def _run_scf_cpu_linalg_loop(
     hubbard_u_spec: HubbardUSpec | None = None,
     pcm_cavity: Any = None,
     polarizable_mm: Any = None,
+    has_warm_guess: bool = False,
 ) -> tuple[bool, int, float, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray | None, list[SCFStepLog]]:
     """L1/L2-cache-resident C/OpenBLAS/LAPACK SCF loop for small `M <= 96` (with GPU Tier-1 XC)."""
     iu_np, ju_np = np.triu_indices(m)
@@ -2261,6 +2277,7 @@ def _run_scf_cpu_linalg_loop(
             xc_cache_scf.eager_hess1,
             xc_cache_scf.eager_hess2,
             xc_cache_scf.eager_weights,
+            jnp.bool_(has_warm_guess),
         )
         _LAST_CON_GPU[m_on] = c_on_fin_j
         (
@@ -2563,17 +2580,18 @@ def _run_scf_cpu_linalg_loop(
         diis_on = False
         bdiis_on = False
         if rho_ls_mode <= 1:
+            warm_n2 = has_warm_guess and (niter == 2) and (diis_error < 0.05) and (len(slot_order) >= 2)
             if conver_method == 2:
-                diis_on = niter > 2
+                diis_on = (niter > 2) or warm_n2
             elif conver_method == 3:
-                diis_on = (niter > 2) and (rho_diff < cfg.good_cut)
+                diis_on = ((niter > 2) and (rho_diff < cfg.good_cut)) or warm_n2
             elif conver_method == 4:
-                diis_on = niter > 2
+                diis_on = (niter > 2) or warm_n2
                 bdiis_on = diis_on
             elif conver_method == 5:
-                diis_on = (niter > 2) and (rho_diff < cfg.good_cut)
+                diis_on = ((niter > 2) and (rho_diff < cfg.good_cut)) or warm_n2
                 bdiis_on = diis_on
-            elif conver_method == 6 and niter >= 3:
+            elif conver_method == 6 and (niter >= 3 or warm_n2):
                 if diis_error < cfg.diis_start:
                     diis_started = True
                 if diis_error < cfg.bdiis_start:
@@ -2834,6 +2852,7 @@ def build_scf_shared_init(
     aux_basis: BasisSetData,
     v_ecp_packed: np.ndarray | None = None,
     prefer_gpu_3c: bool = False,
+    allow_coarse_grid: bool = False,
     timer: HierarchicalTimer | None = None,
 ) -> SCFSharedInit:
     """Compute reusable 1e/2c/3c integrals, `(X, Y)` orthogonalizer, and `XCCache` concurrently."""
@@ -2859,6 +2878,18 @@ def build_scf_shared_init(
         use_f32_scf,
         exact_xc_grid_grad=cfg.exact_xc_grid_grad,
     )
+    use_multigrid = (
+        allow_coarse_grid
+        and (not use_flat_gpu_xc)
+        and (cfg.igrid2 >= 2)
+        and (cfg.conver_method != 1)
+        and (cfg.rho_ls <= 1)
+        and (not cfg.exact_xc_grid_grad)
+        and (not cfg.has_cdft)
+        and (cfg.tbdft_calc == 0)
+        and (len(geom.iz) * m > 300_000)
+    )
+    igrid_scf_init = 0 if use_multigrid else cfg.igrid2
 
     if use_fused_gpu and use_flat_gpu_xc:
         from .gpu_integrals import (
@@ -2931,6 +2962,8 @@ def build_scf_shared_init(
                 rmax=cfg.rmax,
                 rmaxs=cfg.rmaxs,
                 normalize=cfg.norm,
+                iz=geom.iz,
+                s_mat=s_mat,
             )
         if cfg.hf_beta > 0.0 and cfg.omega_rs > 0.0:
             exch_lr_fit = build_lr_exchange_fit_data(
@@ -2942,6 +2975,8 @@ def build_scf_shared_init(
                 rmax=cfg.rmax,
                 rmaxs=cfg.rmaxs,
                 normalize=cfg.norm,
+                iz=geom.iz,
+                s_mat=s_mat,
             )
         tmr.pause("Exchange-correlation grid setup", sync_after=xc_cache_scf.sync_tensors())
     else:
@@ -2951,7 +2986,7 @@ def build_scf_shared_init(
                 geom.iz,
                 geom.rqm,
                 ao_basis,
-                cfg.igrid2,
+                igrid_scf_init,
                 cfg.little_cube_size,
                 cfg.sphere_radius,
                 cfg.max_function_exponent,
@@ -3064,6 +3099,8 @@ def build_scf_shared_init(
                     rmax=cfg.rmax,
                     rmaxs=cfg.rmaxs,
                     normalize=cfg.norm,
+                    iz=geom.iz,
+                    s_mat=s_mat,
                 )
             if cfg.hf_beta > 0.0 and cfg.omega_rs > 0.0:
                 exch_lr_fit = build_lr_exchange_fit_data(
@@ -3075,6 +3112,8 @@ def build_scf_shared_init(
                     rmax=cfg.rmax,
                     rmaxs=cfg.rmaxs,
                     normalize=cfg.norm,
+                    iz=geom.iz,
+                    s_mat=s_mat,
                 )
 
             tmr.start("Exchange-correlation grid setup")
@@ -3106,6 +3145,7 @@ def build_scf_shared_init(
                     omega_rs=cfg.omega_rs,
                     hf_alpha=cfg.hf_alpha,
                     hf_beta=cfg.hf_beta,
+                    force_ibp=use_multigrid,
                 )
             tmr.pause("Exchange-correlation grid setup", sync_after=xc_cache_scf.sync_tensors())
 
@@ -3146,7 +3186,60 @@ def build_scf_shared_init(
         exch_full_fit=exch_full_fit,
         hubbard_u_spec=hubbard_u_spec,
         pcm_cavity=pcm_cavity,
+        xc_is_coarse=use_multigrid,
     )
+
+
+def _purify_density_in_metric(
+    rho_in: np.ndarray,
+    x_mat_np: np.ndarray,
+    y_mat_np: np.ndarray,
+    nco: int,
+    occ_factor: float,
+    *,
+    is_ps: bool = False,
+) -> np.ndarray:
+    """Project an extrapolated BOMD density (or covariant `Q = P S`) into the new overlap metric
+    and apply guarded McWeeny orthogonal purification (`P_on <- 3 P_on^2 - 2 P_on^3`).
+
+    Preserves `Tr(P S) = occ_factor * nco` to machine precision when `is_ps=True` and leaves
+    non-idempotent guesses (e.g. broken-symmetry spin-flipped initial densities) untouched.
+    """
+    arr = np.asarray(rho_in, dtype=np.float64)
+    if nco <= 0:
+        return np.zeros_like(arr)
+    inv_occ = 1.0 / float(occ_factor)
+    if is_ps:
+        # Q = P S => Y^T Q X = Y^T P (S X) = Y^T P Y = occ * P_on (exact trace preservation!)
+        yx = y_mat_np.T @ arr @ x_mat_np
+        p_on = (0.5 * inv_occ) * (yx + yx.T)
+    else:
+        rho_sym = 0.5 * (arr + arr.T)
+        p_on = inv_occ * (y_mat_np.T @ rho_sym @ y_mat_np)
+        p_on = 0.5 * (p_on + p_on.T)
+
+    # Safety guard: only purify guesses already inside McWeeny's quadratic convergence basin
+    # (prevents perturbing non-idempotent BS-DFT / fractional-occupation guesses).
+    p2 = p_on @ p_on
+    idemp_err = float(np.max(np.abs(p2 - p_on)))
+    tr_err = abs(float(np.trace(p_on)) - float(nco))
+    if not (np.isfinite(idemp_err) and np.isfinite(tr_err) and idemp_err < 0.25 and tr_err < 0.25):
+        if is_ps:
+            rho_proj = float(occ_factor) * (x_mat_np @ p_on @ x_mat_np.T)
+            return 0.5 * (rho_proj + rho_proj.T)
+        return 0.5 * (arr + arr.T)
+
+    # 4 McWeeny steps drive idempotency defect ~1e-2 -> ~1e-16 quadratically
+    for _ in range(4):
+        if idemp_err < 1.0e-12:
+            break
+        p_on = 3.0 * p2 - 2.0 * (p2 @ p_on)
+        p_on = 0.5 * (p_on + p_on.T)
+        p2 = p_on @ p_on
+        idemp_err = float(np.max(np.abs(p2 - p_on)))
+
+    rho_pur = float(occ_factor) * (x_mat_np @ p_on @ x_mat_np.T)
+    return 0.5 * (rho_pur + rho_pur.T)
 
 
 def run_scf(
@@ -3159,6 +3252,7 @@ def run_scf(
     v_bias_a_override: np.ndarray | None = None,
     v_bias_b_override: np.ndarray | None = None,
     init_rho_override: tuple[np.ndarray, np.ndarray | None] | None = None,
+    init_ps_override: tuple[np.ndarray, np.ndarray | None] | None = None,
     shared_init: SCFSharedInit | None = None,
     timer: HierarchicalTimer | None = None,
     step_callback: Callable[[SCFStepLog], None] | None = None,
@@ -3177,6 +3271,7 @@ def run_scf(
     use_cpu_linalg = (m <= CPU_LINALG_M_CUTOFF) and (cfg.rho_ls <= 1)
     use_cpu_eigh = m < GPU_EIGH_M_CROSSOVER
     nco, nco_b = get_electron_counts(geom.iz, cfg.charge, cfg.nunp, cfg.open_shell)
+    has_warm_guess = (init_ps_override is not None) or (init_rho_override is not None)
 
     tmr.start("SCF")
     tmr.start("Initialize SCF")
@@ -3189,6 +3284,7 @@ def run_scf(
             aux_basis,
             v_ecp_packed=v_ecp_packed,
             prefer_gpu_3c=prefer_gpu_3c,
+            allow_coarse_grid=(not has_warm_guess),
             timer=tmr,
         )
     else:
@@ -3209,6 +3305,10 @@ def run_scf(
     coulomb = shared.coulomb
     scf_groups = shared.dft_groups_scf
     xc_cache_scf = shared.xc_cache_scf
+    fine_xc_latched = not shared.xc_is_coarse
+    if shared_init is None:
+        shared.xc_cache_scf = None  # type: ignore[assignment]
+        shared.dft_groups_scf = None
     exch_full_fit = shared.exch_full_fit
     exch_lr_fit = shared.exch_lr_fit
     has_hf_exch = (exch_full_fit is not None) or (exch_lr_fit is not None)
@@ -3239,10 +3339,27 @@ def run_scf(
         polarizable_mm = shared.polarizable_mm
     has_pol_mm = polarizable_mm is not None
 
-    # 6. Initial Density (`initial guess` / `restart.in`)
+    # 6. Initial Density (`initial guess` / `restart.in` / ASPC + McWeeny metric purification)
     tmr.start("initial guess")
-    if init_rho_override is not None:
-        rho_a_init_np, rho_b_init_np = init_rho_override
+    if init_ps_override is not None:
+        qa_in, qb_in = init_ps_override
+        occ_f = 1.0 if cfg.open_shell else 2.0
+        rho_a_init_np = _purify_density_in_metric(qa_in, x_mat_np, y_mat_np, nco, occ_f, is_ps=True)
+        rho_b_init_np = (
+            _purify_density_in_metric(qb_in, x_mat_np, y_mat_np, nco_b, 1.0, is_ps=True)
+            if (cfg.open_shell and qb_in is not None)
+            else None
+        )
+        ca_init_np = cb_init_np = None
+    elif init_rho_override is not None:
+        ra_in, rb_in = init_rho_override
+        occ_f = 1.0 if cfg.open_shell else 2.0
+        rho_a_init_np = _purify_density_in_metric(ra_in, x_mat_np, y_mat_np, nco, occ_f, is_ps=False)
+        rho_b_init_np = (
+            _purify_density_in_metric(rb_in, x_mat_np, y_mat_np, nco_b, 1.0, is_ps=False)
+            if (cfg.open_shell and rb_in is not None)
+            else None
+        )
         ca_init_np = cb_init_np = None
     else:
         has_ecp = (v_ecp_packed is not None) or (
@@ -3285,6 +3402,7 @@ def run_scf(
             hubbard_u_spec=hubbard_u_spec,
             pcm_cavity=pcm_cavity,
             polarizable_mm=polarizable_mm,
+            has_warm_guess=has_warm_guess,
         )
         p_tot_j = jnp.asarray(p_tot_np, dtype=jnp.float64)
         h_tot_j = jnp.asarray(h_tot_packed, dtype=jnp.float64)
@@ -3315,25 +3433,27 @@ def run_scf(
         iu_j = jnp.asarray(iu_np, dtype=jnp.int32)
         ju_j = jnp.asarray(ju_np, dtype=jnp.int32)
 
-        ndiis = cfg.ndiis
+        m_on = x_mat_np.shape[1]
+        ndiis = min(cfg.ndiis, 12) if m_on > 1500 else cfg.ndiis
         conver_method = cfg.conver_method
         rho_ls_mode = cfg.rho_ls
         nmax_cur = cfg.nmax
 
-        m_on = x_mat_np.shape[1]
         use_host_diis_ring = m_on > 4000
         if use_host_diis_ring:
-            fock_ring_a_np = np.zeros((ndiis, m_on, m_on), dtype=np.float64)
-            err_ring_a_np = np.zeros((ndiis, m_on, m_on), dtype=np.float64)
-            fock_ring_b_np = np.zeros((ndiis, m_on, m_on), dtype=np.float64) if cfg.open_shell else None
-            err_ring_b_np = np.zeros((ndiis, m_on, m_on), dtype=np.float64) if cfg.open_shell else None
+            m_on2 = m_on * m_on
+            fock_ring_a_np = np.zeros((ndiis, m_on2), dtype=np.float64)
+            err_ring_a_np = np.zeros((ndiis, m_on2), dtype=np.float32)
+            fock_ring_b_np = np.zeros((ndiis, m_on2), dtype=np.float64) if cfg.open_shell else None
+            err_ring_b_np = np.zeros((ndiis, m_on2), dtype=np.float32) if cfg.open_shell else None
             fock_ring_a = err_ring_a = fock_ring_b = err_ring_b = None
         else:
             fock_ring_a_np = err_ring_a_np = fock_ring_b_np = err_ring_b_np = None
+            err_ring_dt = jnp.float32 if m_on > 1500 else jnp.float64
             fock_ring_a = jnp.zeros((ndiis, m_on, m_on), dtype=jnp.float64)
-            err_ring_a = jnp.zeros((ndiis, m_on, m_on), dtype=jnp.float64)
+            err_ring_a = jnp.zeros((ndiis, m_on, m_on), dtype=err_ring_dt)
             fock_ring_b = jnp.zeros((ndiis, m_on, m_on), dtype=jnp.float64) if cfg.open_shell else None
-            err_ring_b = jnp.zeros((ndiis, m_on, m_on), dtype=jnp.float64) if cfg.open_shell else None
+            err_ring_b = jnp.zeros((ndiis, m_on, m_on), dtype=err_ring_dt) if cfg.open_shell else None
         diis_head = -1
         emat_win = np.zeros((0, 0), dtype=np.float64)
         slot_order: list[int] = []
@@ -3366,7 +3486,7 @@ def run_scf(
         mo_a_j = jnp.zeros((m, m_on), dtype=jnp.float64)
         mo_b_j = jnp.zeros((m, m_on), dtype=jnp.float64) if cfg.open_shell else None
 
-        f64_eigh_latched = (rho_ls_mode > 1) or (use_host_diis_ring and init_rho_override is not None)
+        f64_eigh_latched = (rho_ls_mode > 1) or (use_host_diis_ring and has_warm_guess)
         has_direct_tight_f64 = (coulomb.direct is not None) and coulomb.direct.has_tight_f64
         f64_direct_latched = not has_direct_tight_f64
         f64_xc_latched = xc_cache_scf.dtype == jnp.float64
@@ -3376,6 +3496,8 @@ def run_scf(
         cur_c_on_occ_b: jax.Array | None = None
         last_c_on_a: jax.Array | None = None
         last_c_on_b: jax.Array | None = None
+        j_inc_state: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
+        j_inc_age = 0
         occ_f_j = jnp.asarray(1.0 if cfg.open_shell else 2.0, dtype=jnp.float64)
 
         # Geometric Direct Minimization (L-BFGS orbital-rotation SOSCF) automatic fallback for stalled/oscillating DIIS
@@ -3422,9 +3544,22 @@ def run_scf(
 
             t_j0 = time.perf_counter()
             tmr.start("Coulomb fit + Fock")
-            e2_j, f_hj_packed = solve_coulomb_ri_j(
-                coulomb, p_tot_j, h_tot_j, energy_only=False, force_f64_tight=f64_direct_latched
-            )
+            if coulomb.direct is not None and coulomb.direct.cuda_aux is not None and f64_direct_latched:
+                use_inc = (j_inc_state is not None) and (j_inc_age < 6) and (rho_diff < 5.0e-4)
+                e2_j, f_hj_packed, j_inc_state = solve_coulomb_ri_j_incremental(
+                    coulomb,
+                    p_tot_j,
+                    h_tot_j,
+                    force_f64_tight=True,
+                    inc_state=j_inc_state if use_inc else None,
+                )
+                j_inc_age = (j_inc_age + 1) if use_inc else 0
+            else:
+                e2_j, f_hj_packed = solve_coulomb_ri_j(
+                    coulomb, p_tot_j, h_tot_j, energy_only=False, force_f64_tight=f64_direct_latched
+                )
+                j_inc_state = None
+                j_inc_age = 0
             if sync_sub:
                 sync_jax((e2_j, f_hj_packed))
             tmr.pause("Coulomb fit + Fock")
@@ -3577,57 +3712,67 @@ def run_scf(
                 diis_head_j = jnp.asarray(diis_head, dtype=jnp.int32)
                 if use_host_diis_ring:
                     assert fock_ring_a_np is not None and err_ring_a_np is not None
+                    active_slots = list(slot_order)
+                    if diis_head not in active_slots:
+                        active_slots.append(diis_head)
+                    all_dots = np.zeros(ndiis, dtype=np.float64)
                     if not cfg.open_shell:
                         if cur_c_on_occ_a is not None:
-                            fon_a32, comm_a32, hp_j = _diis_commut_occ_host_gpu(
+                            fon_a64, comm_a32, hp_j = _diis_commut_occ_host_gpu(
                                 f_ao_a, cur_c_on_occ_a, occ_f_j, x_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
                             )
                         else:
-                            fon_a32, comm_a32, hp_j = _diis_commut_ao_host_gpu(
+                            fon_a64, comm_a32, hp_j = _diis_commut_ao_host_gpu(
                                 f_ao_a, rho_a_j, x_mat_j, y_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
                             )
-                        hp = np.asarray(hp_j, dtype=np.float64)
+                        fon_a_h, comm_a_h, hp_h = jax.device_get((fon_a64, comm_a32, hp_j))
+                        hp = np.asarray(hp_h, dtype=np.float64)
                         e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a = (
                             float(hp[0]), float(hp[1]), float(hp[2]), float(hp[3]), float(hp[4]),
                         )
-                        fock_ring_a_np[diis_head] = np.asarray(fon_a32, dtype=np.float64)
-                        comm_a_np = np.asarray(comm_a32, dtype=np.float64)
-                        err_ring_a_np[diis_head] = comm_a_np
-                        all_dots = -np.tensordot(err_ring_a_np, comm_a_np, axes=([1, 2], [0, 1]))
+                        fock_ring_a_np[diis_head] = np.asarray(fon_a_h, dtype=np.float64).ravel()
+                        comm_a_flat = np.asarray(comm_a_h, dtype=np.float32).ravel()
+                        err_ring_a_np[diis_head] = comm_a_flat
+                        for sl in active_slots:
+                            all_dots[sl] = -float(np.dot(err_ring_a_np[sl], comm_a_flat))
                         diis_error = diis_max_a
                     else:
                         assert rho_b_j is not None and f_ao_b is not None and fock_ring_b_np is not None and err_ring_b_np is not None
                         one_j = jnp.asarray(1.0, dtype=jnp.float64)
                         if cur_c_on_occ_a is not None and cur_c_on_occ_b is not None:
-                            fon_a32, comm_a32, hp_a = _diis_commut_occ_host_gpu(
+                            fon_a64, comm_a32, hp_a = _diis_commut_occ_host_gpu(
                                 f_ao_a, cur_c_on_occ_a, one_j, x_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
                             )
-                            fon_b32, comm_b32, hp_b = _diis_commut_occ_host_gpu(
+                            fon_b64, comm_b32, hp_b = _diis_commut_occ_host_gpu(
                                 f_ao_b, cur_c_on_occ_b, one_j, x_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
                             )
                         else:
-                            fon_a32, comm_a32, hp_a = _diis_commut_ao_host_gpu(
+                            fon_a64, comm_a32, hp_a = _diis_commut_ao_host_gpu(
                                 f_ao_a, rho_a_j, x_mat_j, y_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
                             )
-                            fon_b32, comm_b32, hp_b = _diis_commut_ao_host_gpu(
+                            fon_b64, comm_b32, hp_b = _diis_commut_ao_host_gpu(
                                 f_ao_b, rho_b_j, x_mat_j, y_mat_j, e1_j, e2_j, exc_iter_j, use_f32=early_f32_la
                             )
-                        hpa = np.asarray(hp_a, dtype=np.float64)
-                        hpb = np.asarray(hp_b, dtype=np.float64)
+                        fon_a_h, comm_a_h, hpa_h, fon_b_h, comm_b_h, hpb_h = jax.device_get(
+                            (fon_a64, comm_a32, hp_a, fon_b64, comm_b32, hp_b)
+                        )
+                        hpa = np.asarray(hpa_h, dtype=np.float64)
+                        hpb = np.asarray(hpb_h, dtype=np.float64)
                         e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a = (
                             float(hpa[0]), float(hpa[1]), float(hpa[2]), float(hpa[3]), float(hpa[4]),
                         )
                         diis_max_b, diis_avg_b = float(hpb[3]), float(hpb[4])
-                        fock_ring_a_np[diis_head] = np.asarray(fon_a32, dtype=np.float64)
-                        comm_a_np = np.asarray(comm_a32, dtype=np.float64)
-                        err_ring_a_np[diis_head] = comm_a_np
-                        fock_ring_b_np[diis_head] = np.asarray(fon_b32, dtype=np.float64)
-                        comm_b_np = np.asarray(comm_b32, dtype=np.float64)
-                        err_ring_b_np[diis_head] = comm_b_np
-                        all_dots = -(
-                            np.tensordot(err_ring_a_np, comm_a_np, axes=([1, 2], [0, 1]))
-                            + np.tensordot(err_ring_b_np, comm_b_np, axes=([1, 2], [0, 1]))
-                        )
+                        fock_ring_a_np[diis_head] = np.asarray(fon_a_h, dtype=np.float64).ravel()
+                        comm_a_flat = np.asarray(comm_a_h, dtype=np.float32).ravel()
+                        err_ring_a_np[diis_head] = comm_a_flat
+                        fock_ring_b_np[diis_head] = np.asarray(fon_b_h, dtype=np.float64).ravel()
+                        comm_b_flat = np.asarray(comm_b_h, dtype=np.float32).ravel()
+                        err_ring_b_np[diis_head] = comm_b_flat
+                        for sl in active_slots:
+                            all_dots[sl] = -(
+                                float(np.dot(err_ring_a_np[sl], comm_a_flat))
+                                + float(np.dot(err_ring_b_np[sl], comm_b_flat))
+                            )
                         diis_error = max(diis_max_a, diis_max_b)
                 elif not cfg.open_shell:
                     assert fock_ring_a is not None and err_ring_a is not None
@@ -3967,17 +4112,18 @@ def run_scf(
                 diis_on = False
                 bdiis_on = False
                 if rho_ls_mode <= 1:
+                    warm_n2 = has_warm_guess and (niter == 2) and (diis_error < 0.05) and (len(slot_order) >= 2)
                     if conver_method == 2:
-                        diis_on = niter > 2
+                        diis_on = (niter > 2) or warm_n2
                     elif conver_method == 3:
-                        diis_on = (niter > 2) and (rho_diff < cfg.good_cut)
+                        diis_on = ((niter > 2) and (rho_diff < cfg.good_cut)) or warm_n2
                     elif conver_method == 4:
-                        diis_on = niter > 2
+                        diis_on = (niter > 2) or warm_n2
                         bdiis_on = diis_on
                     elif conver_method == 5:
-                        diis_on = (niter > 2) and (rho_diff < cfg.good_cut)
+                        diis_on = ((niter > 2) and (rho_diff < cfg.good_cut)) or warm_n2
                         bdiis_on = diis_on
-                    elif conver_method == 6 and niter >= 3:
+                    elif conver_method == 6 and (niter >= 3 or warm_n2):
                         if diis_error < cfg.diis_start:
                             diis_started = True
                         if diis_error < cfg.bdiis_start:
@@ -4008,16 +4154,20 @@ def run_scf(
                         w_ring_np[sl] = weights_c[idx_w]
                     if use_host_diis_ring:
                         assert fock_ring_a_np is not None
-                        f_on_a = jnp.asarray(
-                            np.tensordot(w_ring_np, fock_ring_a_np, axes=([0], [0])),
-                            dtype=jnp.float64,
-                        )
+                        f_acc_a = np.zeros(m_on * m_on, dtype=np.float64)
+                        for idx_w, sl in enumerate(slot_order):
+                            wv = float(weights_c[idx_w])
+                            if wv != 0.0:
+                                sp_blas.daxpy(fock_ring_a_np[sl], f_acc_a, a=wv)
+                        f_on_a = jnp.asarray(f_acc_a.reshape(m_on, m_on), dtype=jnp.float64)
                         if cfg.open_shell:
                             assert fock_ring_b_np is not None
-                            f_on_b = jnp.asarray(
-                                np.tensordot(w_ring_np, fock_ring_b_np, axes=([0], [0])),
-                                dtype=jnp.float64,
-                            )
+                            f_acc_b = np.zeros(m_on * m_on, dtype=np.float64)
+                            for idx_w, sl in enumerate(slot_order):
+                                wv = float(weights_c[idx_w])
+                                if wv != 0.0:
+                                    sp_blas.daxpy(fock_ring_b_np[sl], f_acc_b, a=wv)
+                            f_on_b = jnp.asarray(f_acc_b.reshape(m_on, m_on), dtype=jnp.float64)
                         else:
                             f_on_b = None
                     elif cfg.open_shell:
@@ -4066,7 +4216,7 @@ def run_scf(
                 tmr.pause("SCF acceleration")
                 rec.accel_extrap_s = time.perf_counter() - t_ext0
 
-                # 6. Diagonalization (`SCF - Fock Diagonalization (sum)`): CPU LAPACK `dsyevd` for `M < 450`, adaptive FP32->FP64 GPU `eigh` for `M >= 450`!
+                # 6. Diagonalization (`SCF - Fock Diagonalization (sum)`): CPU LAPACK `dsyevd` for `M < 450`, adaptive FP32->FP64 GPU `eigh` for `M >= 450`
                 t_diag0 = time.perf_counter()
                 tmr.start("SCF - Fock Diagonalization (sum)")
                 if use_cpu_eigh:
@@ -4081,19 +4231,13 @@ def run_scf(
                     else:
                         c_on_b = None
                 else:
-                    if (not f64_eigh_latched) and (
-                        (conver_method != 1 and diis_error < 5.0e-3)
+                    if (not f64_eigh_latched) and fine_xc_latched and (
+                        (conver_method != 1 and diis_error < 1.5e-3)
                         or (conver_method == 1 and rho_diff < 5.0e-4)
-                        or (use_host_diis_ring and (rho_diff < 5.0e-3 or diis_on))
                         or (niter >= 60)
-                        or (nmax_cur > 10 and niter >= nmax_cur - 5)
+                        or (nmax_cur > 10 and niter >= nmax_cur - 4)
                     ):
                         f64_eigh_latched = True
-                        if use_host_diis_ring:
-                            slot_order.clear()
-                            energy_hist.clear()
-                            emat_win = np.zeros((0, 0), dtype=np.float64)
-                            has_damped = False
                     if cfg.open_shell:
                         assert f_on_b is not None
                         diag_open_fn = _diag_fock_open_gpu if f64_eigh_latched else _diag_fock_open_gpu_f32
@@ -4282,7 +4426,7 @@ def run_scf(
 
             e_diff = abs(e_iter - evieja)
 
-            if (not gdm_step_rejected) and (e_diff < cfg.etold):
+            if fine_xc_latched and (not gdm_step_rejected) and (e_diff < cfg.etold):
                 if conver_method == 1 or rho_ls_mode > 1:
                     converged = rho_diff < cfg.told
                 elif gdm_active:
@@ -4336,19 +4480,84 @@ def run_scf(
             if step_callback is not None:
                 step_callback(step_entry)
 
-            # Convergence tail polish for Tier-3 direct-3c tight Coulomb & FP32 XC noise floor
+            # Coarse-to-fine multi-grid XC handoff + convergence tail polish
             if not converged:
-                if (not f64_direct_latched) and (
-                    (rho_diff < 5.0e-5)
-                    or (f64_eigh_latched and diis_error < 5.0e-3)
-                    or (niter >= 35)
+                if (not fine_xc_latched) and (
+                    ((not gdm_active) and (
+                        (rho_diff < 3.0e-5 and diis_error < 4.0e-4)
+                        or (niter >= 14 and diis_error < 2.0e-3)
+                    ))
+                    or (gdm_active and diis_error < 2.5e-3)
+                    or (nmax_cur >= 8 and niter >= nmax_cur - 3)
                 ):
-                    f64_direct_latched = True
+                    tmr.start("Exchange-correlation grid setup")
+                    del xc_cache_scf, scf_groups
+                    gc.collect()
+                    use_f32_fine = cfg.told >= 1.0e-7
+                    scf_groups = build_dft_grid(
+                        geom.iz,
+                        geom.rqm,
+                        ao_basis,
+                        igrid=cfg.igrid2,
+                        little_cube_size=cfg.little_cube_size,
+                        sphere_radius=cfg.sphere_radius,
+                        max_function_exponent=cfg.max_function_exponent,
+                        min_points_per_cube=cfg.min_points_per_cube,
+                        assign_all_functions=cfg.assign_all_functions,
+                        remove_zero_weights=cfg.remove_zero_weights,
+                        gpu_float32_becke=use_f32_fine,
+                    )
+                    xc_cache_scf = build_xc_cache(
+                        scf_groups,
+                        ao_basis,
+                        geom.rqm,
+                        iexch=cfg.iexch,
+                        normalize=cfg.norm,
+                        use_float32=use_f32_fine,
+                        omega_rs=cfg.omega_rs,
+                        hf_alpha=cfg.hf_alpha,
+                        hf_beta=cfg.hf_beta,
+                    )
+                    tmr.pause("Exchange-correlation grid setup", sync_after=xc_cache_scf.sync_tensors())
+                    # Unified fine handoff: switch XC grid, FP64 eigh, and FP64 direct-3c together once!
+                    fine_xc_latched = True
                     f64_eigh_latched = True
+                    f64_direct_latched = True
+                    f64_xc_latched = xc_cache_scf.dtype == jnp.float64
+                    j_inc_state = None
+                    j_inc_age = 0
                     slot_order.clear()
                     energy_hist.clear()
                     emat_win = np.zeros((0, 0), dtype=np.float64)
                     has_damped = False
+                    diis_best_err = 1.0e10
+                    diis_stall_count = 0
+                    best_tail_diis = 1.0e10
+                    xc_stall_iters = 0
+                    if gdm_active:
+                        gdm_s_hist.clear()
+                        gdm_y_hist.clear()
+                        gdm_rho_hist.clear()
+                        gdm_prev_g = None
+                        gdm_prev_step = None
+                        gdm_best_state = None
+                        gdm_best_e = 1.0e30
+                        gdm_reject_streak = 0
+                elif (not f64_direct_latched) and fine_xc_latched and (
+                    (rho_diff < 5.0e-5)
+                    or (f64_eigh_latched and diis_error < 2.0e-3)
+                    or (niter >= 35)
+                ):
+                    f64_direct_latched = True
+                    f64_eigh_latched = True
+                    j_inc_state = None
+                    j_inc_age = 0
+                    slot_order.clear()
+                    energy_hist.clear()
+                    emat_win = np.zeros((0, 0), dtype=np.float64)
+                    has_damped = False
+                    diis_best_err = 1.0e10
+                    diis_stall_count = 0
                     best_tail_diis = 1.0e10
                     xc_stall_iters = 0
                 elif (
@@ -4444,7 +4653,7 @@ def run_scf(
     tmr.start("Finalize SCF")
     tmr.start("Exchange-correlation energy")
     use_f32_final = (not cfg.exact_xc_grid_grad) and (cfg.told >= 1.0e-7)
-    if cfg.igrid == cfg.igrid2 and (xc_cache_scf.dtype == jnp.float32) == use_f32_final:
+    if fine_xc_latched and cfg.igrid == cfg.igrid2 and (xc_cache_scf.dtype == jnp.float32) == use_f32_final:
         final_groups = scf_groups
         xc_cache_final = xc_cache_scf
     elif prefer_gpu_3c and can_use_flat_gpu_xc_cache(
@@ -4454,6 +4663,8 @@ def run_scf(
         use_f32_final,
         exact_xc_grid_grad=cfg.exact_xc_grid_grad,
     ):
+        del xc_cache_scf, scf_groups
+        gc.collect()
         final_groups = None
         xc_cache_final = build_flat_gpu_xc_cache(
             geom.iz,
@@ -4468,7 +4679,11 @@ def run_scf(
             hf_alpha=cfg.hf_alpha,
             hf_beta=cfg.hf_beta,
         )
+        scf_groups = final_groups
+        xc_cache_scf = xc_cache_final
     else:
+        del xc_cache_scf, scf_groups
+        gc.collect()
         final_groups = build_dft_grid(
             geom.iz,
             geom.rqm,
@@ -4493,6 +4708,8 @@ def run_scf(
             hf_alpha=cfg.hf_alpha,
             hf_beta=cfg.hf_beta,
         )
+        scf_groups = final_groups
+        xc_cache_scf = xc_cache_final
 
     if not cfg.open_shell:
         exc_final_j, _ = evaluate_xc_closed(

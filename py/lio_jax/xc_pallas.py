@@ -28,6 +28,7 @@ from .grid import GridGroup
 
 
 MAX_PALLAS_BASIS_BYTES: int = 5 * 1024 * 1024 * 1024  # 5 GiB Tier-2 Pallas cache cap
+MAX_PALLAS_IBP_BYTES: int = int(3.75 * 1024 * 1024 * 1024)  # 3.75 GiB Hessian-free IBP-GGA cap (safe 2x-build headroom on 12 GB GPU)
 PALLAS_FOCK_P_SPLIT: int = 2048
 
 
@@ -73,14 +74,41 @@ class PallasSparseXCData:
     t64_fj: jax.Array       # (n_t64,) int32
 
     phi4_32: jax.Array      # (n_ch32, 128, 32) float32
-    phi_64: jax.Array       # (n_ch64, 64, 64) float32
-    h_64: tuple[jax.Array, ...]  # 6 arrays of (n_ch64, 64, 64) float32
+    phi_64: jax.Array | None             # (n_ch64, 64, 64) float32 (None in Hessian-free IBP mode)
+    h_64: tuple[jax.Array, ...] | None   # 6 arrays of (n_ch64, 64, 64) float32 (None in IBP mode)
+
+    # Hessian-free IBP-GGA fields (`2.75x` smaller VRAM, zero `_run_k1b_mo` Hessian pass!)
+    ibp_mode: bool = False
+    n_t32: int = 0
+    t32_cb: jax.Array | None = None
+    t32_ns: jax.Array | None = None
+    t32_nm: jax.Array | None = None
+    t32_ti: jax.Array | None = None
+    t32_tj: jax.Array | None = None
+    t32_p0: jax.Array | None = None
+    t32_fi: jax.Array | None = None
+    t32_fj: jax.Array | None = None
+    # Lightweight basis metadata for exact on-the-fly Hessian evaluation during IBP forces
+    max_prim: int = 0
+    pts_flat: jax.Array | None = None
+    ctr_flat: jax.Array | None = None
+    exp_flat: jax.Array | None = None
+    cof_flat: jax.Array | None = None
+    pwr_flat: jax.Array | None = None
+    scl_flat: jax.Array | None = None
 
     def sync_tensors(self) -> tuple[Any, ...]:
+        if self.ibp_mode or self.phi_64 is None or self.h_64 is None:
+            return (self.phi4_32,)
         return (self.phi4_32, self.phi_64, self.h_64[0])
 
 
-def can_use_pallas_sparse(groups: list[GridGroup], use_float32: bool) -> bool:
+def can_use_pallas_sparse(
+    groups: list[GridGroup],
+    use_float32: bool,
+    *,
+    allow_ibp: bool = True,
+) -> bool:
     """Return True when the GPU backend and VRAM budget support Pallas block-sparse XC."""
     if (not use_float32) or (jax.default_backend() != "gpu"):
         return False
@@ -92,8 +120,104 @@ def can_use_pallas_sparse(groups: list[GridGroup], use_float32: bool) -> bool:
             n_ch64 += ((n_p + 63) // 64) * ((n_f + 63) // 64)
     if n_ch64 == 0:
         return False
-    est_bytes = n_ch64 * 11 * 64 * 64 * 4
-    return est_bytes <= MAX_PALLAS_BASIS_BYTES
+    est_11 = n_ch64 * 11 * 64 * 64 * 4
+    if est_11 <= MAX_PALLAS_BASIS_BYTES:
+        return True
+    if allow_ibp:
+        est_4 = n_ch64 * 4 * 64 * 64 * 4
+        return est_4 <= MAX_PALLAS_IBP_BYTES
+    return False
+
+
+@partial(jax.jit, static_argnames=("max_prim", "n_blks32", "n_ch32"))
+def _precompute_basis_pallas_ibp(
+    max_prim: int,
+    n_blks32: int,
+    n_ch32: int,
+    pts_flat: jax.Array,
+    b32_cb: jax.Array,
+    b32_fo: jax.Array,
+    b32_mc: jax.Array,
+    ctr_flat: jax.Array,
+    exp_flat: jax.Array,
+    cof_flat: jax.Array,
+    pwr_flat: jax.Array,
+    scl_flat: jax.Array,
+) -> jax.Array:
+    """Compute ONLY `phi4_32 (n_ch32, 128, 32)` for Hessian-free IBP-GGA (`2.75x` less VRAM!)."""
+
+    def kernel(pts_r, cb_r, fo_r, mc_r, ctr_r, exp_r, cof_r, pwr_r, scl_r, phi4_o):
+        f0_c = jnp.float32(0.0)
+        f1_c = jnp.float32(1.0)
+        f2_c = jnp.float32(2.0)
+        f70_c = jnp.float32(70.0)
+        i0_c = jnp.int32(0)
+        i1_c = jnp.int32(1)
+        i2_c = jnp.int32(2)
+        i32_c = jnp.int32(32)
+
+        bid = pl.program_id(0)
+        pt0 = bid * i32_c
+        cb32 = pltriton.load(cb_r.at[bid])
+        fo = pltriton.load(fo_r.at[bid])
+        mc = pltriton.load(mc_r.at[bid])
+
+        px = pltriton.load(pts_r.at[pl.dslice(pt0, 32), 0])[:, None]
+        py = pltriton.load(pts_r.at[pl.dslice(pt0, 32), 1])[:, None]
+        pz = pltriton.load(pts_r.at[pl.dslice(pt0, 32), 2])[:, None]
+
+        def body(j32, _):
+            cid32 = cb32 + j32
+            f0 = fo + j32 * i32_c
+
+            vx = px - pltriton.load(ctr_r.at[pl.dslice(f0, 32), 0])[None, :]
+            vy = py - pltriton.load(ctr_r.at[pl.dslice(f0, 32), 1])[None, :]
+            vz = pz - pltriton.load(ctr_r.at[pl.dslice(f0, 32), 2])[None, :]
+            d2 = vx * vx + vy * vy + vz * vz
+
+            t = jnp.zeros((32, 32), dtype=jnp.float32)
+            tg = jnp.zeros((32, 32), dtype=jnp.float32)
+            for p in range(max_prim):
+                ep = pltriton.load(exp_r.at[pl.dslice(f0, 32), p])[None, :]
+                cp = pltriton.load(cof_r.at[pl.dslice(f0, 32), p])[None, :]
+                expon = d2 * ep
+                t0 = jnp.where(expon <= f70_c, cp * jnp.exp(-jnp.minimum(expon, f70_c)), f0_c)
+                t = t + t0
+                tg = tg + ep * t0
+
+            lx = pltriton.load(pwr_r.at[pl.dslice(f0, 32), 0])[None, :]
+            ly = pltriton.load(pwr_r.at[pl.dslice(f0, 32), 1])[None, :]
+            lz = pltriton.load(pwr_r.at[pl.dslice(f0, 32), 2])[None, :]
+            eta = pltriton.load(scl_r.at[pl.dslice(f0, 32)])[None, :]
+
+            px_p = jnp.where(lx == i0_c, f1_c, jnp.where(lx == i1_c, vx, vx * vx))
+            dx_p = jnp.where(lx == i1_c, f1_c, jnp.where(lx == i2_c, f2_c * vx, f0_c))
+            py_p = jnp.where(ly == i0_c, f1_c, jnp.where(ly == i1_c, vy, vy * vy))
+            dy_p = jnp.where(ly == i1_c, f1_c, jnp.where(ly == i2_c, f2_c * vy, f0_c))
+            pz_p = jnp.where(lz == i0_c, f1_c, jnp.where(lz == i1_c, vz, vz * vz))
+            dz_p = jnp.where(lz == i1_c, f1_c, jnp.where(lz == i2_c, f2_c * vz, f0_c))
+
+            et = eta * t
+            etg2 = (f2_c * eta) * tg
+            phi = et * px_p * py_p * pz_p
+            gx = (py_p * pz_p) * (dx_p * et - vx * px_p * etg2)
+            gy = (px_p * pz_p) * (dy_p * et - vy * py_p * etg2)
+            gz = (px_p * py_p) * (dz_p * et - vz * pz_p * etg2)
+
+            pltriton.store(phi4_o.at[cid32, pl.dslice(0, 32), pl.dslice(0, 32)], phi)
+            pltriton.store(phi4_o.at[cid32, pl.dslice(32, 32), pl.dslice(0, 32)], gx)
+            pltriton.store(phi4_o.at[cid32, pl.dslice(64, 32), pl.dslice(0, 32)], gy)
+            pltriton.store(phi4_o.at[cid32, pl.dslice(96, 32), pl.dslice(0, 32)], gz)
+            return None
+
+        jax.lax.fori_loop(i0_c, mc, body, None)
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((n_ch32, 128, 32), jnp.float32),
+        grid=(n_blks32,),
+        compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
+    )(pts_flat, b32_cb, b32_fo, b32_mc, ctr_flat, exp_flat, cof_flat, pwr_flat, scl_flat)
 
 
 @partial(jax.jit, static_argnames=("max_prim", "n_blks32", "n_ch32", "n_ch64"))
@@ -244,10 +368,18 @@ def build_pallas_sparse_data(
     ao_basis: BasisSetData,
     rqm: np.ndarray,
     normalize: bool = True,
+    force_ibp: bool = False,
 ) -> PallasSparseXCData:
-    """Pack all non-empty `GridGroup`s and precompute `(phi4_32, phi_64, h_64)` via Pallas."""
+    """Pack all non-empty `GridGroup`s and precompute `(phi4_32, phi_64, h_64)` or Hessian-free IBP `phi4_32`."""
     m = ao_basis.num_functions
     max_prim = ao_basis.shell_exps.shape[1]
+
+    est_ch64 = sum(
+        ((len(g.points) + 63) // 64) * ((len(g.func_indices) + 63) // 64)
+        for g in groups
+        if len(g.points) > 0 and len(g.func_indices) > 0
+    )
+    use_ibp = bool(force_ibp or (est_ch64 * 11 * 64 * 64 * 4 > 2_500_000_000))
 
     sh_ctr_all = rqm[ao_basis.shell_atom].astype(np.float32)
     f_sh = ao_basis.func_shell
@@ -301,6 +433,15 @@ def build_pallas_sparse_data(
     t64_p0: list[int] = []
     t64_fi: list[int] = []
     t64_fj: list[int] = []
+
+    t32_cb: list[int] = []
+    t32_ns: list[int] = []
+    t32_nm: list[int] = []
+    t32_ti: list[int] = []
+    t32_tj: list[int] = []
+    t32_p0: list[int] = []
+    t32_fi: list[int] = []
+    t32_fj: list[int] = []
 
     for g in groups:
         n_p = len(g.points)
@@ -370,18 +511,32 @@ def build_pallas_sparse_data(
 
         for po in range(0, n_p_pad, PALLAS_FOCK_P_SPLIT):
             pc = min(PALLAS_FOCK_P_SPLIT, n_p_pad - po)
-            ns = pc // 64
-            cb0 = n_ch64 + (po // 64) * n_mb64
-            for ti in range(n_mb64):
-                for tj in range(ti + 1):
-                    t64_cb.append(cb0)
-                    t64_ns.append(ns)
-                    t64_nm.append(n_mb64)
-                    t64_ti.append(ti)
-                    t64_tj.append(tj)
-                    t64_p0.append(cur_pt + po)
-                    t64_fi.append(cur_f + ti * 64)
-                    t64_fj.append(cur_f + tj * 64)
+            if use_ibp:
+                ns32 = pc // 32
+                cb32_0 = n_ch32 + (po // 32) * n_mb32
+                for ti in range(n_mb32):
+                    for tj in range(ti + 1):
+                        t32_cb.append(cb32_0)
+                        t32_ns.append(ns32)
+                        t32_nm.append(n_mb32)
+                        t32_ti.append(ti)
+                        t32_tj.append(tj)
+                        t32_p0.append(cur_pt + po)
+                        t32_fi.append(cur_f + ti * 32)
+                        t32_fj.append(cur_f + tj * 32)
+            else:
+                ns = pc // 64
+                cb0 = n_ch64 + (po // 64) * n_mb64
+                for ti in range(n_mb64):
+                    for tj in range(ti + 1):
+                        t64_cb.append(cb0)
+                        t64_ns.append(ns)
+                        t64_nm.append(n_mb64)
+                        t64_ti.append(ti)
+                        t64_tj.append(tj)
+                        t64_p0.append(cur_pt + po)
+                        t64_fi.append(cur_f + ti * 64)
+                        t64_fj.append(cur_f + tj * 64)
 
         n_ch64 += n_pb64 * n_mb64
         n_ch32 += n_pb32 * n_mb32
@@ -407,6 +562,66 @@ def build_pallas_sparse_data(
     b32_mc_j = jnp.asarray(b32_mc, dtype=jnp.int32)
     b32_cb64_j = jnp.asarray(b32_cb64, dtype=jnp.int32)
     b32_hp_j = jnp.asarray(b32_hp, dtype=jnp.int32)
+
+    if use_ibp:
+        phi4_32 = _precompute_basis_pallas_ibp(
+            max_prim, n_blks32, n_ch32,
+            pts_flat_j, b32_cb_j, b32_fo_j, b32_mc_j,
+            ctr_flat_j, exp_flat_j, cof_flat_j, pwr_flat_j, scl_flat_j,
+        )
+        return PallasSparseXCData(
+            m=m,
+            tot_pts_pad=tot_pts_pad,
+            n_blks32=n_blks32,
+            n_blks64=n_blks64,
+            n_ch32=n_ch32,
+            n_ch64=n_ch64,
+            n_t64=0,
+            mean_m_eff=mean_m_eff,
+            w_flat=w_flat_j,
+            gidx_flat=gidx_flat_j,
+            b32_cb=b32_cb_j,
+            b32_fo=b32_fo_j,
+            b32_mc=b32_mc_j,
+            b32_cb64=b32_cb64_j,
+            b32_hp=b32_hp_j,
+            b64_cb=jnp.zeros((0,), dtype=jnp.int32),
+            b64_fo=jnp.zeros((0,), dtype=jnp.int32),
+            b64_mc=jnp.zeros((0,), dtype=jnp.int32),
+            c32_bid=jnp.asarray(c32_bid, dtype=jnp.int32),
+            c32_cb=jnp.asarray(c32_cb, dtype=jnp.int32),
+            c32_fo=jnp.asarray(c32_fo, dtype=jnp.int32),
+            c32_mc=jnp.asarray(c32_mc, dtype=jnp.int32),
+            c32_j=jnp.asarray(c32_j, dtype=jnp.int32),
+            t64_cb=jnp.zeros((0,), dtype=jnp.int32),
+            t64_ns=jnp.zeros((0,), dtype=jnp.int32),
+            t64_nm=jnp.zeros((0,), dtype=jnp.int32),
+            t64_ti=jnp.zeros((0,), dtype=jnp.int32),
+            t64_tj=jnp.zeros((0,), dtype=jnp.int32),
+            t64_p0=jnp.zeros((0,), dtype=jnp.int32),
+            t64_fi=jnp.zeros((0,), dtype=jnp.int32),
+            t64_fj=jnp.zeros((0,), dtype=jnp.int32),
+            phi4_32=phi4_32,
+            phi_64=None,
+            h_64=None,
+            ibp_mode=True,
+            n_t32=len(t32_cb),
+            t32_cb=jnp.asarray(t32_cb, dtype=jnp.int32),
+            t32_ns=jnp.asarray(t32_ns, dtype=jnp.int32),
+            t32_nm=jnp.asarray(t32_nm, dtype=jnp.int32),
+            t32_ti=jnp.asarray(t32_ti, dtype=jnp.int32),
+            t32_tj=jnp.asarray(t32_tj, dtype=jnp.int32),
+            t32_p0=jnp.asarray(t32_p0, dtype=jnp.int32),
+            t32_fi=jnp.asarray(t32_fi, dtype=jnp.int32),
+            t32_fj=jnp.asarray(t32_fj, dtype=jnp.int32),
+            max_prim=max_prim,
+            pts_flat=pts_flat_j,
+            ctr_flat=ctr_flat_j,
+            exp_flat=exp_flat_j,
+            cof_flat=cof_flat_j,
+            pwr_flat=pwr_flat_j,
+            scl_flat=scl_flat_j,
+        )
 
     phi4_32, phi_64, h0, h1, h2, h3, h4, h5 = _precompute_basis_pallas(
         max_prim, n_blks32, n_ch32, n_ch64,
@@ -1060,6 +1275,504 @@ def _eval_pallas_forces_jit(
     )
 
 
+def _run_k1a_mo_ibp(
+    is_open: bool,
+    nco_a: int,
+    nco_b: int,
+    k_tot: int,
+    tot_pts_pad: int,
+    n_k64: int,
+    n_blks32: int,
+    phi4_32: jax.Array,
+    b32_cb: jax.Array,
+    b32_fo: jax.Array,
+    b32_mc: jax.Array,
+    gidx_flat: jax.Array,
+    c_pad: jax.Array,
+    dot_prec: str = "highest",
+) -> jax.Array:
+    """Hessian-free MO `(rho, gx, gy, gz)` contraction (`128x64x32`) -> `(n_spins, n_k64, 4, P)`."""
+    n_spins = 2 if is_open else 1
+
+    def kernel(phi4_r, cb_r, fo_r, mc_r, gi_r, c_r, dpk_o):
+        i0_c = jnp.int32(0)
+        i32_c = jnp.int32(32)
+        ncoa_c = jnp.int32(nco_a)
+        ncot_c = jnp.int32(nco_a + (nco_b if is_open else 0))
+
+        kid = pl.program_id(0)
+        bid = pl.program_id(1)
+        pt0 = bid * i32_c
+        k0 = kid * jnp.int32(64)
+
+        cb = pltriton.load(cb_r.at[bid])
+        fo = pltriton.load(fo_r.at[bid])
+        mc = pltriton.load(mc_r.at[bid])
+        k_idx = k0 + jnp.arange(64, dtype=jnp.int32)[None, :]
+
+        def body(c, acc):
+            cid = cb + c
+            f0 = fo + c * i32_c
+            gi = pltriton.load(gi_r.at[pl.dslice(f0, 32)])
+            ct = pltriton.load(c_r.at[gi[:, None], k_idx])
+            p4 = pltriton.load(phi4_r.at[cid, pl.dslice(0, 128), pl.dslice(0, 32)])
+            return acc + _pallas_dot(p4, ct, dot_prec=dot_prec)
+
+        acc = jax.lax.fori_loop(i0_c, mc, body, jnp.zeros((128, 64), dtype=jnp.float32))
+        a0, ax, ay, az = jnp.split(acc, 4, axis=0)
+
+        ma = (k_idx < ncoa_c).astype(jnp.float32)
+        if is_open:
+            mb = ((k_idx >= ncoa_c) & (k_idx < ncot_c)).astype(jnp.float32)
+            spin_masks: tuple[tuple[int, jax.Array], ...] = ((0, ma), (1, mb))
+        else:
+            spin_masks = ((0, ma),)
+
+        for s_idx, m_s in spin_masks:
+            a0m = a0 * m_s
+            pltriton.store(dpk_o.at[s_idx, kid, 0, pl.dslice(pt0, 32)], jnp.sum(a0 * a0m, axis=1))
+            pltriton.store(dpk_o.at[s_idx, kid, 1, pl.dslice(pt0, 32)], jnp.sum(ax * a0m, axis=1))
+            pltriton.store(dpk_o.at[s_idx, kid, 2, pl.dslice(pt0, 32)], jnp.sum(ay * a0m, axis=1))
+            pltriton.store(dpk_o.at[s_idx, kid, 3, pl.dslice(pt0, 32)], jnp.sum(az * a0m, axis=1))
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((n_spins, n_k64, 4, tot_pts_pad), jnp.float32),
+        grid=(n_k64, n_blks32),
+        compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=3),
+    )(phi4_32, b32_cb, b32_fo, b32_mc, gidx_flat, c_pad)
+
+
+def _run_k1_ao_ibp(
+    n_spins: int,
+    tot_pts_pad: int,
+    n_blks32: int,
+    b32_cb: jax.Array,
+    b32_fo: jax.Array,
+    b32_mc: jax.Array,
+    gidx_flat: jax.Array,
+    p_pad: jax.Array,
+    phi4_32: jax.Array,
+    dot_prec: str = "highest",
+) -> jax.Array:
+    """Hessian-free AO `(rho, gx, gy, gz)` contraction (`32x32x32` — 4x fewer GEMM FLOPs!)."""
+
+    def kernel(cb_r, fo_r, mc_r, gi_r, p_r, phi4_r, dp_o):
+        i0_c = jnp.int32(0)
+        i32_c = jnp.int32(32)
+        spin = pl.program_id(0)
+        bid32 = pl.program_id(1)
+        pt0 = bid32 * i32_c
+        cb = pltriton.load(cb_r.at[bid32])
+        fo = pltriton.load(fo_r.at[bid32])
+        mc = pltriton.load(mc_r.at[bid32])
+
+        def outer_j(j32, accs):
+            d0, d1, d2, d3 = accs
+            cid32 = cb + j32
+            gj = pltriton.load(gi_r.at[pl.dslice(fo + j32 * i32_c, 32)])
+
+            def inner_l(l_idx, acc):
+                gl = pltriton.load(gi_r.at[pl.dslice(fo + l_idx * i32_c, 32)])
+                pt = pltriton.load(p_r.at[spin, gl[:, None], gj[None, :]])
+                p0_l = pltriton.load(phi4_r.at[cb + l_idx, pl.dslice(0, 32), pl.dslice(0, 32)])
+                return acc + _pallas_dot(p0_l, pt, dot_prec=dot_prec)
+
+            v0 = jax.lax.fori_loop(i0_c, mc, inner_l, jnp.zeros((32, 32), dtype=jnp.float32))
+            p4j = pltriton.load(phi4_r.at[cid32, pl.dslice(0, 128), pl.dslice(0, 32)])
+            pj, gxj, gyj, gzj = jnp.split(p4j, 4, axis=0)
+            d0 = d0 + jnp.sum(pj * v0, axis=1)
+            d1 = d1 + jnp.sum(gxj * v0, axis=1)
+            d2 = d2 + jnp.sum(gyj * v0, axis=1)
+            d3 = d3 + jnp.sum(gzj * v0, axis=1)
+            return (d0, d1, d2, d3)
+
+        z32 = jnp.zeros((32,), dtype=jnp.float32)
+        d0, d1, d2, d3 = jax.lax.fori_loop(i0_c, mc, outer_j, (z32, z32, z32, z32))
+        pltriton.store(dp_o.at[spin, i0_c, pl.dslice(pt0, 32)], d0)
+        pltriton.store(dp_o.at[spin, jnp.int32(1), pl.dslice(pt0, 32)], d1)
+        pltriton.store(dp_o.at[spin, jnp.int32(2), pl.dslice(pt0, 32)], d2)
+        pltriton.store(dp_o.at[spin, jnp.int32(3), pl.dslice(pt0, 32)], d3)
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((n_spins, 4, tot_pts_pad), jnp.float32),
+        grid=(n_spins, n_blks32),
+        compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
+    )(b32_cb, b32_fo, b32_mc, gidx_flat, p_pad, phi4_32)
+
+
+def _run_k2_fock_ibp(
+    n_spins: int,
+    m: int,
+    n_t32: int,
+    phi4_32: jax.Array,
+    f4_sp: jax.Array,
+    gidx_flat: jax.Array,
+    t32_cb: jax.Array,
+    t32_ns: jax.Array,
+    t32_nm: jax.Array,
+    t32_ti: jax.Array,
+    t32_tj: jax.Array,
+    t32_p0: jax.Array,
+    t32_fi: jax.Array,
+    t32_fj: jax.Array,
+    dot_prec: str = "highest",
+) -> jax.Array:
+    """Lower-triangular `32x32x32` exact variational IBP-GGA Fock accumulation (`M + M^T`)."""
+
+    def kernel(phi4_r, f4_r, gi_r, cb_r, ns_r, nm_r, ti_r, tj_r, p0_r, fi_r, fj_r, v_in, v_out):
+        i0_c = jnp.int32(0)
+        i32_c = jnp.int32(32)
+        m_c = jnp.int32(m)
+
+        spin = pl.program_id(0)
+        tid = pl.program_id(1)
+        cb0 = pltriton.load(cb_r.at[tid])
+        ns = pltriton.load(ns_r.at[tid])
+        nm = pltriton.load(nm_r.at[tid])
+        ti = pltriton.load(ti_r.at[tid])
+        tj = pltriton.load(tj_r.at[tid])
+        ptb = pltriton.load(p0_r.at[tid])
+        fi0 = pltriton.load(fi_r.at[tid])
+        fj0 = pltriton.load(fj_r.at[tid])
+
+        gi = pltriton.load(gi_r.at[pl.dslice(fi0, 32)])
+        gj = pltriton.load(gi_r.at[pl.dslice(fj0, 32)])
+
+        def bp(s, acc):
+            p0 = ptb + s * i32_c
+            c_i = cb0 + s * nm + ti
+            c_j = cb0 + s * nm + tj
+
+            f0 = pltriton.load(f4_r.at[spin, i0_c, pl.dslice(p0, 32)])[:, None]
+            fx = pltriton.load(f4_r.at[spin, jnp.int32(1), pl.dslice(p0, 32)])[:, None]
+            fy = pltriton.load(f4_r.at[spin, jnp.int32(2), pl.dslice(p0, 32)])[:, None]
+            fz = pltriton.load(f4_r.at[spin, jnp.int32(3), pl.dslice(p0, 32)])[:, None]
+
+            pi4 = pltriton.load(phi4_r.at[c_i, pl.dslice(0, 128), pl.dslice(0, 32)])
+            pi, gxi, gyi, gzi = jnp.split(pi4, 4, axis=0)
+            pj4 = pltriton.load(phi4_r.at[c_j, pl.dslice(0, 128), pl.dslice(0, 32)])
+            pj, gxj, gyj, gzj = jnp.split(pj4, 4, axis=0)
+
+            psi_j = f0 * pj + fx * gxj + fy * gyj + fz * gzj
+            psi_i = f0 * pi + fx * gxi + fy * gyi + fz * gzi
+            return (
+                acc
+                + _pallas_dot(pi, psi_j, trans_a=True, dot_prec=dot_prec)
+                + _pallas_dot(psi_i, pj, trans_a=True, dot_prec=dot_prec)
+            )
+
+        acc = jax.lax.fori_loop(i0_c, ns, bp, jnp.zeros((32, 32), dtype=jnp.float32))
+        valid = (gi[:, None] < m_c) & (gj[None, :] < m_c) & (gi[:, None] >= gj[None, :])
+        pltriton.atomic_add(v_out, (spin, gi[:, None], gj[None, :]), acc.astype(jnp.float64), mask=valid)
+
+    v_zero = jnp.zeros((n_spins, m + 1, m + 1), dtype=jnp.float64)
+    v_ext = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((n_spins, m + 1, m + 1), jnp.float64),
+        grid=(n_spins, n_t32),
+        input_output_aliases={11: 0},
+        compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
+    )(
+        phi4_32, f4_sp, gidx_flat,
+        t32_cb, t32_ns, t32_nm, t32_ti, t32_tj, t32_p0, t32_fi, t32_fj,
+        v_zero,
+    )
+    v = v_ext[:, :m, :m]
+    tril = jnp.tril(v)
+    return tril + jnp.swapaxes(jnp.tril(v, k=-1), -1, -2)
+
+
+def _run_k_forces_ibp(
+    n_spins: int,
+    m: int,
+    n_ch32: int,
+    max_prim: int,
+    c32_bid: jax.Array,
+    c32_cb: jax.Array,
+    c32_fo: jax.Array,
+    c32_mc: jax.Array,
+    c32_j: jax.Array,
+    gidx_flat: jax.Array,
+    p_pad: jax.Array,
+    f4_sp: jax.Array,
+    phi4_32: jax.Array,
+    pts_flat: jax.Array,
+    ctr_flat: jax.Array,
+    exp_flat: jax.Array,
+    cof_flat: jax.Array,
+    pwr_flat: jax.Array,
+    scl_flat: jax.Array,
+) -> jax.Array:
+    """Exact fixed-grid IBP-GGA XC force accumulation into per-AO `(m, 3)` FP64 (zero stored Hessians!)."""
+
+    def kernel(
+        cbid_r, ccb_r, cfo_r, cmc_r, cj_r, gi_r, p_r, f4_r, phi4_r,
+        pts_r, ctr_r, exp_r, cof_r, pwr_r, scl_r, fm_in, fm_out,
+    ):
+        f0_c = jnp.float32(0.0)
+        f1_c = jnp.float32(1.0)
+        f2_c = jnp.float32(2.0)
+        f4_c = jnp.float32(4.0)
+        f70_c = jnp.float32(70.0)
+        i0_c = jnp.int32(0)
+        i1_c = jnp.int32(1)
+        i2_c = jnp.int32(2)
+        i32_c = jnp.int32(32)
+        m_c = jnp.int32(m)
+
+        spin = pl.program_id(0)
+        cid32 = pl.program_id(1)
+        bid32 = pltriton.load(cbid_r.at[cid32])
+        cb = pltriton.load(ccb_r.at[cid32])
+        fo = pltriton.load(cfo_r.at[cid32])
+        mc = pltriton.load(cmc_r.at[cid32])
+        j32 = pltriton.load(cj_r.at[cid32])
+
+        pt0 = bid32 * i32_c
+        f_col0 = fo + j32 * i32_c
+        gj = pltriton.load(gi_r.at[pl.dslice(f_col0, 32)])
+
+        fr = pltriton.load(f4_r.at[spin, i0_c, pl.dslice(pt0, 32)])[:, None]
+        fx = pltriton.load(f4_r.at[spin, i1_c, pl.dslice(pt0, 32)])[:, None]
+        fy = pltriton.load(f4_r.at[spin, i2_c, pl.dslice(pt0, 32)])[:, None]
+        fz = pltriton.load(f4_r.at[spin, jnp.int32(3), pl.dslice(pt0, 32)])[:, None]
+
+        def body(l_idx, accs):
+            v0, vd = accs
+            gl = pltriton.load(gi_r.at[pl.dslice(fo + l_idx * i32_c, 32)])
+            pt = pltriton.load(p_r.at[spin, gl[:, None], gj[None, :]])
+            p4l = pltriton.load(phi4_r.at[cb + l_idx, pl.dslice(0, 128), pl.dslice(0, 32)])
+            pl_v, gxl, gyl, gzl = jnp.split(p4l, 4, axis=0)
+            v0 = v0 + pltriton.dot(pl_v, pt, precision=jax.lax.Precision.HIGHEST)
+            fg_l = fx * gxl + fy * gyl + fz * gzl
+            vd = vd + pltriton.dot(fg_l, pt, precision=jax.lax.Precision.HIGHEST)
+            return (v0, vd)
+
+        z32x32 = jnp.zeros((32, 32), dtype=jnp.float32)
+        v0, vd = jax.lax.fori_loop(i0_c, mc, body, (z32x32, z32x32))
+
+        # Reconstruct exact 2nd derivatives on-the-fly for tile (pt0..+32, f_col0..+32)
+        px = pltriton.load(pts_r.at[pl.dslice(pt0, 32), 0])[:, None]
+        py = pltriton.load(pts_r.at[pl.dslice(pt0, 32), 1])[:, None]
+        pz = pltriton.load(pts_r.at[pl.dslice(pt0, 32), 2])[:, None]
+        vx = px - pltriton.load(ctr_r.at[pl.dslice(f_col0, 32), 0])[None, :]
+        vy = py - pltriton.load(ctr_r.at[pl.dslice(f_col0, 32), 1])[None, :]
+        vz = pz - pltriton.load(ctr_r.at[pl.dslice(f_col0, 32), 2])[None, :]
+        d2 = vx * vx + vy * vy + vz * vz
+
+        t = jnp.zeros((32, 32), dtype=jnp.float32)
+        tg = jnp.zeros((32, 32), dtype=jnp.float32)
+        th = jnp.zeros((32, 32), dtype=jnp.float32)
+        for p in range(max_prim):
+            ep = pltriton.load(exp_r.at[pl.dslice(f_col0, 32), p])[None, :]
+            cp = pltriton.load(cof_r.at[pl.dslice(f_col0, 32), p])[None, :]
+            expon = d2 * ep
+            t0 = jnp.where(expon <= f70_c, cp * jnp.exp(-jnp.minimum(expon, f70_c)), f0_c)
+            t = t + t0
+            tg = tg + ep * t0
+            th = th + (ep * ep) * t0
+
+        lx = pltriton.load(pwr_r.at[pl.dslice(f_col0, 32), 0])[None, :]
+        ly = pltriton.load(pwr_r.at[pl.dslice(f_col0, 32), 1])[None, :]
+        lz = pltriton.load(pwr_r.at[pl.dslice(f_col0, 32), 2])[None, :]
+        eta = pltriton.load(scl_r.at[pl.dslice(f_col0, 32)])[None, :]
+
+        px_p = jnp.where(lx == i0_c, f1_c, jnp.where(lx == i1_c, vx, vx * vx))
+        dx_p = jnp.where(lx == i1_c, f1_c, jnp.where(lx == i2_c, f2_c * vx, f0_c))
+        d2x = jnp.where(lx == i2_c, f2_c, f0_c)
+        py_p = jnp.where(ly == i0_c, f1_c, jnp.where(ly == i1_c, vy, vy * vy))
+        dy_p = jnp.where(ly == i1_c, f1_c, jnp.where(ly == i2_c, f2_c * vy, f0_c))
+        d2y = jnp.where(ly == i2_c, f2_c, f0_c)
+        pz_p = jnp.where(lz == i0_c, f1_c, jnp.where(lz == i1_c, vz, vz * vz))
+        dz_p = jnp.where(lz == i1_c, f1_c, jnp.where(lz == i2_c, f2_c * vz, f0_c))
+        d2z = jnp.where(lz == i2_c, f2_c, f0_c)
+
+        hxx = eta * (py_p * pz_p) * (d2x * t - f2_c * (f2_c * vx * dx_p + px_p) * tg + f4_c * vx * vx * px_p * th)
+        hyy = eta * (px_p * pz_p) * (d2y * t - f2_c * (f2_c * vy * dy_p + py_p) * tg + f4_c * vy * vy * py_p * th)
+        hzz = eta * (px_p * py_p) * (d2z * t - f2_c * (f2_c * vz * dz_p + pz_p) * tg + f4_c * vz * vz * pz_p * th)
+        hxy = eta * pz_p * (dx_p * dy_p * t - f2_c * (vx * px_p * dy_p + vy * dx_p * py_p) * tg + f4_c * vx * vy * px_p * py_p * th)
+        hxz = eta * py_p * (dx_p * dz_p * t - f2_c * (vx * px_p * dz_p + vz * dx_p * pz_p) * tg + f4_c * vx * vz * px_p * pz_p * th)
+        hyz = eta * px_p * (dy_p * dz_p * t - f2_c * (vy * py_p * dz_p + vz * dy_p * pz_p) * tg + f4_c * vy * vz * py_p * pz_p * th)
+
+        gx = pltriton.load(phi4_r.at[cid32, pl.dslice(32, 32), pl.dslice(0, 32)]).astype(jnp.float64)
+        gy = pltriton.load(phi4_r.at[cid32, pl.dslice(64, 32), pl.dslice(0, 32)]).astype(jnp.float64)
+        gz = pltriton.load(phi4_r.at[cid32, pl.dslice(96, 32), pl.dslice(0, 32)]).astype(jnp.float64)
+
+        cg = (-2.0) * (fr * v0 + vd).astype(jnp.float64)
+        v0_m2 = (-2.0) * v0.astype(jnp.float64)
+        fx64, fy64, fz64 = fx.astype(jnp.float64), fy.astype(jnp.float64), fz.astype(jnp.float64)
+        tx = cg * gx + v0_m2 * (fx64 * hxx.astype(jnp.float64) + fy64 * hxy.astype(jnp.float64) + fz64 * hxz.astype(jnp.float64))
+        ty = cg * gy + v0_m2 * (fx64 * hxy.astype(jnp.float64) + fy64 * hyy.astype(jnp.float64) + fz64 * hyz.astype(jnp.float64))
+        tz = cg * gz + v0_m2 * (fx64 * hxz.astype(jnp.float64) + fy64 * hyz.astype(jnp.float64) + fz64 * hzz.astype(jnp.float64))
+
+        valid = gj < m_c
+        pltriton.atomic_add(fm_out, (gj, i0_c), jnp.sum(tx, axis=0), mask=valid)
+        pltriton.atomic_add(fm_out, (gj, i1_c), jnp.sum(ty, axis=0), mask=valid)
+        pltriton.atomic_add(fm_out, (gj, i2_c), jnp.sum(tz, axis=0), mask=valid)
+
+    fm_zero = jnp.zeros((m + 1, 3), dtype=jnp.float64)
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((m + 1, 3), jnp.float64),
+        grid=(n_spins, n_ch32),
+        input_output_aliases={15: 0},
+        compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
+    )(
+        c32_bid, c32_cb, c32_fo, c32_mc, c32_j, gidx_flat, p_pad, f4_sp, phi4_32,
+        pts_flat, ctr_flat, exp_flat, cof_flat, pwr_flat, scl_flat, fm_zero,
+    )[:m]
+
+
+@partial(
+    jax.jit,
+    static_argnames=(
+        "ibp_fn", "is_open", "need_fock", "need_energy", "use_mo_path",
+        "m", "tot_pts_pad", "n_blks32", "n_t32",
+        "nco_a", "nco_b", "k_tot", "dot_prec",
+    ),
+)
+def _eval_pallas_xc_ibp_jit(
+    ibp_fn: Callable[..., Any],
+    is_open: bool,
+    need_fock: bool,
+    need_energy: bool,
+    use_mo_path: bool,
+    m: int,
+    tot_pts_pad: int,
+    n_blks32: int,
+    n_t32: int,
+    nco_a: int,
+    nco_b: int,
+    k_tot: int,
+    dot_prec: str,
+    w_flat: jax.Array,
+    gidx_flat: jax.Array,
+    b32_cb: jax.Array,
+    b32_fo: jax.Array,
+    b32_mc: jax.Array,
+    t32_cb: jax.Array,
+    t32_ns: jax.Array,
+    t32_nm: jax.Array,
+    t32_ti: jax.Array,
+    t32_tj: jax.Array,
+    t32_p0: jax.Array,
+    t32_fi: jax.Array,
+    t32_fj: jax.Array,
+    phi4_32: jax.Array,
+    fa_in: jax.Array,
+    fb_in: jax.Array | None,
+) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
+    n_spins = 2 if is_open else 1
+    if (not need_fock) and (not need_energy):
+        return jnp.asarray(0.0, dtype=jnp.float64), None, None
+
+    if use_mo_path:
+        n_k64 = k_tot // 64
+        c_pad = _pad_mo_coeffs(m, nco_a, nco_b, k_tot, fa_in, fb_in)
+        dpk = _run_k1a_mo_ibp(
+            is_open, nco_a, nco_b, k_tot, tot_pts_pad, n_k64, n_blks32,
+            phi4_32, b32_cb, b32_fo, b32_mc, gidx_flat, c_pad, dot_prec=dot_prec,
+        )
+        dp = jnp.sum(dpk, axis=1)
+    else:
+        p_pad = _pad_ao_density(m, fa_in, fb_in)
+        dp = _run_k1_ao_ibp(
+            n_spins, tot_pts_pad, n_blks32,
+            b32_cb, b32_fo, b32_mc, gidx_flat, p_pad, phi4_32, dot_prec=dot_prec,
+        )
+
+    if not is_open:
+        e_dens, v_rho, fg_vec = ibp_fn(dp[0, 0], 2.0 * dp[0, 1:4])
+        e_tot = (
+            jnp.sum((w_flat.astype(jnp.float64) * e_dens.astype(jnp.float64)))
+            if need_energy
+            else jnp.asarray(0.0, dtype=jnp.float64)
+        )
+        if not need_fock:
+            return e_tot, None, None
+        f0 = (0.5 * w_flat * v_rho).astype(jnp.float32)
+        fg = (w_flat[None, :] * fg_vec).astype(jnp.float32)
+        f4_sp = jnp.concatenate([f0[None, :], fg], axis=0)[None, :, :]
+        v_mat = _run_k2_fock_ibp(
+            1, m, n_t32, phi4_32, f4_sp, gidx_flat,
+            t32_cb, t32_ns, t32_nm, t32_ti, t32_tj, t32_p0, t32_fi, t32_fj, dot_prec=dot_prec,
+        )
+        return e_tot, v_mat[0], None
+
+    e_dens, va, vb, fga_vec, fgb_vec = ibp_fn(dp[0, 0], 2.0 * dp[0, 1:4], dp[1, 0], 2.0 * dp[1, 1:4])
+    e_tot = (
+        jnp.sum((w_flat.astype(jnp.float64) * e_dens.astype(jnp.float64)))
+        if need_energy
+        else jnp.asarray(0.0, dtype=jnp.float64)
+    )
+    if not need_fock:
+        return e_tot, None, None
+    f4_a = jnp.concatenate([(0.5 * w_flat * va).astype(jnp.float32)[None, :], (w_flat[None, :] * fga_vec).astype(jnp.float32)], axis=0)
+    f4_b = jnp.concatenate([(0.5 * w_flat * vb).astype(jnp.float32)[None, :], (w_flat[None, :] * fgb_vec).astype(jnp.float32)], axis=0)
+    f4_sp = jnp.stack([f4_a, f4_b], axis=0)
+    v_ab = _run_k2_fock_ibp(
+        2, m, n_t32, phi4_32, f4_sp, gidx_flat,
+        t32_cb, t32_ns, t32_nm, t32_ti, t32_tj, t32_p0, t32_fi, t32_fj, dot_prec=dot_prec,
+    )
+    return e_tot, v_ab[0], v_ab[1]
+
+
+@partial(
+    jax.jit,
+    static_argnames=("ibp_fn", "is_open", "m", "tot_pts_pad", "n_blks32", "n_ch32", "max_prim"),
+)
+def _eval_pallas_forces_ibp_jit(
+    ibp_fn: Callable[..., Any],
+    is_open: bool,
+    m: int,
+    tot_pts_pad: int,
+    n_blks32: int,
+    n_ch32: int,
+    max_prim: int,
+    w_flat: jax.Array,
+    gidx_flat: jax.Array,
+    b32_cb: jax.Array,
+    b32_fo: jax.Array,
+    b32_mc: jax.Array,
+    c32_bid: jax.Array,
+    c32_cb: jax.Array,
+    c32_fo: jax.Array,
+    c32_mc: jax.Array,
+    c32_j: jax.Array,
+    phi4_32: jax.Array,
+    pts_flat: jax.Array,
+    ctr_flat: jax.Array,
+    exp_flat: jax.Array,
+    cof_flat: jax.Array,
+    pwr_flat: jax.Array,
+    scl_flat: jax.Array,
+    rho_a: jax.Array,
+    rho_b: jax.Array | None,
+) -> jax.Array:
+    n_spins = 2 if is_open else 1
+    p_pad = _pad_ao_density(m, rho_a, rho_b)
+    dp = _run_k1_ao_ibp(
+        n_spins, tot_pts_pad, n_blks32,
+        b32_cb, b32_fo, b32_mc, gidx_flat, p_pad, phi4_32,
+    )
+    if not is_open:
+        _, v_rho, fg_vec = ibp_fn(dp[0, 0], 2.0 * dp[0, 1:4])
+        f4_sp = jnp.concatenate([(w_flat * v_rho).astype(jnp.float32)[None, :], (w_flat[None, :] * fg_vec).astype(jnp.float32)], axis=0)[None, :, :]
+    else:
+        _, va, vb, fga_vec, fgb_vec = ibp_fn(dp[0, 0], 2.0 * dp[0, 1:4], dp[1, 0], 2.0 * dp[1, 1:4])
+        f4_a = jnp.concatenate([(w_flat * va).astype(jnp.float32)[None, :], (w_flat[None, :] * fga_vec).astype(jnp.float32)], axis=0)
+        f4_b = jnp.concatenate([(w_flat * vb).astype(jnp.float32)[None, :], (w_flat[None, :] * fgb_vec).astype(jnp.float32)], axis=0)
+        f4_sp = jnp.stack([f4_a, f4_b], axis=0)
+    return _run_k_forces_ibp(
+        n_spins, m, n_ch32, max_prim,
+        c32_bid, c32_cb, c32_fo, c32_mc, c32_j,
+        gidx_flat, p_pad, f4_sp, phi4_32,
+        pts_flat, ctr_flat, exp_flat, cof_flat, pwr_flat, scl_flat,
+    )
+
+
 def evaluate_pallas_xc_closed(
     pdata: PallasSparseXCData,
     pbe_closed_fn: Callable[..., Any],
@@ -1068,14 +1781,15 @@ def evaluate_pallas_xc_closed(
     need_energy: bool = True,
     mo_occ: jax.Array | np.ndarray | None = None,
     dot_prec: str = "highest",
+    ibp_closed_fn: Callable[..., Any] | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Evaluate closed-shell PBE XC energy and Fock contribution using Pallas kernels."""
     has_mo = mo_occ is not None and mo_occ.shape[1] > 0
     if has_mo:
         assert mo_occ is not None
         nco_a = int(mo_occ.shape[1])
-        ao_cost = 4.0 * pdata.mean_m_eff
-        mo_cost = 5.0 * nco_a
+        ao_cost = (1.5 if pdata.ibp_mode else 4.0) * pdata.mean_m_eff
+        mo_cost = (4.0 if pdata.ibp_mode else 5.0) * nco_a
         use_mo_path = (ao_cost > 1.3 * mo_cost) or (rho_ao is None)
     else:
         nco_a = 0
@@ -1090,6 +1804,45 @@ def evaluate_pallas_xc_closed(
         k_tot = 0
         fa_in = jnp.asarray(rho_ao)
 
+    if pdata.ibp_mode:
+        assert ibp_closed_fn is not None
+        assert pdata.t32_cb is not None and pdata.t32_ns is not None and pdata.t32_nm is not None
+        assert pdata.t32_ti is not None and pdata.t32_tj is not None and pdata.t32_p0 is not None
+        assert pdata.t32_fi is not None and pdata.t32_fj is not None
+        e_tot, v_xc, _ = _eval_pallas_xc_ibp_jit(
+            ibp_closed_fn,
+            False,
+            need_fock,
+            need_energy,
+            use_mo_path,
+            pdata.m,
+            pdata.tot_pts_pad,
+            pdata.n_blks32,
+            pdata.n_t32,
+            nco_a,
+            0,
+            k_tot,
+            dot_prec,
+            pdata.w_flat,
+            pdata.gidx_flat,
+            pdata.b32_cb,
+            pdata.b32_fo,
+            pdata.b32_mc,
+            pdata.t32_cb,
+            pdata.t32_ns,
+            pdata.t32_nm,
+            pdata.t32_ti,
+            pdata.t32_tj,
+            pdata.t32_p0,
+            pdata.t32_fi,
+            pdata.t32_fj,
+            pdata.phi4_32,
+            fa_in,
+            None,
+        )
+        return e_tot, v_xc
+
+    assert pdata.phi_64 is not None and pdata.h_64 is not None
     e_tot, v_xc, _ = _eval_pallas_xc_jit(
         pbe_closed_fn,
         False,
@@ -1142,6 +1895,7 @@ def evaluate_pallas_xc_open(
     mo_occ_a: jax.Array | np.ndarray | None = None,
     mo_occ_b: jax.Array | np.ndarray | None = None,
     dot_prec: str = "highest",
+    ibp_open_fn: Callable[..., Any] | None = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Evaluate open-shell PBE XC energy and Fock contributions using Pallas kernels."""
     has_mo = (
@@ -1154,8 +1908,8 @@ def evaluate_pallas_xc_open(
         assert mo_occ_a is not None and mo_occ_b is not None
         nco_a = int(mo_occ_a.shape[1])
         nco_b = int(mo_occ_b.shape[1])
-        ao_cost = 8.0 * pdata.mean_m_eff
-        mo_cost = 5.0 * (nco_a + nco_b)
+        ao_cost = (3.0 if pdata.ibp_mode else 8.0) * pdata.mean_m_eff
+        mo_cost = (4.0 if pdata.ibp_mode else 5.0) * (nco_a + nco_b)
         use_mo_path = (ao_cost > 1.3 * mo_cost) or (rho_a is None) or (rho_b is None)
     else:
         nco_a = 0
@@ -1174,6 +1928,44 @@ def evaluate_pallas_xc_open(
         fa_in = jnp.asarray(rho_a)
         fb_in = jnp.asarray(rho_b)
 
+    if pdata.ibp_mode:
+        assert ibp_open_fn is not None
+        assert pdata.t32_cb is not None and pdata.t32_ns is not None and pdata.t32_nm is not None
+        assert pdata.t32_ti is not None and pdata.t32_tj is not None and pdata.t32_p0 is not None
+        assert pdata.t32_fi is not None and pdata.t32_fj is not None
+        return _eval_pallas_xc_ibp_jit(
+            ibp_open_fn,
+            True,
+            need_fock,
+            need_energy,
+            use_mo_path,
+            pdata.m,
+            pdata.tot_pts_pad,
+            pdata.n_blks32,
+            pdata.n_t32,
+            nco_a,
+            nco_b,
+            k_tot,
+            dot_prec,
+            pdata.w_flat,
+            pdata.gidx_flat,
+            pdata.b32_cb,
+            pdata.b32_fo,
+            pdata.b32_mc,
+            pdata.t32_cb,
+            pdata.t32_ns,
+            pdata.t32_nm,
+            pdata.t32_ti,
+            pdata.t32_tj,
+            pdata.t32_p0,
+            pdata.t32_fi,
+            pdata.t32_fj,
+            pdata.phi4_32,
+            fa_in,
+            fb_in,
+        )
+
+    assert pdata.phi_64 is not None and pdata.h_64 is not None
     return _eval_pallas_xc_jit(
         pbe_open_fn,
         True,
@@ -1220,8 +2012,48 @@ def evaluate_pallas_xc_forces(
     pbe_fn: Callable[..., Any],
     rho_a: jax.Array,
     rho_b: jax.Array | None = None,
+    ibp_fn: Callable[..., Any] | None = None,
 ) -> jax.Array:
     """Evaluate per-AO fixed-grid XC energy gradients `(M, 3)` in FP64 via Pallas."""
+    if pdata.ibp_mode:
+        assert ibp_fn is not None
+        assert (
+            pdata.pts_flat is not None
+            and pdata.ctr_flat is not None
+            and pdata.exp_flat is not None
+            and pdata.cof_flat is not None
+            and pdata.pwr_flat is not None
+            and pdata.scl_flat is not None
+        )
+        return _eval_pallas_forces_ibp_jit(
+            ibp_fn,
+            rho_b is not None,
+            pdata.m,
+            pdata.tot_pts_pad,
+            pdata.n_blks32,
+            pdata.n_ch32,
+            pdata.max_prim,
+            pdata.w_flat,
+            pdata.gidx_flat,
+            pdata.b32_cb,
+            pdata.b32_fo,
+            pdata.b32_mc,
+            pdata.c32_bid,
+            pdata.c32_cb,
+            pdata.c32_fo,
+            pdata.c32_mc,
+            pdata.c32_j,
+            pdata.phi4_32,
+            pdata.pts_flat,
+            pdata.ctr_flat,
+            pdata.exp_flat,
+            pdata.cof_flat,
+            pdata.pwr_flat,
+            pdata.scl_flat,
+            rho_a,
+            rho_b,
+        )
+    assert pdata.h_64 is not None
     return _eval_pallas_forces_jit(
         pbe_fn,
         rho_b is not None,

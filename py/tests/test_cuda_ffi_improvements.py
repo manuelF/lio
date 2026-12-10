@@ -439,3 +439,263 @@ def test_gdm_geodesic_unitarity_and_gradient_parity() -> None:
     fd_deriv = (e_p - e_m) / (2.0 * eps)
     an_deriv = float(np.sum((4.0 * np.asarray(f_ov)) * delta))
     assert abs(fd_deriv - an_deriv) < 1.0e-8
+
+
+@pytest.mark.skipif(not cuda_ffi_available(), reason="CUDA FFI library not available")
+def test_eval_1e_and_2c_metric_strip_cuda_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave-3 `LioEval1eF64`, `LioEval2cMetricStripF64` (omega=0 & 0.4), and blocked GPU Cholesky match CPU."""
+    from scipy.linalg import cho_factor, cho_solve
+    import lio_jax.cuda_ffi as cuda_ffi_mod
+    from lio_jax.cuda_ffi import eval_1e_cuda
+    from lio_jax.integrals import (
+        _cho_factor_blocked_gpu,
+        build_screened_ao_pairs_cuda,
+        compute_one_electron_integrals,
+        compute_two_center_metric_np,
+    )
+
+    # 11-atom ethanol+water cluster so aux md >= 256 exercises LioEval2cMetricStripF64!
+    iz = np.array([8, 1, 1, 6, 6, 8, 1, 1, 1, 1, 1], dtype=np.int32)
+    rqm = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [0.76, 0.59, 0.0],
+            [-0.76, 0.59, 0.0],
+            [2.40, 0.15, 0.25],
+            [3.88, 0.10, -0.10],
+            [4.45, 1.38, -0.30],
+            [2.10, 1.12, 0.65],
+            [2.15, -0.60, 0.98],
+            [4.35, -0.45, 0.72],
+            [5.38, 1.30, -0.52],
+            [4.12, -0.35, -1.05],
+        ],
+        dtype=np.float64,
+    ) * ANG_TO_BOHR
+    rmm = np.array([[6.5, -1.2, 0.8], [-3.8, 2.1, -1.4]], dtype=np.float64) * ANG_TO_BOHR
+    pc_mm = np.array([-0.834, 0.417], dtype=np.float64)
+
+    ao_b, aux_b = load_basis_sets(iz, "6-31G*", "DGauss A2 DFT Coulomb Fitting")
+    assert aux_b.num_functions >= 256
+    m = ao_b.num_functions
+    mm = m * (m + 1) // 2
+
+    # 1. Exact LioEval1eF64 parity vs CPU 1e (QM + MM, respecting rmax=16.0 screening)
+    with monkeypatch.context() as mp:
+        mp.setattr(cuda_ffi_mod, "cuda_ffi_available", lambda: False)
+        s_ref, hg_ref, ht_ref = compute_one_electron_integrals(
+            ao_b, iz, rqm, rmm=rmm, pc_mm=pc_mm, rmax=16.0, normalize=True
+        )
+    pairs = build_screened_ao_pairs_cuda(ao_b, rqm, rmax=45.0)
+    s_cu, hg_cu, ht_cu = eval_1e_cuda(
+        jnp.asarray(rqm, dtype=jnp.float64),
+        jnp.asarray(iz, dtype=jnp.float64),
+        jnp.asarray(rmm, dtype=jnp.float64),
+        jnp.asarray(pc_mm, dtype=jnp.float64),
+        *pairs,
+        m_funcs=m,
+        mm=mm,
+        normalize=True,
+        rmax=16.0,
+    )
+    assert np.max(np.abs(np.asarray(s_cu) - s_ref)) < 1.0e-13
+    assert np.max(np.abs(np.asarray(hg_cu) - hg_ref)) < 1.0e-12
+    assert np.max(np.abs(np.asarray(ht_cu) - ht_ref)) < 1.0e-12
+
+    # 2. Exact LioEval2cMetricStripF64 parity (omega=0.0 and omega=0.4) + Fortran-order blocked GPU Cholesky
+    for omega in (0.0, 0.40):
+        with monkeypatch.context() as mp:
+            mp.setattr(cuda_ffi_mod, "cuda_ffi_available", lambda: False)
+            g_ref = compute_two_center_metric_np(aux_b, rqm, normalize=True, omega=omega)
+        g_cu = compute_two_center_metric_np(aux_b, rqm, normalize=True, omega=omega)
+        assert np.max(np.abs(g_cu - g_ref)) < 1.0e-12
+
+    g_pd = compute_two_center_metric_np(aux_b, rqm, normalize=True, omega=0.0)
+    l_blk = _cho_factor_blocked_gpu(g_pd, blk=64)
+    assert l_blk.flags["F_CONTIGUOUS"]
+    l_ref, _ = cho_factor(g_pd, lower=True, check_finite=False)
+    rhs = np.linspace(-1.0, 1.0, g_pd.shape[0], dtype=np.float64)
+    x_blk = cho_solve((l_blk, True), rhs, check_finite=False)
+    x_ref = cho_solve((l_ref, True), rhs, check_finite=False)
+    assert np.max(np.abs(x_blk - x_ref)) / max(1.0, float(np.max(np.abs(x_ref)))) < 1.0e-10
+    assert np.max(np.abs(g_pd @ x_blk - rhs)) < 1.0e-9
+
+
+@pytest.mark.skipif(not cuda_ffi_available(), reason="CUDA FFI library not available")
+def test_ibp_gga_pallas_xc_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave-3 Hessian-free IBP-GGA Pallas XC matches Euler-Lagrange XC on closed & open-shell GGA energy + forces."""
+    import lio_jax.xc as xc_mod
+    from lio_jax.grid import build_dft_grid
+    from lio_jax.xc import build_xc_cache, evaluate_xc_closed, evaluate_xc_forces, evaluate_xc_open
+
+    iz = np.array([8, 1, 1], dtype=np.int32)
+    rqm = np.array([[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0]], dtype=np.float64) * ANG_TO_BOHR
+    ao_b, _ = load_basis_sets(iz, "6-31G*", "DGauss A2 DFT Coulomb Fitting")
+    groups = build_dft_grid(iz, rqm, ao_b, igrid=2)
+
+    m = ao_b.num_functions
+    rng = np.random.default_rng(19)
+    ca = rng.normal(0.0, 0.2, (m, 5))
+    cb = rng.normal(0.0, 0.2, (m, 4))
+    rho_c = 2.0 * (ca @ ca.T)
+    rho_a = ca @ ca.T
+    rho_b = cb @ cb.T
+
+    # Force Pallas sparse tier on small H2O so we test both standard Pallas and Hessian-free IBP Pallas directly!
+    monkeypatch.setattr(xc_mod, "MAX_EAGER_BASIS_BYTES", 1)
+    cache_ref = build_xc_cache(groups, ao_b, rqm, iexch=9, normalize=True, use_float32=True, force_ibp=False)
+    cache_ibp = build_xc_cache(groups, ao_b, rqm, iexch=9, normalize=True, use_float32=True, force_ibp=True)
+    assert cache_ibp.mode == "pallas_sparse" and cache_ibp.pallas_data is not None and cache_ibp.pallas_data.ibp_mode
+
+    e_ref, va_ref = evaluate_xc_closed(cache_ref, rho_c, mo_occ=np.sqrt(2.0) * ca)
+    e_ibp, va_ibp = evaluate_xc_closed(cache_ibp, rho_c, mo_occ=np.sqrt(2.0) * ca)
+    assert abs(float(e_ibp) - float(e_ref)) < 5.0e-5
+    assert np.max(np.abs(np.asarray(va_ibp) - np.asarray(va_ref))) < 5.0e-3
+    # Verify IBP V_xc is the exact discrete variational derivative dE_xc/dP!
+    d_sym = rng.normal(0.0, 0.05, (m, m))
+    d_sym = 0.5 * (d_sym + d_sym.T)
+    eps = 1.0e-3
+    ep, _ = evaluate_xc_closed(cache_ibp, rho_c + eps * d_sym, need_fock=False)
+    em, _ = evaluate_xc_closed(cache_ibp, rho_c - eps * d_sym, need_fock=False)
+    assert abs((float(ep) - float(em)) / (2.0 * eps) - float(np.sum(np.asarray(va_ibp) * d_sym))) < 2.0e-4
+
+    # Open-shell PBE (iexch=9)
+    e_ref_o, va_ref_o, vb_ref_o = evaluate_xc_open(cache_ref, rho_a, rho_b, mo_occ_a=ca, mo_occ_b=cb)
+    e_ibp_o, va_ibp_o, vb_ibp_o = evaluate_xc_open(cache_ibp, rho_a, rho_b, mo_occ_a=ca, mo_occ_b=cb)
+    assert abs(float(e_ibp_o) - float(e_ref_o)) < 5.0e-5
+    assert np.max(np.abs(np.asarray(va_ibp_o) - np.asarray(va_ref_o))) < 1.0e-2
+    assert np.max(np.abs(np.asarray(vb_ibp_o) - np.asarray(vb_ref_o))) < 1.0e-2
+    ep_o, _, _ = evaluate_xc_open(cache_ibp, rho_a + eps * d_sym, rho_b, need_fock=False)
+    em_o, _, _ = evaluate_xc_open(cache_ibp, rho_a - eps * d_sym, rho_b, need_fock=False)
+    assert abs((float(ep_o) - float(em_o)) / (2.0 * eps) - float(np.sum(np.asarray(va_ibp_o) * d_sym))) < 2.0e-4
+
+    # Analytical IBP XC nuclear forces match standard Pallas forces
+    f_ref = evaluate_xc_forces(cache_ref, ao_b.func_atom, len(iz), rho_c, None)
+    f_ibp = evaluate_xc_forces(cache_ibp, ao_b.func_atom, len(iz), rho_c, None)
+    assert np.max(np.abs(f_ibp - f_ref)) < 1.0e-3
+
+
+@pytest.mark.skipif(not cuda_ffi_available(), reason="CUDA FFI library not available")
+def test_cosx_exchange_and_analytical_forces_fd_parity() -> None:
+    """Wave-3 CSR CUDA COSX exchange (`omega=0` & `0.4`, closed & open) and exact analytical forces match FD."""
+    from lio_jax.cosx import build_cosx_data, compute_cosx_forces, evaluate_cosx_exchange
+    from lio_jax.integrals import compute_one_electron_integrals
+    from lio_jax.scf import run_scf
+
+    iz = np.array([8, 1, 1], dtype=np.int32)
+    rqm = np.array([[0.0, 0.0, 0.0], [0.76, 0.59, 0.0], [-0.72, 0.61, 0.12]], dtype=np.float64) * ANG_TO_BOHR
+    ao_b, aux_b = load_basis_sets(iz, "6-31G*", "DGauss A2 DFT Coulomb Fitting")
+    cfg = LioConfig()
+    cfg.natom = 3; cfg.iexch = 9; cfg.hf_alpha = 0.25; cfg.igrid = 1; cfg.igrid2 = 1; cfg.nmax = 40; cfg.told = 1e-7; cfg.timers = 0
+    cfg.reconcile()
+    geom = SystemGeometry(iz=iz, rqm=rqm, rmm=np.zeros((0, 3)), pc_mm=np.zeros((0,)), geom_center=np.zeros(3))
+    res_scf = run_scf(cfg, geom, ao_b, aux_b, prefer_gpu_3c=True)
+    rho_c = res_scf.rho_a
+    s_mat = res_scf.s_mat
+    coul = res_scf.coulomb
+    assert s_mat is not None and coul is not None
+
+    m = ao_b.num_functions
+    rng = np.random.default_rng(77)
+    ca = rng.normal(0.0, 0.15, (m, 5))
+    cb = rng.normal(0.0, 0.15, (m, 4))
+    rho_a = ca @ ca.T
+    rho_b = cb @ cb.T
+
+    # 1. Closed & open-shell COSX energy vs RI-K (both full-range omega=0.0 and range-separated omega=0.4)
+    for omega in (0.0, 0.40):
+        ex_rik = build_lr_exchange_fit_data(ao_b, aux_b, rqm, omega=omega, coulomb_reuse=coul)
+        k_rik = np.asarray(compute_exchange_ri_k(ex_rik, rho_s=rho_c), dtype=np.float64)
+        cosx = build_cosx_data(ao_b, iz, rqm, s_mat, omega=omega)
+        k_cosx = np.asarray(evaluate_cosx_exchange(cosx, rho_c), dtype=np.float64)
+        e_rik = -0.25 * float(np.sum(rho_c * k_rik))
+        e_cosx = -0.25 * float(np.sum(rho_c * k_cosx))
+        assert abs(e_cosx - e_rik) < 5.0e-3
+        # Simultaneous 2-spin UKS COSX matches separate 1-spin calls identically
+        ka_2, kb_2 = evaluate_cosx_exchange(cosx, rho_a, rho_b)
+        ka_1 = evaluate_cosx_exchange(cosx, rho_a)
+        kb_1 = evaluate_cosx_exchange(cosx, rho_b)
+        assert np.max(np.abs(np.asarray(ka_2) - np.asarray(ka_1))) < 1.0e-6
+        assert np.max(np.abs(np.asarray(kb_2) - np.asarray(kb_1))) < 1.0e-6
+
+    # 2. Exact analytical COSX forces (including dA/dR, dPhi/dR, dN/dR, dS/dR, grid shift & exact dBecke/dR!) vs FD
+    cosx0 = build_cosx_data(ao_b, iz, rqm, s_mat, omega=0.0)
+    hf_sc = 0.25 * 0.25
+    g_non_ds, w_s = compute_cosx_forces(cosx0, rho_c, None, hf_scale=hf_sc, include_grid_shift=True)
+    assert np.linalg.norm(g_non_ds.sum(axis=0)) < 1.0e-7
+
+    eps = 2.0e-3
+    def _eval_ex_and_s(r_in: np.ndarray) -> tuple[float, np.ndarray]:
+        s_in, _, _ = compute_one_electron_integrals(ao_b, iz, r_in, rmax=16.0, normalize=True)
+        cx = build_cosx_data(ao_b, iz, r_in, s_in, omega=0.0)
+        k_in = np.asarray(evaluate_cosx_exchange(cx, rho_c), dtype=np.float64)
+        return -hf_sc * float(np.sum(rho_c * k_in)), s_in
+
+    for atom_i in range(len(iz)):
+        for axis in range(3):
+            rp = rqm.copy(); rp[atom_i, axis] += eps
+            rm = rqm.copy(); rm[atom_i, axis] -= eps
+            ep, sp = _eval_ex_and_s(rp)
+            em, sm = _eval_ex_and_s(rm)
+            g_fd = (ep - em) / (2.0 * eps)
+            g_ds = float(np.sum(w_s * ((sp - sm) / (2.0 * eps))))
+            g_ana = g_non_ds[atom_i, axis] + g_ds
+            assert abs(g_ana - g_fd) < 2.0e-4, f"atom={atom_i} ax={axis}: ana={g_ana:.6f} fd={g_fd:.6f}"
+
+
+def test_bomd_extrapolation_and_mcweeny_metric_purification() -> None:
+    """Wave-3 McWeeny metric purification preserves exact Tr(PS)=N_elec, idempotency, BS-DFT safety, and speeds BOMD."""
+    from lio_jax.amber_server import MD_DENSITY_EXTRAP_WEIGHTS
+    from lio_jax.integrals import compute_one_electron_integrals
+    from lio_jax.scf import _build_orthogonalizer_cpu, _purify_density_in_metric, run_scf
+
+    iz = np.array([8, 1, 1], dtype=np.int32)
+    r0 = np.array([[0.0, 0.0, 0.0], [0.76, 0.59, 0.0], [-0.76, 0.59, 0.0]], dtype=np.float64) * ANG_TO_BOHR
+    ao_b, aux_b = load_basis_sets(iz, "6-31G*", "DGauss A2 DFT Coulomb Fitting")
+    cfg = LioConfig()
+    cfg.natom = 3; cfg.iexch = 9; cfg.igrid = 1; cfg.igrid2 = 1; cfg.nmax = 60; cfg.told = 1e-6; cfg.timers = 0
+    cfg.reconcile()
+
+    # 1. Exact idempotency and Tr(PS) = N_elec after geometry displacement (both AO rho and covariant Q = P S)
+    g0 = SystemGeometry(iz=iz, rqm=r0, rmm=np.zeros((0, 3)), pc_mm=np.zeros((0,)), geom_center=np.zeros(3))
+    res0 = run_scf(cfg, g0, ao_b, aux_b, prefer_gpu_3c=True)
+    r1 = r0.copy(); r1[1, 0] += 0.03; r1[2, 1] -= 0.02
+    s1, _, _ = compute_one_electron_integrals(ao_b, iz, r1, rmax=16.0, normalize=True)
+    x1, y1 = _build_orthogonalizer_cpu(s1, use_lowdin=False)
+
+    rho_pur_ao = _purify_density_in_metric(res0.rho_a, x1, y1, res0.nco, 2.0, is_ps=False)
+    rho_pur_ps = _purify_density_in_metric(res0.rho_a @ res0.s_mat, x1, y1, res0.nco, 2.0, is_ps=True)
+    for rp in (rho_pur_ao, rho_pur_ps):
+        assert abs(float(np.trace(rp @ s1)) - 2.0 * res0.nco) < 1.0e-11
+        assert np.max(np.abs((rp @ s1 @ rp) - 2.0 * rp)) < 1.0e-11
+
+    # 2. Safety guard: non-idempotent guess (e.g., spin-flipped BS-DFT initial guess) passes through untouched
+    bad_rho = 0.5 * res0.rho_a
+    untouched = _purify_density_in_metric(bad_rho, x1, y1, res0.nco, 2.0, is_ps=False)
+    assert np.max(np.abs(untouched - bad_rho)) < 1.0e-14
+
+    # 3. 10-step smooth BOMD trajectory: 4-point Lagrange + McWeeny purification slashes SCF iterations!
+    disp = np.array([[0.0, 0.0, 0.0], [0.008, 0.003, 0.0], [-0.006, 0.004, 0.0]], dtype=np.float64)
+    frames = [r0 + np.sin(0.25 * t) * disp for t in range(10)]
+    cold_iters = []
+    warm_iters = []
+    hist: list[np.ndarray] = []
+    for rf in frames:
+        gf = SystemGeometry(iz=iz, rqm=rf, rmm=np.zeros((0, 3)), pc_mm=np.zeros((0,)), geom_center=np.zeros(3))
+        rc = run_scf(cfg, gf, ao_b, aux_b, prefer_gpu_3c=True)
+        cold_iters.append(rc.n_iterations)
+        irho = None
+        if len(hist) >= 1:
+            nu = min(len(hist), 4)
+            ws = MD_DENSITY_EXTRAP_WEIGHTS[nu]
+            pred = sum(ws[k] * hist[-1 - k] for k in range(nu))
+            irho = (pred, None)
+        rw = run_scf(cfg, gf, ao_b, aux_b, init_rho_override=irho, prefer_gpu_3c=True)
+        assert rw.converged
+        assert abs(rw.total_energy - rc.total_energy) < 1.0e-6
+        warm_iters.append(rw.n_iterations)
+        hist.append(rw.rho_a.copy())
+        if len(hist) > 4:
+            hist.pop(0)
+    assert float(np.mean(warm_iters[5:])) <= 0.65 * float(np.mean(cold_iters[5:]))
+
