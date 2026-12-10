@@ -18,7 +18,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial
 import math
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -33,18 +32,35 @@ from lio_jax.xc.grid import RM2T_ANGSTROM
 from lio_jax.xc.lebedev import build_lebedev_26, build_lebedev_grid
 
 __all__ = [
-    "COSX_CHUNK_PTS",
-    "COSX_FRC_CHUNK_PTS",
     "COSX_BECKE_BLK",
     "COSX_BECKE_KNEAR",
+    "COSX_CHUNK_PTS",
+    "COSX_FRC_CHUNK_PTS",
+    "CosxCSRPairs",
     "CosxCoarseGrid",
     "CosxData",
+    "CosxIncState",
     "build_cosx_csr_pairs_cuda",
     "build_cosx_data",
+    "compute_cosx_forces",
     "evaluate_cosx_exchange",
     "evaluate_cosx_exchange_incremental",
-    "compute_cosx_forces",
 ]
+
+CosxCSRPairs = tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    int,
+    int,
+    int,
+]
+CosxIncState = tuple[jax.Array, jax.Array | None, jax.Array, jax.Array | None]
 
 
 COSX_CHUNK_PTS = 4096
@@ -602,7 +618,7 @@ def build_cosx_data(
     normalize: bool = True,
     nr_h: int = 16,
     nr_heavy: int = 20,
-    ao_pairs_reuse: tuple[jax.Array, ...] | None = None,
+    ao_pairs_reuse: CosxCSRPairs | None = None,
 ) -> CosxData:
     """Builds reusable GPU COSX/sn-K data with Neese overlap fitting ``T = S N^-1``.
 
@@ -723,11 +739,14 @@ def build_cosx_data(
         )
 
     if ao_pairs_reuse is not None:
+        n_sh_s: int
+        n_sh_p: int
+        n_sh_d: int
         (
             sh_seg_ptr_j, sh_at_a_j, sh_fa0_j, pr_fb0_j,
             pr_p4_j, pr_a4_j, pr_b4_j, pr_al_j,
             n_sh_s, n_sh_p, n_sh_d,
-        ) = ao_pairs_reuse  # type: ignore[misc]
+        ) = ao_pairs_reuse
     else:
         (
             sh_seg_ptr_j, sh_at_a_j, sh_fa0_j, pr_fb0_j,
@@ -844,12 +863,8 @@ def evaluate_cosx_exchange_incremental(
     rho_b: jax.Array | None = None,
     *,
     use_coarse: bool = False,
-    inc_state: tuple[jax.Array, jax.Array | None, jax.Array, jax.Array | None] | None = None,
-) -> tuple[
-    jax.Array,
-    jax.Array | None,
-    tuple[jax.Array, jax.Array | None, jax.Array, jax.Array | None],
-]:
+    inc_state: CosxIncState | None = None,
+) -> tuple[jax.Array, jax.Array | None, CosxIncState]:
     """Incremental COSX exchange `K[P_k] = K[P_{k-1}] + K[dP]` exploiting `f_max_blk` sparsity."""
     ra64 = jnp.asarray(rho_a, dtype=jnp.float64)
     rb64 = jnp.asarray(rho_b, dtype=jnp.float64) if rho_b is not None else None
@@ -869,9 +884,9 @@ def evaluate_cosx_exchange_incremental(
         return ka, kb, (ra64, rb64, ka, kb)
 
     if rb64 is None:
-        ka = evaluate_cosx_exchange(cosx, ra64, None, use_coarse=use_coarse)
-        assert isinstance(ka, jax.Array)
-        return ka, None, (ra64, None, ka, None)
+        ka_out = evaluate_cosx_exchange(cosx, ra64, None, use_coarse=use_coarse)
+        assert isinstance(ka_out, jax.Array)
+        return ka_out, None, (ra64, None, ka_out, None)
     ka, kb = evaluate_cosx_exchange(cosx, ra64, rb64, use_coarse=use_coarse)
     return ka, kb, (ra64, rb64, ka, kb)
 

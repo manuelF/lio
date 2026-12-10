@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 import numpy as np
-from scipy.linalg import cho_factor, solve_triangular as sp_solve_triangular
+from scipy.linalg import cho_factor
+from scipy.linalg import solve_triangular as sp_solve_triangular
 
 from lio_jax.backends import cuda_ffi
 from lio_jax.core.basis import BasisSetData
@@ -55,19 +56,24 @@ class ExchangeLRFitData:
     on_gpu: bool
     iu_j: jax.Array                   # (MM,) int32 row indices (iu <= ju)
     ju_j: jax.Array                   # (MM,) int32 col indices (ju >= iu)
-    work_dtype: jnp.dtype
+    work_dtype: DTypeLike
     w_mat_2c: np.ndarray | None = None  # (Md, Md) FP64 2-center operator matrix (P | w | Q)
     # Direct aux-blocked / MO-projected CUDA RI-K fields (avoids 16+ GB AO b_packed tensor!)
     direct_mode: bool = False
     md: int = 0
     direct_rqm: jax.Array | None = None
-    direct_ao_pairs: tuple[jax.Array, ...] | None = None
-    direct_aux_blocks: tuple[tuple[int, int, tuple[jax.Array, ...]], ...] | None = None
+    direct_ao_pairs: tuple[
+        jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
+        jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
+    ] | None = None
+    direct_aux_blocks: tuple[
+        tuple[int, int, tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]], ...
+    ] | None = None
     direct_p_blk: int = 0
     direct_m_fac: jax.Array | np.ndarray | None = None
     direct_m_fac_on_gpu: bool = False
     direct_normalize: bool = True
-    cosx_data: Any = None
+    cosx_data: cosx.CosxData | None = None
 
 
 def build_lr_exchange_fit_data(

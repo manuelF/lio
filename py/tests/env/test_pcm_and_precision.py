@@ -5,11 +5,10 @@ Harmonic Thermochemistry, and Spherical 5d/7f + l=3 f-Shells + .gbs Mixed Basis 
 from __future__ import annotations
 
 import gc
-import tempfile
 from pathlib import Path
+import tempfile
 
 import numpy as np
-import pytest
 from scipy.spatial.transform import Rotation
 
 from lio_jax.core.basis import (
@@ -19,10 +18,8 @@ from lio_jax.core.basis import (
     load_basis_sets,
     parse_gbs_file,
 )
-from lio_jax.core.constants import BOHR, CARTESIAN_POWERS
-from lio_jax.forces import build_energy_weighted_density, compute_all_forces, compute_ri_k_forces
-from lio_jax.xc.grid import build_dft_grid
 from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import BOHR, CARTESIAN_POWERS
 from lio_jax.core.symmetry import unpack_lower_operator
 from lio_jax.env.solvation import (
     build_pcm_cavity,
@@ -31,6 +28,7 @@ from lio_jax.env.solvation import (
     eval_pcm_scf,
     eval_pcm_td_response,
 )
+from lio_jax.forces import build_energy_weighted_density, compute_all_forces, compute_ri_k_forces
 from lio_jax.integrals import compute_one_electron_integrals
 from lio_jax.properties.thermochem import (
     compute_eyring_rate,
@@ -40,6 +38,7 @@ from lio_jax.properties.thermochem import (
 from lio_jax.scf import run_scf
 from lio_jax.workflows.neb import make_lio_evaluator, optimize_geometry
 from lio_jax.xc import build_xc_cache, compute_exact_xc_grid_forces, evaluate_xc_closed
+from lio_jax.xc.grid import build_dft_grid
 
 ANG_TO_BOHR = 1.0 / BOHR
 HA_TO_KCAL = 627.5094740631

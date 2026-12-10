@@ -6,15 +6,15 @@ and Trajectory MM Replay Bath.
 from __future__ import annotations
 
 import gc
-import tempfile
 from pathlib import Path
+import tempfile
 
 import numpy as np
 
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.config import LioConfig
 from lio_jax.core.constants import BOHR
-from lio_jax.neural_tddft.mm_bath import TrajectoryMMReplayBath
+from lio_jax.dynamics.mm_bath import TrajectoryMMReplayBath
 from lio_jax.env.qmmm import (
     BiomolSystem,
     compute_blurred_mm_correction,
@@ -23,7 +23,6 @@ from lio_jax.env.qmmm import (
     partition_qmmm_system,
     read_amber_prmtop,
     read_pdb_structure,
-    update_partition_geometry,
 )
 
 ANG_TO_BOHR = 1.0 / BOHR

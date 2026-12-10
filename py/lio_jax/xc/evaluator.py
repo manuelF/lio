@@ -8,15 +8,13 @@ plus exact analytical grid-weight and basis nuclear gradients.
 from __future__ import annotations
 
 from functools import partial
-import math
-from typing import Any
+from typing import Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
-from lio_jax.core.basis import BasisSetData, cartesian_axial_scale
-from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS
+from lio_jax.core.basis import BasisSetData
 from lio_jax.xc.cache import (
     XCCache,
     compute_radial_block,
@@ -41,166 +39,29 @@ from lio_jax.xc.pallas_kernels import (
 )
 
 __all__ = [
+    "compute_exact_xc_grid_forces",
     "eval_block_closed",
     "eval_block_open",
+    "eval_xc_line_search_prepared",
     "evaluate_xc_closed",
+    "evaluate_xc_forces",
     "evaluate_xc_open",
     "prepare_xc_line_search_closed",
     "prepare_xc_line_search_open",
-    "eval_xc_line_search_prepared",
-    "evaluate_xc_forces",
-    "compute_exact_xc_grid_forces",
 ]
 
-
-def _contract_density_2d_gemm(
-    p_mat: jax.Array,
-    phi4: jax.Array,
-    hess1: jax.Array,
-    hess2: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    p_len, m_len = phi4.shape[1], phi4.shape[2]
-    u4 = jnp.matmul(
-        phi4.reshape(4 * p_len, m_len),
-        p_mat,
-        precision=jax.lax.Precision.HIGHEST,
-    ).reshape(4, p_len, m_len)
-
-    phi = phi4[0]
-    gx, gy, gz = phi4[1], phi4[2], phi4[3]
-    v0 = u4[0]
-    big_gx, big_gy, big_gz = u4[1], u4[2], u4[3]
-
-    rho = jnp.sum(phi * v0, axis=-1)
-    grad = 2.0 * jnp.stack([
-        jnp.sum(gx * v0, axis=-1),
-        jnp.sum(gy * v0, axis=-1),
-        jnp.sum(gz * v0, axis=-1),
-    ], axis=-1)
-    dd1 = 2.0 * jnp.stack([
-        jnp.sum(gx * big_gx + hess1[0] * v0, axis=-1),
-        jnp.sum(gy * big_gy + hess1[1] * v0, axis=-1),
-        jnp.sum(gz * big_gz + hess1[2] * v0, axis=-1),
-    ], axis=-1)
-    dd2 = 2.0 * jnp.stack([
-        jnp.sum(gx * big_gy + hess2[0] * v0, axis=-1),
-        jnp.sum(gx * big_gz + hess2[1] * v0, axis=-1),
-        jnp.sum(gy * big_gz + hess2[2] * v0, axis=-1),
-    ], axis=-1)
-    return rho, grad, dd1, dd2
-
-
-def _contract_density_open_2d_gemm(
-    pa_mat: jax.Array,
-    pb_mat: jax.Array,
-    phi4: jax.Array,
-    hess1: jax.Array,
-    hess2: jax.Array,
-) -> tuple[
-    tuple[jax.Array, jax.Array, jax.Array, jax.Array],
-    tuple[jax.Array, jax.Array, jax.Array, jax.Array],
-]:
-    p_len, m_len = phi4.shape[1], phi4.shape[2]
-    p_ab = jnp.concatenate([pa_mat, pb_mat], axis=1)
-    u4_ab = jnp.matmul(
-        phi4.reshape(4 * p_len, m_len),
-        p_ab,
-        precision=jax.lax.Precision.HIGHEST,
-    ).reshape(4, p_len, 2 * m_len)
-
-    phi = phi4[0]
-    gx, gy, gz = phi4[1], phi4[2], phi4[3]
-
-    def _from_u4(u4_s: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-        v0 = u4_s[0]
-        big_gx, big_gy, big_gz = u4_s[1], u4_s[2], u4_s[3]
-        rho = jnp.sum(phi * v0, axis=-1)
-        grad = 2.0 * jnp.stack([
-            jnp.sum(gx * v0, axis=-1),
-            jnp.sum(gy * v0, axis=-1),
-            jnp.sum(gz * v0, axis=-1),
-        ], axis=-1)
-        dd1 = 2.0 * jnp.stack([
-            jnp.sum(gx * big_gx + hess1[0] * v0, axis=-1),
-            jnp.sum(gy * big_gy + hess1[1] * v0, axis=-1),
-            jnp.sum(gz * big_gz + hess1[2] * v0, axis=-1),
-        ], axis=-1)
-        dd2 = 2.0 * jnp.stack([
-            jnp.sum(gx * big_gy + hess2[0] * v0, axis=-1),
-            jnp.sum(gx * big_gz + hess2[1] * v0, axis=-1),
-            jnp.sum(gy * big_gz + hess2[2] * v0, axis=-1),
-        ], axis=-1)
-        return rho, grad, dd1, dd2
-
-    return _from_u4(u4_ab[:, :, :m_len]), _from_u4(u4_ab[:, :, m_len:])
-
-
-def _density_from_psi4(
-    psi4_s: jax.Array,
-    c_occ_s: jax.Array,
-    hess1: jax.Array,
-    hess2: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    p0, gx_p, gy_p, gz_p = psi4_s[0], psi4_s[1], psi4_s[2], psi4_s[3]
-    v0 = jnp.matmul(p0, c_occ_s.T, precision=jax.lax.Precision.HIGHEST)
-    rho = jnp.sum(p0 * p0, axis=-1)
-    grad = 2.0 * jnp.stack([
-        jnp.sum(gx_p * p0, axis=-1),
-        jnp.sum(gy_p * p0, axis=-1),
-        jnp.sum(gz_p * p0, axis=-1),
-    ], axis=-1)
-    dd1 = 2.0 * jnp.stack([
-        jnp.sum(gx_p * gx_p, axis=-1) + jnp.sum(hess1[0] * v0, axis=-1),
-        jnp.sum(gy_p * gy_p, axis=-1) + jnp.sum(hess1[1] * v0, axis=-1),
-        jnp.sum(gz_p * gz_p, axis=-1) + jnp.sum(hess1[2] * v0, axis=-1),
-    ], axis=-1)
-    dd2 = 2.0 * jnp.stack([
-        jnp.sum(gx_p * gy_p, axis=-1) + jnp.sum(hess2[0] * v0, axis=-1),
-        jnp.sum(gx_p * gz_p, axis=-1) + jnp.sum(hess2[1] * v0, axis=-1),
-        jnp.sum(gy_p * gz_p, axis=-1) + jnp.sum(hess2[2] * v0, axis=-1),
-    ], axis=-1)
-    return rho, grad, dd1, dd2
-
-
-def _contract_mo_closed_2d_gemm(
-    c_occ: jax.Array,
-    phi4: jax.Array,
-    hess1: jax.Array,
-    hess2: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    p_len, m_len = phi4.shape[1], phi4.shape[2]
-    n_occ = c_occ.shape[1]
-    psi4 = jnp.matmul(
-        phi4.reshape(4 * p_len, m_len),
-        c_occ,
-        precision=jax.lax.Precision.HIGHEST,
-    ).reshape(4, p_len, n_occ)
-    return _density_from_psi4(psi4, c_occ, hess1, hess2)
-
-
-def _contract_mo_open_2d_gemm(
-    ca_occ: jax.Array,
-    cb_occ: jax.Array,
-    phi4: jax.Array,
-    hess1: jax.Array,
-    hess2: jax.Array,
-) -> tuple[
-    tuple[jax.Array, jax.Array, jax.Array, jax.Array],
-    tuple[jax.Array, jax.Array, jax.Array, jax.Array],
-]:
-    p_len, m_len = phi4.shape[1], phi4.shape[2]
-    na = ca_occ.shape[1]
-    nb = cb_occ.shape[1]
-    c_ab = jnp.concatenate([ca_occ, cb_occ], axis=1)
-    psi4 = jnp.matmul(
-        phi4.reshape(4 * p_len, m_len),
-        c_ab,
-        precision=jax.lax.Precision.HIGHEST,
-    ).reshape(4, p_len, na + nb)
-    return (
-        _density_from_psi4(psi4[:, :, :na], ca_occ, hess1, hess2),
-        _density_from_psi4(psi4[:, :, na:], cb_occ, hess1, hess2),
-    )
+_Scalar10 = tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]
 
 
 def _spin_scalars_from_u4(
@@ -208,7 +69,7 @@ def _spin_scalars_from_u4(
     phi4: jax.Array,
     hess1: jax.Array,
     hess2: jax.Array,
-) -> tuple[jax.Array, ...]:
+) -> _Scalar10:
     phi, gx, gy, gz = phi4[0], phi4[1], phi4[2], phi4[3]
     v0, bgx, bgy, bgz = u4_s[0], u4_s[1], u4_s[2], u4_s[3]
     return (
@@ -239,7 +100,7 @@ def _scalars_from_psi4(
     hess1: jax.Array,
     hess2: jax.Array,
     dot_prec: str = "highest",
-) -> tuple[jax.Array, ...]:
+) -> _Scalar10:
     p0, gx_p, gy_p, gz_p = psi4_s[0], psi4_s[1], psi4_s[2], psi4_s[3]
     v0 = _xc_matmul(p0, c_occ_s.T, dot_prec)
     return (
@@ -835,6 +696,7 @@ def evaluate_xc_closed(
     use_mo = mo_occ is not None and mo_occ.shape[1] > 0
     in_arg = jnp.asarray(mo_occ if use_mo else rho_ao, dtype=cache.dtype)
 
+    v_xc: jax.Array | None = None
     if cache.mode == "eager_single":
         assert cache.eager_phi4 is not None and cache.eager_hess1 is not None and cache.eager_hess2 is not None and cache.eager_weights is not None
         e_tot, v_xc = _eval_xc_closed_eager_single(
@@ -851,7 +713,7 @@ def evaluate_xc_closed(
         )
     else:
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)
-        v_xc: jax.Array | None = None
+        v_xc = None
         for tier in cache.sparse_tiers:
             e_sp, v_sp = _scan_xc_closed_sparse(
                 cache.dtype, need_fock, need_energy, use_mo, in_arg,
@@ -1065,12 +927,16 @@ def _eval_ls_scalars_closed(
 ) -> jax.Array:
     dt = jnp.float64 if use_f64 else c0.dtype
     lam_b = lambdas[:, None].astype(dt)
-    c_lam = tuple(c0[i][None, :].astype(dt) + lam_b * dc[i][None, :].astype(dt) for i in range(4))
-    z = jnp.zeros_like(c_lam[0])
+    c_lam0 = c0[0][None, :].astype(dt) + lam_b * dc[0][None, :].astype(dt)
+    c_lam1 = c0[1][None, :].astype(dt) + lam_b * dc[1][None, :].astype(dt)
+    c_lam2 = c0[2][None, :].astype(dt) + lam_b * dc[2][None, :].astype(dt)
+    c_lam3 = c0[3][None, :].astype(dt) + lam_b * dc[3][None, :].astype(dt)
+    z = jnp.zeros_like(c_lam0)
     exc_pp, _ = pbe_closed_scalars(
-        *c_lam, z, z, z, z, z, z, omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta
+        c_lam0, c_lam1, c_lam2, c_lam3, z, z, z, z, z, z,
+        omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
     )
-    return jnp.sum((w_c[None, :].astype(jnp.float64) * c_lam[0].astype(jnp.float64) * exc_pp.astype(jnp.float64)), axis=1)
+    return jnp.sum((w_c[None, :].astype(jnp.float64) * c_lam0.astype(jnp.float64) * exc_pp.astype(jnp.float64)), axis=1)
 
 
 def _eval_ls_scalars_open(
@@ -1087,15 +953,22 @@ def _eval_ls_scalars_open(
 ) -> jax.Array:
     dt = jnp.float64 if use_f64 else ca0.dtype
     lam_b = lambdas[:, None].astype(dt)
-    ca_lam = tuple(ca0[i][None, :].astype(dt) + lam_b * dca[i][None, :].astype(dt) for i in range(4))
-    cb_lam = tuple(cb0[i][None, :].astype(dt) + lam_b * dcb[i][None, :].astype(dt) for i in range(4))
-    z = jnp.zeros_like(ca_lam[0])
+    ca0_l = ca0[0][None, :].astype(dt) + lam_b * dca[0][None, :].astype(dt)
+    ca1_l = ca0[1][None, :].astype(dt) + lam_b * dca[1][None, :].astype(dt)
+    ca2_l = ca0[2][None, :].astype(dt) + lam_b * dca[2][None, :].astype(dt)
+    ca3_l = ca0[3][None, :].astype(dt) + lam_b * dca[3][None, :].astype(dt)
+    cb0_l = cb0[0][None, :].astype(dt) + lam_b * dcb[0][None, :].astype(dt)
+    cb1_l = cb0[1][None, :].astype(dt) + lam_b * dcb[1][None, :].astype(dt)
+    cb2_l = cb0[2][None, :].astype(dt) + lam_b * dcb[2][None, :].astype(dt)
+    cb3_l = cb0[3][None, :].astype(dt) + lam_b * dcb[3][None, :].astype(dt)
+    z = jnp.zeros_like(ca0_l)
     exc_pp, _, _ = pbe_open_scalars(
-        *ca_lam, z, z, z, z, z, z, *cb_lam, z, z, z, z, z, z,
+        ca0_l, ca1_l, ca2_l, ca3_l, z, z, z, z, z, z,
+        cb0_l, cb1_l, cb2_l, cb3_l, z, z, z, z, z, z,
         omega_rs=omega_rs, hf_alpha=hf_alpha, hf_beta=hf_beta,
     )
     return jnp.sum(
-        w_c[None, :].astype(jnp.float64) * (ca_lam[0].astype(jnp.float64) + cb_lam[0].astype(jnp.float64)) * exc_pp.astype(jnp.float64),
+        w_c[None, :].astype(jnp.float64) * (ca0_l.astype(jnp.float64) + cb0_l.astype(jnp.float64)) * exc_pp.astype(jnp.float64),
         axis=1,
     )
 
@@ -1223,18 +1096,27 @@ def _eval_xc_ls_open_prepared_scan(
     return e_out
 
 
+_RSParams = tuple[float, float, float]
+_XCLineSearchClosed = tuple[Literal["single", "scan"], tuple[jax.Array, jax.Array, jax.Array, _RSParams]]
+_XCLineSearchOpen = tuple[
+    Literal["single", "scan"],
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, _RSParams],
+]
+XCLineSearchPrepared = _XCLineSearchClosed | _XCLineSearchOpen
+
+
 def prepare_xc_line_search_closed(
     cache: XCCache,
     rho0: jax.Array,
     rho1: jax.Array,
-) -> tuple[str, tuple[Any, ...]] | None:
+) -> _XCLineSearchClosed | None:
     """Precompute `(c0, dc)` density/gradient scalars once per SCF step for fast multi-lambda XC line search."""
     if cache.mode not in ("eager_single", "eager_scan"):
         return None
     assert cache.eager_phi4 is not None and cache.eager_weights is not None
     p0 = jnp.asarray(rho0, dtype=cache.dtype)
     dp = jnp.asarray(rho1 - rho0, dtype=cache.dtype)
-    rs_tup = (cache.omega_rs, cache.hf_alpha, cache.hf_beta)
+    rs_tup: _RSParams = (cache.omega_rs, cache.hf_alpha, cache.hf_beta)
     if cache.mode == "eager_single":
         c0, dc = _prep_xc_ls_closed_single(p0, dp, cache.eager_phi4)
         return ("single", (c0, dc, cache.eager_weights, rs_tup))
@@ -1248,7 +1130,7 @@ def prepare_xc_line_search_open(
     rho_b0: jax.Array,
     rho_a1: jax.Array,
     rho_b1: jax.Array,
-) -> tuple[str, tuple[Any, ...]] | None:
+) -> _XCLineSearchOpen | None:
     """Precompute open-shell `(ca0, cb0, dca, dcb)` scalars once per SCF step for fast multi-lambda XC line search."""
     if cache.mode not in ("eager_single", "eager_scan"):
         return None
@@ -1257,7 +1139,7 @@ def prepare_xc_line_search_open(
     pb0 = jnp.asarray(rho_b0, dtype=cache.dtype)
     dpa = jnp.asarray(rho_a1 - rho_a0, dtype=cache.dtype)
     dpb = jnp.asarray(rho_b1 - rho_b0, dtype=cache.dtype)
-    rs_tup = (cache.omega_rs, cache.hf_alpha, cache.hf_beta)
+    rs_tup: _RSParams = (cache.omega_rs, cache.hf_alpha, cache.hf_beta)
     if cache.mode == "eager_single":
         ca0, cb0, dca, dcb = _prep_xc_ls_open_single(pa0, pb0, dpa, dpb, cache.eager_phi4)
         return ("single", (ca0, cb0, dca, dcb, cache.eager_weights, rs_tup))
@@ -1266,7 +1148,7 @@ def prepare_xc_line_search_open(
 
 
 def eval_xc_line_search_prepared(
-    prepared: tuple[str, tuple[Any, ...]],
+    prepared: XCLineSearchPrepared,
     lambdas: jax.Array,
     use_f64: bool = False,
 ) -> jax.Array:

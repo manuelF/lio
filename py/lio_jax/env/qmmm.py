@@ -18,17 +18,17 @@ hardcoded molecule or protein specifics and zero mandatory external dependencies
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
-from typing import Any, Sequence
 
 import numpy as np
 from scipy.special import erf as sp_erf
 
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.config import LioConfig, SystemGeometry
-from lio_jax.core.constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI, SYMBOL_TO_Z, Z_TO_SYMBOL
+from lio_jax.core.constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI, SYMBOL_TO_Z
 from lio_jax.env.mm_params import (
     BB_CHARGES,
     COVALENT_RADII_ANG,
@@ -53,16 +53,16 @@ __all__ = [
     "KCAL_MOL_TO_HA",
     "BiomolSystem",
     "LinkAtomSpec",
-    "RCDSiteSpec",
     "QMMMPartition",
-    "read_pdb_structure",
-    "read_amber_prmtop",
-    "partition_qmmm_system",
-    "update_partition_geometry",
-    "project_link_atom_forces",
-    "compute_qmmm_lj_energy_and_forces",
+    "RCDSiteSpec",
     "compute_blurred_mm_correction",
+    "compute_qmmm_lj_energy_and_forces",
     "evaluate_qmmm_energy_and_forces",
+    "partition_qmmm_system",
+    "project_link_atom_forces",
+    "read_amber_prmtop",
+    "read_pdb_structure",
+    "update_partition_geometry",
 ]
 
 ANG_TO_BOHR: float = 1.0 / BOHR
@@ -1073,6 +1073,7 @@ def evaluate_qmmm_energy_and_forces(
         res.eorbs_a, res.mo_a, nco=res.nco, open_shell=cfg.open_shell,
         eorbs_b=res.eorbs_b, mo_b=res.mo_b, nco_b=res.nco_b,
     )
+    assert res.coulomb is not None and res.xc_cache_final is not None
     g_qm_full, g_mm_eff = compute_all_forces(
         ao_basis, aux_basis, res.coulomb, res.xc_cache_final,
         part.iz_qm_full, rqm_full, res.rho_a, res.rho_b, w_en,

@@ -3,20 +3,15 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import math
-from typing import Any
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 
 from lio_jax.backends import cuda_ffi
 from lio_jax.core.basis import BasisSetData, build_cart_to_sph_matrix
 from lio_jax.core.config import LioConfig, SystemGeometry
-from lio_jax.core.symmetry import unpack_lower_operator
 from lio_jax.core.timers import HierarchicalTimer
 from lio_jax.env.dftu import build_hubbard_u_spec
-from lio_jax.env.solvation import build_pcm_cavity
 from lio_jax.integrals.coulomb_ri import build_coulomb_fit_data
 from lio_jax.integrals.exchange_ri import ExchangeLRFitData, build_lr_exchange_fit_data
 from lio_jax.integrals.gpu_fused import (

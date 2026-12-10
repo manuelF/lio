@@ -19,9 +19,9 @@ from lio_jax.core.constants import ANG_DEG, BOHR
 from lio_jax.xc.lebedev import build_lebedev_grid
 
 __all__ = [
-    "RM2T_ANGSTROM",
-    "NRT_TABLE",
     "NR2T_TABLE",
+    "NRT_TABLE",
+    "RM2T_ANGSTROM",
     "GridGroup",
     "build_dft_grid",
     "compute_becke_weight_gradient",
@@ -612,7 +612,7 @@ def build_dft_grid(
             pts_chunks = []
             home_chunks = []
             lg_chunks = []
-            grp_slices = []
+            grp_slices_loc: list[tuple[int, int, int]] = []
             for g_idx, pts_g, home_g, nuc_g in g_list:
                 n_pts = len(pts_g)
                 lg_pad = np.full(k_cap, -1, dtype=np.int32)
@@ -628,7 +628,7 @@ def build_dft_grid(
                     pts_chunks.append(p_pad)
                     home_chunks.append(h_pad)
                     lg_chunks.append(lg_pad)
-                grp_slices.append((g_idx, c_start, n_pts))
+                grp_slices_loc.append((g_idx, c_start, n_pts))
 
             if pts_chunks:
                 bw_batched = np.asarray(
@@ -641,7 +641,7 @@ def build_dft_grid(
                     ),
                     dtype=np.float64,
                 )
-                for g_idx, c_start, n_pts in grp_slices:
+                for g_idx, c_start, n_pts in grp_slices_loc:
                     n_ch = (n_pts + p_blk - 1) // p_blk
                     gpu_bw_by_group[g_idx] = bw_batched[c_start : c_start + n_ch].reshape(-1)[:n_pts]
 

@@ -1,4 +1,4 @@
-"""Real-time TD-DFT charge & electron-density animation toolkit for `lio_jax.neural_tddft`.
+"""Real-time TD-DFT charge & electron-density animation toolkit for `lio_jax.viz`.
 
 Two clean stages (decoupled so GPU JAX simulation and matplotlib/ffmpeg rendering can run
 in the same or separate Python environments):
@@ -25,6 +25,20 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+__all__ = [
+    "ATOM_SIZE_BASE",
+    "BOHR_TO_ANG",
+    "COV_RADII_ANG",
+    "CPK_COLOR",
+    "FS_PER_AU",
+    "Z_TO_SYM",
+    "compute_view_frame",
+    "detect_bonds_and_fragments",
+    "main",
+    "run_render",
+    "run_simulation",
+]
 
 BOHR_TO_ANG = 0.529177210903
 FS_PER_AU = 0.024188843265857
@@ -281,6 +295,7 @@ def _eval_ao_basis_at_points_gpu(
     """Evaluate contracted Gaussian AO basis `phi(r)` of shape `(P, M)` in float32 on GPU."""
     import jax
     import jax.numpy as jnp
+
     from lio_jax.core.constants import INV_SQRT3
 
     sh_centers = rqm_bohr[ao_basis.shell_atom]
@@ -358,23 +373,23 @@ def run_simulation(args: argparse.Namespace) -> Path:
     import jax
     import jax.numpy as jnp
 
-    from .model import (
-        ActiveSpaceSpec,
-        ModelConfig,
-        build_sym_modes,
-        build_streaming_field_nodes,
-        count_params,
-        init_unitary_params,
-        prepare_fast_tddft_propagator,
-        unitary_step_orbital,
-    )
-    from .physics import (
+    from lio_jax.dynamics.tddft_mo import (
         PulseParams,
         compute_filon_field_matrix,
         eval_pulse_waveform,
         prepare_tddft_system,
     )
-    from lio_jax.properties import compute_mulliken_charges
+    from lio_jax.ml.model import (
+        ActiveSpaceSpec,
+        ModelConfig,
+        build_streaming_field_nodes,
+        build_sym_modes,
+        count_params,
+        init_unitary_params,
+        prepare_fast_tddft_propagator,
+        unitary_step_orbital,
+    )
+    from lio_jax.properties.population import compute_mulliken_charges
 
     case = args.case
     out_dir = Path(args.out_dir)
@@ -447,7 +462,8 @@ def run_simulation(args: argparse.Namespace) -> Path:
         from lio_jax.core.basis import load_basis_sets
         from lio_jax.core.config import LioConfig
         from lio_jax.interfaces.input_parser import read_namelist_file, read_xyz_coords
-        from .model import GL_C1 as _GL_C1, GL_C2 as _GL_C2
+        from lio_jax.ml.model import GL_C1 as _GL_C1
+        from lio_jax.ml.model import GL_C2 as _GL_C2
 
         q_cache_p = out_dir / "crambin_qrij_r256_fp32.npz"
         mxc_cache_p = out_dir / "crambin_mxc_fp32.npz"
@@ -617,7 +633,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         vib_loaded = None
         vib_active_win = None
         if ehrenfest_flag and vib_cache_arg and Path(vib_cache_arg).is_file():
-            from .ehrenfest import load_vibronic_model
+            from lio_jax.dynamics.ehrenfest import load_vibronic_model
             vib_loaded = load_vibronic_model(vib_cache_arg)
             vib_active_win = vib_loaded.active_window
         aw_arg = str(getattr(args, "active_window", "")).strip()
@@ -654,7 +670,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
             flush=True,
         )
         if need_build_vib:
-            from .ehrenfest import build_vibronic_model, save_vibronic_model
+            from lio_jax.dynamics.ehrenfest import build_vibronic_model, save_vibronic_model
             vib_loaded = build_vibronic_model(
                 sys, space, cfg, params,
                 n_modes=(None if case == "hcl" else int(getattr(args, "n_vib_modes", 8))),
@@ -697,8 +713,8 @@ def run_simulation(args: argparse.Namespace) -> Path:
             )
         elif case == "crambin":
             from lio_jax.core.config import LioConfig
-            from lio_jax.interfaces.input_parser import read_namelist_file
             from lio_jax.dynamics.tddft import load_td_fields
+            from lio_jax.interfaces.input_parser import read_namelist_file
             cfg_p = read_namelist_file(case_dir / inp_name, LioConfig())
             pulse = PulseParams.from_lio_field_spec(load_td_fields(cfg_p, case_dir))
             pulse_desc = f"3D Optical Kick + {t_total_au * FS_PER_AU:.1f} fs Free"
@@ -777,7 +793,7 @@ def run_simulation(args: argparse.Namespace) -> Path:
         mull_stride = min(divs, key=lambda dv: abs(dv - target_ms))
     n_mull_per_frame = frame_stride // mull_stride
 
-    from .model import GL_C1, GL_C2
+    from lio_jax.ml.model import GL_C1, GL_C2
 
     work_rdtype = jnp.float64 if cfg.precision == "fp64" else jnp.float32
     rho0_re_64 = jnp.real(space.rho0)
@@ -795,9 +811,11 @@ def run_simulation(args: argparse.Namespace) -> Path:
             return (sp_w.rho_real_from_orbitals(psi_n, is_hole=use_hole) - rho0_re_64).astype(jnp.float32)
         return sp_w.rho_real_from_orbitals(psi_n.astype(jnp.complex64), is_hole=use_hole) - rho0_re_f32
 
+    sp_nh_ref = space_noheavy
+
     def _rehydrate_space(hv):
         q_a, m_a, k_a, u_a = hv
-        return dataclasses.replace(space_noheavy, q_rij=q_a, m_xc_aux=m_a, k_xc_mo=k_a, u_crpa_scr=u_a)
+        return dataclasses.replace(sp_nh_ref, q_rij=q_a, m_xc_aux=m_a, k_xc_mo=k_a, u_crpa_scr=u_a)
 
     use_two_phase = (
         (args.pulse == "long_pump" and n_macro_exec > 8000)
@@ -818,14 +836,14 @@ def run_simulation(args: argparse.Namespace) -> Path:
     ehrenfest_mode = bool(getattr(args, "ehrenfest", False))
     ehr_extra: dict[str, Any] = {"ehrenfest_mode": 0}
     if ehrenfest_mode:
-        from .ehrenfest import (
+        from lio_jax.dynamics.ehrenfest import (
             DEBYE_LIO,
             load_vibronic_model,
             rollout_vibronic_thermal_ensemble,
             sample_vibronic_initial_conditions,
             solve_adiabatic_ground_state_at_q,
         )
-        from .model import eval_neural_xc_potential, rollout_unitary_streaming_field
+        from lio_jax.ml.model import eval_neural_xc_potential, rollout_unitary_streaming_field
 
         vib_cache_p = Path(str(getattr(args, "vib_cache", "")).strip())
         vib = vib_loaded if ("vib_loaded" in locals() and vib_loaded is not None) else load_vibronic_model(vib_cache_p)
@@ -1055,7 +1073,8 @@ def run_simulation(args: argparse.Namespace) -> Path:
             bond_trace_label = "H–Cl Bond ΔR"
 
         # Run Clamped-Nuclei baseline & 300 K Wigner Thermal Ensemble for Panel 1 & Panel 2!
-        cl_res = jax.jit(lambda: rollout_unitary_streaming_field(params, cfg, space, ef_all, ec1_all, ec12_all))()
+        sp_clamped = space
+        cl_res = jax.jit(lambda: rollout_unitary_streaming_field(params, cfg, sp_clamped, ef_all, ec1_all, ec12_all))()
         dips_clamped_full = np.asarray(cl_res["dipoles"], dtype=np.float64)
         del cl_res
         ens_bs = 4 if case == "crambin" else min(8, n_ens_traj)
@@ -1615,10 +1634,10 @@ def _fmt_duration(seconds: float) -> str:
 
 def _render_single_frame(frame_idx: int) -> bytes:
     """Render one 1280x720 RGB frame as raw bytes for direct piping to ffmpeg."""
-    import matplotlib.pyplot as plt
     from matplotlib.collections import LineCollection
     from matplotlib.gridspec import GridSpec
     from matplotlib.patches import FancyArrowPatch
+    import matplotlib.pyplot as plt
 
     st = _RENDER_STATE
     case = st["case"]
@@ -1837,7 +1856,7 @@ def _render_single_frame(frame_idx: int) -> bytes:
             u_at[fi] + 0.48, v_at[fi] - 0.55, "Fe",
             color="#FDE68A", fontsize=9.5, fontweight="bold", path_effects=halo_pe, zorder=7,
         )
-        for nm, idx_list, col_f in st["fragments"]:
+        for nm, idx_list, _col_f in st["fragments"]:
             if "NO" in nm:
                 um, vm = float(np.mean(u_at[idx_list])), float(np.mean(v_at[idx_list]))
                 ax_m.text(um + 0.42, vm + 0.36, "NO", color="#7DD3FC", fontsize=8.8, fontweight="bold", path_effects=halo_pe, zorder=7)

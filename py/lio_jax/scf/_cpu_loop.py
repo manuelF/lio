@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import partial
 import math
 import time
-from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
@@ -15,10 +15,11 @@ from lio_jax.backends import cuda_ffi
 from lio_jax.core.config import LioConfig
 from lio_jax.core.linalg import diag_symmetric_cpu, solve_pulay_diis_weights
 from lio_jax.core.runtime import BoundedCache
-from lio_jax.core.symmetry import pack_lower_density, unpack_lower_operator
-from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord, sync_jax
+from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord
 from lio_jax.env.dftu import HubbardUSpec, eval_dftu_closed, eval_dftu_open
-from lio_jax.integrals.coulomb_ri import CoulombFitData, solve_coulomb_ri_j
+from lio_jax.env.polarizable_mm import PolarizableMMData
+from lio_jax.env.solvation import PCMCavityData
+from lio_jax.integrals.coulomb_ri import CoulombFitData
 from lio_jax.integrals.exchange_ri import ExchangeLRFitData
 from lio_jax.scf.diis import parabolic_line_search_11
 from lio_jax.scf.exchange import eval_hf_exchange_closed_gpu, eval_hf_exchange_open_gpu
@@ -26,17 +27,14 @@ from lio_jax.scf.types import SCFStepLog
 from lio_jax.xc import (
     XCCache,
     eval_block_closed,
-    eval_xc_line_search_prepared,
     evaluate_xc_closed,
     evaluate_xc_open,
-    prepare_xc_line_search_closed,
-    prepare_xc_line_search_open,
 )
 
 __all__ = [
-    "run_scf_gpu_closed_while_jit",
     "eval_j_and_xc_closed_eager_single_gpu",
     "run_scf_cpu_linalg_loop",
+    "run_scf_gpu_closed_while_jit",
 ]
 
 
@@ -319,8 +317,8 @@ def run_scf_cpu_linalg_loop(
     exch_full_fit: ExchangeLRFitData | None = None,
     exch_lr_fit: ExchangeLRFitData | None = None,
     hubbard_u_spec: HubbardUSpec | None = None,
-    pcm_cavity: Any = None,
-    polarizable_mm: Any = None,
+    pcm_cavity: PCMCavityData | None = None,
+    polarizable_mm: PolarizableMMData | None = None,
     has_warm_guess: bool = False,
 ) -> tuple[bool, int, float, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray | None, list[SCFStepLog]]:
     """L1/L2-cache-resident C/OpenBLAS/LAPACK SCF loop for small `M <= 96` (with GPU Tier-1 XC)."""
@@ -887,7 +885,11 @@ def run_scf_cpu_linalg_loop(
 
         t_chk0 = time.perf_counter()
         tmr.start("Rho update & check")
-        rho_tot_new = rho_a_new if not cfg.open_shell else (rho_a_new + rho_b_new)
+        if cfg.open_shell:
+            assert rho_b_new is not None
+            rho_tot_new = rho_a_new + rho_b_new
+        else:
+            rho_tot_new = rho_a_new
         p_tot_new = _pack_dens_cpu(rho_tot_new)
         delta_p = p_tot_new - p_tot_np
         rho_diff = math.sqrt(2.0 * float(np.dot(delta_p, delta_p))) / float(m)
@@ -970,7 +972,11 @@ def run_scf_cpu_linalg_loop(
             elif best_lam != 1.0:
                 next_mo_a = None
                 next_mo_b = None
-            rho_tot_new = rho_a_new if not cfg.open_shell else (rho_a_new + rho_b_new)
+            if cfg.open_shell:
+                assert rho_b_new is not None
+                rho_tot_new = rho_a_new + rho_b_new
+            else:
+                rho_tot_new = rho_a_new
             p_tot_new = _pack_dens_cpu(rho_tot_new)
             delta_p = p_tot_new - p_tot_np
             rho_diff = math.sqrt(2.0 * float(np.dot(delta_p, delta_p))) / float(m)

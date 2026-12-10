@@ -38,13 +38,14 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 import numpy as np
 from scipy.linalg import solve_triangular as sp_solve_triangular
 
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import ANG_DEG, INV_SQRT3
 from lio_jax.core.symmetry import pack_real_density_jnp
-from lio_jax.xc.grid import GridGroup, build_dft_grid
+from lio_jax.dynamics.tddft_mo import TDDFTSystem
 from lio_jax.integrals import (
     CoulombFitData,
     compute_coulomb_rc,
@@ -52,7 +53,33 @@ from lio_jax.integrals import (
     direct_3c_fock_scan_gpu,
 )
 from lio_jax.xc import gcorc, sr_wpbe_x_density_closed_fp64
-from .physics import TDDFTSystem
+from lio_jax.xc.grid import GridGroup, build_dft_grid
+
+__all__ = [
+    "ActiveLRExchangeKernel",
+    "AuxXCKernel",
+    "CRPAScreening",
+    "ExactMOXCKernel",
+    "ISDFXCKernel",
+    "apply_a_mat",
+    "apply_active_lr_exchange_kernel",
+    "apply_at_mat",
+    "apply_aux_xc_kernel",
+    "apply_crpa_screening_correction",
+    "apply_direct_lr_exchange_kernel",
+    "apply_exact_mo_xc_kernel",
+    "apply_isdf_xc_kernel",
+    "apply_isdf_xc_kernel_orbitals",
+    "build_active_lr_exchange_kernel",
+    "build_crpa_screening",
+    "build_exact_aux_xc_kernel",
+    "build_exact_isdf_xc_kernel",
+    "build_exact_mo_xc_kernel",
+    "eval_pbe_hessian_closed",
+    "eval_pbe_hessian_open",
+    "get_rij_metric_factor",
+    "transform_fxc_to_q_basis",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -109,66 +136,6 @@ def _pbe_closed_f_u4(u: jax.Array) -> jax.Array:
     rho = u[0]
     gamma = u[1] * u[1] + u[2] * u[2] + u[3] * u[3]
     return _pbe_x_density_closed_fp64(rho, gamma) + _pbe_c_density_closed_fp64(rho, gamma)
-
-
-def _pbe_open_f_u8(u: jax.Array) -> jax.Array:
-    """Open-shell spin-polarized PBE energy density `f_xc(da, ga_xyz, db, gb_xyz)` in FP64."""
-    da = u[0]
-    gax, gay, gaz = u[1], u[2], u[3]
-    db = u[4]
-    gbx, gby, gbz = u[5], u[6], u[7]
-
-    gamma_aa = gax * gax + gay * gay + gaz * gaz
-    gamma_bb = gbx * gbx + gby * gby + gbz * gbz
-    gtx, gty, gtz = gax + gbx, gay + gby, gaz + gbz
-    gamma_tt = gtx * gtx + gty * gty + gtz * gtz
-
-    # Spin-scaling relation: E_x[da, db] = 0.5 * E_x[2 da] + 0.5 * E_x[2 db]
-    fx_a = 0.5 * _pbe_x_density_closed_fp64(2.0 * da, 4.0 * gamma_aa)
-    fx_b = 0.5 * _pbe_x_density_closed_fp64(2.0 * db, 4.0 * gamma_bb)
-
-    # Open-shell PBE correlation matching `lio_jax.xc._pbe_open_scalars`
-    m_pi = math.pi
-    pi32_pbe = 29.608813203268075856503472999628
-    gamma_c = 0.03109069086965489503494086371273
-    beta_c = 0.06672455060314922
-    delta_c = beta_c / gamma_c
-    gam = 0.5198420997897464
-    fzz = 8.0 / (9.0 * gam)
-
-    rho = da + db
-    # Smoothly bounded spin polarization prevents singular (1 +- zet)^{-2/3} at |zet| = 1
-    zet_raw = (da - db) / rho
-    zet = jnp.clip(zet_raw, -1.0 + 1e-7, 1.0 - 1e-7)
-    opz = 1.0 + zet
-    omz = 1.0 - zet
-    g = 0.5 * (jnp.cbrt(opz * opz) + jnp.cbrt(omz * omz))
-
-    fk = math.cbrt(pi32_pbe) * jnp.cbrt(rho)
-    alpha13 = math.cbrt(9.0 * m_pi / 4.0)
-    rs = alpha13 / fk
-    rtrs = jnp.sqrt(rs)
-    sk2 = 4.0 * fk / m_pi
-    t2 = gamma_tt / (4.0 * sk2 * g * g * rho * rho)
-
-    eu, _ = gcorc(rtrs, 0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
-    ep, _ = gcorc(rtrs, 0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
-    alfm, _ = gcorc(rtrs, 0.0168869, 0.11125, 10.357, 3.6231, 0.88026, 0.49671)
-
-    z2 = zet * zet
-    z4 = z2 * z2
-    f_spin = (jnp.cbrt(opz * opz * opz * opz) + jnp.cbrt(omz * omz * omz * omz) - 2.0) / gam
-    ec = eu * (1.0 - f_spin * z4) + ep * f_spin * z4 - alfm * f_spin * (1.0 - z4) / fzz
-
-    g3 = g * g * g
-    pon = jnp.clip(-ec / (g3 * gamma_c), 1e-16, 80.0)
-    b = delta_c / jnp.expm1(pon)
-    bt2 = b * t2
-    q4 = 1.0 + bt2
-    q5 = 1.0 + bt2 + bt2 * bt2
-    h = g3 * (beta_c / delta_c) * jnp.log1p(delta_c * q4 * t2 / q5)
-    fc = rho * (ec + h)
-    return fx_a + fx_b + fc
 
 
 def _pbe_x_only_closed_u4(u: jax.Array) -> jax.Array:
@@ -369,7 +336,7 @@ def eval_pbe_hessian_open(
 def _basis_shell_arrays(
     basis: BasisSetData,
     rqm: np.ndarray,
-    dtype: Any,
+    dtype: DTypeLike,
 ) -> tuple[tuple[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]]:
     sh_centers = rqm[basis.shell_atom]
     out = []
@@ -386,7 +353,7 @@ def _basis_shell_arrays(
 def _eval_phi4_l_shells(
     l_val: int,
     normalize: bool,
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     points: jax.Array,      # (P, 3)
     sh_centers: jax.Array,  # (S, 3)
     sh_exps: jax.Array,     # (S, K)
@@ -459,7 +426,7 @@ def _eval_phi4_l_shells(
 
 def _eval_phi4_dense_block(
     normalize: bool,
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     points: jax.Array,
     s_data: tuple[jax.Array, jax.Array, jax.Array],
     p_data: tuple[jax.Array, jax.Array, jax.Array],
@@ -474,7 +441,7 @@ def _eval_phi4_dense_block(
 
 
 def _eval_phi4_sparse_tile(
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     pts: jax.Array,         # (P, 3)
     sh_ctr: jax.Array,      # (S_cap, 3)
     sh_exp: jax.Array,      # (S_cap, K)
@@ -793,11 +760,11 @@ def _build_fxc_sparse_tiled_gpu(
 
     # First merge spatially adjacent chunks that share small enough AO + aux union
     merged: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
-    cur: list[Any] | None = None
+    cur: tuple[list[np.ndarray], list[np.ndarray], int, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     for ch in raw_chunks:
         pts_c, w_c, ao_sh, ao_fn, ax_sh, ax_fn = ch
         if cur is None:
-            cur = [[pts_c], [w_c], len(pts_c), ao_sh, ao_fn, ax_sh, ax_fn]
+            cur = ([pts_c], [w_c], len(pts_c), ao_sh, ao_fn, ax_sh, ax_fn)
             continue
         if cur[2] + len(pts_c) <= p_cap:
             u_ao_fn = np.union1d(cur[4], ao_fn)
@@ -805,18 +772,18 @@ def _build_fxc_sparse_tiled_gpu(
             if len(u_ao_fn) <= 512 and len(u_ax_fn) <= 1536:
                 cur[0].append(pts_c)
                 cur[1].append(w_c)
-                cur[2] += len(pts_c)
-                cur[3] = np.union1d(cur[3], ao_sh)
-                cur[4] = u_ao_fn
-                cur[5] = np.union1d(cur[5], ax_sh)
-                cur[6] = u_ax_fn
+                cur = (
+                    cur[0], cur[1], cur[2] + len(pts_c),
+                    np.union1d(cur[3], ao_sh), u_ao_fn,
+                    np.union1d(cur[5], ax_sh), u_ax_fn,
+                )
                 continue
         merged.append((
             np.concatenate(cur[0], axis=0),
             np.concatenate(cur[1], axis=0),
             cur[3], cur[4], cur[5], cur[6],
         ))
-        cur = [[pts_c], [w_c], len(pts_c), ao_sh, ao_fn, ax_sh, ax_fn]
+        cur = ([pts_c], [w_c], len(pts_c), ao_sh, ao_fn, ax_sh, ax_fn)
     if cur is not None:
         merged.append((
             np.concatenate(cur[0], axis=0),
@@ -824,7 +791,10 @@ def _build_fxc_sparse_tiled_gpu(
             cur[3], cur[4], cur[5], cur[6],
         ))
 
-    buckets: dict[tuple[int, int, int, int], list[Any]] = {}
+    buckets: dict[
+        tuple[int, int, int, int],
+        list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    ] = {}
     for item in merged:
         _, _, ao_sh, ao_fn, ax_sh, ax_fn = item
         mc = _next_cap(len(ao_fn), ao_f_caps)
@@ -1184,7 +1154,7 @@ def build_crpa_screening(
     rank: int = 192,
     screen_xc: bool = True,
     eig_tol: float = 1e-6,
-    u_dtype: Any = jnp.float32,
+    u_dtype: DTypeLike = jnp.float32,
 ) -> CRPAScreening:
     """Build exact Constrained-RPA static background screening `K_eff` & dressed dipole `D_act_eff`.
 
@@ -1708,27 +1678,25 @@ def build_exact_isdf_xc_kernel(
                 s1 = min(n_g, s0 + p_cap)
                 raw_chunks.append((g.points[s0:s1], g.weights[s0:s1], g.shell_indices.astype(np.int32), g.func_indices.astype(np.int32)))
 
-        merged = []
-        cur_m: list[Any] | None = None
+        merged: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        cur_m: tuple[list[np.ndarray], list[np.ndarray], int, np.ndarray, np.ndarray] | None = None
         for pts_c, w_c, ao_sh, ao_fn in raw_chunks:
             if cur_m is None:
-                cur_m = [[pts_c], [w_c], len(pts_c), ao_sh, ao_fn]
+                cur_m = ([pts_c], [w_c], len(pts_c), ao_sh, ao_fn)
                 continue
             if cur_m[2] + len(pts_c) <= p_cap:
                 u_fn = np.union1d(cur_m[4], ao_fn)
                 if len(u_fn) <= 512:
                     cur_m[0].append(pts_c)
                     cur_m[1].append(w_c)
-                    cur_m[2] += len(pts_c)
-                    cur_m[3] = np.union1d(cur_m[3], ao_sh)
-                    cur_m[4] = u_fn
+                    cur_m = (cur_m[0], cur_m[1], cur_m[2] + len(pts_c), np.union1d(cur_m[3], ao_sh), u_fn)
                     continue
             merged.append((np.concatenate(cur_m[0], axis=0), np.concatenate(cur_m[1], axis=0), cur_m[3], cur_m[4]))
-            cur_m = [[pts_c], [w_c], len(pts_c), ao_sh, ao_fn]
+            cur_m = ([pts_c], [w_c], len(pts_c), ao_sh, ao_fn)
         if cur_m is not None:
             merged.append((np.concatenate(cur_m[0], axis=0), np.concatenate(cur_m[1], axis=0), cur_m[3], cur_m[4]))
 
-        buckets: dict[tuple[int, int], list[Any]] = {}
+        buckets: dict[tuple[int, int], list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
         for item in merged:
             mc = _next_cap(len(item[3]))
             smc = _next_cap(len(item[2]))
@@ -2342,6 +2310,8 @@ def apply_direct_lr_exchange_kernel(
     s_dim, n_ex, r_dim, _ = b_ex.shape
     bs = int(d_rho.shape[0]) if is_batched else 1
 
+    rd: DTypeLike
+    cd: DTypeLike
     if is_complex:
         is_c64 = d_rho.dtype == jnp.complex64
         rd = jnp.float32 if is_c64 else jnp.float64
@@ -2451,14 +2421,14 @@ def apply_active_lr_exchange_kernel(
         return jnp.asarray(0.5, dtype=rd) * (out + jnp.swapaxes(out, -1, -2))
 
     is_c64 = d_rho.dtype == jnp.complex64
-    rd = jnp.float32 if is_c64 else jnp.float64
-    cd = jnp.complex64 if is_c64 else jnp.complex128
-    p_w = psi_ex.astype(rd)  # (S, N_ip, R)
-    m_w = m_ex.astype(rd)    # (S, N_ip, N_ip)
-    inv_occ = jnp.asarray(-1.0 / float(occ_scale), dtype=rd)
+    rd_c: DTypeLike = jnp.float32 if is_c64 else jnp.float64
+    cd_c: DTypeLike = jnp.complex64 if is_c64 else jnp.complex128
+    p_w = psi_ex.astype(rd_c)  # (S, N_ip, R)
+    m_w = m_ex.astype(rd_c)    # (S, N_ip, N_ip)
+    inv_occ = jnp.asarray(-1.0 / float(occ_scale), dtype=rd_c)
 
-    r_re = jnp.real(d_rho).astype(rd)
-    r_im = jnp.imag(d_rho).astype(rd)
+    r_re = jnp.real(d_rho).astype(rd_c)
+    r_im = jnp.imag(d_rho).astype(rd_c)
     # Stack Re & Im on leading 2-channel axis: (2, [B,] S, R, R) -> one fused GEMM pass!
     r2 = jnp.stack([r_re, r_im], axis=0)
     if d_rho.ndim == 4:
@@ -2476,6 +2446,6 @@ def apply_active_lr_exchange_kernel(
     py = jnp.matmul(pt_b, y_mat, precision=jax.lax.Precision.HIGHEST)
     out2 = inv_occ * jnp.matmul(py, p_b, precision=jax.lax.Precision.HIGHEST)
 
-    out_re = jnp.asarray(0.5, dtype=rd) * (out2[0] + jnp.swapaxes(out2[0], -1, -2))
-    out_im = jnp.asarray(0.5, dtype=rd) * (out2[1] - jnp.swapaxes(out2[1], -1, -2))
-    return (out_re + jnp.asarray(1j, dtype=cd) * out_im).astype(cd)
+    out_re = jnp.asarray(0.5, dtype=rd_c) * (out2[0] + jnp.swapaxes(out2[0], -1, -2))
+    out_im = jnp.asarray(0.5, dtype=rd_c) * (out2[1] - jnp.swapaxes(out2[1], -1, -2))
+    return (out_re + jnp.asarray(1j, dtype=cd_c) * out_im).astype(cd_c)

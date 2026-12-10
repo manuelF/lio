@@ -7,15 +7,13 @@ from pathlib import Path
 
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
 from lio_jax.core.basis import load_basis_sets
-from lio_jax.core.constants import BOHR
 from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import BOHR
 from lio_jax.env.dftu import (
     build_hubbard_u_spec,
     compute_dftu_pulay_matrix,
-    compute_yamaguchi_j_cm1,
     eval_dftu_closed,
     eval_dftu_closed_gpu,
     eval_dftu_open,
@@ -218,7 +216,7 @@ def test_oec_kok_cycle_suite_integrity():
     """Validate the 3WU2 PSII Mn4CaO5 OEC Kok-cycle test suite stoichiometry, geometry, and clashes."""
     oec_dir = REPO_ROOT / "test" / "LIO_test" / "27_PSII_OEC_Kok"
     meta_path = oec_dir / "oec_metadata.json"
-    assert meta_path.exists(), "Run `python -m lio_jax.neural_tddft.fetch_oec` to generate OEC test suite."
+    assert meta_path.exists(), "Run `python -m scripts.fetch_oec` to generate OEC test suite."
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
     expected = {

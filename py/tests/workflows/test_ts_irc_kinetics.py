@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
+
 import numpy as np
-import pytest
 
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.config import LioConfig
@@ -74,7 +74,6 @@ def test_prfo_and_irc_muller_brown_analytic():
     )
     assert irc.ts_index > 0 and irc.n_forward > 5 and irc.n_reverse > 5
     # Energy must strictly decrease moving away from TS in both directions
-    e_ts = irc.energies_ha[irc.ts_index]
     assert np.all(np.diff(irc.energies_ha[irc.ts_index:]) <= 1e-5)
     assert np.all(np.diff(irc.energies_ha[: irc.ts_index + 1]) >= -1e-5)
     # Endpoints must drop into the two connected Müller-Brown minima (~ -146.70 and -80.77)
@@ -158,6 +157,7 @@ def test_eckart_tunneling_limits_and_kie():
     eck_h = eckart_tunneling_factor(14.0, 16.0, nu_h, temperature_k=298.15)
     eck_d = eckart_tunneling_factor(14.0, 16.0, nu_d, temperature_k=298.15)
     assert eck_h["kappa_eckart"] > 3.0 * eck_h["kappa_wigner"]
+    assert eck_h["kappa_eckart"] > eck_d["kappa_eckart"] > 1.0
     # Combine ZPE shift (~1.1 kcal/mol) + Eckart tunneling ratio for total H/D KIE
     r_h = compute_eyring_rate(14.0, 298.15, imag_freq_cm1=nu_h, dv_rev_kcal_mol=16.0, tunneling_model="eckart")
     r_d = compute_eyring_rate(15.1, 298.15, imag_freq_cm1=nu_d, dv_rev_kcal_mol=17.1, tunneling_model="eckart")

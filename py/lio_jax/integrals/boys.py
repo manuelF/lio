@@ -45,8 +45,7 @@ def boys_all(t: jax.Array, n_max: int) -> jax.Array:
         f_top = f_top + term
     f_top = exp_neg_t * f_top
 
-    down_list = [None] * (n_max + 1)
-    down_list[n_max] = f_top
+    down_list: list[jax.Array] = [f_top] * (n_max + 1)
     cur = f_top
     for k in range(n_max - 1, -1, -1):
         cur = (jnp.asarray(2.0, dtype=dt) * t_small * cur + exp_neg_t) / jnp.asarray(float(2 * k + 1), dtype=dt)

@@ -65,7 +65,8 @@ forbidden_modules = [
     "lio_jax.properties",
     "lio_jax.workflows",
     "lio_jax.interfaces",
-    "lio_jax.neural_tddft",
+    "lio_jax.ml",
+    "lio_jax.viz",
 ]
 
 [[tool.importlinter.contracts]]
@@ -82,7 +83,8 @@ forbidden_modules = [
     "lio_jax.properties",
     "lio_jax.workflows",
     "lio_jax.interfaces",
-    "lio_jax.neural_tddft",
+    "lio_jax.ml",
+    "lio_jax.viz",
 ]
 
 [[tool.importlinter.contracts]]
@@ -98,7 +100,8 @@ forbidden_modules = [
     "lio_jax.properties",
     "lio_jax.workflows",
     "lio_jax.interfaces",
-    "lio_jax.neural_tddft",
+    "lio_jax.ml",
+    "lio_jax.viz",
 ]
 
 [[tool.importlinter.contracts]]
@@ -113,7 +116,8 @@ forbidden_modules = [
     "lio_jax.properties",
     "lio_jax.workflows",
     "lio_jax.interfaces",
-    "lio_jax.neural_tddft",
+    "lio_jax.ml",
+    "lio_jax.viz",
 ]
 
 [[tool.importlinter.contracts]]
@@ -135,7 +139,8 @@ forbidden_modules = [
     "lio_jax.properties",
     "lio_jax.workflows",
     "lio_jax.interfaces",
-    "lio_jax.neural_tddft",
+    "lio_jax.ml",
+    "lio_jax.viz",
 ]
 
 [[tool.importlinter.contracts]]
@@ -147,10 +152,17 @@ forbidden_modules = [
     "lio_jax.dynamics.tddft",
     "lio_jax.dynamics.tbdft",
     "lio_jax.dynamics.mm_md",
+    "lio_jax.dynamics.tddft_mo",
+    "lio_jax.dynamics.diff_tddft",
+    "lio_jax.dynamics.response_kernels",
+    "lio_jax.dynamics.ehrenfest",
+    "lio_jax.dynamics.nonadiabatic",
+    "lio_jax.dynamics.mm_bath",
     "lio_jax.workflows",
     "lio_jax.interfaces.cli",
     "lio_jax.interfaces.amber_server",
-    "lio_jax.neural_tddft",
+    "lio_jax.ml",
+    "lio_jax.viz",
 ]
 
 [[tool.importlinter.contracts]]
@@ -162,7 +174,8 @@ forbidden_modules = [
     "lio_jax.dynamics",
     "lio_jax.workflows",
     "lio_jax.interfaces",
-    "lio_jax.neural_tddft",
+    "lio_jax.ml",
+    "lio_jax.viz",
 ]
 
 [[tool.importlinter.contracts]]
@@ -185,5 +198,55 @@ forbidden_modules = [
     "lio_jax.workflows",
     "lio_jax.interfaces.cli",
     "lio_jax.interfaces.amber_server",
-    "lio_jax.neural_tddft",
+    "lio_jax.ml",
+    "lio_jax.viz",
+]
+
+[[tool.importlinter.contracts]]
+name = "Base RT-TDDFT and response kernels never import ml, workflows, or viz"
+type = "forbidden"
+source_modules = [
+    "lio_jax.dynamics.propagators",
+    "lio_jax.dynamics.tddft",
+    "lio_jax.dynamics.tbdft",
+    "lio_jax.dynamics.mm_md",
+    "lio_jax.dynamics.tddft_mo",
+    "lio_jax.dynamics.diff_tddft",
+    "lio_jax.dynamics.response_kernels",
+]
+forbidden_modules = [
+    "lio_jax.ml",
+    "lio_jax.workflows",
+    "lio_jax.viz",
+    "lio_jax.interfaces.cli",
+    "lio_jax.interfaces.amber_server",
+]
+
+[[tool.importlinter.contracts]]
+name = "Layer 4b (ml) never imports coupled dynamics, properties, workflows, viz, or app entrypoints"
+type = "forbidden"
+source_modules = ["lio_jax.ml"]
+forbidden_modules = [
+    "lio_jax.dynamics.ehrenfest",
+    "lio_jax.dynamics.nonadiabatic",
+    "lio_jax.dynamics.mm_bath",
+    "lio_jax.properties",
+    "lio_jax.workflows",
+    "lio_jax.viz",
+    "lio_jax.interfaces.cli",
+    "lio_jax.interfaces.amber_server",
+]
+
+[[tool.importlinter.contracts]]
+name = "Core physics, ml, properties, workflows, and interfaces never import viz"
+type = "forbidden"
+source_modules = [
+    "lio_jax.dynamics",
+    "lio_jax.ml",
+    "lio_jax.properties",
+    "lio_jax.workflows",
+    "lio_jax.interfaces",
+]
+forbidden_modules = [
+    "lio_jax.viz",
 ]

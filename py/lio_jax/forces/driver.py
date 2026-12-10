@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 import jax.numpy as jnp
 import numpy as np
@@ -12,7 +13,10 @@ from lio_jax.core.basis import BasisSetData
 from lio_jax.core.protocols import ForceContributor
 from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.core.timers import HierarchicalTimer
-from lio_jax.env.dftu import compute_dftu_pulay_matrix
+from lio_jax.env.dftu import HubbardUSpec, compute_dftu_pulay_matrix
+from lio_jax.env.ecp import ECPData
+from lio_jax.env.polarizable_mm import PolarizableMMData
+from lio_jax.env.solvation import PCMCavityData
 from lio_jax.env.terms import (
     DFTD3ForceContributor,
     ECPForceContributor,
@@ -30,11 +34,15 @@ from lio_jax.integrals.coulomb_ri import (
     compute_coulomb_rc,
     solve_g_metric,
 )
+from lio_jax.integrals.exchange_ri import ExchangeLRFitData
 from lio_jax.integrals.gpu_fused import (
     can_use_gpu_integrals,
     eval_nonxc_forces_fused_gpu,
 )
 from lio_jax.xc import XCCache, compute_exact_xc_grid_forces, evaluate_xc_forces
+
+if TYPE_CHECKING:
+    from lio_jax.xc.grid import GridGroup
 
 __all__ = ["compute_all_forces"]
 
@@ -54,26 +62,26 @@ def compute_all_forces(
     rmax: float = 16.0,
     rmaxs: float = 5.0,
     normalize: bool = True,
-    ecp_data: Any = None,
+    ecp_data: ECPData | None = None,
     cutecp: bool = True,
     cut2_0: float = 35.0,
     cut3_0: float = 45.0,
     ecp_full_range: bool = False,
     dftd3: bool = False,
     iz_orig: np.ndarray | None = None,
-    hubbard_u_spec: Any = None,
-    pcm_cavity: Any = None,
+    hubbard_u_spec: HubbardUSpec | None = None,
+    pcm_cavity: PCMCavityData | None = None,
     pcm_charges: np.ndarray | None = None,
-    polarizable_mm: Any = None,
+    polarizable_mm: PolarizableMMData | None = None,
     mm_dipoles: np.ndarray | None = None,
     need_pe_mm_grad: bool = True,
-    dft_groups_final: Any = None,
+    dft_groups_final: list[GridGroup] | None = None,
     exact_xc_grid_grad: bool = False,
     prefer_gpu_3c: bool = False,
     mo_occ_a: np.ndarray | None = None,
     mo_occ_b: np.ndarray | None = None,
-    exch_full_fit: Any = None,
-    exch_lr_fit: Any = None,
+    exch_full_fit: ExchangeLRFitData | None = None,
+    exch_lr_fit: ExchangeLRFitData | None = None,
     extra_force_terms: Sequence[ForceContributor] = (),
     timer: HierarchicalTimer | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -109,7 +117,7 @@ def compute_all_forces(
         timer.start("Forces")
     natom = len(iz)
     has_mm = rmm is not None and pc_mm is not None and len(pc_mm) > 0
-    nsol = len(pc_mm) if has_mm else 0
+    nsol = len(pc_mm) if (has_mm and pc_mm is not None) else 0
 
     dxyzqm = np.zeros((natom, 3), dtype=np.float64)
     dxyzcl = np.zeros((nsol, 3), dtype=np.float64)
@@ -128,7 +136,7 @@ def compute_all_forces(
     if (
         xc_cache_final.hf_alpha > 0.0
         and exch_full_fit is not None
-        and getattr(exch_full_fit, "cosx_data", None) is not None
+        and exch_full_fit.cosx_data is not None
     ):
         g_c, ws_c = compute_cosx_forces(
             exch_full_fit.cosx_data,
@@ -143,7 +151,7 @@ def compute_all_forces(
     if (
         xc_cache_final.hf_beta > 0.0
         and exch_lr_fit is not None
-        and getattr(exch_lr_fit, "cosx_data", None) is not None
+        and exch_lr_fit.cosx_data is not None
     ):
         g_c, ws_c = compute_cosx_forces(
             exch_lr_fit.cosx_data,

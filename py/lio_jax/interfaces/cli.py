@@ -358,7 +358,11 @@ def main(argv: list[str] | None = None) -> int:
         timer.pause("Population Analysis")
 
     if cfg.becke:
-        from lio_jax.env.cdft import build_becke_grid_cache, compute_becke_populations, write_becke_files
+        from lio_jax.env.cdft import (
+            build_becke_grid_cache,
+            compute_becke_populations,
+            write_becke_files,
+        )
 
         timer.start("Population Analysis")
         timer.start("Becke")

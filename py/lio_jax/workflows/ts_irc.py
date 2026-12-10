@@ -13,31 +13,33 @@ molecules and large QM/MM enzymes with frozen scaffolds via `active_atoms`):
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import gc
 import math
-from typing import Any, Callable, Sequence
+from typing import Generic, TypeVar
 
 import numpy as np
 
+TExtra = TypeVar("TExtra")
+
 from lio_jax.properties.eckart import build_eckart_tr_basis
 from lio_jax.properties.thermochem import (
-    FREQ_AU_AMU_TO_CM1,
     analyze_vibrational_modes,
     compute_harmonic_hessian,
     get_atomic_masses,
 )
 
 __all__ = [
-    "PRFOResult",
     "IRCResult",
+    "PRFOResult",
     "optimize_transition_state_prfo",
     "run_irc",
 ]
 
 
 @dataclass
-class PRFOResult:
+class PRFOResult(Generic[TExtra]):
     """Converged (or final) first-order saddle-point result from Partitioned RFO."""
 
     coords_bohr: np.ndarray          # (N_tot, 3) float64
@@ -54,7 +56,7 @@ class PRFOResult:
     n_steps: int
     n_evals: int
     history: list[dict[str, float]]
-    extra: Any = None
+    extra: TExtra | None = None
 
 
 @dataclass
@@ -162,14 +164,14 @@ def _internal_subspace_basis(
 
 
 def optimize_transition_state_prfo(
-    eval_fn: Callable[[np.ndarray, Any], tuple[float, np.ndarray, Any]],
+    eval_fn: Callable[[np.ndarray, TExtra | None], tuple[float, np.ndarray, TExtra | None]],
     coords_init_bohr: np.ndarray,
     iz: np.ndarray,
     *,
     active_atoms: Sequence[int] | None = None,
     init_hessian: np.ndarray | None = None,
     init_mode_vec: np.ndarray | None = None,
-    init_extra: Any = None,
+    init_extra: TExtra | None = None,
     max_steps: int = 40,
     grad_tol: float = 5e-4,
     rms_tol: float = 3e-4,
@@ -180,7 +182,7 @@ def optimize_transition_state_prfo(
     project_tr: bool | None = None,
     imag_tol_cm1: float = -10.0,
     verbose: bool = False,
-) -> PRFOResult:
+) -> PRFOResult[TExtra]:
     """Optimize a true first-order saddle point (`TS`) using Partitioned RFO + Bofill updates.
 
     Args:
@@ -374,13 +376,13 @@ def optimize_transition_state_prfo(
 
 
 def run_irc(
-    eval_fn: Callable[[np.ndarray, Any], tuple[float, np.ndarray, Any]],
+    eval_fn: Callable[[np.ndarray, TExtra | None], tuple[float, np.ndarray, TExtra | None]],
     ts_coords_bohr: np.ndarray,
     iz: np.ndarray,
     ts_mode_mw: np.ndarray,
     *,
     active_atoms: Sequence[int] | None = None,
-    init_extra: Any = None,
+    init_extra: TExtra | None = None,
     step_size_mw: float = 0.15,        # Bohr * sqrt(amu)
     max_steps_per_side: int = 25,
     grad_tol_mw: float = 8e-4,

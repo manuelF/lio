@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from lio_jax.workflows import kinetics, neb, sampling, ts_irc
+from lio_jax.workflows import kinetics, neb, optimal_control, sampling, ts_irc
 from lio_jax.workflows.kinetics import (
     ReactionNetwork,
     compute_michaelis_menten,
@@ -24,6 +24,12 @@ from lio_jax.workflows.neb import (
     optimize_geometry,
     project_density_lowdin,
     run_ci_neb,
+)
+from lio_jax.workflows.optimal_control import (
+    OptimalControlResult,
+    optimize_laser_pulse,
+    optimize_laser_pulse_neural,
+    verify_tddft_gradients,
 )
 from lio_jax.workflows.sampling import (
     BOMDResult,
@@ -47,10 +53,6 @@ from lio_jax.workflows.ts_irc import (
 )
 
 __all__ = [
-    "kinetics",
-    "neb",
-    "sampling",
-    "ts_irc",
     "BOMDResult",
     "CVSpec",
     "CompositeBias",
@@ -59,6 +61,7 @@ __all__ = [
     "IRCResult",
     "NEBResult",
     "OptResult",
+    "OptimalControlResult",
     "PRFOResult",
     "ReactionNetwork",
     "WellTemperedMetadynamics",
@@ -70,19 +73,27 @@ __all__ = [
     "idpp_interpolate_path",
     "init_velocities_maxwell_boltzmann",
     "interpolate_neb_spline",
+    "kinetics",
     "make_lio_evaluator",
     "marcus_et_rate",
     "marcus_levich_jortner_rate",
+    "neb",
+    "optimal_control",
     "optimize_geometry",
+    "optimize_laser_pulse",
+    "optimize_laser_pulse_neural",
     "optimize_transition_state_prfo",
     "project_density_lowdin",
     "run_bomd",
     "run_ci_neb",
     "run_gillespie_kmc",
     "run_irc",
+    "sampling",
     "shs_pcet_rate",
     "solve_catalytic_cycle",
     "solve_master_equation_bdf",
     "solve_mbar",
     "solve_wham",
+    "ts_irc",
+    "verify_tddft_gradients",
 ]

@@ -6,13 +6,6 @@ from pathlib import Path
 
 import numpy as np
 
-from lio_jax.core.symmetry import (
-    pack_lower_density,
-    pack_lower_operator,
-    unpack_lower_density,
-    unpack_lower_operator,
-)
-
 __all__ = [
     "read_restart",
     "read_restart_with_mos",

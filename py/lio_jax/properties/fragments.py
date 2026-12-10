@@ -36,9 +36,18 @@ from typing import Any
 
 import numpy as np
 
-from .model import ActiveSpaceSpec
-from .nonadiabatic import ActiveTDAResult
-from .physics import HARTREE_TO_EV, TDDFTSystem
+from lio_jax.dynamics.nonadiabatic import ActiveTDAResult
+from lio_jax.dynamics.tddft_mo import HARTREE_TO_EV, TDDFTSystem
+from lio_jax.ml.model import ActiveSpaceSpec
+
+__all__ = [
+    "FragmentSpec",
+    "analyze_rt_fragment_populations",
+    "analyze_tda_fragments",
+    "build_fragment_spec",
+    "diabatize_fragment_states",
+    "pipek_mezey_localize_active",
+]
 
 
 @dataclass
@@ -241,7 +250,7 @@ def analyze_tda_fragments(
             # qt[A, i, a] = sum_j Q^A_{ij} T_{ja}; tq[B, i, a] = sum_b T_{ib} Q^B_{ba}
             qt = np.einsum("aij,jb->aib", q_oo, t_s)
             tq = np.einsum("ib,cba->cia", t_s, q_vv)
-            omega[n] += inv_nrm2 * np.einsum("aib,bib->ab", qt, tq) if False else inv_nrm2 * np.einsum("aib,cib->ac", qt, tq)
+            omega[n] += inv_nrm2 * np.einsum("aib,cib->ac", qt, tq)
 
     # Clip tiny numerical negatives (~-1e-16) and renormalize cleanly
     omega = np.maximum(omega, 0.0)

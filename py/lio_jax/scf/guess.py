@@ -5,7 +5,6 @@ from __future__ import annotations
 from functools import partial
 import math
 from pathlib import Path
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -26,9 +25,9 @@ from lio_jax.xc.grid import RM2T_ANGSTROM
 from lio_jax.xc.lebedev import build_lebedev_grid
 
 __all__ = [
-    "initial_guess_gpu_f32",
-    "build_sad_initial_density",
     "build_initial_density",
+    "build_sad_initial_density",
+    "initial_guess_gpu_f32",
 ]
 
 
@@ -70,7 +69,10 @@ def initial_guess_gpu_f32(
     return (c_ao * signs[None, :]).astype(jnp.float64)
 
 
-_SAD_ATOM_CACHE: BoundedCache[tuple[Any, ...], np.ndarray] = BoundedCache(maxsize=128)
+_ShellSig = tuple[int, int, tuple[float, ...], tuple[float, ...]]
+_AtomBasisSig = tuple[_ShellSig, ...]
+_SadCacheKey = tuple[int, bool, bool, _AtomBasisSig]
+_SAD_ATOM_CACHE: BoundedCache[_SadCacheKey, np.ndarray] = BoundedCache(maxsize=128)
 _SAD_ANG_GRID: tuple[np.ndarray, np.ndarray] | None = None
 
 
@@ -137,14 +139,14 @@ def _sad_build_occ(eps: np.ndarray, nel: float, temp: float = 0.0) -> np.ndarray
     return occ
 
 
-def _extract_single_atom_basis(ao_basis: BasisSetData, atom_idx: int) -> tuple[BasisSetData, np.ndarray, tuple[Any, ...]]:
+def _extract_single_atom_basis(ao_basis: BasisSetData, atom_idx: int) -> tuple[BasisSetData, np.ndarray, _AtomBasisSig]:
     """Slice a single atom's basis shells out of `ao_basis` for cached spherical SAD."""
     sh_idx = np.where(ao_basis.shell_atom == atom_idx)[0]
     n_sh = len(sh_idx)
     f_idx_parts: list[np.ndarray] = []
     sh_fstart = np.empty(n_sh, dtype=np.int32)
     cur = 0
-    sig_shells: list[tuple[Any, ...]] = []
+    sig_shells: list[_ShellSig] = []
     for loc_s, s_raw in enumerate(sh_idx):
         s = int(s_raw)
         sh_fstart[loc_s] = cur
@@ -216,7 +218,7 @@ def _solve_atomic_sad_density(
     *,
     normalize: bool,
     spherical: bool,
-    cache_key: tuple[Any, ...],
+    cache_key: _SadCacheKey,
 ) -> np.ndarray:
     """Cached spherical-averaged 1-atom LDA-VWN5 KS-DFT density matrix `(m_at, m_at)`."""
     cached = _SAD_ATOM_CACHE.get(cache_key)

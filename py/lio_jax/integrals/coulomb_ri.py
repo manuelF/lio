@@ -10,55 +10,81 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import TypedDict
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve, solve_triangular as sp_solve_triangular
+from numpy.typing import DTypeLike as NpDTypeLike
+from scipy.linalg import cho_factor, cho_solve
 
 from lio_jax.backends import cuda_ffi, tc_linalg
 from lio_jax.core.basis import BasisSetData
-from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI5
 from lio_jax.core.timers import HierarchicalTimer
 from lio_jax.integrals.hermite import (
-    TUV_INDEX_L4,
     TUV_LIST_BY_L as _TUV_LIST_BY_L,
-    TUV_LIST_L4,
-    hermite_e_1d,
+)
+from lio_jax.integrals.hermite import (
     hermite_e_1d_np,
-    hermite_e_single_center_1d,
     hermite_e_single_center_1d_np,
     hermite_r_3d,
     hermite_r_3d_np,
 )
 from lio_jax.integrals.one_electron import build_aux_shell_blocks_cuda
 from lio_jax.integrals.shell_pairs import (
+    ShellGroup,
+)
+from lio_jax.integrals.shell_pairs import (
     comp_axial_scales as _comp_axial_scales,
+)
+from lio_jax.integrals.shell_pairs import (
     expand_shell_pair_primitives as _expand_shell_pair_primitives,
+)
+from lio_jax.integrals.shell_pairs import (
     scatter_shell_blocks_to_matrix as _scatter_shell_blocks_to_matrix,
+)
+from lio_jax.integrals.shell_pairs import (
     shell_prims_by_l as _shell_prims_by_l,
 )
 
 __all__ = [
     "GPU_COULOMB_VRAM_BUDGET",
     "GPU_DIRECT_BUCKET_VRAM_BUDGET",
-    "DirectCoulomb3cData",
     "CoulombFitData",
+    "DirectCoulomb3cData",
+    "build_coulomb_fit_data",
     "cho_factor_blocked_gpu",
     "cho_factor_blocked_gpu_resident",
-    "compute_two_center_metric_np",
-    "build_coulomb_fit_data",
-    "direct_3c_fock_scan_gpu",
     "compute_coulomb_rc",
-    "solve_g_metric",
+    "compute_two_center_metric_np",
+    "direct_3c_fock_scan_gpu",
     "solve_coulomb_ri_j",
     "solve_coulomb_ri_j_incremental",
+    "solve_g_metric",
 ]
 
 
 GPU_COULOMB_VRAM_BUDGET: int = 2_000_000_000        # 2.0 GiB cap for dense (Md, N) 3c tensors
 GPU_DIRECT_BUCKET_VRAM_BUDGET: int = 512 * 1024 * 1024  # 512 MiB cap for GPU-resident direct 3c pair buckets
+
+
+_CudaPair10 = tuple[
+    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
+    jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
+]
+_CudaAux5 = tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]
+
+
+class _AuxGroupInfo(TypedDict):
+    num_shells: int
+    func_start0: int
+    prim_local_sh: np.ndarray
+    all_single_prim: bool
+    rc_np: np.ndarray
+    gamma_np: np.ndarray
+    cc_np: np.ndarray
 
 
 @dataclass(eq=False)
@@ -88,12 +114,12 @@ class DirectCoulomb3cData:
     cc_d: jax.Array
     psh_d: jax.Array
     # Each entry: (l_ab_max, work_dtype, on_gpu, [(p_pos_ch, p_exp_ch, e_ab_ch, kk_ch), ...])
-    buckets: tuple[tuple[int, jnp.dtype, bool, tuple[tuple[np.ndarray | jax.Array, ...], ...]], ...]
+    buckets: tuple[tuple[int, DTypeLike, bool, tuple[tuple[np.ndarray | jax.Array, ...], ...]], ...]
     # Native CUDA direct-3c flat arrays (52 B/pair, 100% GPU-resident, zero e_ab host RAM!)
     cuda_rqm: jax.Array | None = None
-    cuda_aux: tuple[jax.Array, ...] | None = None
-    cuda_tight_pairs: tuple[jax.Array, ...] | None = None
-    cuda_loose_pairs: tuple[jax.Array, ...] | None = None
+    cuda_aux: _CudaAux5 | None = None
+    cuda_tight_pairs: _CudaPair10 | None = None
+    cuda_loose_pairs: _CudaPair10 | None = None
 
     @property
     def has_tight_f64(self) -> bool:
@@ -132,7 +158,7 @@ def _eval_3c_prim_chunk_np(
     l_b: int,
     l_c: int,
     normalize: bool,
-    out_dtype: type,
+    out_dtype: NpDTypeLike,
     ra: np.ndarray,
     rb: np.ndarray,
     alpha: np.ndarray,
@@ -358,7 +384,7 @@ def _eval_dc_all_aux_gpu(
 def _accum_3c_bucket_gpu(
     l_ab_max: int,
     normalize: bool,
-    out_dtype: jnp.dtype,
+    out_dtype: DTypeLike,
     has_s: bool,
     has_p: bool,
     has_d: bool,
@@ -790,7 +816,7 @@ def build_coulomb_fit_data(
     ao_grps = _shell_prims_by_l(ao_basis, rqm)
     use_cpu_3c = (m * md) <= (4_000 if prefer_gpu_3c else 60_000)
 
-    aux_info = {}
+    aux_info: dict[int, _AuxGroupInfo] = {}
     exp_aux_off = 0
     for l_c in range(aux_basis.max_l + 1):
         gc = aux_grps[l_c]
@@ -837,8 +863,8 @@ def build_coulomb_fit_data(
 
     def _mark_unique_kk(
         used_mask: np.ndarray,
-        ga: dict[str, Any],
-        gb: dict[str, Any],
+        ga: ShellGroup,
+        gb: ShellGroup,
         sh_a: np.ndarray,
         sh_b: np.ndarray,
         sp_id: np.ndarray,
@@ -873,8 +899,8 @@ def build_coulomb_fit_data(
         l_a: int,
         l_b: int,
         same_l: bool,
-        ga: dict[str, Any],
-        gb: dict[str, Any],
+        ga: ShellGroup,
+        gb: ShellGroup,
         sh_a: np.ndarray,
         sh_b: np.ndarray,
         sp_id: np.ndarray,
@@ -952,8 +978,8 @@ def build_coulomb_fit_data(
         l_a: int,
         l_b: int,
         same_l: bool,
-        ga: dict[str, Any],
-        gb: dict[str, Any],
+        ga: ShellGroup,
+        gb: ShellGroup,
         sh_a: np.ndarray,
         sh_b: np.ndarray,
         sp_id: np.ndarray,
@@ -988,7 +1014,14 @@ def build_coulomb_fit_data(
         # Saves ~10 GB host RAM and ~5 s setup on Tier-3 molecules (Olestra/Crambin).
         used_tight = np.zeros(mm_tot, dtype=bool)
         used_loose = np.zeros(mm_tot, dtype=bool)
-        screened_blocks: list[tuple[Any, ...]] = []
+        screened_blocks: list[
+            tuple[
+                int, int, bool, ShellGroup, ShellGroup,
+                np.ndarray, np.ndarray, np.ndarray,
+                np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+                np.ndarray, np.ndarray, np.ndarray,
+            ]
+        ] = []
         for l_a in range(ao_basis.max_l + 1):
             for l_b in range(l_a + 1):
                 ga, gb = ao_grps[l_a], ao_grps[l_b]
@@ -1128,7 +1161,7 @@ def build_coulomb_fit_data(
                                     flat_c = blk_np.reshape((nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c))
                                 else:
                                     sh_buf = np.zeros((nb_cur, deg_a, deg_b, adev["num_shells"], deg_c), dtype=np_dtype)
-                                    np.add.at(sh_buf, (slice(None), slice(None), slice(None), adev["prim_local_sh"], slice(None)), blk_np)
+                                    np.add.at(sh_buf, (slice(None), slice(None), slice(None), adev["prim_local_sh"], slice(None)), blk_np)  # type: ignore[arg-type]
                                     flat_c = sh_buf.reshape((nb_cur, deg_a, deg_b, adev["num_shells"] * deg_c))
                                 np.add.at(sp_3c[:, :, :, c0 : c0 + adev["num_shells"] * deg_c], inv_b, flat_c)
 
@@ -1248,7 +1281,7 @@ def build_coulomb_fit_data(
         est_tight_bytes = n_u_tight * md * 8
         est_dense_bytes = est_tight_bytes + n_u_loose * md * 4
 
-        def _build_region_gpu(reg_name: str, out_dtype: jnp.dtype) -> tuple[jax.Array, jax.Array]:
+        def _build_region_gpu(reg_name: str, out_dtype: DTypeLike) -> tuple[jax.Array, jax.Array]:
             buckets = gpu_buckets[reg_name]
             valid_chunks = [kk[kk >= 0] for lst in buckets.values() for (_, _, _, kk) in lst]
             valid_chunks = [v for v in valid_chunks if len(v) > 0]
@@ -1306,14 +1339,14 @@ def build_coulomb_fit_data(
             del cool_acc
             return kkind_j, cool_t
 
-        def _pack_direct_regions(reg_specs: tuple[tuple[str, jnp.dtype], ...]) -> DirectCoulomb3cData:
+        def _pack_direct_regions(reg_specs: tuple[tuple[str, DTypeLike], ...]) -> DirectCoulomb3cData:
             k_max = max(int(rc_s.shape[0]), int(rc_p.shape[0]), int(rc_d.shape[0]), 1)
             direct_b_map = {
                 1: 128 if k_max > 2500 else 256,
                 2: 128 if k_max > 2500 else 256,
                 4: 64 if k_max > 2500 else 128,
             }
-            raw_regions: list[tuple[int, jnp.dtype, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+            raw_regions: list[tuple[int, DTypeLike, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
             total_bucket_bytes = 0
             for rn, target_dt in reg_specs:
                 np_dt = np.float64 if target_dt == jnp.float64 else np.float32
@@ -1329,7 +1362,7 @@ def build_coulomb_fit_data(
                     raw_regions.append((l_ab_max, target_dt, p_pos_c, p_exp_c, e_ab_c, kk_c))
 
             keep_on_gpu = total_bucket_bytes <= GPU_DIRECT_BUCKET_VRAM_BUDGET
-            packed_buckets: list[tuple[int, jnp.dtype, bool, tuple[tuple[np.ndarray | jax.Array, ...], ...]]] = []
+            packed_buckets: list[tuple[int, DTypeLike, bool, tuple[tuple[np.ndarray | jax.Array, ...], ...]]] = []
             for l_ab_max, work_dt, p_pos_c, p_exp_c, e_ab_c, kk_c in raw_regions:
                 b_size = direct_b_map[l_ab_max]
                 n_tot = len(p_pos_c)
@@ -1386,12 +1419,16 @@ def build_coulomb_fit_data(
             tight_parts: list[tuple[np.ndarray, ...]],
             loose_parts: list[tuple[np.ndarray, ...]],
         ) -> DirectCoulomb3cData:
-            def _cat_pairs(parts: list[tuple[np.ndarray, ...]]) -> tuple[jax.Array, ...] | None:
+            def _cat_pairs(parts: list[tuple[np.ndarray, ...]]) -> _CudaPair10 | None:
                 if not parts:
                     return None
-                return tuple(
+                arrs = [
                     jnp.asarray(np.concatenate([p[i] for p in parts], axis=0), dtype=jnp.int32 if i < 7 else jnp.float64)
                     for i in range(10)
+                ]
+                return (
+                    arrs[0], arrs[1], arrs[2], arrs[3], arrs[4],
+                    arrs[5], arrs[6], arrs[7], arrs[8], arrs[9],
                 )
 
             f_aux_at_c, f_aux_lc, f_aux_fc0, f_aux_gam, f_aux_ccg = [], [], [], [], []
@@ -1930,6 +1967,25 @@ def solve_coulomb_ri_j(
             )
         return e2, f_hj
 
+    f_acc = jnp.concatenate([f_hj, jnp.zeros((1,), dtype=jnp.float64)], axis=0)
+    for l_ab_max, target_dt, on_gpu, super_chunks in d.buckets:
+        eff_dt = target_dt if force_f64_tight else jnp.float32
+        for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
+            if not on_gpu:
+                p_pos_sc = jnp.asarray(p_pos_sc, dtype=eff_dt)
+                p_exp_sc = jnp.asarray(p_exp_sc, dtype=eff_dt)
+                e_ab_sc = jnp.asarray(e_ab_sc, dtype=eff_dt)
+                kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
+            f_acc = direct_3c_fock_scan_gpu(
+                l_ab_max, eff_dt, d.normalize,
+                d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
+                f_acc, af, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
+                d.rc_s, d.g_s, d.cc_s, d.psh_s,
+                d.rc_p, d.g_p, d.cc_p, d.psh_p,
+                d.rc_d, d.g_d, d.cc_d, d.psh_d,
+            )
+    return e2, f_acc[:-1]
+
 
 def solve_coulomb_ri_j_incremental(
     coulomb: CoulombFitData,
@@ -1960,7 +2016,8 @@ def solve_coulomb_ri_j_incremental(
         return e2, f_hj, None
 
     d = coulomb.direct
-    assert d.cuda_rqm is not None
+    assert d.cuda_rqm is not None and d.cuda_aux is not None
+    cuda_aux = d.cuda_aux
     mm = (coulomb.m * (coulomb.m + 1)) // 2
     if inc_state is None:
         rc = compute_coulomb_rc(coulomb, p_packed, force_f64_tight=force_f64_tight)
@@ -1974,12 +2031,12 @@ def solve_coulomb_ri_j_incremental(
             )
         if d.cuda_tight_pairs is not None:
             j_pk = j_pk + cuda_ffi.direct_3c_fock_cuda(
-                d.cuda_rqm, af, *d.cuda_tight_pairs, *d.cuda_aux,
+                d.cuda_rqm, af, *d.cuda_tight_pairs, *cuda_aux,
                 m_funcs=coulomb.m, mm=mm, normalize=d.normalize, use_f64=force_f64_tight,
             )
         if d.cuda_loose_pairs is not None:
             j_pk = j_pk + cuda_ffi.direct_3c_fock_cuda(
-                d.cuda_rqm, af, *d.cuda_loose_pairs, *d.cuda_aux,
+                d.cuda_rqm, af, *d.cuda_loose_pairs, *cuda_aux,
                 m_funcs=coulomb.m, mm=mm, normalize=d.normalize, use_f64=False,
             )
     else:
@@ -1998,12 +2055,12 @@ def solve_coulomb_ri_j_incremental(
             )
         if d.cuda_tight_pairs is not None:
             j_pk = j_pk + cuda_ffi.direct_3c_fock_cuda(
-                d.cuda_rqm, daf, *d.cuda_tight_pairs, *d.cuda_aux,
+                d.cuda_rqm, daf, *d.cuda_tight_pairs, *cuda_aux,
                 m_funcs=coulomb.m, mm=mm, normalize=d.normalize, use_f64=force_f64_tight,
             )
         if d.cuda_loose_pairs is not None:
             j_pk = j_pk + cuda_ffi.direct_3c_fock_cuda(
-                d.cuda_rqm, daf, *d.cuda_loose_pairs, *d.cuda_aux,
+                d.cuda_rqm, daf, *d.cuda_loose_pairs, *cuda_aux,
                 m_funcs=coulomb.m, mm=mm, normalize=d.normalize, use_f64=False,
             )
 
@@ -2014,22 +2071,3 @@ def solve_coulomb_ri_j_incremental(
         eb = jnp.dot(af, jnp.dot(coulomb.g_mat, af))
         e2 = ea - 0.5 * eb
     return e2, h_packed + j_pk, (p_packed, rc, af, j_pk)
-
-    f_acc = jnp.concatenate([f_hj, jnp.zeros((1,), dtype=jnp.float64)], axis=0)
-    for l_ab_max, target_dt, on_gpu, super_chunks in d.buckets:
-        eff_dt = target_dt if force_f64_tight else jnp.float32
-        for p_pos_sc, p_exp_sc, e_ab_sc, kk_sc in super_chunks:
-            if not on_gpu:
-                p_pos_sc = jnp.asarray(p_pos_sc, dtype=eff_dt)
-                p_exp_sc = jnp.asarray(p_exp_sc, dtype=eff_dt)
-                e_ab_sc = jnp.asarray(e_ab_sc, dtype=eff_dt)
-                kk_sc = jnp.asarray(kk_sc, dtype=jnp.int32)
-            f_acc = direct_3c_fock_scan_gpu(
-                l_ab_max, eff_dt, d.normalize,
-                d.has_s, d.has_p, d.has_d, d.sp_s, d.sp_p, d.sp_d, d.n_sh_s, d.n_sh_p, d.n_sh_d,
-                f_acc, af, p_pos_sc, p_exp_sc, e_ab_sc, kk_sc,
-                d.rc_s, d.g_s, d.cc_s, d.psh_s,
-                d.rc_p, d.g_p, d.cc_p, d.psh_p,
-                d.rc_d, d.g_d, d.cc_d, d.psh_d,
-            )
-    return e2, f_acc[:-1]

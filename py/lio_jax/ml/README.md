@@ -1,4 +1,4 @@
-# `lio_jax.neural_tddft` — Interaction-Picture Unitary Neural RT-TDDFT & Differentiable Quantum Control
+# `lio_jax.ml` — Interaction-Picture Unitary Neural RT-TDDFT & Differentiable Quantum Control
 
 `py/lio_jax/neural_tddft/` implements two physics-preserving real-time TD-DFT capabilities on top of `lio_jax`:
 
@@ -106,34 +106,34 @@ All suites write raw JSON results into `py/neural_tddft_artifacts/` (override wi
 ```bash
 # Suite 1: RKS + UKS AD gradient checks & exact vs neural Quantum Optimal Control (~2 min)
 PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.benchmark --suite qoc
+  py/.venv/bin/python -m scripts.benchmark_ml_tddft --suite qoc
 
 # Suite 2: 05_TDDFTField (HCl, 105 Ha) 6-way OOD + 100,000-step zero-shot K={10,25,50,100} (~3 min)
 PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.benchmark --suite hcl
+  py/.venv/bin/python -m scripts.benchmark_ml_tddft --suite hcl
 
 # Suite 3: 00_agua 12-way architectural ablation matrix (~4 min)
 PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.benchmark --suite agua_ablation
+  py/.venv/bin/python -m scripts.benchmark_ml_tddft --suite agua_ablation
 
 # Suite 4: Open-shell UKS (07_TDDFTHCL + 261 Ha 02_Fe3H2O6) (~6 min)
 PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.benchmark --suite open_shell
+  py/.venv/bin/python -m scripts.benchmark_ml_tddft --suite open_shell
 
 # Suite 5: Large biomolecules (15_TrpDFTD + 03_fosfatoQMMM 2,954 MM) — active window & full valence+virtual (~8 min)
 PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.benchmark --suite large_bio
+  py/.venv/bin/python -m scripts.benchmark_ml_tddft --suite large_bio
 PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.benchmark --suite large_bio_fullvirt
+  py/.venv/bin/python -m scripts.benchmark_ml_tddft --suite large_bio_fullvirt
 
 # Suite 6: 22_GFP77_TDDFT_QMMM (28,272 atoms, M=688, R=648, 10k-50k live proof vs Fortran+CUDA, ~14 min)
 source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.benchmark --suite gfp77_proof
+  py/.venv/bin/python -m scripts.benchmark_ml_tddft --suite gfp77_proof
 
 # Suite 7: 23_Heme_TDDFT (64-at open-shell Fe(II) Heme, S=2, 264 Ha, M=685, R=639, 10k-50k proof, ~25 min)
 source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_ALLOCATOR=platform \
   JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.benchmark --suite heme_proof
+  py/.venv/bin/python -m scripts.benchmark_ml_tddft --suite heme_proof
 ```
 
 ### 5.3 Standalone Exact Fortran+CUDA / `liosolo_jax` Benchmark Runs
@@ -158,7 +158,7 @@ Generates synchronized 1280×720 30 fps MP4 + looping GIF animations showing 7-p
 # 100x Sub-Picosecond Heme: 2,400,000 exact steps = 232.21 fs (47.4 min neural vs 5.05 days Fortran+CUDA, 153.6x!)
 source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_ALLOCATOR=platform \
   JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.animate \
+  py/.venv/bin/python -m lio_jax.viz.animate \
   --mode simulate --case heme --pulse long_pump --n-exact-steps 2400000 --macro-k 50 --n-frames 400 --out-name anim_heme_100x_data
 PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
   --data py/neural_tddft_artifacts/anim_heme_100x_data.npz --out py/neural_tddft_artifacts/anim_heme_100x_tddft --fps 30 --workers 6
@@ -166,7 +166,7 @@ PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
 # 100x Sub-Picosecond GFP77 QM/MM: 1,000,000 exact steps = 241.89 fs (24.8 min neural vs 26.2 hr Fortran+CUDA, 63.4x!)
 source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_ALLOCATOR=platform \
   JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.animate \
+  py/.venv/bin/python -m lio_jax.viz.animate \
   --mode simulate --case gfp77 --pulse long_pump --n-exact-steps 1000000 --macro-k 20 --n-frames 400 --out-name anim_gfp77_100x_data
 PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
   --data py/neural_tddft_artifacts/anim_gfp77_100x_data.npz --out py/neural_tddft_artifacts/anim_gfp77_100x_tddft --fps 30 --workers 6
@@ -174,7 +174,7 @@ PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
 # 100x Direct 1M-Step Ground-Truth Validation on HCl (07_TDDFTHCL): 1,000,000 exact steps = 96.76 fs (4.7 s steady vs 121 s Fortran / 180 s Exact JAX!)
 source liohome.sh && PYTHONPATH=py XLA_PYTHON_CLIENT_PREALLOCATE=false XLA_PYTHON_CLIENT_ALLOCATOR=platform \
   JAX_COMPILATION_CACHE_DIR=py/.jax-cache \
-  py/.venv/bin/python -m lio_jax.neural_tddft.animate \
+  py/.venv/bin/python -m lio_jax.viz.animate \
   --mode simulate --case hcl --pulse kick --n-exact-steps 1000000 --macro-k 50 --n-frames 400 --out-name anim_hcl_100x_data
 PYTHONPATH=py python3 py/lio_jax/neural_tddft/animate.py --mode render \
   --data py/neural_tddft_artifacts/anim_hcl_100x_data.npz --out py/neural_tddft_artifacts/anim_hcl_100x_tddft --fps 30 --workers 6
@@ -197,7 +197,7 @@ import dataclasses
 import jax
 import numpy as np
 
-from lio_jax.neural_tddft import (
+from lio_jax.ml import (
     ActiveSpaceSpec,
     ModelConfig,
     PulseParams,
@@ -258,7 +258,7 @@ print("Max trace err:", float(out["trace_err_max"]), "Max idempotency:", float(o
 
 ```python
 from pathlib import Path
-from lio_jax.neural_tddft import optimize_laser_pulse, prepare_tddft_system, verify_tddft_gradients
+from lio_jax.ml import optimize_laser_pulse, prepare_tddft_system, verify_tddft_gradients
 
 sys = prepare_tddft_system(Path("test/LIO_test/00_agua"), "agua.in", "agua.xyz", basis_file="basis", xc_float32=False)
 print("AD vs FD grad check:", verify_tddft_gradients(sys, n_steps=16, dt_au=0.02))

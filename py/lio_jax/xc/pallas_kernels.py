@@ -13,9 +13,9 @@ FP32-exact (`Precision.HIGHEST`, zero TF32) Pallas Triton kernels:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Callable
 
 import jax
 from jax.experimental import pallas as pl
@@ -31,17 +31,30 @@ __all__ = [
     "MAX_PALLAS_IBP_BYTES",
     "PALLAS_FOCK_P_SPLIT",
     "PallasSparseXCData",
-    "can_use_pallas_sparse",
     "build_pallas_sparse_data",
+    "can_use_pallas_sparse",
     "evaluate_pallas_xc_closed",
-    "evaluate_pallas_xc_open",
     "evaluate_pallas_xc_forces",
+    "evaluate_pallas_xc_open",
 ]
 
 
 MAX_PALLAS_BASIS_BYTES: int = 5 * 1024 * 1024 * 1024  # 5 GiB Tier-2 Pallas cache cap
 MAX_PALLAS_IBP_BYTES: int = int(3.75 * 1024 * 1024 * 1024)  # 3.75 GiB Hessian-free IBP-GGA cap (safe 2x-build headroom on 12 GB GPU)
 PALLAS_FOCK_P_SPLIT: int = 2048
+
+
+_XCPointwiseFn = Callable[..., tuple[jax.Array, ...]]
+_PBEClosedFn = Callable[[jax.Array, jax.Array, jax.Array, jax.Array], tuple[jax.Array, jax.Array]]
+_PBEOpenFn = Callable[
+    [jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+    tuple[jax.Array, jax.Array, jax.Array],
+]
+_IBPClosedFn = Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]]
+_IBPOpenFn = Callable[
+    [jax.Array, jax.Array, jax.Array, jax.Array],
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+]
 
 
 @dataclass
@@ -109,7 +122,7 @@ class PallasSparseXCData:
     pwr_flat: jax.Array | None = None
     scl_flat: jax.Array | None = None
 
-    def sync_tensors(self) -> tuple[Any, ...]:
+    def sync_tensors(self) -> tuple[jax.Array, ...]:
         if self.ibp_mode or self.phi_64 is None or self.h_64 is None:
             return (self.phi4_32,)
         return (self.phi4_32, self.phi_64, self.h_64[0])
@@ -1120,7 +1133,7 @@ def _pad_mo_coeffs(
     ),
 )
 def _eval_pallas_xc_jit(
-    pbe_fn: Callable[..., Any],
+    pbe_fn: _XCPointwiseFn,
     is_open: bool,
     need_fock: bool,
     need_energy: bool,
@@ -1235,7 +1248,7 @@ def _eval_pallas_xc_jit(
     static_argnames=("pbe_fn", "is_open", "m", "tot_pts_pad", "n_blks32", "n_ch32"),
 )
 def _eval_pallas_forces_jit(
-    pbe_fn: Callable[..., Any],
+    pbe_fn: _XCPointwiseFn,
     is_open: bool,
     m: int,
     tot_pts_pad: int,
@@ -1646,7 +1659,7 @@ def _run_k_forces_ibp(
     ),
 )
 def _eval_pallas_xc_ibp_jit(
-    ibp_fn: Callable[..., Any],
+    ibp_fn: _XCPointwiseFn,
     is_open: bool,
     need_fock: bool,
     need_energy: bool,
@@ -1698,7 +1711,7 @@ def _eval_pallas_xc_ibp_jit(
     if not is_open:
         e_dens, v_rho, fg_vec = ibp_fn(dp[0, 0], 2.0 * dp[0, 1:4])
         e_tot = (
-            jnp.sum((w_flat.astype(jnp.float64) * e_dens.astype(jnp.float64)))
+            jnp.sum(w_flat.astype(jnp.float64) * e_dens.astype(jnp.float64))
             if need_energy
             else jnp.asarray(0.0, dtype=jnp.float64)
         )
@@ -1715,7 +1728,7 @@ def _eval_pallas_xc_ibp_jit(
 
     e_dens, va, vb, fga_vec, fgb_vec = ibp_fn(dp[0, 0], 2.0 * dp[0, 1:4], dp[1, 0], 2.0 * dp[1, 1:4])
     e_tot = (
-        jnp.sum((w_flat.astype(jnp.float64) * e_dens.astype(jnp.float64)))
+        jnp.sum(w_flat.astype(jnp.float64) * e_dens.astype(jnp.float64))
         if need_energy
         else jnp.asarray(0.0, dtype=jnp.float64)
     )
@@ -1736,7 +1749,7 @@ def _eval_pallas_xc_ibp_jit(
     static_argnames=("ibp_fn", "is_open", "m", "tot_pts_pad", "n_blks32", "n_ch32", "max_prim"),
 )
 def _eval_pallas_forces_ibp_jit(
-    ibp_fn: Callable[..., Any],
+    ibp_fn: _XCPointwiseFn,
     is_open: bool,
     m: int,
     tot_pts_pad: int,
@@ -1787,13 +1800,13 @@ def _eval_pallas_forces_ibp_jit(
 
 def evaluate_pallas_xc_closed(
     pdata: PallasSparseXCData,
-    pbe_closed_fn: Callable[..., Any],
+    pbe_closed_fn: _PBEClosedFn,
     rho_ao: jax.Array | np.ndarray,
     need_fock: bool = True,
     need_energy: bool = True,
     mo_occ: jax.Array | np.ndarray | None = None,
     dot_prec: str = "highest",
-    ibp_closed_fn: Callable[..., Any] | None = None,
+    ibp_closed_fn: _IBPClosedFn | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Evaluate closed-shell PBE XC energy and Fock contribution using Pallas kernels."""
     has_mo = mo_occ is not None and mo_occ.shape[1] > 0
@@ -1899,7 +1912,7 @@ def evaluate_pallas_xc_closed(
 
 def evaluate_pallas_xc_open(
     pdata: PallasSparseXCData,
-    pbe_open_fn: Callable[..., Any],
+    pbe_open_fn: _PBEOpenFn,
     rho_a: jax.Array | np.ndarray,
     rho_b: jax.Array | np.ndarray,
     need_fock: bool = True,
@@ -1907,7 +1920,7 @@ def evaluate_pallas_xc_open(
     mo_occ_a: jax.Array | np.ndarray | None = None,
     mo_occ_b: jax.Array | np.ndarray | None = None,
     dot_prec: str = "highest",
-    ibp_open_fn: Callable[..., Any] | None = None,
+    ibp_open_fn: _IBPOpenFn | None = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]:
     """Evaluate open-shell PBE XC energy and Fock contributions using Pallas kernels."""
     has_mo = (
@@ -2021,10 +2034,10 @@ def evaluate_pallas_xc_open(
 
 def evaluate_pallas_xc_forces(
     pdata: PallasSparseXCData,
-    pbe_fn: Callable[..., Any],
+    pbe_fn: _XCPointwiseFn,
     rho_a: jax.Array,
     rho_b: jax.Array | None = None,
-    ibp_fn: Callable[..., Any] | None = None,
+    ibp_fn: _XCPointwiseFn | None = None,
 ) -> jax.Array:
     """Evaluate per-AO fixed-grid XC energy gradients `(M, 3)` in FP64 via Pallas."""
     if pdata.ibp_mode:

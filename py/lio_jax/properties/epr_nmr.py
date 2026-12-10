@@ -13,9 +13,9 @@ open-shell Gaussian AO spin density matrix `P_spin = P_maj - P_min`:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 import math
-from typing import Sequence
 
 import numpy as np
 
@@ -24,26 +24,26 @@ from lio_jax.core.constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI
 from lio_jax.integrals.hermite import hermite_e_1d_np, hermite_r_3d_np
 
 __all__ = [
+    "BOHR_M",
+    "DEFAULT_ISOTOPE_BY_Z",
+    "EE_DIPOLAR_MHZ_BOHR3",
+    "EPR_PREFACTOR_MHZ",
     "G_FREE_ELECTRON",
+    "ISOTOPE_DATA",
+    "MHZ_PER_MT",
+    "MT_PER_MHZ",
+    "MU0_OVER_4PI",
     "MU_B_J_PER_T",
     "MU_N_J_PER_T",
     "PLANCK_H_J_S",
-    "BOHR_M",
-    "MU0_OVER_4PI",
-    "MHZ_PER_MT",
-    "MT_PER_MHZ",
-    "EPR_PREFACTOR_MHZ",
-    "EE_DIPOLAR_MHZ_BOHR3",
-    "ISOTOPE_DATA",
-    "DEFAULT_ISOTOPE_BY_Z",
-    "HyperfineTensorResult",
     "DipolarCouplingResult",
+    "HyperfineTensorResult",
+    "compute_anderson_exchange_mhz",
     "compute_ao_values_at_points",
     "compute_efg_traceless_contraction",
     "compute_hyperfine_tensors",
     "compute_lowdin_spin_populations",
     "compute_radical_pair_dipolar_tensor",
-    "compute_anderson_exchange_mhz",
 ]
 
 # Exact CODATA 2018 fundamental physical constants
@@ -211,7 +211,6 @@ def compute_ao_values_at_points(
         lv = int(ao_basis.shell_l[sh_i])
         nprim = int(ao_basis.shell_nprim[sh_i])
         f0 = int(ao_basis.shell_func_start[sh_i])
-        ncomp = ANG_DEG[lv]
 
         d = pts - rqm[at][None, :]                                # (N_pts, 3)
         r2 = np.sum(d * d, axis=-1)                               # (N_pts,)

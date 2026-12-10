@@ -10,7 +10,6 @@ Implements:
 from __future__ import annotations
 
 from functools import partial
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -18,7 +17,7 @@ import numpy as np
 
 from lio_jax.backends import cuda_ffi
 from lio_jax.core.basis import BasisSetData
-from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, PI5, PI32
 from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.core.timers import HierarchicalTimer
 from lio_jax.forces.density import deriv_hermite_e_bra
@@ -48,6 +47,7 @@ from lio_jax.integrals.hermite import (
 )
 from lio_jax.integrals.point_charges import eval_point_charge_moments_and_grad_c
 from lio_jax.integrals.shell_pairs import (
+    ShellGroup,
     comp_axial_scales,
     expand_shell_pair_primitives,
     extract_shell_pair_weights,
@@ -55,11 +55,11 @@ from lio_jax.integrals.shell_pairs import (
 )
 
 __all__ = [
+    "eval_nonxc_forces_cpu_hybrid",
+    "eval_nonxc_forces_large_cuda",
+    "grad_2c_metric_np",
     "grad_3c_analytic_np",
     "grad_3c_unified_hermite_gpu",
-    "grad_2c_metric_np",
-    "eval_nonxc_forces_large_cuda",
-    "eval_nonxc_forces_cpu_hybrid",
 ]
 
 
@@ -292,7 +292,7 @@ def grad_3c_unified_hermite_gpu(
 
 
 def grad_2c_metric_np(
-    aux_grps: dict[int, dict[str, Any]],
+    aux_grps: dict[int, ShellGroup],
     m2c_sym: np.ndarray,
     natom: int,
     *,
@@ -565,7 +565,7 @@ def eval_nonxc_forces_cpu_hybrid(
     """Evaluate non-XC nuclear and MM gradients via CPU/hybrid-GPU Hermite kernels."""
     natom = len(iz)
     has_mm = rmm is not None and pc_mm is not None and len(pc_mm) > 0
-    nsol = len(pc_mm) if has_mm else 0
+    nsol = len(pc_mm) if (has_mm and pc_mm is not None) else 0
     z_f64 = iz.astype(np.float64)
     dxyzqm = np.zeros((natom, 3), dtype=np.float64)
     dxyzcl = np.zeros((nsol, 3), dtype=np.float64)
@@ -1204,17 +1204,17 @@ def eval_nonxc_forces_cpu_hybrid(
                 ey = hermite_e_1d_np(l_a + 1, l_b, p_pos[:, 1] - ra[:, 1], p_pos[:, 1] - rb[:, 1], inv_2p)
                 ez = hermite_e_1d_np(l_a + 1, l_b, p_pos[:, 2] - ra[:, 2], p_pos[:, 2] - rb[:, 2], inv_2p)
                 zeros = np.zeros_like(p)
-                scales_a = comp_axial_scales(l_a, normalize)
-                scales_b = comp_axial_scales(l_b, normalize)
+                scales_a_t = comp_axial_scales(l_a, normalize)
+                scales_b_t = comp_axial_scales(l_b, normalize)
 
                 qe0 = np.zeros((len(sel), 35), dtype=np.float64)
                 qdx = np.zeros((len(sel), 56), dtype=np.float64)
                 qdy = np.zeros((len(sel), 56), dtype=np.float64)
                 qdz = np.zeros((len(sel), 56), dtype=np.float64)
                 for idx_a, (ix, iy, iz_p) in enumerate(CARTESIAN_POWERS[l_a]):
-                    sa = scales_a[idx_a]
+                    sa = scales_a_t[idx_a]
                     for idx_b, (jx, jy, jz) in enumerate(CARTESIAN_POWERS[l_b]):
-                        w_ab = p_s[:, idx_a, idx_b] * (sa * scales_b[idx_b])
+                        w_ab = p_s[:, idx_a, idx_b] * (sa * scales_b_t[idx_b])
                         for t in range(ix + jx + 2):
                             ex0 = ex.get((ix, jx, t), zeros)
                             dax = deriv_hermite_e_bra(ex, al, ix, jx, t, zeros)

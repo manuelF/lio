@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.config import LioConfig
-from lio_jax.core.constants import BOHR
+from lio_jax.properties.thermochem import HA_TO_KCAL_MOL, KB_HA
 from lio_jax.workflows.neb import make_lio_evaluator
 from lio_jax.workflows.sampling import (
-    CVSpec,
     CompositeBias,
+    CVSpec,
     HarmonicUmbrellaBias,
     HarmonicWallBias,
     WellTemperedMetadynamics,
@@ -20,7 +19,6 @@ from lio_jax.workflows.sampling import (
     solve_mbar,
     solve_wham,
 )
-from lio_jax.properties.thermochem import HA_TO_KCAL_MOL, KB_HA
 
 
 def test_cv_exact_autodiff_vs_fd():

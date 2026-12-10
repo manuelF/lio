@@ -13,9 +13,9 @@ Implements:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
 import numpy as np
 from scipy.linalg import lapack as sp_lapack
@@ -25,7 +25,6 @@ from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.constants import CARTESIAN_POWERS
 from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.core.timers import HierarchicalTimer
-from lio_jax.xc.grid import GridGroup
 from lio_jax.scf import (
     SCFResult,
     SCFSharedInit,
@@ -34,21 +33,22 @@ from lio_jax.scf import (
     get_electron_counts,
     run_scf,
 )
+from lio_jax.xc.grid import GridGroup
 
 __all__ = [
     "BECKE_SLATER_BRAGG_BOHR",
-    "CDFTConfig",
     "BeckeGridCache",
-    "build_becke_grid_cache",
-    "compute_becke_populations",
-    "write_becke_files",
-    "parse_cdft_block",
-    "build_cdft_region_operators",
-    "run_cdft",
-    "CDFTStateResult",
     "CDFTCIResult",
-    "run_cdft_state",
+    "CDFTConfig",
+    "CDFTStateResult",
+    "build_becke_grid_cache",
+    "build_cdft_region_operators",
+    "compute_becke_populations",
     "compute_cdft_ci_coupling",
+    "parse_cdft_block",
+    "run_cdft",
+    "run_cdft_state",
+    "write_becke_files",
 ]
 
 
@@ -469,6 +469,7 @@ def run_cdft(
     shared_init: SCFSharedInit = build_scf_shared_init(
         cfg, geom, ao_basis, aux_basis, v_ecp_packed=v_ecp_packed, timer=tmr
     )
+    assert shared_init.dft_groups_scf is not None
     bcache = build_becke_grid_cache(
         shared_init.dft_groups_scf, ao_basis, geom.iz, geom.rqm, normalize=cfg.norm
     )
@@ -766,6 +767,7 @@ def run_cdft_state(
     if shared_init is None:
         shared_init = build_scf_shared_init(cfg, geom, ao_basis, aux_basis)
     if bcache is None:
+        assert shared_init.dft_groups_scf is not None
         bcache = build_becke_grid_cache(
             shared_init.dft_groups_scf, ao_basis, geom.iz, geom.rqm, normalize=cfg.norm
         )

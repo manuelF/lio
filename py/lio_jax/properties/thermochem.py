@@ -12,37 +12,40 @@ General-purpose quantum thermochemistry module for `lio_jax`:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import gc
 import math
-from typing import Any, Callable, Sequence
+from typing import TypeVar
 
 import numpy as np
+
+TExtra = TypeVar("TExtra")
 
 from lio_jax.properties.eckart import build_eckart_tr_basis
 
 __all__ = [
-    "AMU_TO_ME",
     "AMU_TO_KG",
-    "HA_TO_J",
-    "BOHR_TO_M",
-    "H_PLANCK",
-    "KB_J",
-    "KB_HA",
-    "C_CM_S",
-    "NA_AVOGADRO",
-    "HA_TO_KCAL_MOL",
-    "HA_TO_CM1",
-    "FREQ_AU_AMU_TO_CM1",
+    "AMU_TO_ME",
     "ATOMIC_MASSES_AMU",
-    "get_atomic_masses",
+    "BOHR_TO_M",
+    "C_CM_S",
+    "FREQ_AU_AMU_TO_CM1",
+    "HA_TO_CM1",
+    "HA_TO_J",
+    "HA_TO_KCAL_MOL",
+    "H_PLANCK",
+    "KB_HA",
+    "KB_J",
+    "NA_AVOGADRO",
     "HessianResult",
     "ThermochemResult",
     "analyze_vibrational_modes",
+    "compute_eyring_rate",
     "compute_harmonic_hessian",
     "compute_thermochemistry",
     "eckart_tunneling_factor",
-    "compute_eyring_rate",
+    "get_atomic_masses",
 ]
 
 
@@ -124,7 +127,7 @@ def analyze_vibrational_modes(
     iz: np.ndarray,
     coords_bohr: np.ndarray,
     *,
-    active_atoms: Sequence[int] | None = None,
+    active_atoms: Sequence[int] | np.ndarray | None = None,
     project_tr: bool | None = None,
     imag_tol_cm1: float = -10.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
@@ -177,13 +180,13 @@ def analyze_vibrational_modes(
 
 
 def compute_harmonic_hessian(
-    eval_fn: Callable[[np.ndarray, Any], tuple[float, np.ndarray, Any]],
+    eval_fn: Callable[[np.ndarray, TExtra | None], tuple[float, np.ndarray, TExtra | None]],
     coords_bohr: np.ndarray,
     iz: np.ndarray,
     *,
-    active_atoms: Sequence[int] | None = None,
+    active_atoms: Sequence[int] | np.ndarray | None = None,
     step_bohr: float = 0.01,
-    init_extra: Any = None,
+    init_extra: TExtra | None = None,
     project_tr: bool | None = None,
     imag_tol_cm1: float = -10.0,
     verbose: bool = False,

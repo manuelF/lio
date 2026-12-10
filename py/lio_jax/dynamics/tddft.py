@@ -17,13 +17,11 @@ Key capabilities & performance architecture:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 import io
-import math
 from pathlib import Path
-import re
-from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
@@ -31,33 +29,32 @@ import numpy as np
 
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import DEBYE_LIO
 from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
 from lio_jax.core.timers import HierarchicalTimer, sync_jax
-from lio_jax.interfaces.cubegen import MovieWriter
 from lio_jax.dynamics.propagators import (
-    FockBiasSpec,
+    FS_PER_AU,
     TDFieldSpec,
     build_dense_coulomb_matrix_if_small,
     build_fock_bias,
     build_td_canonical_on,
     eval_electric_field_jnp,
     eval_fock_bias_scale_jnp,
-    eval_fock_bias_scale_np,
+    load_td_fields,
     magnus_bch_real_split,
     magnus_bch_real_split_batched,
     magnus_expm_cossin,
     solve_j_fast_td,
 )
-from lio_jax.xc.grid import build_dft_grid
 from lio_jax.integrals import (
     CoulombFitData,
     build_coulomb_fit_data,
     compute_dipole_integrals,
     compute_nuclear_repulsion,
     compute_one_electron_integrals,
-    solve_coulomb_ri_j,
 )
-from lio_jax.properties import DEBYE_LIO, compute_mulliken_charges, write_mulliken_files
+from lio_jax.interfaces.cubegen import MovieWriter
+from lio_jax.properties.population import compute_mulliken_charges, write_mulliken_files
 from lio_jax.scf import SCFResult, get_electron_counts
 from lio_jax.xc import (
     build_xc_cache,
@@ -66,6 +63,7 @@ from lio_jax.xc import (
     evaluate_xc_closed,
     evaluate_xc_open,
 )
+from lio_jax.xc.grid import build_dft_grid
 
 __all__ = [
     "FS_PER_AU",
@@ -76,7 +74,6 @@ __all__ = [
 ]
 
 
-FS_PER_AU: float = 0.024190
 TD_SCAN_CHUNK: int = 2500
 
 
@@ -90,95 +87,6 @@ class TDDFTResult:
     e_xc: float
     e_qmmm_nuc: float
     e_qmmm_elec: float
-
-
-def _parse_fortran_float(tok: str) -> float:
-    return float(re.sub(r"(?<=[0-9.])([dD])(?=[+-]?[0-9])", "e", tok.strip()))
-
-
-def _parse_fortran_bool(tok: str) -> bool:
-    return tok.strip().lower() in {"t", ".true.", "true", ".t."}
-
-
-def load_td_fields(cfg: LioConfig, workdir: Path) -> TDFieldSpec:
-    """Parse legacy `field=T` and/or `field_iso_file` / `field_aniso_file` (`field_subs.f90`)."""
-    shapes: list[int] = []
-    periodics: list[bool] = []
-    starts: list[float] = []
-    ends: list[float] = []
-    decays: list[float] = []
-    centers: list[float] = []
-    amps: list[list[float]] = []
-
-    field_flag = bool(getattr(cfg, "field", False))
-    fx = float(getattr(cfg, "fx", 0.0))
-    fy = float(getattr(cfg, "fy", 0.0))
-    fz = float(getattr(cfg, "fz", 0.0))
-    n_iso = int(getattr(cfg, "nfields_iso", 0) or getattr(cfg, "n_fields_iso", 0))
-    n_aniso = int(getattr(cfg, "nfields_aniso", 0) or getattr(cfg, "n_fields_aniso", 0))
-
-    if field_flag:
-        shapes.append(1)
-        periodics.append(False)
-        starts.append(0.0)
-        ends.append(0.2)
-        decays.append(0.2 / 50.0)
-        centers.append(0.1)
-        amps.append([fx, fy, fz])
-    else:
-        if n_iso > 0:
-            iso_name = str(getattr(cfg, "field_iso_file", "field.in")).strip()
-            p_iso = Path(iso_name) if Path(iso_name).is_absolute() else (workdir / iso_name)
-            lines = [ln.strip() for ln in p_iso.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("!")]
-            for idx in range(n_iso):
-                toks = lines[idx].split()
-                shapes.append(int(toks[0]))
-                periodics.append(_parse_fortran_bool(toks[1]))
-                starts.append(_parse_fortran_float(toks[2]))
-                ends.append(_parse_fortran_float(toks[3]))
-                decays.append(_parse_fortran_float(toks[4]))
-                centers.append(_parse_fortran_float(toks[5]))
-                amps.append([_parse_fortran_float(toks[6]), _parse_fortran_float(toks[7]), _parse_fortran_float(toks[8])])
-
-        if n_aniso > 0:
-            aniso_name = str(getattr(cfg, "field_aniso_file", "fieldaniso.in")).strip()
-            p_aniso = Path(aniso_name) if Path(aniso_name).is_absolute() else (workdir / aniso_name)
-            lines = [ln.strip() for ln in p_aniso.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("!")]
-            for idx in range(3 * n_aniso):
-                coord_idx = idx % 3
-                toks = lines[idx].split()
-                shapes.append(int(toks[0]))
-                periodics.append(_parse_fortran_bool(toks[1]))
-                starts.append(_parse_fortran_float(toks[2]))
-                ends.append(_parse_fortran_float(toks[3]))
-                decays.append(_parse_fortran_float(toks[4]))
-                centers.append(_parse_fortran_float(toks[5]))
-                vec = [0.0, 0.0, 0.0]
-                vec[coord_idx] = _parse_fortran_float(toks[6])
-                amps.append(vec)
-
-    if not shapes:
-        return TDFieldSpec(
-            n_pulses=0,
-            shape_type=jnp.zeros((0,), dtype=jnp.int32),
-            periodic=jnp.zeros((0,), dtype=bool),
-            t_start=jnp.zeros((0,), dtype=jnp.float64),
-            t_end=jnp.zeros((0,), dtype=jnp.float64),
-            t_decay=jnp.ones((0,), dtype=jnp.float64),
-            center=jnp.zeros((0,), dtype=jnp.float64),
-            amp_xyz=jnp.zeros((0, 3), dtype=jnp.float64),
-        )
-
-    return TDFieldSpec(
-        n_pulses=len(shapes),
-        shape_type=jnp.asarray(shapes, dtype=jnp.int32),
-        periodic=jnp.asarray(periodics, dtype=bool),
-        t_start=jnp.asarray(starts, dtype=jnp.float64),
-        t_end=jnp.asarray(ends, dtype=jnp.float64),
-        t_decay=jnp.asarray(decays, dtype=jnp.float64),
-        center=jnp.asarray(centers, dtype=jnp.float64),
-        amp_xyz=jnp.asarray(amps, dtype=jnp.float64),
-    )
 
 
 def _read_td_restart_matrix(path: Path, m: int) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
@@ -302,7 +210,7 @@ def _build_fock_on_td(
 
 
 def _verlet_step_core(
-    state: tuple[Any, ...],
+    state: tuple[jax.Array, ...],
     step_and_mask: tuple[jax.Array, jax.Array],
     *,
     open_shell: bool,
@@ -334,7 +242,7 @@ def _verlet_step_core(
     bias_amp0: float,
     bias_v_ao: jax.Array,
     xc_fn: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]],
-) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
     istep, valid = step_and_mask
     (
         rho_a_on, rho_b_on,
@@ -412,7 +320,7 @@ def _verlet_step_core(
 
 
 def _magnus_step_core(
-    state: tuple[Any, ...],
+    state: tuple[jax.Array, ...],
     step_and_mask: tuple[jax.Array, jax.Array],
     *,
     open_shell: bool,
@@ -447,7 +355,7 @@ def _magnus_step_core(
     bias_v_ao: jax.Array,
     xc_fn: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]],
     xc_fn_mid: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]],
-) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
     istep, valid = step_and_mask
     (
         rho_a_on, rho_b_on,
@@ -571,7 +479,7 @@ def _eager_single_xc_fn(
     ),
 )
 def _scan_verlet_chunk_jit(
-    carry: tuple[Any, ...],
+    carry: tuple[jax.Array, ...],
     isteps: jax.Array,
     valid_mask: jax.Array,
     open_shell: bool,
@@ -613,7 +521,7 @@ def _scan_verlet_chunk_jit(
     bias_tf: float,
     bias_amp0: float,
     bias_v_ao: jax.Array,
-) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
     f_spec = TDFieldSpec(
         n_pulses=int(shape_type.shape[0]),
         shape_type=shape_type, periodic=periodic,
@@ -646,7 +554,7 @@ def _scan_verlet_chunk_jit(
     ),
 )
 def _scan_magnus_chunk_jit(
-    carry: tuple[Any, ...],
+    carry: tuple[jax.Array, ...],
     isteps: jax.Array,
     valid_mask: jax.Array,
     open_shell: bool,
@@ -690,7 +598,7 @@ def _scan_magnus_chunk_jit(
     bias_tf: float,
     bias_amp0: float,
     bias_v_ao: jax.Array,
-) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
     f_spec = TDFieldSpec(
         n_pulses=int(shape_type.shape[0]),
         shape_type=shape_type, periodic=periodic,

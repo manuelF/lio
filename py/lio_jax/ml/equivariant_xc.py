@@ -35,12 +35,21 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import INV_SQRT3
 from lio_jax.core.symmetry import pack_real_density_jnp
+from lio_jax.dynamics.response_kernels import get_rij_metric_factor
+from lio_jax.dynamics.tddft_mo import TDDFTSystem
 from lio_jax.integrals import compute_coulomb_rc, solve_g_metric
-from .kernels import get_rij_metric_factor
-from .physics import TDDFTSystem
+
+__all__ = [
+    "DEFAULT_RADIAL_PROBES_BOHR",
+    "AuxMultipoleSpec",
+    "EquivariantXCConfig",
+    "build_aux_multipole_spec",
+    "eval_equivariant_xc_energy_from_a",
+    "eval_equivariant_xc_potential_c",
+    "init_equivariant_xc_params",
+]
 
 
 DEFAULT_RADIAL_PROBES_BOHR: tuple[float, ...] = (0.12, 0.30, 0.65, 1.25, 2.20, 3.80)

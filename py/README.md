@@ -153,6 +153,6 @@ py/
 
 ---
 
-## 5. Neural Unitary RT-TDDFT & Differentiable Quantum Control (`lio_jax.neural_tddft`)
+## 5. ML RT-TDDFT Surrogates, Excited-State Dynamics & Visualization (`lio_jax.ml`, `lio_jax.dynamics`, `lio_jax.viz`)
 
 For the interaction-picture Lie-group unitary neural RT-TDDFT accelerator (`GL4-HybridRIJ-XC`, `30×–249×` steady / `32×–43×` cold-start 50k 3-axis UV-Vis net speedups on `28,272`-atom GFP77 and open-shell Fe(II) Heme) and exact differentiable laser-pulse optimal control, see [`lio_jax/neural_tddft/README.md`](lio_jax/neural_tddft/README.md).

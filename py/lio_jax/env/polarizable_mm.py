@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial
 import math
-from typing import Any
+from typing import TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -29,13 +29,11 @@ import numpy as np
 from scipy import linalg as sp_linalg
 
 from lio_jax.core.basis import BasisSetData
-from lio_jax.core.constants import ANG_DEG, BOHR, CARTESIAN_POWERS, PI
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI
 from lio_jax.integrals.hermite import (
     SHIFT_X_L4_TO_L5,
     SHIFT_Y_L4_TO_L5,
     SHIFT_Z_L4_TO_L5,
-    TUV_INDEX_L4,
-    TUV_INDEX_L5,
     TUV_INDEX_L6,
     TUV_LIST_L4,
     TUV_LIST_L5,
@@ -44,7 +42,11 @@ from lio_jax.integrals.hermite import (
     hermite_r_3d,
     hermite_r_3d_np,
 )
-from lio_jax.integrals.point_charges import precompute_ao_pair_table, scatter_moments_to_ao
+from lio_jax.integrals.point_charges import (
+    AOPairBatch,
+    precompute_ao_pair_table,
+    scatter_moments_to_ao,
+)
 from lio_jax.integrals.shell_pairs import (
     comp_axial_scales,
     expand_shell_pair_primitives,
@@ -53,27 +55,27 @@ from lio_jax.integrals.shell_pairs import (
 )
 
 __all__ = [
+    "SHIFT_X_L2_TO_L3",
+    "SHIFT_X_L5_TO_L6",
+    "SHIFT_Y_L2_TO_L3",
+    "SHIFT_Y_L5_TO_L6",
+    "SHIFT_Z_L2_TO_L3",
+    "SHIFT_Z_L5_TO_L6",
     "THOLE_ALPHA_BOHR3",
-    "TUV_LIST_L3",
+    "TUV_INDEX_L2",
     "TUV_INDEX_L3",
     "TUV_LIST_L2",
-    "TUV_INDEX_L2",
-    "SHIFT_X_L2_TO_L3",
-    "SHIFT_Y_L2_TO_L3",
-    "SHIFT_Z_L2_TO_L3",
-    "SHIFT_X_L5_TO_L6",
-    "SHIFT_Y_L5_TO_L6",
-    "SHIFT_Z_L5_TO_L6",
-    "default_thole_alphas_from_z",
+    "TUV_LIST_L3",
     "PolarizableMMData",
     "build_polarizable_mm",
-    "update_polarizable_mm_qm_coords",
+    "compute_polarizable_mm_forces",
+    "default_thole_alphas_from_z",
+    "eval_pe_clr_correction",
+    "eval_pe_td_response",
+    "eval_polarizable_mm_scf",
     "eval_qm_electronic_field",
     "solve_induced_dipoles",
-    "eval_polarizable_mm_scf",
-    "eval_pe_td_response",
-    "eval_pe_clr_correction",
-    "compute_polarizable_mm_forces",
+    "update_polarizable_mm_qm_coords",
 ]
 
 # Standard van Duijnen & Swart (JPCA 1998) exponential Thole isotropic atomic polarizabilities (Bohr^3)
@@ -127,6 +129,41 @@ def default_thole_alphas_from_z(iz_mm: np.ndarray) -> np.ndarray:
     return np.array([THOLE_ALPHA_BOHR3.get(int(z), 6.0) for z in iz_mm], dtype=np.float64)
 
 
+class _PEGpuScanBucket(TypedDict):
+    l_ab_max: int
+    r_dim: int
+    idx_sub: np.ndarray
+    n_sub: int
+    b_blk: int
+    n_b_tiles: int
+    pos_blk_j: jax.Array
+    exp_blk_j: jax.Array
+
+
+class _PEGpuScanCache(TypedDict):
+    n_c: int
+    c_blk: int
+    n_c_tiles: int
+    s_blk_j: jax.Array
+    buckets: list[_PEGpuScanBucket]
+    idx_hi: np.ndarray
+    cg_blk: int
+    n_cg_t: int
+    s_cg_j: jax.Array
+    a6_cg_j: jax.Array
+    inva_cg_j: jax.Array
+    mask_cg_j: jax.Array
+
+
+class PECLRResult(TypedDict):
+    """State-specific Polarizable Embedding (`cLR-PE`) excited-state correction breakdown."""
+
+    de_pe_clr_ha: float
+    site_energies_ha: np.ndarray
+    residue_energies_ha: dict[int | str, float]
+    delta_mu: np.ndarray
+
+
 @dataclass
 class PolarizableMMData:
     """Precomputed Thole-damped mutual Polarizable Embedding (`PE-QM/MM`) system data."""
@@ -152,12 +189,12 @@ class PolarizableMMData:
     p_pos: np.ndarray
     p_exp: np.ndarray
     l_ab: np.ndarray
-    batches: list[dict[str, Any]]
+    batches: list[AOPairBatch]
     normalize: bool
     rmax: float
     cg_tol: float = 1e-10
     max_cg_iter: int = 80
-    gpu_scan_cache: dict[str, Any] | None = None
+    gpu_scan_cache: _PEGpuScanCache | None = None
     last_dipoles: np.ndarray | None = None
 
 
@@ -281,7 +318,6 @@ def _thole_matvec_tiled_gpu(
 ) -> jax.Array:
     """Matrix-free O(N^2) GPU tiled `B @ mu` with `< 20 MiB` peak VRAM via `jax.lax.scan`."""
     n_t = s_blk.shape[0]
-    b_sz = s_blk.shape[1]
 
     def _row_body(carry, i_row):
         si = s_blk[i_row]           # (B, 3)
@@ -405,7 +441,7 @@ def _sum_dipole_moments_scan_gpu(
     return m_tiles
 
 
-def _get_pe_gpu_scan_cache(pe: PolarizableMMData) -> dict[str, Any]:
+def _get_pe_gpu_scan_cache(pe: PolarizableMMData) -> _PEGpuScanCache:
     if pe.gpu_scan_cache is not None:
         return pe.gpu_scan_cache
     n_c = len(pe.s_pos)
@@ -416,7 +452,7 @@ def _get_pe_gpu_scan_cache(pe: PolarizableMMData) -> dict[str, Any]:
     s_pad[:n_c] = pe.s_pos
     s_blk_j = jnp.asarray(s_pad.reshape((n_c_tiles, c_blk, 3)))
 
-    buckets: list[dict[str, Any]] = []
+    buckets: list[_PEGpuScanBucket] = []
     for l_ab_max, mask in [(2, pe.l_ab <= 2), (4, (pe.l_ab > 2) & (pe.l_ab <= 4))]:
         idx_sub = np.where(mask)[0]
         if len(idx_sub) == 0:
@@ -454,7 +490,7 @@ def _get_pe_gpu_scan_cache(pe: PolarizableMMData) -> dict[str, Any]:
     mask_cg = np.zeros((n_cg_t * cg_blk,), dtype=np.float64)
     mask_cg[:n_c] = 1.0
 
-    cache = {
+    cache: _PEGpuScanCache = {
         "n_c": n_c,
         "c_blk": c_blk,
         "n_c_tiles": n_c_tiles,
@@ -870,7 +906,7 @@ def eval_pe_td_response(pe: PolarizableMMData, delta_rho_tot: np.ndarray) -> np.
 def eval_pe_clr_correction(
     pe: PolarizableMMData,
     delta_rho_es: np.ndarray,
-) -> dict[str, Any]:
+) -> PECLRResult:
     """Atomistic state-specific Polarizable Embedding (`cLR-PE`) excited-state stabilization.
 
     Given an excited-state difference density `Delta P = P_elec - P_hole` (`Tr[Delta P S] == 0`),
@@ -892,10 +928,10 @@ def eval_pe_clr_correction(
     de_qm = eval_qm_electronic_field(pe, delta_rho_es)
     dmu = solve_induced_dipoles(pe, de_qm)
     site_e = -0.5 * np.sum(dmu * de_qm, axis=-1)
-    res_e: dict[Any, float] = {}
+    res_e: dict[int | str, float] = {}
     if pe.residue_ids is not None:
         for rid, val in zip(pe.residue_ids, site_e):
-            key = rid.item() if hasattr(rid, "item") else rid
+            key: int | str = rid.item() if hasattr(rid, "item") else rid
             res_e[key] = res_e.get(key, 0.0) + float(val)
     return {
         "de_pe_clr_ha": float(np.sum(site_e)),

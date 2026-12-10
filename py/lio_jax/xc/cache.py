@@ -12,11 +12,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial
 import math
-from typing import Any
 
 import jax
 import jax.numpy as jnp
+from jax.typing import DTypeLike
 import numpy as np
+from numpy.typing import DTypeLike as NpDTypeLike
 
 from lio_jax.backends.cuda_ffi import cuda_ffi_available, flat_grid_basis_cuda
 from lio_jax.core.basis import BasisSetData, cartesian_axial_scale
@@ -36,24 +37,24 @@ from lio_jax.xc.pallas_kernels import (
 )
 
 __all__ = [
-    "SCAN_BLOCK_PTS",
-    "SINGLE_BLOCK_MAX_PTS",
-    "SPARSE_TILE_PTS",
-    "M_SPARSE_CAP",
-    "S_SPARSE_CAP",
+    "FLAT_GPU_BECKE_MAX_ATOMS",
+    "FLAT_GPU_SUB_BLK",
     "MAX_EAGER_BASIS_BYTES",
     "MAX_EAGER_SINGLE_BYTES",
     "MAX_RADIAL_CACHE_BYTES",
-    "FLAT_GPU_BECKE_MAX_ATOMS",
-    "FLAT_GPU_SUB_BLK",
+    "M_SPARSE_CAP",
+    "SCAN_BLOCK_PTS",
+    "SINGLE_BLOCK_MAX_PTS",
+    "SPARSE_TILE_PTS",
+    "S_SPARSE_CAP",
     "SparseXCTier",
     "XCCache",
+    "build_flat_gpu_xc_cache",
+    "build_xc_cache",
+    "can_use_flat_gpu_xc_cache",
     "compute_radial_block",
     "reconstruct_all_basis_block",
     "reconstruct_sparse_tile",
-    "build_xc_cache",
-    "can_use_flat_gpu_xc_cache",
-    "build_flat_gpu_xc_cache",
 ]
 
 
@@ -94,7 +95,7 @@ class XCCache:
     m: int
     iexch: int
     normalize: bool
-    dtype: jnp.dtype
+    dtype: DTypeLike
     mode: str  # "empty" | "eager_single" | "eager_scan" | "pallas_sparse" | "hybrid"
 
     # Dense / core block arrays (kept for backward compatibility & core sphere groups)
@@ -130,7 +131,7 @@ class XCCache:
     hf_alpha: float = 0.0
     hf_beta: float = 0.0
 
-    def sync_tensors(self) -> tuple[Any, ...]:
+    def sync_tensors(self) -> tuple[jax.Array | None, ...]:
         base = (
             self.points,
             self.rad_s,
@@ -150,7 +151,7 @@ class XCCache:
 
 @partial(jax.jit, static_argnames=("dtype",))
 def compute_radial_block(
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     points: jax.Array,      # (P, 3)
     sh_centers: jax.Array,  # (S, 3)
     sh_exps: jax.Array,     # (S, K)
@@ -173,7 +174,7 @@ def compute_radial_block(
 def _reconstruct_l_shells(
     l_val: int,
     normalize: bool,
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     points: jax.Array,
     sh_centers: jax.Array,
     rad3: jax.Array,
@@ -387,7 +388,7 @@ def _reconstruct_l_shells(
 
 def reconstruct_all_basis_block(
     normalize: bool,
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     points: jax.Array,
     s_ctr: jax.Array, rad_s: jax.Array,
     p_ctr: jax.Array, rad_p: jax.Array,
@@ -410,7 +411,7 @@ def reconstruct_all_basis_block(
 
 
 def reconstruct_sparse_tile(
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     pts_c: jax.Array,       # (P_sp, 3)
     sh_ctr_c: jax.Array,    # (S_sp, 3)
     rad_c: jax.Array,       # (3, P_sp, S_sp)
@@ -471,7 +472,7 @@ def reconstruct_sparse_tile(
 
 @partial(jax.jit, static_argnames=("dtype",))
 def _precompute_all_radial_blocks(
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     points_blocks: jax.Array,
     sh_centers: jax.Array,
     sh_exps: jax.Array,
@@ -486,7 +487,7 @@ def _precompute_all_radial_blocks(
 
 @partial(jax.jit, static_argnames=("dtype",))
 def _precompute_sparse_radial_tiles(
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     sp_points: jax.Array,      # (n_sp, P_sp, 3)
     sp_sh_centers: jax.Array,  # (n_sp, S_sp, 3)
     sp_sh_exps: jax.Array,     # (n_sp, S_sp, K)
@@ -502,7 +503,7 @@ def _precompute_sparse_radial_tiles(
 @partial(jax.jit, static_argnames=("normalize", "dtype"))
 def _precompute_eager_basis_blocks(
     normalize: bool,
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     pts_blocks: jax.Array,
     s_ctr: jax.Array, s_exp: jax.Array, s_cof: jax.Array,
     p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array,
@@ -521,7 +522,7 @@ def _precompute_eager_basis_blocks(
 @partial(jax.jit, static_argnames=("normalize", "dtype"))
 def _precompute_eager_basis_blocks_f(
     normalize: bool,
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     pts_blocks: jax.Array,
     s_ctr: jax.Array, s_exp: jax.Array, s_cof: jax.Array,
     p_ctr: jax.Array, p_exp: jax.Array, p_cof: jax.Array,
@@ -550,8 +551,8 @@ def _pack_sparse_groups(
     ao_basis: BasisSetData,
     rqm: np.ndarray,
     normalize: bool,
-    dtype: jnp.dtype,
-    np_dtype: type,
+    dtype: DTypeLike,
+    np_dtype: NpDTypeLike,
     *,
     tile_pts: int = SPARSE_TILE_PTS,
     m_cap: int = M_SPARSE_CAP,
@@ -715,7 +716,6 @@ def build_xc_cache(
     Returns:
         Populated ``XCCache`` ready for ``evaluate_xc_closed`` / ``evaluate_xc_open``.
     """
-    rs_kw = {"omega_rs": float(omega_rs), "hf_alpha": float(hf_alpha), "hf_beta": float(hf_beta)}
     m = ao_basis.num_functions
     dtype = jnp.float32 if use_float32 else jnp.float64
     np_dtype = np.float32 if use_float32 else np.float64
@@ -747,7 +747,7 @@ def build_xc_cache(
             s_centers=s_ctr, s_exps=s_exp, s_coefs=s_cof,
             p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
             d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
-            **rs_kw,
+            omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta),
         )
 
     # Check Tier-1 Eager Basis Cache (`<= 400 MiB`): zero per-step basis reconstruction!
@@ -797,7 +797,7 @@ def build_xc_cache(
                 eager_hess1=e_h1[0],
                 eager_hess2=e_h2[0],
                 eager_weights=w_blocks[0],
-                **rs_kw,
+                omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta),
             )
         return XCCache(
             m=m, iexch=iexch, normalize=normalize, dtype=dtype, mode="eager_scan",
@@ -809,7 +809,7 @@ def build_xc_cache(
             eager_hess1=e_h1,
             eager_hess2=e_h2,
             eager_weights=w_blocks,
-            **rs_kw,
+            omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta),
         )
 
     if (not has_f_shells) and can_use_pallas_sparse(groups, use_float32, allow_ibp=True):
@@ -823,7 +823,7 @@ def build_xc_cache(
             p_centers=p_ctr, p_exps=p_exp, p_coefs=p_cof,
             d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
             pallas_data=p_data,
-            **rs_kw,
+            omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta),
         )
 
     # Tier-2 Hybrid `PointGroup`-Pruned Multi-Tier Sparse (`M_cap=256`, `768`, `1280`) + Core Dense (`M`) Cache!
@@ -934,7 +934,7 @@ def build_xc_cache(
         d_centers=d_ctr, d_exps=d_exp, d_coefs=d_cof,
         rad_s=rad_s, rad_p=rad_p, rad_d=rad_d,
         sparse_tiers=tuple(sparse_tiers_list),
-        **rs_kw,
+        omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta),
     )
 
 
@@ -1121,7 +1121,7 @@ def _get_flat_grid_template(
         w0_all = np.pad(w0_all, (0, pad), constant_values=0.0)
         home_all = np.pad(home_all, (0, pad), constant_values=0)
 
-    rm_dt = rm_atom.astype(np_dtype)
+    rm_dt: np.ndarray = rm_atom.astype(np_dtype)
     chi = rm_dt[:, None] / rm_dt[None, :]
     u_ij = (chi - np_dtype(1.0)) / (chi + np_dtype(1.0))
     a_ij = u_ij / (u_ij * u_ij - np_dtype(1.0))
@@ -1181,7 +1181,7 @@ def _get_flat_grid_template(
 @partial(jax.jit, static_argnames=("normalize", "dtype", "use_single", "n_scan_blk"))
 def _build_flat_gpu_eager_jit(
     normalize: bool,
-    dtype: jnp.dtype,
+    dtype: DTypeLike,
     use_single: bool,
     n_scan_blk: int,
     rqm: jax.Array,           # (natom, 3) dtype
@@ -1393,7 +1393,6 @@ def build_flat_gpu_xc_cache(
             tmpl.sh_atom_p, tmpl.p_exps, tmpl.p_coefs,
             tmpl.sh_atom_d, tmpl.d_exps, tmpl.d_coefs,
         )
-    rs_kw = {"omega_rs": float(omega_rs), "hf_alpha": float(hf_alpha), "hf_beta": float(hf_beta)}
     return XCCache(
         m=ao_basis.num_functions,
         iexch=iexch,
@@ -1409,5 +1408,5 @@ def build_flat_gpu_xc_cache(
         eager_hess1=h1_out,
         eager_hess2=h2_out,
         eager_weights=w_out,
-        **rs_kw,
+        omega_rs=float(omega_rs), hf_alpha=float(hf_alpha), hf_beta=float(hf_beta),
     )

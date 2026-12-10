@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from scipy.linalg import cho_factor, solve_triangular as sp_solve_triangular
+from scipy.linalg import cho_factor
+from scipy.linalg import solve_triangular as sp_solve_triangular
 
 from lio_jax.backends import cuda_ffi
 from lio_jax.core.basis import BasisSetData
-from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, PI5
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI5
 from lio_jax.forces.density import deriv_hermite_e_bra
 from lio_jax.forces.nonxc import grad_2c_metric_np, grad_3c_analytic_np
 from lio_jax.integrals.coulomb_ri import (
@@ -20,7 +20,7 @@ from lio_jax.integrals.coulomb_ri import (
     compute_two_center_metric_np,
     solve_g_metric,
 )
-from lio_jax.integrals.exchange_ri import build_lr_exchange_fit_data
+from lio_jax.integrals.exchange_ri import ExchangeLRFitData, build_lr_exchange_fit_data
 from lio_jax.integrals.hermite import (
     SHIFT_X_L2_TO_L3,
     SHIFT_X_L4_TO_L5,
@@ -37,7 +37,6 @@ from lio_jax.integrals.hermite import (
     hermite_e_1d_np,
     hermite_e_single_center_1d_np,
     hermite_r_3d,
-    hermite_r_3d_np,
 )
 from lio_jax.integrals.one_electron import (
     build_aux_shell_blocks_cuda,
@@ -192,7 +191,7 @@ def compute_ri_k_forces(
     rmax: float = 16.0,
     normalize: bool = True,
     use_gpu: bool | None = None,
-    exch_full_fit: Any = None,
+    exch_full_fit: ExchangeLRFitData | None = None,
 ) -> np.ndarray:
     """Computes the exact analytical RI-K exchange nuclear gradient in FP64.
 
@@ -245,10 +244,15 @@ def compute_ri_k_forces(
     # Assemble 3c source: in-core J_3c (Md, MM), direct aux-blocked CUDA (zero 16 GB b_packed!), or fallback b_packed
     j3c: np.ndarray | None = None
     l_j_direct: np.ndarray | None = None
-    b_src_direct: Any = None
+    b_src_direct: np.ndarray | jax.Array | None = None
     rqm_j_shared: jax.Array | None = None
-    ao_pairs_shared: tuple[jax.Array, ...] | None = None
-    aux_blocks_shared: tuple[tuple[int, int, tuple[jax.Array, ...]], ...] | None = None
+    ao_pairs_shared: tuple[
+        jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
+        jax.Array, jax.Array, jax.Array, jax.Array, jax.Array,
+    ] | None = None
+    aux_blocks_shared: tuple[
+        tuple[int, int, tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]], ...
+    ] | None = None
     p_blk_shared: int = 0
     if coulomb.direct is None:
         j3c = np.zeros((md, mm), dtype=np.float64)
@@ -395,7 +399,7 @@ def compute_ri_k_forces(
                 )
                 proj_ij[p0:p1] = proj_blk[:ck]
         elif has_gpu and (md * mm > 50_000 or coulomb.direct is not None):
-            assert iu_j is not None and ju_j is not None
+            assert iu_j is not None and ju_j is not None and src_3c is not None
             v_j = jnp.asarray(v_mat, dtype=jnp.float64)
             pi_j = jnp.asarray(pi_idx, dtype=jnp.int32)
             pj_j = jnp.asarray(pj_idx, dtype=jnp.int32)
@@ -416,6 +420,7 @@ def compute_ri_k_forces(
                 )
                 proj_ij[p0:p1] = proj_blk[:ck]
         else:
+            assert src_3c is not None
             for p0 in range(0, md, blk_p):
                 p1 = min(md, p0 + blk_p)
                 ck = p1 - p0

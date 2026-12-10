@@ -2,24 +2,22 @@
 
 from __future__ import annotations
 
-from functools import partial
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 __all__ = [
-    "gdm_fock_to_on_gpu",
     "gdm_eval_grad_diag_gpu",
-    "gdm_orthonormalize_gpu",
     "gdm_fock_and_grad_closed_gpu",
     "gdm_fock_and_grad_open_gpu",
-    "gdm_pseudo_canon_fast_gpu",
-    "gdm_pseudo_canon_gpu",
+    "gdm_fock_to_on_gpu",
     "gdm_geodesic_rotate_gpu",
     "gdm_geodesic_rotate_open_gpu",
-    "gdm_pair_dot",
     "gdm_lbfgs_direction",
+    "gdm_orthonormalize_gpu",
+    "gdm_pair_dot",
+    "gdm_pseudo_canon_fast_gpu",
+    "gdm_pseudo_canon_gpu",
 ]
 
 
@@ -315,8 +313,9 @@ def gdm_lbfgs_direction(
         ak = rho_hist[k] * gdm_pair_dot(s_hist[k], (qa, qb))
         alphas[k] = ak
         qa -= ak * y_hist[k][0]
-        if qb is not None and y_hist[k][1] is not None:
-            qb -= ak * y_hist[k][1]
+        yk1 = y_hist[k][1]
+        if qb is not None and yk1 is not None:
+            qb -= ak * yk1
 
     # Preconditioned Barzilai-Borwein scale gamma = <s, y> / <y, H_diag^{-1} y>
     gamma = 1.0
@@ -338,8 +337,9 @@ def gdm_lbfgs_direction(
         bk = rho_hist[k] * gdm_pair_dot(y_hist[k], (ra, rb))
         diff = alphas[k] - bk
         ra += diff * s_hist[k][0]
-        if rb is not None and s_hist[k][1] is not None:
-            rb += diff * s_hist[k][1]
+        sk1 = s_hist[k][1]
+        if rb is not None and sk1 is not None:
+            rb += diff * sk1
 
     pa = -ra
     pb = (-rb) if rb is not None else None

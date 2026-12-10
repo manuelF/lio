@@ -120,12 +120,13 @@ def flat_grid_basis_cuda(
             jax.ShapeDtypeStruct((3, n_pts, m_funcs), dtype),
         ),
     )
-    return call(
+    a0, a1, a2, a3, a4 = call(
         rqm, rel_pts, w0_quad, home_atom, a_ij, atom_max_rad,
         sh_atom, sh_nprim, sh_exps, sh_coefs,
         fn_shell, fn_l, fn_comp,
         normalize=1 if normalize else 0,
     )
+    return a0, a1, a2, a3, a4
 
 
 def eval_1e_2c_3c_cuda(
@@ -179,7 +180,7 @@ def eval_1e_2c_3c_cuda(
             jax.ShapeDtypeStruct((md, mm), jnp.float64),
         ),
     )
-    return call(
+    o0, o1, o2, o3, o4, o5, o6 = call(
         rqm, iz, rmm, qmm,
         ao_at_a, ao_at_b, ao_la, ao_lb, ao_fa0, ao_fb0, ao_same_sh, ao_al, ao_be, ao_cacb,
         aux_at_c, aux_lc, aux_fc0, aux_gamma, aux_cc_over_g,
@@ -190,6 +191,7 @@ def eval_1e_2c_3c_cuda(
         normalize=1 if normalize else 0,
         rmax=float(rmax),
     )
+    return o0, o1, o2, o3, o4, o5, o6
 
 
 def eval_nonxc_forces_cuda(
@@ -325,7 +327,8 @@ def eval_pc_grad_cuda(
             jax.ShapeDtypeStruct((n_c, 3), jnp.float64),
         ),
     )
-    return call(p_pos, p_exp, q_mult35, l_ab, rc, charges)
+    r56, grc = call(p_pos, p_exp, q_mult35, l_ab, rc, charges)
+    return r56, grc
 
 
 def eval_rik_3c_forces_cuda(
@@ -522,7 +525,7 @@ def eval_1e_cuda(
             jax.ShapeDtypeStruct((mm,), jnp.float64),
         ),
     )
-    return call(
+    s_m, h_g, h_t = call(
         rqm, iz, rmm, qmm,
         ao_at_a, ao_at_b, ao_la, ao_lb, ao_fa0, ao_fb0, ao_same_sh, ao_al, ao_be, ao_cacb,
         m_funcs=int(m_funcs),
@@ -530,6 +533,7 @@ def eval_1e_cuda(
         normalize=1 if normalize else 0,
         rmax=float(rmax),
     )
+    return s_m, h_g, h_t
 
 
 def eval_vmm_fmm_far_cuda(

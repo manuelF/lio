@@ -7,8 +7,7 @@ thousands of real-time electronic steps runs with bounded VRAM and exact gradien
 
 from __future__ import annotations
 
-from functools import partial
-from typing import Callable
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -16,7 +15,17 @@ import numpy as np
 
 from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
 from lio_jax.dynamics.propagators import solve_j_fast_td
-from lio_jax.integrals import compute_exchange_ri_k, solve_coulomb_ri_j
+from lio_jax.dynamics.tddft_mo import (
+    PulseParams,
+    TDDFTSystem,
+    apply_free_rotation,
+    dipole_from_mo_density,
+    eval_pulse_waveform,
+    expm_unitary_pade6,
+    expm_unitary_ps12,
+    make_free_phase_matrix,
+)
+from lio_jax.integrals import compute_exchange_ri_k
 from lio_jax.xc import (
     XCCache,
     eval_block_closed,
@@ -24,18 +33,14 @@ from lio_jax.xc import (
     evaluate_xc_closed,
     evaluate_xc_open,
 )
-from .physics import (
-    PulseParams,
-    TDDFTSystem,
-    apply_free_rotation,
-    compute_filon_field_from_waveform,
-    compute_filon_field_sequence,
-    dipole_from_mo_density,
-    eval_pulse_waveform,
-    expm_unitary_pade6,
-    expm_unitary_ps12,
-    make_free_phase_matrix,
-)
+
+__all__ = [
+    "build_fock_mo_exact",
+    "make_exact_xc_evaluator",
+    "propagate_exact_tddft",
+    "propagate_ipa",
+    "propagate_naive_macro_magnus",
+]
 
 
 def make_exact_xc_evaluator(
@@ -50,22 +55,27 @@ def make_exact_xc_evaluator(
 
     if diff_safe and xc_cache.mode in ("eager_single", "eager_scan") and xc_cache.eager_phi4 is not None:
         # Differentiable FP64 PBE potential with safe grad2 floor to avoid 1/min_prec^2 overflow in backward
-        phi4 = xc_cache.eager_phi4
-        hess1 = xc_cache.eager_hess1
-        hess2 = xc_cache.eager_hess2
-        weights = xc_cache.eager_weights
-        assert hess1 is not None and hess2 is not None and weights is not None
-
-        rs_kw = dict(omega_rs=xc_cache.omega_rs, hf_alpha=xc_cache.hf_alpha, hf_beta=xc_cache.hf_beta)
+        phi4_s = xc_cache.eager_phi4
+        hess1_s = xc_cache.eager_hess1
+        hess2_s = xc_cache.eager_hess2
+        weights_s = xc_cache.eager_weights
+        assert hess1_s is not None and hess2_s is not None and weights_s is not None
+        omega_rs_s, hf_alpha_s, hf_beta_s = xc_cache.omega_rs, xc_cache.hf_alpha, xc_cache.hf_beta
 
         def _safe_eval_single(ra: jax.Array, rb: jax.Array) -> tuple[jax.Array, jax.Array]:
-            ra_d = ra.astype(phi4.dtype)
+            ra_d = ra.astype(phi4_s.dtype)
             if not open_shell:
-                _, v_raw = eval_block_closed(True, False, False, ra_d, phi4, hess1, hess2, weights, **rs_kw)
+                _, v_raw = eval_block_closed(
+                    True, False, False, ra_d, phi4_s, hess1_s, hess2_s, weights_s,
+                    omega_rs=omega_rs_s, hf_alpha=hf_alpha_s, hf_beta=hf_beta_s,
+                )
                 v = 0.5 * (v_raw + v_raw.T)
                 return v, jnp.zeros_like(v)
-            rb_d = rb.astype(phi4.dtype)
-            _, vab = eval_block_open(True, False, False, ra_d, rb_d, phi4, hess1, hess2, weights, **rs_kw)
+            rb_d = rb.astype(phi4_s.dtype)
+            _, vab = eval_block_open(
+                True, False, False, ra_d, rb_d, phi4_s, hess1_s, hess2_s, weights_s,
+                omega_rs=omega_rs_s, hf_alpha=hf_alpha_s, hf_beta=hf_beta_s,
+            )
             va = 0.5 * (vab[:, :m] + vab[:, :m].T)
             vb = 0.5 * (vab[:, m:] + vab[:, m:].T)
             return va, vb
@@ -80,17 +90,19 @@ def make_exact_xc_evaluator(
         weights = xc_cache.eager_weights
         xc_dtype = xc_cache.dtype
         assert hess1 is not None and hess2 is not None and weights is not None
-        rs_kw = dict(omega_rs=xc_cache.omega_rs, hf_alpha=xc_cache.hf_alpha, hf_beta=xc_cache.hf_beta)
+        omega_rs_e, hf_alpha_e, hf_beta_e = xc_cache.omega_rs, xc_cache.hf_alpha, xc_cache.hf_beta
 
         def _eager_single(ra: jax.Array, rb: jax.Array) -> tuple[jax.Array, jax.Array]:
             if not open_shell:
                 _, v_raw = eval_block_closed(
-                    True, False, False, ra.astype(xc_dtype), phi4, hess1, hess2, weights, **rs_kw
+                    True, False, False, ra.astype(xc_dtype), phi4, hess1, hess2, weights,
+                    omega_rs=omega_rs_e, hf_alpha=hf_alpha_e, hf_beta=hf_beta_e,
                 )
                 v = 0.5 * (v_raw + v_raw.T)
                 return v, jnp.zeros_like(v)
             _, vab = eval_block_open(
-                True, False, False, ra.astype(xc_dtype), rb.astype(xc_dtype), phi4, hess1, hess2, weights, **rs_kw
+                True, False, False, ra.astype(xc_dtype), rb.astype(xc_dtype), phi4, hess1, hess2, weights,
+                omega_rs=omega_rs_e, hf_alpha=hf_alpha_e, hf_beta=hf_beta_e,
             )
             va = 0.5 * (vab[:, :m] + vab[:, :m].T)
             vb = 0.5 * (vab[:, m:] + vab[:, m:].T)

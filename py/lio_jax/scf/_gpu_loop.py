@@ -2,23 +2,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import gc
 import time
-from typing import Any, Callable
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from scipy.linalg import blas as sp_blas
 
-from lio_jax.backends.tc_linalg import tc_eigh_occupied_f64_gpu
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.linalg import diag_symmetric_cpu, solve_pulay_diis_weights
 from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord, sync_jax
-from lio_jax.env.dftu import eval_dftu_closed_gpu, eval_dftu_open_gpu
+from lio_jax.env.dftu import HubbardUSpec, eval_dftu_closed_gpu, eval_dftu_open_gpu
+from lio_jax.env.polarizable_mm import PolarizableMMData
+from lio_jax.env.solvation import PCMCavityData
+from lio_jax.integrals.cosx import CosxIncState
 from lio_jax.integrals.coulomb_ri import (
     CoulombFitData,
     solve_coulomb_ri_j,
@@ -75,9 +77,22 @@ from lio_jax.xc import (
     prepare_xc_line_search_closed,
     prepare_xc_line_search_open,
 )
-from lio_jax.xc.grid import build_dft_grid
+from lio_jax.xc.evaluator import XCLineSearchPrepared
+from lio_jax.xc.grid import GridGroup, build_dft_grid
 
 __all__ = ["GPUSCFLoopResult", "run_scf_gpu_loop"]
+
+
+_GDMPair = tuple[np.ndarray, np.ndarray | None]
+_GDMBestState = tuple[
+    jax.Array, jax.Array, jax.Array | None, jax.Array | None,
+    jax.Array, jax.Array, jax.Array | None, jax.Array | None,
+    _GDMPair, _GDMPair, _GDMPair,
+]
+_GDMPrecomputed = tuple[
+    jax.Array, jax.Array, jax.Array, jax.Array,
+    jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None,
+]
 
 
 @dataclass
@@ -104,9 +119,9 @@ class GPUSCFLoopResult:
     fine_xc_latched: bool
     cosx_fine_latched: bool
     xc_cache_scf: XCCache
-    scf_groups: Any
-    k_inc_full_state: Any
-    k_inc_lr_state: Any
+    scf_groups: list[GridGroup] | None
+    k_inc_full_state: CosxIncState | None
+    k_inc_lr_state: CosxIncState | None
 
 
 def run_scf_gpu_loop(
@@ -122,7 +137,7 @@ def run_scf_gpu_loop(
     h_tot_packed: np.ndarray,
     coulomb: CoulombFitData,
     xc_cache_scf: XCCache,
-    scf_groups: Any,
+    scf_groups: list[GridGroup] | None,
     fine_xc_latched: bool,
     x_mat_np: np.ndarray,
     x_mat_j: jax.Array | None,
@@ -137,18 +152,18 @@ def run_scf_gpu_loop(
     exch_lr_fit: ExchangeLRFitData | None,
     has_hf_exch: bool,
     has_dftu: bool,
-    hubbard_u_spec: Any,
+    hubbard_u_spec: HubbardUSpec | None,
     has_pcm: bool,
-    pcm_cavity: Any,
+    pcm_cavity: PCMCavityData | None,
     has_pol_mm: bool,
-    polarizable_mm: Any,
+    polarizable_mm: PolarizableMMData | None,
     has_warm_guess: bool,
     use_cpu_eigh: bool,
     sync_sections: bool,
     sync_sub: bool,
     tmr: HierarchicalTimer,
     step_callback: Callable[[SCFStepLog], None] | None,
-    ls_switch_callback: Callable[[], None] | None,
+    ls_switch_callback: Callable[[int], None] | None,
 ) -> GPUSCFLoopResult:
     """Execute the GPU / hybrid SCF loop (`M > 96`) and return final converged state."""
     assert x_mat_j is not None and y_mat_j is not None
@@ -180,6 +195,10 @@ def run_scf_gpu_loop(
     nmax_cur = cfg.nmax
 
     use_host_diis_ring = m_on > 4000
+    fock_ring_a_np: np.ndarray | None
+    err_ring_a_np: np.ndarray | None
+    fock_ring_b_np: np.ndarray | None
+    err_ring_b_np: np.ndarray | None
     if use_host_diis_ring:
         m_on2 = m_on * m_on
         fock_ring_a_np = np.zeros((ndiis, m_on2), dtype=np.float64)
@@ -243,8 +262,8 @@ def run_scf_gpu_loop(
         or ((exch_lr_fit is not None) and (exch_lr_fit.cosx_data is not None) and (exch_lr_fit.cosx_data.coarse_grid is not None))
     )
     cosx_fine_latched = (not has_cosx_coarse) or has_warm_guess or (cfg.conver_method == 1) or (cfg.rho_ls > 1)
-    k_inc_full_state: Any = None
-    k_inc_lr_state: Any = None
+    k_inc_full_state: CosxIncState | None = None
+    k_inc_lr_state: CosxIncState | None = None
     k_inc_age = 0
     occ_f_j = jnp.asarray(1.0 if cfg.open_shell else 2.0, dtype=jnp.float64)
 
@@ -270,10 +289,9 @@ def run_scf_gpu_loop(
     gdm_prev_g: tuple[np.ndarray, np.ndarray | None] | None = None
     gdm_prev_step: tuple[np.ndarray, np.ndarray | None] | None = None
     gdm_best_e = 1.0e30
-    gdm_best_state: tuple[Any, ...] | None = None
+    gdm_best_state: _GDMBestState | None = None
     gdm_trust_rad = 0.30
     gdm_reject_streak = 0
-    gdm_low_err_streak = 0
     gdm_diis_cooldown = 0
     gdm_iters = 0
     gdm_basin_refreshed = False
@@ -435,7 +453,7 @@ def run_scf_gpu_loop(
         tmr.start("SCF acceleration setup")
         diis_max_a = diis_avg_a = diis_max_b = diis_avg_b = None
         diis_error = 1.0e10
-        gdm_precomputed: tuple[Any, ...] | None = None
+        gdm_precomputed: _GDMPrecomputed | None = None
 
         if gdm_active:
             assert gdm_c_occ_a is not None and gdm_c_virt_a is not None
@@ -651,7 +669,6 @@ def run_scf_gpu_loop(
                 gdm_best_state = None
                 gdm_trust_rad = 0.30
                 gdm_reject_streak = 0
-                gdm_low_err_streak = 0
                 gdm_iters = 0
                 gdm_basin_refreshed = False
 
@@ -716,6 +733,7 @@ def run_scf_gpu_loop(
                 gdm_prev_g = b_g
                 gdm_prev_step = (step_a_np, step_b_np)
                 if cfg.open_shell and b_co_b is not None and b_cv_b is not None and step_b_np is not None:
+                    assert b_eo_b is not None and b_ev_b is not None
                     gdm_c_occ_a, gdm_c_virt_a, gdm_c_occ_b, gdm_c_virt_b = gdm_geodesic_rotate_open_gpu(
                         b_co_a, b_cv_a, jnp.asarray(step_a_np, dtype=jnp.float64),
                         b_co_b, b_cv_b, jnp.asarray(step_b_np, dtype=jnp.float64),
@@ -768,6 +786,9 @@ def run_scf_gpu_loop(
                     else:
                         eps_o_b = eps_v_b = f_ov_b_j = None
 
+                f_ov_b_np: np.ndarray | None
+                eo_b_np: np.ndarray | None
+                ev_b_np: np.ndarray | None
                 if cfg.open_shell:
                     assert f_ov_b_j is not None and eps_o_b is not None and eps_v_b is not None
                     f_ov_a_np, eo_a_np, ev_a_np, f_ov_b_np, eo_b_np, ev_b_np = (
@@ -972,6 +993,7 @@ def run_scf_gpu_loop(
                     if cur_c_on_occ_b is not None:
                         p_occ_b = jnp.matmul(cur_c_on_occ_b, cur_c_on_occ_b.T)
                     else:
+                        assert rho_b_j is not None
                         p_occ_b = y_mat_j.T @ (rho_b_j @ y_mat_j)
                     f_on_b = f_on_b + cfg.lvl_shift_en * (eye_m - p_occ_b)
 
@@ -1097,6 +1119,7 @@ def run_scf_gpu_loop(
             ):
                 return (_e1_0 + _e2_0 + enuc + ens) + lam * (_de1 + _de2_lin) + (lam * lam) * _de2_quad
 
+            xc_ls_prep: XCLineSearchPrepared | None
             if not cfg.open_shell:
                 xc_ls_prep = prepare_xc_line_search_closed(xc_cache_scf, rho_a_j, rho_a_new_j)
             else:

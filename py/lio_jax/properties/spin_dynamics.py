@@ -22,10 +22,11 @@ Units convention throughout:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 import math
-from typing import Sequence
+from typing import TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -34,17 +35,18 @@ import numpy as np
 from lio_jax.properties.epr_nmr import MHZ_PER_MT
 
 __all__ = [
-    "TWO_PI",
     "GAMMA_E_MHZ_PER_UT",
     "GAMMA_E_RAD_PER_US_UT",
+    "TWO_PI",
     "HyperfineNucleusSpec",
+    "MultisiteSLEResult",
     "RadicalPairSiteSpec",
-    "spin_matrices",
     "build_radical_pair_operators",
+    "compute_compass_metrics",
     "fibonacci_sphere",
     "solve_haberkorn_yield",
     "solve_multisite_sle",
-    "compute_compass_metrics",
+    "spin_matrices",
 ]
 
 TWO_PI: float = 2.0 * math.pi
@@ -315,7 +317,7 @@ def _multisite_sle_rk4_batch(
         h_rf_amp = gamma_e * (brf[0] * sx + brf[1] * sy + brf[2] * sz) if has_rf else None
 
         def rhs(rho: jax.Array, t_cur: jax.Array) -> jax.Array:
-            if has_rf:
+            if has_rf and h_rf_amp is not None:
                 h_cur = h_static + jnp.cos(wrf * t_cur + prf) * h_rf_amp[None, :, :]
             else:
                 h_cur = h_static
@@ -371,6 +373,20 @@ def _multisite_sle_rk4_batch(
     return jax.vmap(_run_one)(b0_vecs_ut, b_rf_vecs_ut, omega_rf_rad_us, phi_rf_rad)
 
 
+class MultisiteSLEResult(TypedDict):
+    """Output dictionary returned by :func:`solve_multisite_sle`."""
+
+    phi_s_sites: np.ndarray
+    phi_t_sites: np.ndarray
+    phi_s_total: np.ndarray
+    phi_t_total: np.ndarray
+    remaining_pop: np.ndarray
+    ps_history: np.ndarray
+    t_history_us: np.ndarray
+    n_steps_used: int
+    dt_us: float
+
+
 def solve_multisite_sle(
     sites: Sequence[RadicalPairSiteSpec],
     k_hop_us_inv: np.ndarray,
@@ -386,7 +402,7 @@ def solve_multisite_sle(
     record_stride: int = 10,
     batch_size: int | None = None,
     precision: str = "fp64",
-) -> dict[str, np.ndarray]:
+) -> MultisiteSLEResult:
     """Propagate coupled multi-site radical-pair Stochastic Liouville Equation on GPU across `N_B` fields.
 
     All sites must share the same nuclear-spin Hilbert-space dimension `d` (pad inactive site nuclei with
@@ -426,8 +442,8 @@ def solve_multisite_sle(
         w0 = np.asarray(init_site_weights, dtype=np.float64)
         w0 = w0 / float(np.sum(w0))
 
-    p_s = ops_list[0]["p_s"]
-    p_t = ops_list[0]["p_t"]
+    p_s = np.asarray(ops_list[0]["p_s"], dtype=np.complex128)
+    p_t = np.asarray(ops_list[0]["p_t"], dtype=np.complex128)
     if init_state == "singlet":
         rho_base = p_s / float(z_nuc)
     elif init_state == "triplet":

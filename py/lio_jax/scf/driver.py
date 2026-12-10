@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 import gc
 from pathlib import Path
-from typing import Any, Callable, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -13,11 +13,8 @@ import numpy as np
 
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.config import LioConfig, SystemGeometry
-from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.core.timers import HierarchicalTimer
-from lio_jax.env.dftd3 import compute_dftd3
 from lio_jax.env.dftu import (
-    build_broken_symmetry_zeeman_bias,
     build_hubbard_u_spec,
     compute_lowdin_spin_and_s2,
     compute_yamaguchi_j_cm1,
@@ -25,8 +22,7 @@ from lio_jax.env.dftu import (
     eval_dftu_open,
     flip_spin_density,
 )
-from lio_jax.env.polarizable_mm import eval_polarizable_mm_scf
-from lio_jax.env.solvation import build_pcm_cavity, eval_pcm_scf
+from lio_jax.env.polarizable_mm import PolarizableMMData
 from lio_jax.integrals.coulomb_ri import solve_coulomb_ri_j
 from lio_jax.interfaces.cubegen import MovieWriter
 from lio_jax.interfaces.restart import write_restart
@@ -53,7 +49,7 @@ from lio_jax.xc import (
 )
 from lio_jax.xc.grid import build_dft_grid
 
-__all__ = ["run_scf", "run_broken_symmetry_scf"]
+__all__ = ["run_broken_symmetry_scf", "run_scf"]
 
 
 def run_scf(
@@ -72,7 +68,7 @@ def run_scf(
     step_callback: Callable[[SCFStepLog], None] | None = None,
     ls_switch_callback: Callable[[int], None] | None = None,
     movie_writer: MovieWriter | None = None,
-    polarizable_mm: Any = None,
+    polarizable_mm: PolarizableMMData | None = None,
     prefer_gpu_3c: bool = False,
 ) -> SCFResult:
     """Run a Kohn-Sham DFT Self-Consistent Field (SCF) calculation.

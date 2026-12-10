@@ -16,7 +16,7 @@ from pathlib import Path
 import struct
 import sys
 import traceback
-from typing import Any
+from typing import NotRequired, TextIO, TypedDict
 
 import jax
 import numpy as np
@@ -24,31 +24,32 @@ import numpy as np
 from lio_jax.core.basis import BasisSetData, load_basis_sets
 from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.timers import HierarchicalTimer
+from lio_jax.env.ecp import ECPData
 from lio_jax.forces import build_energy_weighted_density, compute_all_forces
 from lio_jax.interfaces.input_parser import read_namelist_file
+from lio_jax.interfaces.restart import write_restart
 from lio_jax.properties import (
     compute_dipole_moment,
     compute_mulliken_charges,
     write_dipole_file,
     write_mulliken_files,
 )
-from lio_jax.interfaces.restart import write_restart
 from lio_jax.scf import SCFResult, get_electron_counts, run_scf
 
 __all__ = [
-    "OP_OK",
-    "OP_INIT",
-    "OP_SCF",
-    "OP_QM_FORCES",
-    "OP_MM_FORCES",
-    "OP_FINALIZE",
-    "OP_ERR",
     "AMBER_LIO_BOHR",
-    "MD_DENSITY_EXTRAP_WEIGHTS",
     "KOLAFA_ASPC_WEIGHTS",
+    "MD_DENSITY_EXTRAP_WEIGHTS",
+    "OP_ERR",
+    "OP_FINALIZE",
+    "OP_INIT",
+    "OP_MM_FORCES",
+    "OP_OK",
+    "OP_QM_FORCES",
+    "OP_SCF",
     "AmberLioServer",
-    "run_server",
     "main",
+    "run_server",
 ]
 
 # Binary IPC opcodes (must match py/amber_bridge/lio_jax_ipc.c)
@@ -123,6 +124,46 @@ def _send_msg(fd: int, opcode: int, payload: bytes | memoryview = b"") -> None:
         _write_exact(fd, payload)
 
 
+class AmberInitParams(TypedDict):
+    """JSON initialization payload sent by AMBER's ``qm2_extern_lio_module``."""
+
+    natom: int
+    iz: list[int]
+    nclatom: int
+    charge: int
+    open_shell: bool
+    nmax: int
+    nunp: int
+    vcinp: bool
+    gold: float
+    told: float
+    rmax: float
+    rmaxs: float
+    writexyz: bool
+    diis: bool
+    ndiis: int
+    iexch: int
+    igrid: int
+    igrid2: int
+    timedep: int
+    tdstep: float
+    ntdstep: int
+    field: bool
+    a0: float
+    epsilon: float
+    fx: float
+    fy: float
+    fz: float
+    nbch: int
+    propagator: int
+    tdrestart: bool
+    verbose: bool
+    frestart: NotRequired[str]
+    frestartin: NotRequired[str]
+    basis: NotRequired[str]
+    fcoord: NotRequired[str]
+
+
 class AmberLioServer:
     """Stateful LIO-JAX session backing AMBER's `qm2_extern_lio_module`."""
 
@@ -134,7 +175,7 @@ class AmberLioServer:
         self.iz_eff: np.ndarray | None = None
         self.ao_basis: BasisSetData | None = None
         self.aux_basis: BasisSetData | None = None
-        self.ecp_data: Any = None
+        self.ecp_data: ECPData | None = None
         self.v_ecp_packed: np.ndarray | None = None
 
         self.step_count: int = 0
@@ -144,10 +185,10 @@ class AmberLioServer:
         self.last_scf: SCFResult | None = None
         self.cached_dxyzqm: np.ndarray | None = None
         self.cached_dxyzcl: np.ndarray | None = None
-        self.fcoord_fh: Any = None
+        self.fcoord_fh: TextIO | None = None
         self.timer: HierarchicalTimer = HierarchicalTimer(level=0)
 
-    def handle_init(self, params: dict[str, Any]) -> None:
+    def handle_init(self, params: AmberInitParams) -> None:
         self.workdir = Path.cwd()
         self.natom = int(params["natom"])
         self.iz_orig = np.asarray(params["iz"], dtype=np.int32)
@@ -237,7 +278,7 @@ class AmberLioServer:
         # 6. Optional qm.xyz trajectory file
         if cfg.writexyz:
             fcoord_name = str(params.get("fcoord", "qm.xyz")).strip() or "qm.xyz"
-            self.fcoord_fh = open(self.workdir / fcoord_name, "w", encoding="utf-8")  # noqa: SIM115
+            self.fcoord_fh = open(self.workdir / fcoord_name, "w", encoding="utf-8")
 
         nco, nco_b = get_electron_counts(self.iz_eff, cfg.charge, cfg.nunp, cfg.open_shell)
         devs = jax.devices()
@@ -334,9 +375,9 @@ class AmberLioServer:
             n_use = min(n_hist, 4)
             weights = MD_DENSITY_EXTRAP_WEIGHTS[n_use]
             ra0, rb0 = self.rho_history[-1]
-            ra_pred = weights[0] * ra0
+            ra_pred: np.ndarray = weights[0] * ra0
             has_beta = rb0 is not None
-            rb_pred = (weights[0] * rb0) if has_beta else None
+            rb_pred: np.ndarray | None = (weights[0] * rb0) if rb0 is not None else None
             for idx_k in range(1, n_use):
                 rak, rbk = self.rho_history[-1 - idx_k]
                 wk = weights[idx_k]
@@ -353,6 +394,7 @@ class AmberLioServer:
             init_rho: tuple[np.ndarray, np.ndarray | None] | None = None,
             init_ps: tuple[np.ndarray, np.ndarray | None] | None = None,
         ) -> SCFResult:
+            assert self.ao_basis is not None and self.aux_basis is not None
             return run_scf(
                 self.cfg,
                 geom,

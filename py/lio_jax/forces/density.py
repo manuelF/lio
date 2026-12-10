@@ -7,8 +7,8 @@ from pathlib import Path
 import numpy as np
 
 __all__ = [
-    "deriv_hermite_e_bra",
     "build_energy_weighted_density",
+    "deriv_hermite_e_bra",
     "write_forces_file",
 ]
 

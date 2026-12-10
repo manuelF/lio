@@ -96,7 +96,6 @@ def _load_dftd3_tables() -> tuple[np.ndarray, np.ndarray]:
 
     # 1. Parse `param_r0.f90` (`r0ab(1:4465)` inside `(/ ... /)`)
     r0_txt = (d3_dir / "param_r0.f90").read_text(encoding="utf-8")
-    r0_clean = "\n".join(ln.split("!")[0] for ln in r0_txt.splitlines() if "r0ab" not in ln.split("=")[0])
     # Extract all array initializer bodies `(/ ... /)`
     arr_bodies = re.findall(r"\(/([\s\S]*?)/\)", r0_txt)
     r0_tokens: list[float] = []

@@ -11,25 +11,27 @@ Supports:
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import time
-from typing import Any, Iterator
 
 import jax
 
 __all__ = [
+    "PHASE_MAX_DEPTH",
     "HierarchicalTimer",
     "IterTimingRecord",
-    "PHASE_MAX_DEPTH",
+    "SyncTarget",
     "sync_jax",
 ]
 
 
 PHASE_MAX_DEPTH: int = 3
+SyncTarget = jax.Array | Sequence[jax.Array | None] | None
 
 
-def sync_jax(tensors: Any = None) -> None:
+def sync_jax(tensors: SyncTarget = None) -> None:
     """Block until any asynchronous JAX GPU computation on `tensors` completes."""
     if tensors is None:
         return
@@ -95,7 +97,7 @@ class HierarchicalTimer:
             return True
         return node_depth <= PHASE_MAX_DEPTH
 
-    def start(self, name: str, sync_before: Any = None) -> None:
+    def start(self, name: str, sync_before: SyncTarget = None) -> None:
         if self.level <= 0:
             return
         node_depth = self._depth
@@ -116,7 +118,7 @@ class HierarchicalTimer:
         self._stack.append(name)
         self._starts[name] = time.perf_counter()
 
-    def pause(self, name: str, sync_after: Any = None) -> float:
+    def pause(self, name: str, sync_after: SyncTarget = None) -> float:
         if self.level <= 0:
             return 0.0
         self._depth -= 1
@@ -135,7 +137,7 @@ class HierarchicalTimer:
     stop = pause
 
     @contextmanager
-    def section(self, name: str, sync_before: Any = None) -> Iterator[None]:
+    def section(self, name: str, sync_before: SyncTarget = None) -> Iterator[None]:
         if self.level <= 0:
             yield
             return

@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import math
-from typing import Any, Callable, Sequence
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -30,18 +31,18 @@ from lio_jax.properties.thermochem import AMU_TO_ME, HA_TO_KCAL_MOL, KB_HA, get_
 
 __all__ = [
     "AU_TIME_FS",
+    "BOMDResult",
     "CVSpec",
-    "eval_cv_and_grad",
+    "CompositeBias",
     "HarmonicUmbrellaBias",
     "HarmonicWallBias",
     "WellTemperedMetadynamics",
-    "CompositeBias",
     "XLDensityPropagator",
+    "eval_cv_and_grad",
     "init_velocities_maxwell_boltzmann",
-    "BOMDResult",
     "run_bomd",
-    "solve_wham",
     "solve_mbar",
+    "solve_wham",
 ]
 
 AU_TIME_FS: float = 0.024188843265857  # 1 atomic time unit (hbar / E_h) in femtoseconds
@@ -72,6 +73,9 @@ class CVSpec:
     units: str = "bohr"
     params: dict[str, Any] = field(default_factory=dict)
     name: str = ""
+    _compiled_vg: Callable[[jax.Array], tuple[jax.Array, jax.Array]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 def _cv_scalar_jax(coords_bohr: jax.Array, spec: CVSpec) -> jax.Array:
@@ -252,7 +256,7 @@ def eval_cv_and_grad(coords_bohr: np.ndarray, spec: CVSpec) -> tuple[float, np.n
     vg = getattr(spec, "_compiled_vg", None)
     if vg is None:
         vg = jax.jit(jax.value_and_grad(lambda x: _cv_scalar_jax(x, spec)))
-        setattr(spec, "_compiled_vg", vg)
+        spec._compiled_vg = vg
     val_j, grad_j = vg(jnp.asarray(r, dtype=jnp.float64))
     return float(val_j), np.asarray(grad_j, dtype=np.float64)
 

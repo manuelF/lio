@@ -235,8 +235,6 @@ def align_chlorin_frame(
     dots = n_vecs @ n_vecs.T
     opp_0 = int(np.argmin(dots[0]))
     pair1 = (0, opp_0)
-    rem = [k for k in range(4) if k not in pair1]
-    pair2 = (rem[0], rem[1])
 
     # Identify Ring D's nitrogen: Ring D has two sp3 beta-carbons (each bonded to a single H and 3 heavy atoms),
     # whereas Rings A, B, C have sp2 beta-carbons (0 H or double-bonded in the conjugated pyrrole ring).

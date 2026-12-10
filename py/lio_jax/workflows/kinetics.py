@@ -17,9 +17,10 @@ General-purpose chemical kinetics module for `lio_jax` spanning 15+ orders of ma
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import math
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 from scipy.integrate import solve_ivp
@@ -33,19 +34,19 @@ from lio_jax.properties.thermochem import (
 )
 
 __all__ = [
+    "CM1_TO_EV",
     "EV_TO_J",
     "HBAR_J_S",
     "KB_EV_PER_K",
-    "CM1_TO_EV",
+    "ReactionNetwork",
+    "compute_michaelis_menten",
+    "eyring_tst_rate",
     "marcus_et_rate",
     "marcus_levich_jortner_rate",
-    "shs_pcet_rate",
-    "eyring_tst_rate",
-    "ReactionNetwork",
-    "solve_master_equation_bdf",
     "run_gillespie_kmc",
+    "shs_pcet_rate",
     "solve_catalytic_cycle",
-    "compute_michaelis_menten",
+    "solve_master_equation_bdf",
 ]
 
 
@@ -292,7 +293,7 @@ def solve_master_equation_bdf(
 
     # Compute cumulative integrated flux along every named transition via trapezoidal integration on t_grid
     cum_flux: dict[str, np.ndarray] = {}
-    for src, dst, r, lbl in network.transitions:
+    for src, _dst, r, lbl in network.transitions:
         rate_t = r * pop[:, src]
         dt_arr = np.diff(t_grid)
         inc = 0.5 * (rate_t[:-1] + rate_t[1:]) * dt_arr
@@ -433,8 +434,8 @@ def solve_catalytic_cycle(
     *,
     temperature_k: float = 298.15,
     ts_kappas: Sequence[float] | None = None,
-    step_conc_fwd: Sequence[float] | None = None,
-    step_conc_rev: Sequence[float] | None = None,
+    step_conc_fwd: Sequence[float] | np.ndarray | None = None,
+    step_conc_rev: Sequence[float] | np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Exact steady-state catalytic turnover frequency (TOF), Kozuch-Shaik Energetic Span & Campbell DRC.
 

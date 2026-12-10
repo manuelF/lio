@@ -9,12 +9,12 @@
 from __future__ import annotations
 
 import math
+
 import numpy as np
-import pytest
 
 from lio_jax.core.basis import BasisSetData, load_basis_sets
-from lio_jax.core.constants import BOHR, PI
 from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import BOHR, PI
 from lio_jax.core.symmetry import unpack_lower_operator
 from lio_jax.integrals import compute_one_electron_integrals
 from lio_jax.properties.epr_nmr import (
@@ -25,7 +25,6 @@ from lio_jax.properties.epr_nmr import (
     MT_PER_MHZ,
     compute_efg_traceless_contraction,
     compute_hyperfine_tensors,
-    compute_lowdin_spin_populations,
     compute_radical_pair_dipolar_tensor,
 )
 from lio_jax.properties.spin_dynamics import (

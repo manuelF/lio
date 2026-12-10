@@ -9,5 +9,5 @@ build/
 amber_bridge/*.o
 amber_bridge/*.mod
 amber_bridge/*.so
-lio_jax/cuda_kernels/*.o
-lio_jax/cuda_kernels/*.so
+lio_jax/backends/cuda_kernels/*.o
+lio_jax/backends/cuda_kernels/*.so

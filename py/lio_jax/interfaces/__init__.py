@@ -17,14 +17,14 @@ from lio_jax.interfaces.restart import (
 )
 
 __all__ = [
+    "MovieWriter",
     "cubegen",
     "input_parser",
-    "restart",
-    "MovieWriter",
     "read_namelist_file",
     "read_restart",
     "read_restart_with_mos",
     "read_xyz_coords",
+    "restart",
     "write_density_cube",
     "write_restart",
 ]

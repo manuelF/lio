@@ -1,4 +1,4 @@
-"""First-principles Ehrenfest (coupled electron-nuclear) RT-TDDFT for `lio_jax.neural_tddft`.
+"""First-principles Ehrenfest (coupled electron-nuclear) RT-TDDFT for `lio_jax.dynamics`.
 
 Provides two complementary, strictly first-principles, zero-training Ehrenfest engines
 supporting both closed-shell RKS (`S=1`) and open-shell UKS (`S=2`):
@@ -29,7 +29,7 @@ supporting both closed-shell RKS (`S=1`) and open-shell UKS (`S=2`):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace as dc_replace
+from dataclasses import dataclass
 import gc
 import math
 from pathlib import Path
@@ -43,8 +43,14 @@ import numpy as np
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI32
 from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
+from lio_jax.dynamics.tddft_mo import (
+    DEBYE_LIO,
+    PulseParams,
+    TDDFTSystem,
+    compute_filon_field_matrix,
+    eval_pulse_waveform,
+)
 from lio_jax.forces import compute_all_forces
-from lio_jax.xc.grid import build_dft_grid
 from lio_jax.integrals import (
     build_coulomb_fit_data,
     build_lr_exchange_fit_data,
@@ -60,29 +66,46 @@ from lio_jax.integrals.shell_pairs import (
     expand_shell_pair_primitives,
     shell_prims_by_l,
 )
-from lio_jax.xc import build_xc_cache, evaluate_xc_closed, evaluate_xc_open
-from .model import (
-    ActiveSpaceSpec,
+from lio_jax.ml.model import (
     GL_C1,
     GL_C2,
+    ActiveSpaceSpec,
     ModelConfig,
-    build_sym_modes,
     apply_lr_exchange_from_space,
     build_streaming_field_nodes,
+    build_sym_modes,
     eval_neural_xc_potential,
     space_has_lr_exchange,
     unitary_step,
     unitary_step_orbital,
 )
-from .physics import (
-    DEBYE_LIO,
-    HARTREE_TO_EV,
-    PulseParams,
-    TDDFTSystem,
-    compute_filon_field_matrix,
-    eval_pulse_waveform,
-    expm_unitary_ps12,
-)
+from lio_jax.xc import build_xc_cache, evaluate_xc_closed, evaluate_xc_open
+from lio_jax.xc.grid import build_dft_grid
+
+__all__ = [
+    "AMU_TO_AU",
+    "ATOMIC_MASS_AMU",
+    "FS_PER_AU",
+    "HARTREE_TO_CM1",
+    "KB_HARTREE_PER_K",
+    "EhrenfestExactResult",
+    "VibronicModel",
+    "build_vibronic_model",
+    "compute_dds_berry_force",
+    "compute_ehrenfest_basis_forces",
+    "compute_lowdin_dmat",
+    "compute_overlap_grad_and_bmat",
+    "get_atomic_masses_au",
+    "load_vibronic_model",
+    "propagate_ehrenfest_exact",
+    "rollout_vibronic_ehrenfest",
+    "rollout_vibronic_ehrenfest_batched",
+    "rollout_vibronic_thermal_ensemble",
+    "sample_thermal_velocities",
+    "sample_vibronic_initial_conditions",
+    "save_vibronic_model",
+    "solve_adiabatic_ground_state_at_q",
+]
 
 # Physical constants in atomic units (hbar = m_e = e = 1)
 AMU_TO_AU = 1822.888486209
@@ -590,6 +613,7 @@ def _build_geometry_state(
     enuc, ens = compute_nuclear_repulsion(iz, rqm, rmm=rmm, pc_mm=pc_mm)
     e_nuc = float(enuc + ens)
     dip_ao, _ = compute_dipole_integrals(sys.ao_basis, rqm, normalize=norm)  # (3, M, M)
+    assert sys.aux_basis is not None
     coulomb = build_coulomb_fit_data(
         sys.ao_basis, sys.aux_basis, rqm, rmax=sys.cfg.rmax, rmaxs=sys.cfg.rmaxs, normalize=norm
     )
@@ -719,13 +743,15 @@ def _eval_fock_and_energy_at_geom(
                 )
             f_ao_c[s_i] = f_ao_c[s_i] - spin_sc * k_tot_s
             e_hfx += -0.5 * spin_sc * float(np.real(np.sum(np.conj(p_ao_spin[s_i]) * k_tot_s)))
-        f_ao = f_ao_c
+        f_ao_out: np.ndarray = f_ao_c
+    else:
+        f_ao_out = f_ao
 
     # External electric field contribution to Fock (`V_ext = +E . r` in atomic units, matching LIO)
     # Wait: check sign! Dipole mu = sum_A Z_A R_A - Tr[P r], interaction energy = -mu . E = -sum_A Z_A R_A . E + Tr[P (E . r)]
     if float(np.max(np.abs(e_field))) > 1e-16:
         v_ext_ao = np.einsum("d,dmn->mn", e_field, gst["dip_ao"])
-        f_ao = f_ao + v_ext_ao[None, :, :]
+        f_ao_out = f_ao_out + v_ext_ao[None, :, :]
 
     # Total molecular dipole in Debye (consistent with LIO: mu = sum_A Z_A R_A - dip_factor * Tr[P r])
     dip_nuc = np.sum(sys.geom.iz[:, None].astype(np.float64) * gst["rqm"], axis=0)
@@ -735,7 +761,7 @@ def _eval_fock_and_energy_at_geom(
 
     # Internal KS energy (excluding -mu.E so field-free E_el + E_kin is exact conserved energy!)
     e_el = gst["e_nuc"] + e_1e + e_coul + e_xc + e_hfx
-    return f_ao, e_el, dip_debye
+    return f_ao_out, e_el, dip_debye
 
 
 def propagate_ehrenfest_exact(
@@ -805,6 +831,7 @@ def propagate_ehrenfest_exact(
         has_mm = (int(getattr(sys.cfg, "nsol", 0)) > 0) and (sys.geom.rmm is not None) and (sys.geom.pc_mm is not None) and (len(sys.geom.pc_mm) > 0)
         rmm = sys.geom.rmm if has_mm else None
         pc_mm = sys.geom.pc_mm if has_mm else None
+        assert sys.aux_basis is not None
         grad_hf, _ = compute_all_forces(
             sys.ao_basis, sys.aux_basis, g["coulomb"], g["xc_cache"],
             sys.geom.iz, g["rqm"], ra, rb, np.zeros_like(ra),
@@ -1282,6 +1309,7 @@ def _eval_diabatic_geometry_point(
         )
         rmm = sys.geom.rmm if has_mm else None
         pc_mm = sys.geom.pc_mm if has_mm else None
+        assert sys.aux_basis is not None
         grad_diab, _ = compute_all_forces(
             sys.ao_basis,
             sys.aux_basis,
@@ -1362,6 +1390,7 @@ def _compute_fc_force_seeds(
             p0_list.append(sys.occ_scale * (c_occ @ c_occ.T))
             w0 += sys.occ_scale * (c_occ * e_occ[None, :]) @ c_occ.T
 
+        assert sys.aux_basis is not None
         grad0, _ = compute_all_forces(
             sys.ao_basis, sys.aux_basis, coul0, xc0, sys.geom.iz, rqm0,
             p0_list[0], p0_list[1] if sys.open_shell else None, w0,
@@ -1385,6 +1414,7 @@ def _compute_fc_force_seeds(
                 c_s = c_mo_list[s_i]
                 p_exc.append((c_s * occ_v[None, :]) @ c_s.T)
                 w_exc += (c_s * (occ_v * eps_list[s_i])[None, :]) @ c_s.T
+            assert sys.aux_basis is not None
             g_exc, _ = compute_all_forces(
                 sys.ao_basis, sys.aux_basis, coul0, xc0, sys.geom.iz, rqm0,
                 p_exc[0], p_exc[1] if sys.open_shell else None, w_exc,
@@ -1845,7 +1875,6 @@ def build_vibronic_model(
         if k_target == 1 and probe_2nd_cache:
             # ZERO extra DFT probes for K=1 (w_rot = [[+-1]])!
             f_sum, g_sum, dq_0 = probe_2nd_cache[0]
-            s_rot = float(w_rot[0, 0])  # +-1
             inv_dq2 = 1.0 / (dq_0 * dq_0)
             g2_0 = (f_sum - 2.0 * f0_act) * inv_dq2
             g2_arr[0] = 0.5 * (g2_0 + np.swapaxes(g2_0, -1, -2))

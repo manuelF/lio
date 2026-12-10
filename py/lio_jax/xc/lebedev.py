@@ -15,14 +15,14 @@ import numpy as np
 from lio_jax.core.constants import PI
 
 __all__ = [
+    "build_lebedev_26",
+    "build_lebedev_grid",
     "orbit_a6",
     "orbit_b12",
     "orbit_c8",
     "orbit_d24",
     "orbit_e24",
     "orbit_f48",
-    "build_lebedev_26",
-    "build_lebedev_grid",
 ]
 
 

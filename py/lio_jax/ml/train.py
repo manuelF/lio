@@ -21,8 +21,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .data import TrajectorySample
-from .model import (
+from lio_jax.ml.data import TrajectorySample
+from lio_jax.ml.model import (
     ActiveSpaceSpec,
     ModelConfig,
     build_sym_modes,
@@ -33,6 +33,16 @@ from .model import (
     rollout_unconstrained_ode,
     rollout_unitary_neural_tddft,
 )
+
+__all__ = [
+    "TrainResult",
+    "TrainStage",
+    "adamw_init",
+    "adamw_step",
+    "train_equivariant_xc_residual",
+    "train_unconstrained_ode",
+    "train_unitary_neural_tddft",
+]
 
 
 @dataclass(frozen=True)
@@ -166,16 +176,13 @@ def _pretrain_xc_operator(
     m_opt, v_opt = adamw_init(params)
     rng = np.random.default_rng(seed)
     start_l = float("nan")
-    end_l = float("nan")
     for it in range(1, n_steps + 1):
         idx = rng.integers(0, n_tot, size=(bs,))
         frac = (it - 1) / max(1, n_steps - 1)
         lr_cur = lr_end + 0.5 * (lr_start - lr_end) * (1.0 + math.cos(math.pi * frac))
         params, m_opt, v_opt, lv = _step(params, m_opt, v_opt, r_all[idx], t_all[idx], sc_all[idx], it, lr_cur)
-        lv_f = float(lv)
         if it == 1:
-            start_l = lv_f
-        end_l = lv_f
+            start_l = float(lv)
 
     # Evaluate exact full-dataset operator relative RMSE in chunks of `bs` to bound VRAM for large R
     op_eval = jax.jit(_op_loss)
@@ -440,15 +447,15 @@ def train_equivariant_xc_residual(
 
     Returns `(eq_params, initial_rel_rmse, final_rel_rmse)`.
     """
-    from .equivariant_xc import (
-        EquivariantXCConfig,
-        eval_equivariant_xc_potential_c,
-        init_equivariant_xc_params,
-    )
-    from .kernels import (
+    from lio_jax.dynamics.response_kernels import (
         apply_aux_xc_kernel,
         apply_exact_mo_xc_kernel,
         apply_isdf_xc_kernel,
+    )
+    from lio_jax.ml.equivariant_xc import (
+        EquivariantXCConfig,
+        eval_equivariant_xc_potential_c,
+        init_equivariant_xc_params,
     )
 
     cfg_e = EquivariantXCConfig() if eq_cfg is None else eq_cfg
@@ -464,14 +471,17 @@ def train_equivariant_xc_residual(
             c_all = jax.vmap(sp.project_rij)(r_mat)
             dv_base = jnp.zeros_like(s.dv_xc_targets)
             if sp.m_xc_aux is not None:
+                m_xc_aux = sp.m_xc_aux
                 dv_base = dv_base + jax.vmap(
-                    lambda ci: sp.lift_rij(apply_aux_xc_kernel(sp.m_xc_aux, ci, sp.m_xc_aux_scale))
+                    lambda ci, _m=m_xc_aux: sp.lift_rij(apply_aux_xc_kernel(_m, ci, sp.m_xc_aux_scale))
                 )(c_all)
             if sp.k_xc_mo is not None:
-                dv_base = dv_base + jax.vmap(lambda ri: apply_exact_mo_xc_kernel(sp.k_xc_mo, sp, ri))(r_mat)
+                k_xc_mo = sp.k_xc_mo
+                dv_base = dv_base + jax.vmap(lambda ri, _k=k_xc_mo: apply_exact_mo_xc_kernel(_k, sp, ri))(r_mat)
             elif sp.isdf_k_ip is not None and sp.isdf_psi_ip is not None:
+                isdf_psi, isdf_k = sp.isdf_psi_ip, sp.isdf_k_ip
                 dv_base = dv_base + jax.vmap(
-                    lambda ri: apply_isdf_xc_kernel(sp.isdf_psi_ip, sp.isdf_k_ip, ri)
+                    lambda ri, _p=isdf_psi, _k=isdf_k: apply_isdf_xc_kernel(_p, _k, ri)
                 )(r_mat)
             dv_res = s.dv_xc_targets - dv_base
             rms = jnp.sqrt(jnp.mean(jnp.sum(s.dv_xc_targets ** 2, axis=(-3, -2, -1)))) + 1e-4
@@ -493,8 +503,9 @@ def train_equivariant_xc_residual(
     m_opt, v_opt = adamw_init(params)
 
     def _mol_loss(p: dict[str, jax.Array], sp: ActiveSpaceSpec, c_b: jax.Array, res_b: jax.Array, sc_b: jax.Array) -> jax.Array:
-        assert sp.aux_multipole_spec is not None
-        pred_dc = jax.vmap(lambda ci: eval_equivariant_xc_potential_c(p, cfg_e, sp.aux_multipole_spec, ci))(c_b)
+        aux_spec = sp.aux_multipole_spec
+        assert aux_spec is not None
+        pred_dc = jax.vmap(lambda ci: eval_equivariant_xc_potential_c(p, cfg_e, aux_spec, ci))(c_b)
         pred_dv = jax.vmap(sp.lift_rij)(pred_dc)
         return jnp.mean(jnp.sum((pred_dv - res_b) ** 2, axis=(-3, -2, -1)) / (sc_b ** 2))
 

@@ -15,8 +15,15 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .diff_tddft import propagate_exact_tddft
-from .physics import PulseParams, TDDFTSystem, eval_pulse_waveform
+from lio_jax.dynamics.diff_tddft import propagate_exact_tddft
+from lio_jax.dynamics.tddft_mo import PulseParams, TDDFTSystem, eval_pulse_waveform
+
+__all__ = [
+    "OptimalControlResult",
+    "optimize_laser_pulse",
+    "optimize_laser_pulse_neural",
+    "verify_tddft_gradients",
+]
 
 
 @dataclass
@@ -130,7 +137,6 @@ def optimize_laser_pulse(
       - `"charge_transfer"`: maximize Mulliken charge shift on atom 0 relative to ground state.
     """
     t0_wall = time.perf_counter()
-    t_total = n_steps * dt_au
     t_norm = (jnp.arange(n_steps, dtype=jnp.float64) + 0.5) / float(n_steps)
     t_norm_mid = (jnp.arange(n_steps, dtype=jnp.float64) + 1.0) / float(n_steps)
     # Frequencies spanning low-to-UV valence transitions (1..n_basis half-waves over T)
@@ -259,8 +265,8 @@ def optimize_laser_pulse_neural(
     seed: int = 42,
 ) -> tuple[OptimalControlResult, dict[str, float]]:
     """Optimize a laser pulse through `GL4UnitaryNeuralTDDFT`, then verify in EXACT `lio_jax` RT-TDDFT!"""
-    from .model import GL_C1, GL_C2, rollout_unitary_neural_tddft
-    from .physics import compute_filon_field_matrix
+    from lio_jax.dynamics.tddft_mo import compute_filon_field_matrix
+    from lio_jax.ml.model import GL_C1, GL_C2, rollout_unitary_neural_tddft
 
     t0_wall = time.perf_counter()
     dt_macro = macro_k * dt_fine

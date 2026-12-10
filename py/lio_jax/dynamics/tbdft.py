@@ -14,12 +14,12 @@ Matches `lioamber/tbdft_subs.f90`, `SCF.f90`, `TD.f90`, and `propagators.f90`:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import io
 import math
 from pathlib import Path
 import time
-from typing import Callable
 
 import jax
 import jax.numpy as jnp
@@ -27,15 +27,14 @@ import numpy as np
 
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import DEBYE_LIO
 from lio_jax.core.linalg import diag_symmetric_cpu, solve_pulay_diis_weights
 from lio_jax.core.symmetry import (
-    pack_lower_density,
     pack_real_density_jnp,
     unpack_lower_operator,
     unpack_op_jnp,
 )
 from lio_jax.core.timers import HierarchicalTimer, IterTimingRecord
-from lio_jax.interfaces.cubegen import MovieWriter
 from lio_jax.dynamics.propagators import (
     build_dense_coulomb_matrix_if_small,
     build_fock_bias,
@@ -44,7 +43,11 @@ from lio_jax.dynamics.propagators import (
     eval_fock_bias_scale_jnp,
     magnus_bch_real_split,
 )
-from lio_jax.xc.grid import build_dft_grid
+from lio_jax.dynamics.tddft import (
+    FS_PER_AU,
+    TDDFTResult,
+    load_td_fields,
+)
 from lio_jax.integrals import (
     build_coulomb_fit_data,
     compute_dipole_integrals,
@@ -52,18 +55,13 @@ from lio_jax.integrals import (
     compute_one_electron_integrals,
     solve_coulomb_ri_j,
 )
-from lio_jax.properties import DEBYE_LIO, compute_mulliken_charges
+from lio_jax.interfaces.cubegen import MovieWriter
 from lio_jax.interfaces.restart import read_restart_with_mos, write_restart
 from lio_jax.scf import (
     SCFResult,
     SCFStepLog,
     build_orthogonalizer,
     get_electron_counts,
-)
-from lio_jax.dynamics.tddft import (
-    FS_PER_AU,
-    TDDFTResult,
-    load_td_fields,
 )
 from lio_jax.xc import (
     build_xc_cache,
@@ -72,10 +70,11 @@ from lio_jax.xc import (
     evaluate_xc_closed,
     evaluate_xc_open,
 )
+from lio_jax.xc.grid import build_dft_grid
 
 __all__ = [
-    "TBDFTSetup",
     "TBDFTSCFState",
+    "TBDFTSetup",
     "load_tbdft_setup",
     "run_tbdft_scf",
     "run_tbdft_td",
@@ -195,10 +194,10 @@ def load_tbdft_setup(cfg: LioConfig, ao_basis: BasisSetData, workdir: Path) -> T
     if cfg.tbdft_calc == 3:
         rf_path = workdir / "rhofirstTB"
         raw = rf_path.read_text(encoding="utf-8").replace("D", "E").replace("d", "e")
-        vals = np.fromstring(raw, sep=" ", dtype=np.float64)
+        rf_vals = np.fromstring(raw, sep=" ", dtype=np.float64)
         n_el = m_tot * m_tot
         if cfg.open_shell:
-            pairs = vals[: 2 * n_el].reshape((n_el, 2))
+            pairs = rf_vals[: 2 * n_el].reshape((n_el, 2))
             ra = pairs[:, 0].reshape((m_tot, m_tot), order="F").copy()
             rb = pairs[:, 1].reshape((m_tot, m_tot), order="F").copy()
             da = np.diag(ra).copy()
@@ -209,7 +208,7 @@ def load_tbdft_setup(cfg: LioConfig, ao_basis: BasisSetData, workdir: Path) -> T
             rb[np.diag_indices(m_tot)] = db
             rhofirst_a, rhofirst_b = ra, rb
         else:
-            ra = vals[:n_el].reshape((m_tot, m_tot), order="F").copy()
+            ra = rf_vals[:n_el].reshape((m_tot, m_tot), order="F").copy()
             da = np.diag(ra).copy()
             ra *= 0.5
             ra[np.diag_indices(m_tot)] = da
@@ -473,6 +472,8 @@ def run_tbdft_scf(
             diis_max_a = float(np.max(np.abs(comm_a)))
             diis_avg_a = float(math.sqrt(float(np.sum(comm_a * comm_a)) / float(m_tot)))
 
+            f_on_b_raw: np.ndarray | None
+            comm_b: np.ndarray | None
             if cfg.open_shell and rho_ext_b is not None and f_ext_b is not None:
                 p_on_b = y_ext.T @ (rho_ext_b @ y_ext)
                 f_on_b_raw = x_ext.T @ (f_ext_b @ x_ext)
@@ -707,7 +708,7 @@ def run_tbdft_td(
 ) -> TDDFTResult:
     """Execute Chimera Real-Time TD-DFT (`tbdft_calc == 1` or `tbdft_calc == 3`) via GPU `jax.lax.scan`."""
     tmr = timer if timer is not None else HierarchicalTimer(level=cfg.timers)
-    assert scf_result.tbdft_state is not None
+    assert isinstance(scf_result.tbdft_state, TBDFTSCFState)
     tb_state: TBDFTSCFState = scf_result.tbdft_state
     setup = tb_state.setup
 
@@ -891,11 +892,15 @@ def run_tbdft_td(
                 v_xc_b = 0.5 * (vb_r + vb_r.T)
         else:
             if not cfg.open_shell:
-                exc_v, v_xc_a = evaluate_xc_closed(xc_cache, ra_qm, need_fock=True, need_energy=need_exc_td)
+                exc_v, v_xc_a_opt = evaluate_xc_closed(xc_cache, ra_qm, need_fock=True, need_energy=need_exc_td)
+                assert v_xc_a_opt is not None
+                v_xc_a = v_xc_a_opt
                 v_xc_b = jnp.zeros_like(ra_qm)
             else:
-                exc_v, v_xc_a, v_xc_b = evaluate_xc_open(xc_cache, ra_qm, rb_qm, need_fock=True, need_energy=need_exc_td)
-                assert v_xc_a is not None and v_xc_b is not None
+                exc_v, v_xc_a_opt, v_xc_b_opt = evaluate_xc_open(xc_cache, ra_qm, rb_qm, need_fock=True, need_energy=need_exc_td)
+                assert v_xc_a_opt is not None and v_xc_b_opt is not None
+                v_xc_a = v_xc_a_opt
+                v_xc_b = v_xc_b_opt
         assert v_xc_a is not None
         exc_out = exc_v if need_exc_td else jnp.asarray(0.0, dtype=jnp.float64)
 

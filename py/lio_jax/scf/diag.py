@@ -11,30 +11,26 @@ import numpy as np
 from scipy import linalg as sp_linalg
 
 from lio_jax.backends.tc_linalg import tc_matmul_f64
-from lio_jax.core.basis import BasisSetData
 from lio_jax.scf.types import GPU_EIGH_M_CROSSOVER
 
 __all__ = [
-    "build_orthogonalizer_gpu",
-    "build_orthogonalizer_cpu",
     "build_orthogonalizer",
-    "purify_density_in_metric",
-    "unpack_op_gpu",
-    "bchange_ao_to_on_gpu",
+    "build_orthogonalizer_cpu",
+    "build_orthogonalizer_gpu",
     "diag_fock_on_gpu",
     "diag_fock_on_gpu_f32",
     "diag_fock_open_gpu",
     "diag_fock_open_gpu_f32",
-    "moc_basechange_gpu",
-    "density_build_gpu",
-    "pack_density_and_diff_gpu",
-    "unpack_op_impl",
-    "pack_density_and_diff_impl",
-    "post_diag_spin_impl",
     "fock_build_closed_gpu",
     "fock_build_open_gpu",
+    "moc_basechange_gpu",
+    "pack_density_and_diff_gpu",
+    "pack_density_and_diff_impl",
     "post_diag_closed_gpu",
     "post_diag_open_gpu",
+    "post_diag_spin_impl",
+    "purify_density_in_metric",
+    "unpack_op_impl",
 ]
 
 
@@ -134,26 +130,6 @@ def build_orthogonalizer(
 # Modular GPU Kernels Mapped 1-to-1 to LIO SCF Timer Sections
 # ---------------------------------------------------------------------------
 
-@partial(jax.jit, static_argnames=("m",))
-def unpack_op_gpu(vec: jax.Array, iu: jax.Array, ju: jax.Array, m: int) -> jax.Array:
-    mat = jnp.zeros((m, m), dtype=jnp.float64)
-    mat = mat.at[ju, iu].set(vec)
-    mat = mat.at[iu, ju].set(vec)
-    return mat
-
-
-@jax.jit
-def bchange_ao_to_on_gpu(
-    p_ao: jax.Array,
-    f_ao: jax.Array,
-    x_mat: jax.Array,
-    y_mat: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    p_on = jnp.matmul(y_mat.T, jnp.matmul(p_ao, y_mat))
-    f_on = jnp.matmul(x_mat.T, jnp.matmul(f_ao, x_mat))
-    return p_on, f_on
-
-
 @jax.jit
 def diag_fock_on_gpu(f_on: jax.Array) -> tuple[jax.Array, jax.Array]:
     f_sym = 0.5 * (f_on + f_on.T)
@@ -198,13 +174,6 @@ def moc_basechange_gpu(x_mat: jax.Array, c_on: jax.Array) -> jax.Array:
     c_ao = tc_matmul_f64(x_mat, c_on)
     signs = jnp.where(c_ao[0, :] < 0.0, -1.0, 1.0)
     return c_ao * signs[None, :]
-
-
-@jax.jit
-def density_build_gpu(c_ao: jax.Array, n_occ: int, occ_factor: float) -> jax.Array:
-    idx = (jnp.arange(c_ao.shape[1]) < n_occ).astype(jnp.float64)
-    c_occ = c_ao * idx[None, :]
-    return occ_factor * jnp.matmul(c_occ, c_occ.T)
 
 
 @jax.jit
@@ -261,7 +230,7 @@ def post_diag_spin_impl(
         rho_new = (jnp.float32(occ_f) * jnp.matmul(mo_occ32, mo_occ32.T, precision=jax.lax.Precision.HIGHEST)).astype(jnp.float64)
         mo_occ = mo_occ32.astype(jnp.float64)
     else:
-    
+
         mo_occ = tc_matmul_f64(x_mat, c_on_occ)
         signs = jnp.where(mo_occ[0, :] < 0.0, -1.0, 1.0)
         mo_occ = mo_occ * signs[None, :]

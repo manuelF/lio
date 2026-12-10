@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
-from typing import Any
 
 import numpy as np
 
@@ -28,7 +27,7 @@ _KEY_ALIASES: dict[str, str] = {
 }
 
 
-def _parse_fortran_scalar(raw: str, target_type: type | None = None) -> Any:
+def _parse_fortran_scalar(raw: str, target_type: type | None = None) -> bool | int | float | str:
     val = raw.strip()
     if (val.startswith("'") and val.endswith("'")) or (
         val.startswith('"') and val.endswith('"')

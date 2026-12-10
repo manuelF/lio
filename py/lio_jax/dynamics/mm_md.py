@@ -17,10 +17,10 @@ equilibrated 300 K explicit-solvent ensembles for ANY PDB biomolecule, cofactor,
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 import math
-from typing import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -35,24 +35,24 @@ from lio_jax.env.mm_params import (
 )
 
 __all__ = [
-    "COULOMB_KCAL_ANG_E2",
-    "KB_KCAL_MOL_K",
     "ACCEL_CONV",
     "ATOMIC_MASS_AMU",
-    "TIP3P_OH_ANG",
-    "TIP3P_HOH_RAD",
-    "TIP3P_Q_O",
-    "TIP3P_Q_H",
-    "TIP3P_SIGMA_O",
-    "TIP3P_EPS_O",
-    "TIP3P_SIGMA_H",
+    "COULOMB_KCAL_ANG_E2",
+    "KB_KCAL_MOL_K",
     "TIP3P_EPS_H",
-    "SolvatedMMSystem",
+    "TIP3P_EPS_O",
+    "TIP3P_HOH_RAD",
+    "TIP3P_OH_ANG",
+    "TIP3P_Q_H",
+    "TIP3P_Q_O",
+    "TIP3P_SIGMA_H",
+    "TIP3P_SIGMA_O",
     "MMTopology",
-    "solvate_pdb_droplet",
+    "SolvatedMMSystem",
     "build_mm_topology",
     "compute_mm_energy_and_forces",
     "run_mm_md",
+    "solvate_pdb_droplet",
 ]
 
 # Exact conversion constants: internal MM-MD units are Angstrom, kcal/mol, AMU, femtoseconds (fs)
@@ -325,7 +325,7 @@ def solvate_pdb_droplet(
     res_indices: dict[tuple[str, str, int], list[int]] = {}
     for i in range(len(coords)):
         res_indices.setdefault((chains[i], rnames[i], rids[i]), []).append(i)
-    for (ch, rn, ri), idxs in res_indices.items():
+    for (_ch, rn, _ri), idxs in res_indices.items():
         if rn == "FAD":
             # Neutral FAD lumiflavin + pyrophosphate screened to 0 net charge in active pocket
             tgt = 0.0
@@ -494,7 +494,7 @@ def build_mm_topology(
     excl_set: set[tuple[int, int]] = set()
     for i, j, _, _ in bonds:
         excl_set.add((min(i, j), max(i, j)))
-    for i, j, k, _, _ in angles:
+    for i, _j, k, _, _ in angles:
         excl_set.add((min(i, k), max(i, k)))
 
     pair14_set: set[tuple[int, int]] = set()
@@ -813,7 +813,6 @@ def run_mm_md(
     v_cur = jax.random.normal(k_v, p_cur.shape, dtype=dtype) * sigma_v
     v_cur = v_cur - jnp.sum(v_cur * masses[:, None], axis=0, keepdims=True) / jnp.sum(masses)
 
-    dt = jnp.array(dt_fs, dtype=dtype)
     half_dt = jnp.array(0.5 * dt_fs, dtype=dtype)
     gamma_fs = float(gamma_ps_inv) * 1.0e-3
     c1 = jnp.array(1.0 if nve else math.exp(-gamma_fs * dt_fs), dtype=dtype)

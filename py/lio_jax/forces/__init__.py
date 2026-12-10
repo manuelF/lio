@@ -19,18 +19,18 @@ from lio_jax.forces.nonxc import (
 )
 
 __all__ = [
-    "density",
-    "driver",
-    "exchange",
-    "nonxc",
     "build_energy_weighted_density",
     "compute_all_forces",
     "compute_ri_k_forces",
+    "density",
     "deriv_hermite_e_bra",
+    "driver",
     "eval_nonxc_forces_cpu_hybrid",
     "eval_nonxc_forces_large_cuda",
+    "exchange",
     "grad_2c_metric_np",
     "grad_3c_analytic_np",
     "grad_3c_unified_hermite_gpu",
+    "nonxc",
     "write_forces_file",
 ]

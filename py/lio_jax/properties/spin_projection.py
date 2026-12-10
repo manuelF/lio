@@ -15,22 +15,22 @@ General-purpose multi-center magnetic cluster module for `lio_jax`:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import combinations, product
+from itertools import combinations
 import math
-from typing import Any, Sequence
 
 import numpy as np
 
 __all__ = [
+    "CURIE_PREFACTOR_CGS",
     "HA_TO_CM1",
     "K_TO_CM1",
-    "CURIE_PREFACTOR_CGS",
-    "HeisenbergFitResult",
     "HDvVResult",
-    "generate_bs_spin_patterns",
-    "fit_heisenberg_j_couplings",
+    "HeisenbergFitResult",
     "diagonalize_hdvv_hamiltonian",
+    "fit_heisenberg_j_couplings",
+    "generate_bs_spin_patterns",
 ]
 
 

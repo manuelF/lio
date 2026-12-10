@@ -7,7 +7,7 @@ dipole moment matrices, and flat CUDA screened AO/auxiliary shell-pair builders.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import NotRequired, TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -21,7 +21,6 @@ from lio_jax.core.timers import HierarchicalTimer
 import lio_jax.integrals.fmm_mm as fmm_mm
 from lio_jax.integrals.hermite import (
     TUV_INDEX_L4,
-    TUV_LIST_L4,
     hermite_e_1d_np,
     hermite_r_3d_np,
 )
@@ -30,17 +29,23 @@ from lio_jax.integrals.point_charges import (
 )
 from lio_jax.integrals.shell_pairs import (
     comp_axial_scales as _comp_axial_scales,
+)
+from lio_jax.integrals.shell_pairs import (
     expand_shell_pair_primitives as _expand_shell_pair_primitives,
+)
+from lio_jax.integrals.shell_pairs import (
     scatter_shell_blocks_to_matrix as _scatter_shell_blocks_to_matrix,
+)
+from lio_jax.integrals.shell_pairs import (
     shell_prims_by_l as _shell_prims_by_l,
 )
 
 __all__ = [
+    "build_aux_shell_blocks_cuda",
+    "build_screened_ao_pairs_cuda",
+    "compute_dipole_integrals",
     "compute_nuclear_repulsion",
     "compute_one_electron_integrals",
-    "compute_dipole_integrals",
-    "build_screened_ao_pairs_cuda",
-    "build_aux_shell_blocks_cuda",
 ]
 
 
@@ -80,6 +85,28 @@ def compute_nuclear_repulsion(
             ens += float(np.sum((iz[:, None].astype(np.float64) * pc_mm[None, m0:m1]) / dist_mm))
 
     return enuc, ens
+
+
+class _OneElectronBatch(TypedDict):
+    """Per-angular-momentum-pair batch of Hermite expansion tables for V_nuc / V_mm."""
+
+    n: int
+    keep: NotRequired[np.ndarray]
+    l_a: int
+    l_b: int
+    deg_a: int
+    deg_b: int
+    same_l: bool
+    num_sp: int
+    sp_k: np.ndarray
+    ex: dict[tuple[int, int, int], np.ndarray]
+    ey: dict[tuple[int, int, int], np.ndarray]
+    ez: dict[tuple[int, int, int], np.ndarray]
+    pref_v: np.ndarray
+    scales_a: tuple[float, ...]
+    scales_b: tuple[float, ...]
+    fa_starts: np.ndarray
+    fb_starts: np.ndarray
 
 
 def compute_one_electron_integrals(
@@ -175,10 +202,10 @@ def compute_one_electron_integrals(
     z_f64 = iz.astype(np.float64)
     grps = _shell_prims_by_l(ao_basis, rqm)
 
-    nuc_batches: list[dict[str, Any]] = []
+    nuc_batches: list[_OneElectronBatch] = []
     nuc_pos_parts: list[np.ndarray] = []
     nuc_exp_parts: list[np.ndarray] = []
-    mm_batches: list[dict[str, Any]] = []
+    mm_batches: list[_OneElectronBatch] = []
     mm_pos_parts: list[np.ndarray] = []
     mm_exp_parts: list[np.ndarray] = []
 
@@ -552,7 +579,18 @@ def build_screened_ao_pairs_cuda(
     ao_basis: BasisSetData,
     rqm: np.ndarray,
     rmax: float = 16.0,
-) -> tuple[jax.Array, ...]:
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+]:
     """Build GPU-resident flat screened AO primitive pair arrays (`rexp < rmax`, `s/p/6d`)."""
     ao_grps = _shell_prims_by_l(ao_basis, rqm)
     diff_at = rqm[:, None, :] - rqm[None, :, :]
@@ -619,7 +657,7 @@ def build_screened_ao_pairs_cuda(
 def build_aux_shell_blocks_cuda(
     aux_basis: BasisSetData,
     max_p: int,
-) -> tuple[tuple[tuple[int, int, tuple[jax.Array, ...]], ...], int]:
+) -> tuple[tuple[tuple[int, int, tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]], ...], int]:
     """Partition auxiliary shells into contiguous whole-shell blocks padded to fixed `(p_blk, k_aux)`."""
     sh_order = np.argsort(aux_basis.shell_func_start)
     raw_blocks: list[tuple[int, int, list[int]]] = []
@@ -666,7 +704,7 @@ def build_aux_shell_blocks_cuda(
         max_k = max(max_k, len(x_at_c))
         unpadded.append((p0, p1, x_at_c, x_lc, x_fc_loc, x_gam, x_ccg))
 
-    gpu_blocks: list[tuple[int, int, tuple[jax.Array, ...]]] = []
+    gpu_blocks: list[tuple[int, int, tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]]] = []
     for p0, p1, x_at_c, x_lc, x_fc_loc, x_gam, x_ccg in unpadded:
         pad = max_k - len(x_at_c)
         if pad > 0:

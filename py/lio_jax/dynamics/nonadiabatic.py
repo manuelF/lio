@@ -39,17 +39,28 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from lio_jax.dynamics.ehrenfest import FS_PER_AU, KB_HARTREE_PER_K, VibronicModel
+from lio_jax.dynamics.tddft_mo import HARTREE_TO_EV
 from lio_jax.env.solvation import eval_pcm_td_response
-from .ehrenfest import FS_PER_AU, HARTREE_TO_CM1, KB_HARTREE_PER_K, VibronicModel
-from .model import (
+from lio_jax.ml.model import (
     ActiveSpaceSpec,
     ModelConfig,
-    build_sym_modes,
     apply_lr_exchange_from_space,
+    build_sym_modes,
     eval_neural_xc_potential,
     space_has_lr_exchange,
 )
-from .physics import HARTREE_TO_EV
+
+__all__ = [
+    "ActiveTDAResult",
+    "LVCHamiltonian",
+    "build_excited_vibronic_hamiltonian",
+    "make_debye_bath_modes",
+    "rollout_fssh_batched",
+    "rollout_lvc_ehrenfest_batched",
+    "rollout_mash_batched",
+    "solve_active_tda_states",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +207,7 @@ def solve_active_tda_states(
         else None
     )
     c_act_pcm: list[np.ndarray] | None = None
-    if pcm_cav is not None and getattr(pcm_cav, "f_eps_opt", 0.0) != 0.0:
+    if tddft_sys is not None and pcm_cav is not None and getattr(pcm_cav, "f_eps_opt", 0.0) != 0.0:
         lo_p, hi_p = int(space.lo), int(space.hi)
         c_act_pcm = [np.asarray(tddft_sys.c_mo_a[:, lo_p:hi_p], dtype=np.float64)]
         if s_dim == 2:
@@ -476,7 +487,6 @@ def build_excited_vibronic_hamiltonian(
     sel = list(range(len(tda.energies_ha))) if state_indices is None else list(state_indices)
     n_ex = len(sel)
     s_dim = space.n_spin
-    r_dim = space.r_dim
     k_mol = vib.n_modes
 
     n_occ_list = [max(0, min(space.hi, space.nco_a) - space.lo)]

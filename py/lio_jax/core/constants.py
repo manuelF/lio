@@ -14,15 +14,16 @@ __all__ = [
     "A_TO_BOHR",
     "BOHR",
     "CARTESIAN_POWERS",
+    "DEBYE_LIO",
     "EH_TO_KJMOL",
     "H_TO_EV",
-    "INV_SQRT15",
     "INV_SQRT3",
+    "INV_SQRT15",
     "KJMOL_TO_EH",
     "MASSPROT_ELEC",
     "PI",
-    "PI32",
     "PI5",
+    "PI32",
     "PI52",
     "RPI",
     "SPH_DEG",
@@ -50,6 +51,7 @@ MASSPROT_ELEC: float = 1822.88857149
 H_TO_EV: float = 27.211396132
 EH_TO_KJMOL: float = 2625.4996394799
 KJMOL_TO_EH: float = 0.00038087988
+DEBYE_LIO: float = 2.54  # LIO Fortran dipole.f90 conversion (au -> Debye)
 
 # Cartesian angular momentum powers (lx, ly, lz) in LIO's internal ordering:
 #   s (1): (0,0,0)

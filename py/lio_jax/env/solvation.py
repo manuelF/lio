@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial
 import math
-from typing import Any
+from typing import TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -42,6 +42,7 @@ from lio_jax.integrals.hermite import (
     hermite_r_3d_np,
 )
 from lio_jax.integrals.point_charges import (
+    AOPairBatch,
     eval_point_charge_moments_and_grad_c,
     precompute_ao_pair_table,
     scatter_moments_to_ao,
@@ -59,11 +60,11 @@ __all__ = [
     "VDW_RADII_ANG",
     "PCMCavityData",
     "build_pcm_cavity",
-    "solve_pcm_charges",
+    "compute_pcm_forces",
+    "eval_pcm_clr_correction",
     "eval_pcm_scf",
     "eval_pcm_td_response",
-    "eval_pcm_clr_correction",
-    "compute_pcm_forces",
+    "solve_pcm_charges",
 ]
 
 # Standard Bondi / UFF van der Waals radii (Angstrom) for Z = 1..54 (fallback 2.0 A for heavier Z)
@@ -83,6 +84,26 @@ _ZETA0_BY_LEBEDEV: dict[int, float] = {
     116: 4.90337644,
     194: 4.90744499,
 }
+
+
+class _PCMGpuScanBucket(TypedDict):
+    l_ab_max: int
+    r_dim: int
+    idx_sub: np.ndarray
+    n_sub: int
+    n_b_tiles: int
+    b_blk: int
+    pos_blk_j: jax.Array
+    exp_blk_j: jax.Array
+
+
+class _PCMGpuScanCache(TypedDict):
+    n_c: int
+    c_blk: int
+    n_c_tiles: int
+    s_blk_j: jax.Array
+    buckets: list[_PCMGpuScanBucket]
+    idx_hi: np.ndarray
 
 
 @dataclass
@@ -116,10 +137,10 @@ class PCMCavityData:
     p_pos: np.ndarray               # (N_p, 3) float64
     p_exp: np.ndarray               # (N_p,) float64
     l_ab: np.ndarray                # (N_p,) int32
-    batches: list[dict[str, Any]]
+    batches: list[AOPairBatch]
     normalize: bool
     rmax: float
-    gpu_scan_cache: dict[str, Any] | None = None
+    gpu_scan_cache: _PCMGpuScanCache | None = None
 
 
 def _smoothstep_quintic(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -217,7 +238,7 @@ def _sum_moments_scan_gpu(
     return m_all  # (Nb, B, r_dim)
 
 
-def _get_pcm_gpu_scan_cache(pcm: PCMCavityData) -> dict[str, Any]:
+def _get_pcm_gpu_scan_cache(pcm: PCMCavityData) -> _PCMGpuScanCache:
     """Lazily build static tiled `(p_pos, p_exp, s_pos)` arrays on GPU ONCE per fixed cavity."""
     if pcm.gpu_scan_cache is not None:
         return pcm.gpu_scan_cache
@@ -229,7 +250,7 @@ def _get_pcm_gpu_scan_cache(pcm: PCMCavityData) -> dict[str, Any]:
     s_pad[:n_c] = pcm.s_pos
     s_blk_j = jnp.asarray(s_pad.reshape((n_c_tiles, c_blk, 3)))
 
-    buckets: list[dict[str, Any]] = []
+    buckets: list[_PCMGpuScanBucket] = []
     for l_ab_max, mask in [(2, pcm.l_ab <= 2), (4, (pcm.l_ab > 2) & (pcm.l_ab <= 4))]:
         idx_sub = np.where(mask)[0]
         if len(idx_sub) == 0:
@@ -252,7 +273,7 @@ def _get_pcm_gpu_scan_cache(pcm: PCMCavityData) -> dict[str, Any]:
             "exp_blk_j": jnp.asarray(e_pad.reshape((n_b_tiles, b_blk))),
         })
 
-    cache = {
+    cache: _PCMGpuScanCache = {
         "n_c": n_c,
         "c_blk": c_blk,
         "n_c_tiles": n_c_tiles,
@@ -271,7 +292,7 @@ def _eval_esp_from_moments_batched(
     s_pos_np: np.ndarray,
     l_ab_np: np.ndarray,
     *,
-    pcm_cache: dict[str, Any] | None = None,
+    pcm_cache: _PCMGpuScanCache | None = None,
 ) -> np.ndarray:
     """Evaluate exact electronic ESP `Phi_elec(s_k)` at cavity points `s_pos_np`."""
     n_p = len(p_exp_np)

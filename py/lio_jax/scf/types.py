@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING
 
 import jax
 import numpy as np
@@ -13,12 +13,18 @@ from lio_jax.integrals.coulomb_ri import CoulombFitData
 from lio_jax.integrals.exchange_ri import ExchangeLRFitData
 from lio_jax.xc import XCCache
 
+if TYPE_CHECKING:
+    from lio_jax.env.dftu import HubbardUSpec
+    from lio_jax.env.polarizable_mm import PolarizableMMData
+    from lio_jax.env.solvation import PCMCavityData
+    from lio_jax.xc.grid import GridGroup
+
 __all__ = [
     "CPU_LINALG_M_CUTOFF",
     "GPU_EIGH_M_CROSSOVER",
-    "SCFStepLog",
     "SCFResult",
     "SCFSharedInit",
+    "SCFStepLog",
     "get_electron_counts",
 ]
 
@@ -76,13 +82,13 @@ class SCFResult:
     lowdin_charges: np.ndarray | None = None
     lowdin_spins: np.ndarray | None = None
     hubbard_u_spec: HubbardUSpec | None = None
-    pcm_cavity: Any = None
+    pcm_cavity: PCMCavityData | None = None
     pcm_charges: np.ndarray | None = None
-    polarizable_mm: Any = None
+    polarizable_mm: PolarizableMMData | None = None
     mm_dipoles: np.ndarray | None = None
-    dft_groups_scf: Any = None
-    dft_groups_final: Any = None
-    tbdft_state: Any = None
+    dft_groups_scf: list[GridGroup] | None = None
+    dft_groups_final: list[GridGroup] | None = None
+    tbdft_state: object = None
     exch_lr_fit: ExchangeLRFitData | None = None
     exch_full_fit: ExchangeLRFitData | None = None
 
@@ -101,13 +107,13 @@ class SCFSharedInit:
     x_mat_j: jax.Array | None
     y_mat_j: jax.Array | None
     coulomb: CoulombFitData
-    dft_groups_scf: Any
+    dft_groups_scf: list[GridGroup] | None
     xc_cache_scf: XCCache
     exch_lr_fit: ExchangeLRFitData | None = None
     exch_full_fit: ExchangeLRFitData | None = None
     hubbard_u_spec: HubbardUSpec | None = None
-    pcm_cavity: Any = None
-    polarizable_mm: Any = None
+    pcm_cavity: PCMCavityData | None = None
+    polarizable_mm: PolarizableMMData | None = None
     xc_is_coarse: bool = False
 
 

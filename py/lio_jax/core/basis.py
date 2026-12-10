@@ -9,12 +9,12 @@ from pathlib import Path
 
 import numpy as np
 
-from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, INV_SQRT3, PI32, SPH_DEG, SYMBOL_TO_Z
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI32, SPH_DEG, SYMBOL_TO_Z
 
 __all__ = [
     "ANG_DEG",
-    "BasisSetData",
     "CARTESIAN_POWERS",
+    "BasisSetData",
     "ElementBasisBlock",
     "build_cart_to_sph_matrix",
     "cartesian_axial_scale",

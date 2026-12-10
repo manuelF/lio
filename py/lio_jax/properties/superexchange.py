@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-from typing import Any
 
 import numpy as np
 from scipy import linalg as sp_linalg
@@ -26,8 +25,8 @@ from scipy import linalg as sp_linalg
 from lio_jax.core.basis import BasisSetData
 
 __all__ = [
-    "HARTREE_TO_EV",
     "EV_TO_CM1",
+    "HARTREE_TO_EV",
     "SuperexchangeResult",
     "compute_superexchange_coupling",
 ]
@@ -64,13 +63,6 @@ def _atom_to_ao_indices(ao_basis: BasisSetData, atom_indices: list[int] | np.nda
     atom_set = set(int(a) for a in atom_indices)
     ao_idx = [i for i, a in enumerate(ao_basis.func_atom) if int(a) in atom_set]
     return np.asarray(ao_idx, dtype=np.int32)
-
-
-def _block_lowdin_inv_sqrt(s_blk: np.ndarray, thresh: float = 1e-10) -> np.ndarray:
-    evals, evecs = sp_linalg.eigh(0.5 * (s_blk + s_blk.T))
-    keep = evals > thresh
-    inv_s = np.where(keep, 1.0 / np.sqrt(np.maximum(evals, thresh)), 0.0)
-    return (evecs * inv_s[None, :]) @ evecs.T
 
 
 def _pick_frontier_orbital(

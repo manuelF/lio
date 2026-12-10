@@ -7,8 +7,8 @@ are in elementary charge units (e).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field as dc_field
-from typing import Any
+from dataclasses import dataclass
+from dataclasses import field as dc_field
 
 import numpy as np
 
@@ -185,7 +185,7 @@ class LioConfig:
 
     # Bookkeeping
     lionml_found: bool = False
-    extra_options: dict[str, Any] = dc_field(default_factory=dict)
+    extra_options: dict[str, bool | int | float | str] = dc_field(default_factory=dict)
 
     def parse_zlist_ecp(self) -> list[int]:
         """Parses the `zlistecp` namelist string into atomic numbers.

@@ -13,13 +13,14 @@ host-device round-trips for persistent MD/AMBER/NEB/IRC trajectories by:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from numpy.typing import DTypeLike as NpDTypeLike
 import scipy.linalg
 
 from lio_jax.backends.cuda_ffi import (
@@ -30,7 +31,7 @@ from lio_jax.backends.cuda_ffi import (
     eval_vmm_fmm_far_cuda,
 )
 from lio_jax.core.basis import BasisSetData
-from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, PI32, PI5
+from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI, PI5, PI32
 from lio_jax.core.runtime import BoundedCache
 from lio_jax.integrals.boys import boys_all
 from lio_jax.integrals.coulomb_ri import CoulombFitData
@@ -45,13 +46,13 @@ from lio_jax.integrals.shell_pairs import (
 __all__ = [
     "GPUIntegralTopology",
     "can_use_gpu_integrals",
-    "get_gpu_integral_topology",
-    "pack_mm_chunks",
-    "pack_mm_flat",
-    "launch_1e_and_coulomb_fused_gpu",
-    "finish_1e_and_coulomb_fused_gpu",
     "eval_1e_and_coulomb_fused_gpu",
     "eval_nonxc_forces_fused_gpu",
+    "finish_1e_and_coulomb_fused_gpu",
+    "get_gpu_integral_topology",
+    "launch_1e_and_coulomb_fused_gpu",
+    "pack_mm_chunks",
+    "pack_mm_flat",
 ]
 
 MAX_GPU_FUSED_PRIM_PAIRS: int = 65_536
@@ -398,7 +399,7 @@ def get_gpu_integral_topology(
 
     cuda_flat: tuple[jax.Array, ...] | None = None
     if use_cuda_ffi:
-        def _cat(xs: list[np.ndarray], dt: Any) -> jax.Array:
+        def _cat(xs: list[np.ndarray], dt: NpDTypeLike) -> jax.Array:
             return jnp.asarray(np.concatenate(xs) if xs else np.zeros((0,), dtype=dt))
 
         cuda_flat = (
@@ -1403,8 +1404,8 @@ def _build_nonxc_forces_cuda_jit(topo: GPUIntegralTopology):
     return _forces_cuda_fn
 
 
-_EVAL_JIT_CACHE: BoundedCache[int, Any] = BoundedCache(maxsize=16)
-_FORCES_JIT_CACHE: BoundedCache[int, Any] = BoundedCache(maxsize=16)
+_EVAL_JIT_CACHE: BoundedCache[int, Callable[..., tuple[jax.Array, ...]]] = BoundedCache(maxsize=16)
+_FORCES_JIT_CACHE: BoundedCache[int, Callable[..., tuple[jax.Array, jax.Array]]] = BoundedCache(maxsize=16)
 
 
 def launch_1e_and_coulomb_fused_gpu(

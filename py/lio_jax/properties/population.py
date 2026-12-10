@@ -14,22 +14,20 @@ from pathlib import Path
 import numpy as np
 
 from lio_jax.core.basis import BasisSetData
+from lio_jax.core.constants import DEBYE_LIO
 from lio_jax.core.symmetry import pack_lower_density
 from lio_jax.integrals import compute_dipole_integrals
 
 __all__ = [
     "DEBYE_LIO",
     "compute_dipole_moment",
-    "write_dipole_file",
-    "compute_mulliken_charges",
-    "write_mulliken_files",
-    "compute_lowdin_charges",
     "compute_fukui_indices",
+    "compute_lowdin_charges",
+    "compute_mulliken_charges",
+    "write_dipole_file",
     "write_fukui_file",
+    "write_mulliken_files",
 ]
-
-
-DEBYE_LIO: float = 2.54
 
 
 def compute_dipole_moment(

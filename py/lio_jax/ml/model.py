@@ -25,7 +25,8 @@ Also includes:
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace as dc_replace
+from dataclasses import asdict, dataclass
+from dataclasses import replace as dc_replace
 from functools import partial
 import gc
 import json
@@ -39,19 +40,8 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.linalg import solve_triangular as sp_solve_triangular
 
-from lio_jax.core.constants import CARTESIAN_POWERS, PI5
-from lio_jax.integrals.hermite import TUV_LIST_BY_L, hermite_r_3d
-from lio_jax.integrals.shell_pairs import comp_axial_scales
-from lio_jax.properties import DEBYE_LIO
-
-from .equivariant_xc import (
-    AuxMultipoleSpec,
-    EquivariantXCConfig,
-    build_aux_multipole_spec,
-    eval_equivariant_xc_potential_c,
-    init_equivariant_xc_params,
-)
-from .kernels import (
+from lio_jax.core.constants import CARTESIAN_POWERS, DEBYE_LIO, PI5
+from lio_jax.dynamics.response_kernels import (
     apply_active_lr_exchange_kernel,
     apply_aux_xc_kernel,
     apply_crpa_screening_correction,
@@ -64,17 +54,54 @@ from .kernels import (
     build_exact_isdf_xc_kernel,
     build_exact_mo_xc_kernel,
 )
-from .physics import (
+from lio_jax.dynamics.tddft_mo import (
     PulseParams,
     TDDFTSystem,
     apply_free_rotation,
     compute_filon_field_matrix,
     eval_pulse_waveform,
     expm_orbital_action,
-    expm_unitary_pade6,
     expm_unitary_ps12,
     unitary_newton_schulz_polish,
 )
+from lio_jax.integrals.hermite import TUV_LIST_BY_L, hermite_r_3d
+from lio_jax.integrals.shell_pairs import comp_axial_scales
+from lio_jax.ml.equivariant_xc import (
+    AuxMultipoleSpec,
+    EquivariantXCConfig,
+    build_aux_multipole_spec,
+    eval_equivariant_xc_potential_c,
+    init_equivariant_xc_params,
+)
+
+__all__ = [
+    "GL_C1",
+    "GL_C2",
+    "GL_MAGNUS_COEF",
+    "ActiveSpaceSpec",
+    "ModelConfig",
+    "apply_lr_exchange_from_space",
+    "build_streaming_field_nodes",
+    "build_sym_modes",
+    "compute_gl4_field_pack",
+    "count_params",
+    "eval_neural_xc_potential",
+    "eval_total_dhxc",
+    "init_unconstrained_ode_params",
+    "init_unitary_params",
+    "load_checkpoint",
+    "orbital_newton_schulz_polish",
+    "prepare_fast_tddft_propagator",
+    "propagate_hartree_rpa",
+    "rollout_unconstrained_ode",
+    "rollout_unitary_neural_tddft",
+    "rollout_unitary_streaming_field",
+    "save_checkpoint",
+    "select_active_window",
+    "space_has_lr_exchange",
+    "unitary_step",
+    "unitary_step_orbital",
+]
 
 GL_C1: float = 0.5 - 0.5 / math.sqrt(3.0)  # ~0.2113248654
 GL_C2: float = 0.5 + 0.5 / math.sqrt(3.0)  # ~0.7886751346
@@ -336,6 +363,7 @@ def _build_active_q_rij(
                 m = sys.ao_basis.num_functions
                 mm = (m * (m + 1)) // 2
                 max_p = max(16, min(64, (256 * 1024 * 1024) // max(m * m * 4, 1)))
+                assert sys.aux_basis is not None
                 aux_blocks, p_blk_fixed = build_aux_shell_blocks_cuda(sys.aux_basis, max_p)
                 c_act_j = jnp.asarray(c_act, dtype=jnp.float64)
                 pi_all_j = jnp.asarray(iu_r, dtype=jnp.int32)
@@ -557,7 +585,7 @@ class ActiveSpaceSpec:
         build_rij: bool = True,
         q_float32: bool = False,
         q_dtype: str | None = None,
-    ) -> "ActiveSpaceSpec":
+    ) -> ActiveSpaceSpec:
         lo, hi = (0, sys.m) if active_window is None else active_window
         assert 0 <= lo < hi <= sys.m, f"Invalid active window {(lo, hi)} for M={sys.m}"
         r = hi - lo
@@ -616,9 +644,9 @@ class ActiveSpaceSpec:
                 q_rij = jnp.asarray(q_f16, dtype=jnp.float16)
                 q_rij_scale = jnp.asarray(row_scale, dtype=jnp.float32)
             elif q_mode == "fp32":
-                q_rij = _build_active_q_rij(sys, lo, hi, q_dtype=np.float32)
+                q_rij = jnp.asarray(_build_active_q_rij(sys, lo, hi, q_dtype=np.float32))
             elif q_mode == "fp64":
-                q_rij = _build_active_q_rij(sys, lo, hi, q_dtype=np.float64)
+                q_rij = jnp.asarray(_build_active_q_rij(sys, lo, hi, q_dtype=np.float64))
             else:
                 raise ValueError(f"Unsupported q_dtype={q_mode!r}; expected 'fp64', 'fp32', or 'fp16'")
         else:
@@ -660,7 +688,7 @@ class ActiveSpaceSpec:
             q_rij_scale=q_rij_scale,
         )
 
-    def with_dt(self, dt_macro: float, sign: float) -> "ActiveSpaceSpec":
+    def with_dt(self, dt_macro: float, sign: float) -> ActiveSpaceSpec:
         """Return a shallow copy with phase matrices recomputed for a NEW `dt_macro` (zero-shot!)."""
         def _ph(tau: float) -> jax.Array:
             return jnp.exp((1j * sign) * self.omega_mat * tau)
@@ -1338,7 +1366,13 @@ def _fold_h_extra_filon(
         s_c1 = _bcast(jnp.sinc(om * (jnp.asarray(GL_C1 * dt, dtype=rdtype_w) * inv_2pi)))
         s_c12 = _bcast(jnp.sinc(om * (jnp.asarray((GL_C2 - GL_C1) * dt, dtype=rdtype_w) * inv_2pi)))
 
-    if h_extra_dot is not None and space.psi1_full is not None:
+    if (
+        h_extra_dot is not None
+        and space.psi1_full is not None
+        and space.psi1_half is not None
+        and space.psi1_c1 is not None
+        and space.psi1_c12 is not None
+    ):
         hd_w = h_extra_dot.astype(cdtype_w)
         is_c = jnp.asarray(-1j * sign, dtype=cdtype_w)
         p1_f = _bcast(space.psi1_full)
@@ -1404,6 +1438,11 @@ def unitary_step(
     rdtype_w = jnp.float32 if use_f32_work else jnp.float64
 
     rho_w = rho.astype(cdtype_w)
+    vf_w: jax.Array | None
+    vh1_w: jax.Array | None
+    vh2_w: jax.Array | None
+    vc1_w: jax.Array | None
+    vc12_w: jax.Array | None
     if v_pack is not None:
         v_full, v_h1, v_h2, v_c1, v_c12 = v_pack
         vf_w = v_full.astype(cdtype_w)
@@ -1596,6 +1635,11 @@ def unitary_step_orbital(
     rdtype_w = jnp.float32 if use_f32_work else jnp.float64
 
     psi_w = psi.astype(cdtype_w)
+    vf_w: jax.Array | None
+    vh1_w: jax.Array | None
+    vh2_w: jax.Array | None
+    vc1_w: jax.Array | None
+    vc12_w: jax.Array | None
     if v_pack is not None:
         v_full, v_h1, v_h2, v_c1, v_c12 = v_pack
         vf_w = v_full.astype(cdtype_w)

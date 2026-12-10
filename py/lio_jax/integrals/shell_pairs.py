@@ -8,6 +8,7 @@ and `qmmm_env`.
 from __future__ import annotations
 
 from functools import partial
+from typing import TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -17,6 +18,7 @@ from lio_jax.core.basis import BasisSetData, cartesian_axial_scale
 from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS
 
 __all__ = [
+    "ShellGroup",
     "comp_axial_scales",
     "expand_shell_pair_primitives",
     "extract_shell_pair_weights",
@@ -24,6 +26,18 @@ __all__ = [
     "scatter_shell_blocks_to_matrix",
     "shell_prims_by_l",
 ]
+
+
+class ShellGroup(TypedDict):
+    """Per-angular-momentum grouped Gaussian shells and flattened primitives."""
+
+    num_shells: int
+    shell_func_start: np.ndarray
+    shell_atom: np.ndarray
+    prim_local_sh: np.ndarray
+    prim_pos: np.ndarray
+    prim_exp: np.ndarray
+    prim_coef: np.ndarray
 
 
 def comp_axial_scales(l_val: int, normalize: bool = True) -> tuple[float, ...]:
@@ -48,7 +62,7 @@ def comp_axial_scales(l_val: int, normalize: bool = True) -> tuple[float, ...]:
 def shell_prims_by_l(
     basis: BasisSetData,
     coords: np.ndarray,
-) -> dict[int, dict[str, np.ndarray]]:
+) -> dict[int, ShellGroup]:
     """Groups basis shells and flattened primitives by angular momentum `l = 0..max_l`.
 
     Args:
@@ -61,7 +75,7 @@ def shell_prims_by_l(
       `shell_func_start`, `shell_atom`, `prim_local_sh`, `prim_pos` `(N_p, 3)`,
       `prim_exp` `(N_p,)`, and `prim_coef` `(N_p,)`.
     """
-    out: dict[int, dict[str, np.ndarray]] = {}
+    out: dict[int, ShellGroup] = {}
     for lv in range(max(basis.max_l, 2) + 1):
         sh_mask = np.where(basis.shell_l == lv)[0]
         if len(sh_mask) == 0:
@@ -100,8 +114,8 @@ def shell_prims_by_l(
 
 
 def expand_shell_pair_primitives(
-    grp_a: dict[str, np.ndarray],
-    grp_b: dict[str, np.ndarray],
+    grp_a: ShellGroup,
+    grp_b: ShellGroup,
     same_l: bool,
     allowed_shell_pairs: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -128,10 +142,10 @@ def expand_shell_pair_primitives(
         ia, ib = np.tril_indices(na)
         sh_a, sh_b = ia.astype(np.int32), ib.astype(np.int32)
     else:
-        ia, ib = np.meshgrid(
+        ia_g, ib_g = np.meshgrid(
             np.arange(na, dtype=np.int32), np.arange(nb, dtype=np.int32), indexing="ij"
         )
-        sh_a, sh_b = ia.ravel(), ib.ravel()
+        sh_a, sh_b = ia_g.ravel(), ib_g.ravel()
 
     num_sp = len(sh_a)
     if num_sp == 0:

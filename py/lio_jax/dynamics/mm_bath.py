@@ -24,13 +24,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import time
-from typing import Any
+from typing import Any, TypedDict
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
 from lio_jax.core.constants import ANG_DEG, CARTESIAN_POWERS, PI
+from lio_jax.dynamics.ehrenfest import AMU_TO_AU, KB_HARTREE_PER_K
+from lio_jax.dynamics.tddft_mo import PulseParams, TDDFTSystem, compute_filon_field_matrix
 from lio_jax.integrals.hermite import TUV_INDEX_L4, hermite_e_1d_np
 from lio_jax.integrals.point_charges import (
     eval_point_charge_moments_and_grad_c,
@@ -43,20 +45,46 @@ from lio_jax.integrals.shell_pairs import (
     scatter_shell_blocks_to_matrix,
     shell_prims_by_l,
 )
-from .ehrenfest import AMU_TO_AU, KB_HARTREE_PER_K
-from .model import (
+from lio_jax.ml.model import (
     ActiveSpaceSpec,
     ModelConfig,
-    build_sym_modes,
     build_streaming_field_nodes,
+    build_sym_modes,
     eval_neural_xc_potential,
     unitary_step,
     unitary_step_orbital,
 )
-from .physics import PulseParams, TDDFTSystem, compute_filon_field_matrix
+
+__all__ = [
+    "BOHR_TO_NM",
+    "HARTREE_PER_BOHR_TO_KJ_MOL_NM",
+    "HarmonicMMBath",
+    "MMCouplingCache",
+    "OpenMMBathBridge",
+    "TrajectoryMMReplayBath",
+    "build_mm_coupling_cache",
+    "compute_mm_potential_and_forces",
+    "compute_mm_potential_ao",
+    "rollout_coupled_qm_mm_tddft",
+]
 
 BOHR_TO_NM: float = 0.0529177210903
 HARTREE_PER_BOHR_TO_KJ_MOL_NM: float = 2625.4996394799 / BOHR_TO_NM
+
+
+class _MMCouplingBatch(TypedDict):
+    n: int
+    n_tuv: int
+    deg_a: int
+    deg_b: int
+    same_l: bool
+    num_sp: int
+    sh_a: np.ndarray
+    sh_b: np.ndarray
+    sp_k: np.ndarray
+    fa_starts: np.ndarray
+    fb_starts: np.ndarray
+    e_tuv: np.ndarray
 
 
 @dataclass
@@ -70,7 +98,7 @@ class MMCouplingCache:
     p_pos: np.ndarray               # (N_p, 3) float64 Gaussian product centers
     p_exp: np.ndarray               # (N_p,) float64 Gaussian product exponents
     l_ab: np.ndarray                # (N_p,) int32 angular momentum sum l_a + l_b
-    batches: list[dict[str, Any]]   # shell-pair Hermite metadata for exact AO scatter/gather
+    batches: list[_MMCouplingBatch]   # shell-pair Hermite metadata for exact AO scatter/gather
     c_act_np: np.ndarray            # (S, M, R) float64 active MO coefficients
     rho0_ao_tot: np.ndarray         # (M, M) float64 ground-state total AO density
     v_mm_ref_ao: np.ndarray         # (M, M) float64 reference MM AO potential already inside F0
@@ -98,7 +126,7 @@ def build_mm_coupling_cache(
     pos_parts: list[np.ndarray] = []
     exp_parts: list[np.ndarray] = []
     lab_parts: list[np.ndarray] = []
-    batches: list[dict[str, Any]] = []
+    batches: list[_MMCouplingBatch] = []
 
     for l_a in (0, 1, 2):
         for l_b in range(l_a + 1):
@@ -367,7 +395,7 @@ class HarmonicMMBath:
         omega_cm1: float | np.ndarray = 250.0,
         temp_k: float = 300.0,
         gamma_fs_inv: float = 0.0,
-    ) -> "HarmonicMMBath":
+    ) -> HarmonicMMBath:
         """Create a physical harmonic MM bath from point charges with frequency `omega_cm1` (cm^-1)."""
         r0 = np.asarray(r_mm_bohr, dtype=np.float64)
         q = np.asarray(q_mm, dtype=np.float64)
@@ -483,7 +511,7 @@ def rollout_coupled_qm_mm_tddft(
         e_free = float(jnp.sum(eps_64 * jnp.diagonal(dr, axis1=-2, axis2=-1)))
         e_hxc = 0.5 * float(jnp.sum(dr * df_hxc.astype(jnp.float64)))
         if cfg.use_lr_exchange:
-            from .model import apply_lr_exchange_from_space, space_has_lr_exchange
+            from lio_jax.ml.model import apply_lr_exchange_from_space, space_has_lr_exchange
             if space_has_lr_exchange(space):
                 d_c = rho_c - space.rho0.astype(jnp.complex128)
                 dv_ex = apply_lr_exchange_from_space(space, d_c)

@@ -4,7 +4,7 @@ Provides unitary Liouville-von Neumann propagators (real-split Hermitian BCH
 and Paterson-Stockmeyer ``cos``/``sin`` scaling-and-squaring matrix exponential),
 canonical Löwdin orthonormalizer construction, time-dependent electric field
 and atomic Fock bias envelopes, and fast RI-J Coulomb contractions shared
-across ``tddft``, ``tbdft``, and ``neural_tddft``.
+across ``tddft``, ``tbdft``, and ``ml``.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import re
 
 import jax
 import jax.numpy as jnp
@@ -22,17 +23,19 @@ from lio_jax.core.config import LioConfig
 from lio_jax.integrals import CoulombFitData, solve_coulomb_ri_j
 
 __all__ = [
-    "TDFieldSpec",
+    "FS_PER_AU",
     "FockBiasSpec",
+    "TDFieldSpec",
+    "build_dense_coulomb_matrix_if_small",
     "build_fock_bias",
-    "eval_fock_bias_scale_np",
-    "eval_fock_bias_scale_jnp",
-    "eval_electric_field_jnp",
     "build_td_canonical_on",
+    "eval_electric_field_jnp",
+    "eval_fock_bias_scale_jnp",
+    "eval_fock_bias_scale_np",
+    "load_td_fields",
     "magnus_bch_real_split",
     "magnus_bch_real_split_batched",
     "magnus_expm_cossin",
-    "build_dense_coulomb_matrix_if_small",
     "solve_j_fast_td",
 ]
 
@@ -60,6 +63,98 @@ class TDFieldSpec:
     t_decay: jax.Array      # (N,) float64
     center: jax.Array       # (N,) float64
     amp_xyz: jax.Array      # (N, 3) float64
+
+
+FS_PER_AU: float = 0.024190
+
+
+def _parse_fortran_float(tok: str) -> float:
+    return float(re.sub(r"(?<=[0-9.])([dD])(?=[+-]?[0-9])", "e", tok.strip()))
+
+
+def _parse_fortran_bool(tok: str) -> bool:
+    return tok.strip().lower() in {"t", ".true.", "true", ".t."}
+
+
+def load_td_fields(cfg: LioConfig, workdir: Path) -> TDFieldSpec:
+    """Parse legacy `field=T` and/or `field_iso_file` / `field_aniso_file` (`field_subs.f90`)."""
+    shapes: list[int] = []
+    periodics: list[bool] = []
+    starts: list[float] = []
+    ends: list[float] = []
+    decays: list[float] = []
+    centers: list[float] = []
+    amps: list[list[float]] = []
+
+    field_flag = bool(getattr(cfg, "field", False))
+    fx = float(getattr(cfg, "fx", 0.0))
+    fy = float(getattr(cfg, "fy", 0.0))
+    fz = float(getattr(cfg, "fz", 0.0))
+    n_iso = int(getattr(cfg, "nfields_iso", 0) or getattr(cfg, "n_fields_iso", 0))
+    n_aniso = int(getattr(cfg, "nfields_aniso", 0) or getattr(cfg, "n_fields_aniso", 0))
+
+    if field_flag:
+        shapes.append(1)
+        periodics.append(False)
+        starts.append(0.0)
+        ends.append(0.2)
+        decays.append(0.2 / 50.0)
+        centers.append(0.1)
+        amps.append([fx, fy, fz])
+    else:
+        if n_iso > 0:
+            iso_name = str(getattr(cfg, "field_iso_file", "field.in")).strip()
+            p_iso = Path(iso_name) if Path(iso_name).is_absolute() else (workdir / iso_name)
+            lines = [ln.strip() for ln in p_iso.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("!")]
+            for idx in range(n_iso):
+                toks = lines[idx].split()
+                shapes.append(int(toks[0]))
+                periodics.append(_parse_fortran_bool(toks[1]))
+                starts.append(_parse_fortran_float(toks[2]))
+                ends.append(_parse_fortran_float(toks[3]))
+                decays.append(_parse_fortran_float(toks[4]))
+                centers.append(_parse_fortran_float(toks[5]))
+                amps.append([_parse_fortran_float(toks[6]), _parse_fortran_float(toks[7]), _parse_fortran_float(toks[8])])
+
+        if n_aniso > 0:
+            aniso_name = str(getattr(cfg, "field_aniso_file", "fieldaniso.in")).strip()
+            p_aniso = Path(aniso_name) if Path(aniso_name).is_absolute() else (workdir / aniso_name)
+            lines = [ln.strip() for ln in p_aniso.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.strip().startswith("!")]
+            for idx in range(3 * n_aniso):
+                coord_idx = idx % 3
+                toks = lines[idx].split()
+                shapes.append(int(toks[0]))
+                periodics.append(_parse_fortran_bool(toks[1]))
+                starts.append(_parse_fortran_float(toks[2]))
+                ends.append(_parse_fortran_float(toks[3]))
+                decays.append(_parse_fortran_float(toks[4]))
+                centers.append(_parse_fortran_float(toks[5]))
+                vec = [0.0, 0.0, 0.0]
+                vec[coord_idx] = _parse_fortran_float(toks[6])
+                amps.append(vec)
+
+    if not shapes:
+        return TDFieldSpec(
+            n_pulses=0,
+            shape_type=jnp.zeros((0,), dtype=jnp.int32),
+            periodic=jnp.zeros((0,), dtype=bool),
+            t_start=jnp.zeros((0,), dtype=jnp.float64),
+            t_end=jnp.zeros((0,), dtype=jnp.float64),
+            t_decay=jnp.ones((0,), dtype=jnp.float64),
+            center=jnp.zeros((0,), dtype=jnp.float64),
+            amp_xyz=jnp.zeros((0, 3), dtype=jnp.float64),
+        )
+
+    return TDFieldSpec(
+        n_pulses=len(shapes),
+        shape_type=jnp.asarray(shapes, dtype=jnp.int32),
+        periodic=jnp.asarray(periodics, dtype=bool),
+        t_start=jnp.asarray(starts, dtype=jnp.float64),
+        t_end=jnp.asarray(ends, dtype=jnp.float64),
+        t_decay=jnp.asarray(decays, dtype=jnp.float64),
+        center=jnp.asarray(centers, dtype=jnp.float64),
+        amp_xyz=jnp.asarray(amps, dtype=jnp.float64),
+    )
 
 
 @dataclass

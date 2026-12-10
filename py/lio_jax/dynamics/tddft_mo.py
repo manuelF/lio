@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from functools import partial
 import math
 from pathlib import Path
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -28,14 +27,14 @@ import numpy as np
 
 from lio_jax.core.basis import BasisSetData, build_cart_to_sph_matrix, load_basis_sets
 from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import DEBYE_LIO
 from lio_jax.core.symmetry import pack_real_density_jnp, unpack_op_jnp
 from lio_jax.dynamics.propagators import (
     TDFieldSpec,
     build_dense_coulomb_matrix_if_small,
     build_td_canonical_on,
 )
-from lio_jax.xc.grid import GridGroup, build_dft_grid
-from lio_jax.interfaces.input_parser import read_namelist_file, read_xyz_coords
+from lio_jax.env.solvation import PCMCavityData, build_pcm_cavity, eval_pcm_scf
 from lio_jax.integrals import (
     CoulombFitData,
     ExchangeLRFitData,
@@ -46,7 +45,7 @@ from lio_jax.integrals import (
     compute_one_electron_integrals,
     solve_coulomb_ri_j,
 )
-from lio_jax.properties import DEBYE_LIO
+from lio_jax.interfaces.input_parser import read_namelist_file, read_xyz_coords
 from lio_jax.scf import (
     SCFResult,
     build_orthogonalizer,
@@ -55,9 +54,30 @@ from lio_jax.scf import (
     get_electron_counts,
     run_scf,
 )
-from lio_jax.dynamics.tddft import FS_PER_AU, load_td_fields
-from lio_jax.env.solvation import build_pcm_cavity, eval_pcm_scf
 from lio_jax.xc import XCCache, build_xc_cache, evaluate_xc_closed, evaluate_xc_open
+from lio_jax.xc.grid import GridGroup, build_dft_grid
+
+__all__ = [
+    "HARTREE_TO_EV",
+    "PulseParams",
+    "TDDFTSystem",
+    "apply_free_rotation",
+    "build_tddft_system",
+    "compute_absorption_spectrum",
+    "compute_filon_field_from_waveform",
+    "compute_filon_field_matrix",
+    "compute_filon_field_sequence",
+    "compute_quantum_invariants",
+    "dipole_from_mo_density",
+    "eval_pulse_waveform",
+    "expm_orbital_action",
+    "expm_unitary_pade6",
+    "expm_unitary_ps12",
+    "extract_top_spectral_peaks",
+    "make_free_phase_matrix",
+    "prepare_tddft_system",
+    "unitary_newton_schulz_polish",
+]
 
 HARTREE_TO_EV: float = 27.211386245988
 
@@ -91,7 +111,7 @@ class PulseParams:
         t_start: float = 0.0,
         t_end: float = 0.2,
         windowed: bool = True,
-    ) -> "PulseParams":
+    ) -> PulseParams:
         return PulseParams(
             amp_xyz=jnp.asarray([amp_xyz], dtype=jnp.float64),
             t0=jnp.asarray([t0], dtype=jnp.float64),
@@ -106,13 +126,13 @@ class PulseParams:
 
     @staticmethod
     def chirped_pulse(
-        amp_xyz: tuple[float, float, float] | np.ndarray,
-        t0: float,
-        sigma: float,
-        omega: float,
-        chirp: float = 0.0,
-        phase: float = 0.0,
-    ) -> "PulseParams":
+        amp_xyz: tuple[float, float, float] | np.ndarray | jax.Array,
+        t0: float | jax.Array,
+        sigma: float | jax.Array,
+        omega: float | jax.Array,
+        chirp: float | jax.Array = 0.0,
+        phase: float | jax.Array = 0.0,
+    ) -> PulseParams:
         return PulseParams(
             amp_xyz=jnp.asarray([amp_xyz], dtype=jnp.float64),
             t0=jnp.asarray([t0], dtype=jnp.float64),
@@ -126,7 +146,7 @@ class PulseParams:
         )
 
     @staticmethod
-    def combine(pulses: list["PulseParams"]) -> "PulseParams":
+    def combine(pulses: list[PulseParams]) -> PulseParams:
         return PulseParams(
             amp_xyz=jnp.concatenate([p.amp_xyz for p in pulses], axis=0),
             t0=jnp.concatenate([p.t0 for p in pulses], axis=0),
@@ -140,7 +160,7 @@ class PulseParams:
         )
 
     @staticmethod
-    def from_lio_field_spec(spec: TDFieldSpec) -> "PulseParams":
+    def from_lio_field_spec(spec: TDFieldSpec) -> PulseParams:
         if spec.n_pulses == 0:
             return PulseParams(
                 amp_xyz=jnp.zeros((0, 3), dtype=jnp.float64),
@@ -248,7 +268,7 @@ class TDDFTSystem:
     grid_groups: list[GridGroup] | None = None
     exch_lr_fit: ExchangeLRFitData | None = None
     exch_full_fit: ExchangeLRFitData | None = None
-    pcm_cavity: Any = None
+    pcm_cavity: PCMCavityData | None = None
     e_scf_ha: float = 0.0
     scf_converged: bool = True
     scf_n_iter: int = 0
@@ -278,10 +298,10 @@ def build_tddft_system(
     md = aux_basis.num_functions
     if scf_result is not None:
         scf: SCFResult | None = scf_result
-        ra_scf_np = np.asarray(scf.rho_a, dtype=np.float64)
+        ra_scf_np = np.asarray(scf_result.rho_a, dtype=np.float64)
         rb_scf_np = (
-            np.asarray(scf.rho_b, dtype=np.float64)
-            if (cfg.open_shell and scf.rho_b is not None)
+            np.asarray(scf_result.rho_b, dtype=np.float64)
+            if (cfg.open_shell and scf_result.rho_b is not None)
             else np.zeros((m_ao, m_ao), dtype=np.float64)
         )
     elif skip_scf_with_rho is not None:
@@ -338,9 +358,9 @@ def build_tddft_system(
     pcm_cavity = scf.pcm_cavity if scf is not None else None
     if cfg.pcm_enable and pcm_cavity is None:
         pcm_cavity = build_pcm_cavity(
+            ao_basis,
             geom.iz,
             geom.rqm,
-            ao_basis,
             eps=cfg.pcm_eps,
             eps_opt=cfg.pcm_eps_opt,
             lebedev_n=cfg.pcm_lebedev_n,

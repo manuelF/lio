@@ -12,7 +12,6 @@ from scipy.special import hyp1f1
 
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.timers import HierarchicalTimer
-from lio_jax.xc.grid import build_dft_grid
 from lio_jax.integrals import compute_nuclear_repulsion, compute_one_electron_integrals
 from lio_jax.integrals.boys import boys_all
 from lio_jax.interfaces.input_parser import read_namelist_file, read_xyz_coords
@@ -24,6 +23,7 @@ from lio_jax.xc import (
     evaluate_xc_open,
 )
 from lio_jax.xc.functionals import pbe_closed_pointwise, pbe_open_pointwise
+from lio_jax.xc.grid import build_dft_grid
 from lio_jax.xc.lebedev import build_lebedev_grid
 from lio_jax.xc.pallas_kernels import (
     build_pallas_sparse_data,
@@ -31,7 +31,6 @@ from lio_jax.xc.pallas_kernels import (
     evaluate_pallas_xc_forces,
     evaluate_pallas_xc_open,
 )
-
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 

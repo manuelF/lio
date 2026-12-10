@@ -26,15 +26,28 @@ Tests strictly general-purpose mathematical & physical invariants (zero molecule
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
-import pytest
 
-from lio_jax.env.cdft import compute_cdft_ci_coupling, run_cdft_state
 from lio_jax.core.basis import load_basis_sets
 from lio_jax.core.config import LioConfig, SystemGeometry
 from lio_jax.core.constants import BOHR
+from lio_jax.dynamics.nonadiabatic import rollout_mash_batched, solve_active_tda_states
+from lio_jax.dynamics.tddft_mo import build_tddft_system
+from lio_jax.env.cdft import compute_cdft_ci_coupling, run_cdft_state
+from lio_jax.ml.model import prepare_fast_tddft_propagator
+from lio_jax.properties.exciton_network import (
+    build_exciton_network,
+    build_exciton_network_lvc,
+    build_site_from_template,
+    characterize_chromophore_site,
+)
+from lio_jax.properties.spin_projection import (
+    CURIE_PREFACTOR_CGS,
+    HA_TO_CM1,
+    diagonalize_hdvv_hamiltonian,
+    fit_heisenberg_j_couplings,
+    generate_bs_spin_patterns,
+)
 from lio_jax.workflows.kinetics import (
     ReactionNetwork,
     eyring_tst_rate,
@@ -43,22 +56,6 @@ from lio_jax.workflows.kinetics import (
     run_gillespie_kmc,
     shs_pcet_rate,
     solve_master_equation_bdf,
-)
-from lio_jax.neural_tddft.exciton_network import (
-    build_exciton_network,
-    build_exciton_network_lvc,
-    build_site_from_template,
-    characterize_chromophore_site,
-)
-from lio_jax.neural_tddft.model import prepare_fast_tddft_propagator
-from lio_jax.neural_tddft.nonadiabatic import rollout_mash_batched, solve_active_tda_states
-from lio_jax.neural_tddft.physics import build_tddft_system
-from lio_jax.properties.spin_projection import (
-    CURIE_PREFACTOR_CGS,
-    HA_TO_CM1,
-    diagonalize_hdvv_hamiltonian,
-    fit_heisenberg_j_couplings,
-    generate_bs_spin_patterns,
 )
 
 ANG_TO_BOHR = 1.0 / BOHR

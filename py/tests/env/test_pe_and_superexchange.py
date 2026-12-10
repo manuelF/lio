@@ -3,29 +3,29 @@
 from __future__ import annotations
 
 from pathlib import Path
+
 import numpy as np
-import pytest
 
 from lio_jax.core.basis import load_basis_sets
-from lio_jax.core.constants import BOHR
-from lio_jax.forces import build_energy_weighted_density, compute_all_forces
 from lio_jax.core.config import LioConfig, SystemGeometry
+from lio_jax.core.constants import BOHR
 from lio_jax.env.polarizable_mm import (
+    _compute_density_moments_pe,
+    _eval_efield_scan_gpu,
+    _get_pe_gpu_scan_cache,
+    _scatter_moments_to_ao_pe,
+    _sum_dipole_moments_pe,
+    _sum_dipole_moments_scan_gpu,
     build_polarizable_mm,
     compute_polarizable_mm_forces,
     eval_pe_clr_correction,
     eval_polarizable_mm_scf,
     eval_qm_electronic_field,
-    _sum_dipole_moments_pe,
-    _get_pe_gpu_scan_cache,
-    _eval_efield_scan_gpu,
-    _sum_dipole_moments_scan_gpu,
-    _compute_density_moments_pe,
-    _scatter_moments_to_ao_pe,
     solve_induced_dipoles,
 )
-from lio_jax.scf import run_scf
+from lio_jax.forces import build_energy_weighted_density, compute_all_forces
 from lio_jax.properties.superexchange import compute_superexchange_coupling
+from lio_jax.scf import run_scf
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BASIS_FILE = REPO_ROOT / "dat" / "basis" / "basis"

@@ -15,7 +15,7 @@ and protein-backbone anchor indices (`fixed_atoms`) for constrained optimization
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import urllib.request

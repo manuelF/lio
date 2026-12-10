@@ -16,40 +16,23 @@ from lio_jax.integrals.coulomb_ri import (
 )
 
 __all__ = [
-    "diis_commut_and_err_gpu",
-    "diis_dots_gpu",
-    "diis_emat_row_closed_gpu",
-    "diis_emat_row_open_gpu",
-    "diis_extrapolate_fock_gpu",
-    "damp_fock_to_on_gpu",
-    "coulomb_e1_e2_endpoints_precomp_gpu",
     "coulomb_e1_e2_endpoints_gpu",
-    "diis_commut_occ_impl",
+    "coulomb_e1_e2_endpoints_precomp_gpu",
+    "damp_fock_to_on_gpu",
+    "damp_fock_to_on_open_gpu",
+    "diis_commut_ao_host_gpu",
     "diis_commut_ao_impl",
     "diis_commut_occ_host_gpu",
-    "diis_commut_ao_host_gpu",
-    "diis_setup_occ_closed_gpu",
-    "diis_setup_ao_closed_gpu",
-    "diis_setup_occ_open_gpu",
-    "diis_setup_ao_open_gpu",
+    "diis_commut_occ_impl",
+    "diis_dots_gpu",
+    "diis_extrapolate_fock_gpu",
     "diis_extrapolate_fock_open_gpu",
-    "damp_fock_to_on_open_gpu",
+    "diis_setup_ao_closed_gpu",
+    "diis_setup_ao_open_gpu",
+    "diis_setup_occ_closed_gpu",
+    "diis_setup_occ_open_gpu",
     "parabolic_line_search_11",
 ]
-
-
-@jax.jit
-def diis_commut_and_err_gpu(
-    f_on: jax.Array,
-    p_on: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    m = f_on.shape[0]
-    fp = jnp.matmul(f_on, p_on)
-    comm = fp - fp.T
-    comm = comm.at[jnp.diag_indices(m)].set(0.0)
-    max_err = jnp.max(jnp.abs(comm))
-    avg_err = jnp.sqrt(jnp.sum(comm * comm) / float(m))
-    return comm, max_err, avg_err
 
 
 def diis_dots_gpu(err_ring: jax.Array, comm: jax.Array) -> jax.Array:
@@ -60,21 +43,6 @@ def diis_dots_gpu(err_ring: jax.Array, comm: jax.Array) -> jax.Array:
     return jax.lax.fori_loop(
         0, n, lambda k, out: out.at[k].set(jnp.sum(err_ring[k] * comm_r).astype(jnp.float64)), out0
     )
-
-
-@jax.jit
-def diis_emat_row_closed_gpu(err_ring: jax.Array, comm: jax.Array) -> jax.Array:
-    return -diis_dots_gpu(err_ring, comm)
-
-
-@jax.jit
-def diis_emat_row_open_gpu(
-    err_ring_a: jax.Array,
-    comm_a: jax.Array,
-    err_ring_b: jax.Array,
-    comm_b: jax.Array,
-) -> jax.Array:
-    return -(diis_dots_gpu(err_ring_a, comm_a) + diis_dots_gpu(err_ring_b, comm_b))
 
 
 @jax.jit

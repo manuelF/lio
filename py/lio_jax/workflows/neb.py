@@ -14,30 +14,31 @@ water splitting `S_4 -> S_0 + O_2`) with:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 import gc
-from typing import Any, Callable, Sequence
+from typing import Any
 
 import numpy as np
 
 from lio_jax.core.basis import BasisSetData
 from lio_jax.core.config import LioConfig, SystemGeometry
-from lio_jax.env.dftu import compute_symmetric_s_half, flip_spin_density
+from lio_jax.env.dftu import compute_symmetric_s_half
 from lio_jax.forces import build_energy_weighted_density, compute_all_forces
 from lio_jax.integrals import compute_one_electron_integrals
 from lio_jax.scf import SCFResult, run_broken_symmetry_scf, run_scf
 
 __all__ = [
-    "KCAL_PER_HARTREE",
     "EV_PER_HARTREE",
-    "OptResult",
+    "KCAL_PER_HARTREE",
     "NEBResult",
-    "project_density_lowdin",
+    "OptResult",
     "evaluate_lio_energy_and_forces",
-    "make_lio_evaluator",
-    "optimize_geometry",
     "idpp_interpolate_path",
     "interpolate_neb_spline",
+    "make_lio_evaluator",
+    "optimize_geometry",
+    "project_density_lowdin",
     "run_ci_neb",
 ]
 

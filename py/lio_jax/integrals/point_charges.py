@@ -2,7 +2,7 @@
 
 Shared by 1-electron QM/MM (`integrals`), analytical forces (`forces`),
 continuum solvation (`solvation`), polarizable embedding (`polarizable_mm`),
-QM/MM environment (`qmmm_env`), and neural TD-DFT (`neural_tddft.mm_bath`),
+QM/MM environment (`qmmm_env`), and polarizable/MM baths (`dynamics.mm_bath`),
 eliminating the `forces <-> solvation` and `forces <-> polarizable_mm` cycles.
 """
 
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import partial
-from typing import Any
+from typing import TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -23,11 +23,31 @@ import lio_jax.integrals.hermite as hermite
 import lio_jax.integrals.shell_pairs as shell_pairs
 
 __all__ = [
+    "AOPairBatch",
     "eval_point_charge_moments_and_grad_c",
     "precompute_ao_pair_table",
     "scatter_moments_to_ao",
     "sum_point_charges_hermite_batched",
 ]
+
+
+class AOPairBatch(TypedDict):
+    """Precomputed angular-momentum shell-pair Hermite expansion batch."""
+
+    l_a: int
+    l_b: int
+    same_l: bool
+    offset: int
+    n_keep: int
+    r_dim: int
+    deg_a: int
+    deg_b: int
+    sp_k: np.ndarray
+    sh_a: np.ndarray
+    sh_b: np.ndarray
+    fa_starts: np.ndarray
+    fb_starts: np.ndarray
+    e_mat: np.ndarray
 
 
 @partial(jax.jit, static_argnames=("l_ab_max",))
@@ -355,7 +375,7 @@ def precompute_ao_pair_table(
     *,
     rmax: float = 16.0,
     normalize: bool = True,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[AOPairBatch]]:
     """Builds precomputed AO Gaussian-pair Hermite expansion tensors for electrostatic coupling.
 
     Used by continuum solvation (C-PCM/COSMO) and polarizable MM embedding to
@@ -377,7 +397,7 @@ def precompute_ao_pair_table(
     pos_parts: list[np.ndarray] = []
     exp_parts: list[np.ndarray] = []
     lab_parts: list[np.ndarray] = []
-    batches: list[dict[str, Any]] = []
+    batches: list[AOPairBatch] = []
     offset = 0
 
     for l_a in range(ao_basis.max_l + 1):
@@ -484,7 +504,7 @@ def precompute_ao_pair_table(
 
 def scatter_moments_to_ao(
     m: int,
-    batches: Sequence[dict[str, Any]],
+    batches: Sequence[AOPairBatch],
     m_moments: np.ndarray,
 ) -> np.ndarray:
     """Scatters `(N_p, r_dim)` Hermite electrostatic moments into a symmetric `(M, M)` AO matrix.

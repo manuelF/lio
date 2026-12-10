@@ -13,7 +13,6 @@ without growing driver monoliths or introducing circular dependencies.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 
@@ -39,13 +38,13 @@ from lio_jax.env.solvation import (
 )
 
 __all__ = [
-    "HubbardUHamiltonianTerm",
-    "PCMHamiltonianTerm",
-    "PolarizableMMHamiltonianTerm",
-    "ECPForceContributor",
     "DFTD3ForceContributor",
+    "ECPForceContributor",
+    "HubbardUHamiltonianTerm",
     "PCMForceContributor",
+    "PCMHamiltonianTerm",
     "PolarizableMMForceContributor",
+    "PolarizableMMHamiltonianTerm",
 ]
 
 
@@ -90,6 +89,7 @@ class PCMHamiltonianTerm:
         """Evaluate PCM reaction-field energy (Hartree) and symmetric AO potential."""
         rho_tot = rho_a if rho_b is None else (rho_a + rho_b)
         e_pcm, v_pcm, _ = eval_pcm_scf(self.cavity, rho_tot)
+        assert v_pcm is not None
         return float(e_pcm), v_pcm, (v_pcm if rho_b is not None else None)
 
 
@@ -111,6 +111,7 @@ class PolarizableMMHamiltonianTerm:
         """Evaluate induced-dipole polarization energy (Hartree) and AO potential."""
         rho_tot = rho_a if rho_b is None else (rho_a + rho_b)
         e_pol, v_pol, _ = eval_polarizable_mm_scf(self.pe_data, rho_tot)
+        assert v_pol is not None
         return float(e_pol), v_pol, (v_pol if rho_b is not None else None)
 
 
@@ -217,12 +218,12 @@ class PolarizableMMForceContributor:
 
 
 # Runtime protocol conformance sanity checks (evaluated at import time).
-_TERM_CLASSES: tuple[type[Any], ...] = (
+_TERM_CLASSES: tuple[type[HamiltonianTerm], ...] = (
     HubbardUHamiltonianTerm,
     PCMHamiltonianTerm,
     PolarizableMMHamiltonianTerm,
 )
-_FORCE_CLASSES: tuple[type[Any], ...] = (
+_FORCE_CLASSES: tuple[type[ForceContributor], ...] = (
     ECPForceContributor,
     DFTD3ForceContributor,
     PCMForceContributor,

@@ -9,12 +9,12 @@ shared by QM/MM partitioning (``qmmm_env``) and MM molecular dynamics
 from __future__ import annotations
 
 __all__ = [
+    "BB_CHARGES",
     "COVALENT_RADII_ANG",
     "DEFAULT_LJ_BY_Z",
-    "BB_CHARGES",
-    "RESIDUE_FORMAL_CHARGE",
     "FF14SB_SIDECHAIN_CHARGES",
     "GENERIC_HET_CHARGE_BY_Z",
+    "RESIDUE_FORMAL_CHARGE",
 ]
 
 # Standard covalent radii (Angstrom) for bond inference & default link-atom lever ratios.

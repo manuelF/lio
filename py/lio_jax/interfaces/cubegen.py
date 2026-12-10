@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
 import math
 from pathlib import Path
 
@@ -12,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from lio_jax.core.basis import BasisSetData
-from lio_jax.core.constants import ANG_DEG, Z_TO_SYMBOL
+from lio_jax.core.constants import Z_TO_SYMBOL
 from lio_jax.core.symmetry import unpack_lower_density
 
 __all__ = [

@@ -25,9 +25,9 @@ Implements:
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
-from typing import Any, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -40,16 +40,16 @@ __all__ = [
     "EV_PER_HARTREE",
     "HubbardAtomBlock",
     "HubbardUSpec",
-    "compute_symmetric_s_half",
-    "build_hubbard_u_spec",
-    "eval_dftu_closed",
-    "eval_dftu_open",
-    "eval_dftu_closed_gpu",
-    "eval_dftu_open_gpu",
-    "compute_dftu_pulay_matrix",
     "build_broken_symmetry_zeeman_bias",
+    "build_hubbard_u_spec",
+    "compute_dftu_pulay_matrix",
     "compute_lowdin_spin_and_s2",
+    "compute_symmetric_s_half",
     "compute_yamaguchi_j_cm1",
+    "eval_dftu_closed",
+    "eval_dftu_closed_gpu",
+    "eval_dftu_open",
+    "eval_dftu_open_gpu",
     "flip_spin_density",
 ]
 
@@ -341,7 +341,7 @@ def build_broken_symmetry_zeeman_bias(
         at = int(at_idx)
         idxs: list[int] = []
         for l_try in (prefer_l, 1, 0):
-            cand = []
+            cand: list[int] = []
             for sh_i in range(ao_basis.num_shells):
                 if int(ao_basis.shell_atom[sh_i]) == at and int(ao_basis.shell_l[sh_i]) == l_try:
                     f0 = int(ao_basis.shell_func_start[sh_i])
