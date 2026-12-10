@@ -1,0 +1,15 @@
+&lio
+ nsol        = 150691
+ natom       = 253
+ charge      = 1
+ int_basis   = t
+ basis_set   = "DZVP"
+ writeforces = t
+ mulliken    = t
+ nmax        = 5
+ diis        = f
+ energy_all_iterations = t
+ free_global_memory = -1
+ gpu_level = 5
+ timers = 2
+&end
