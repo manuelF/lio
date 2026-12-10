@@ -68,6 +68,7 @@ from lio_jax.xc.grid import build_dft_grid
 __all__ = [
     "FS_PER_AU",
     "TD_SCAN_CHUNK",
+    "TD_SCAN_CHUNK_LARGE",
     "TDDFTResult",
     "load_td_fields",
     "run_tddft",
@@ -75,6 +76,7 @@ __all__ = [
 
 
 TD_SCAN_CHUNK: int = 2500
+TD_SCAN_CHUNK_LARGE: int = 50
 
 
 @dataclass
@@ -242,81 +244,92 @@ def _verlet_step_core(
     bias_amp0: float,
     bias_v_ao: jax.Array,
     xc_fn: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]],
+    skip_invalid: bool = False,
 ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
     istep, valid = step_and_mask
-    (
-        rho_a_on, rho_b_on,
-        rho_old_a, rho_old_b,
-        p_pack, ra_real, rb_real,
-        f1a_a, f1b_a, f1a_b, f1b_b,
-        _, _,
-    ) = state
 
-    t_au = (istep - 1).astype(jnp.float64) * dt_verlet
-    t_fs = t_au * FS_PER_AU
-    dt_l = jnp.asarray(dt_verlet, dtype=jnp.float64)
+    def _do_step(st: tuple[jax.Array, ...]) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+        (
+            rho_a_on, rho_b_on,
+            rho_old_a, rho_old_b,
+            p_pack, ra_real, rb_real,
+            f1a_a, f1b_a, f1a_b, f1b_b,
+            _, _,
+        ) = st
 
-    e1_l, e2_l, exc_l, fon_a, fon_b = _build_fock_on_td(
-        p_pack, ra_real, rb_real, t_au,
-        open_shell=open_shell, need_exc_td=need_exc_td, need_energies=True, has_fields=has_fields,
-        fusable_small=fusable_small, m=m,
-        x_mat=x_mat, dip_dense=dip_dense, dip_packed=dip_packed, u_nuc=u_nuc,
-        dip_factor=dip_factor, solv_shift=solv_shift, h_tot=h_tot, c_full=c_full,
-        coulomb=coulomb, iu=iu, ju=ju, field_spec=field_spec,
-        bias_active=bias_active, bias_shaped=bias_shaped, bias_tg=bias_tg, bias_tf=bias_tf,
-        bias_amp0=bias_amp0, bias_v_ao=bias_v_ao, xc_fn=xc_fn,
-    )
+        t_au = (istep - 1).astype(jnp.float64) * dt_verlet
+        t_fs = t_au * FS_PER_AU
+        dt_l = jnp.asarray(dt_verlet, dtype=jnp.float64)
 
-    def _verlet_spin(fon: jax.Array, r_cur: jax.Array, r_prev: jax.Array) -> tuple[jax.Array, jax.Array]:
-        fr = _mm_td(fon, jnp.real(r_cur), fusable_small)
-        fi = _mm_td(fon, jnp.imag(r_cur), fusable_small)
-        comm = (fr - fr.T) + 1j * (fi + fi.T)
-        r_prev_eff = jnp.where(istep == 1, r_cur + 2j * dt_l * comm, r_prev)
-        if use_euler:
-            is_euler = (istep % max(1, td_eu_step)) == 0
-            r_next = jnp.where(is_euler, r_cur - 1j * dt_l * comm, r_prev_eff - 2j * dt_l * comm)
+        e1_l, e2_l, exc_l, fon_a, fon_b = _build_fock_on_td(
+            p_pack, ra_real, rb_real, t_au,
+            open_shell=open_shell, need_exc_td=need_exc_td, need_energies=True, has_fields=has_fields,
+            fusable_small=fusable_small, m=m,
+            x_mat=x_mat, dip_dense=dip_dense, dip_packed=dip_packed, u_nuc=u_nuc,
+            dip_factor=dip_factor, solv_shift=solv_shift, h_tot=h_tot, c_full=c_full,
+            coulomb=coulomb, iu=iu, ju=ju, field_spec=field_spec,
+            bias_active=bias_active, bias_shaped=bias_shaped, bias_tg=bias_tg, bias_tf=bias_tf,
+            bias_amp0=bias_amp0, bias_v_ao=bias_v_ao, xc_fn=xc_fn,
+        )
+
+        def _verlet_spin(fon: jax.Array, r_cur: jax.Array, r_prev: jax.Array) -> tuple[jax.Array, jax.Array]:
+            fr = _mm_td(fon, jnp.real(r_cur), fusable_small)
+            fi = _mm_td(fon, jnp.imag(r_cur), fusable_small)
+            comm = (fr - fr.T) + 1j * (fi + fi.T)
+            r_prev_eff = jnp.where(istep == 1, r_cur + 2j * dt_l * comm, r_prev)
+            if use_euler:
+                is_euler = (istep % max(1, td_eu_step)) == 0
+                r_next = jnp.where(is_euler, r_cur - 1j * dt_l * comm, r_prev_eff - 2j * dt_l * comm)
+            else:
+                r_next = r_prev_eff - 2j * dt_l * comm
+            return r_next, r_cur
+
+        next_ra_on, next_old_a = _verlet_spin(fon_a, rho_a_on, rho_old_a)
+        if open_shell:
+            next_rb_on, next_old_b = _verlet_spin(fon_b, rho_b_on, rho_old_b)
         else:
-            r_next = r_prev_eff - 2j * dt_l * comm
-        return r_next, r_cur
+            next_rb_on, next_old_b = rho_b_on, rho_old_b
 
-    next_ra_on, next_old_a = _verlet_spin(fon_a, rho_a_on, rho_old_a)
-    if open_shell:
-        next_rb_on, next_old_b = _verlet_spin(fon_b, rho_b_on, rho_old_b)
-    else:
-        next_rb_on, next_old_b = rho_b_on, rho_old_b
+        if is_magnus_warmup:
+            nf1a_a = jnp.where(istep == 185, fon_a, f1a_a)
+            nf1b_a = jnp.where(istep == 195, fon_a, f1b_a)
+            nf1a_b = jnp.where(istep == 185, fon_b, f1a_b)
+            nf1b_b = jnp.where(istep == 195, fon_b, f1b_b)
+        else:
+            nf1a_a, nf1b_a, nf1a_b, nf1b_b = f1a_a, f1b_a, f1a_b, f1b_b
 
-    if is_magnus_warmup:
-        nf1a_a = jnp.where(istep == 185, fon_a, f1a_a)
-        nf1b_a = jnp.where(istep == 195, fon_a, f1b_a)
-        nf1a_b = jnp.where(istep == 185, fon_b, f1a_b)
-        nf1b_b = jnp.where(istep == 195, fon_b, f1b_b)
-    else:
-        nf1a_a, nf1b_a, nf1a_b, nf1b_b = f1a_a, f1b_a, f1a_b, f1b_b
+        if open_shell:
+            next_rab_re_on = jnp.stack([jnp.real(next_ra_on), jnp.real(next_rb_on)], axis=0)
+            next_rab_real = _mm_td_batched(x_mat, _mm_td_batched(next_rab_re_on, x_mat.T, fusable_small), fusable_small)
+            next_ra_real, next_rb_real = next_rab_real[0], next_rab_real[1]
+            next_p_pack = pack_real_density_jnp(next_ra_real + next_rb_real, iu, ju)
+        else:
+            next_ra_real = _mm_td(x_mat, _mm_td(jnp.real(next_ra_on), x_mat.T, fusable_small), fusable_small)
+            next_rb_real = rb_real
+            next_p_pack = pack_real_density_jnp(next_ra_real, iu, ju)
 
-    if open_shell:
-        next_rab_re_on = jnp.stack([jnp.real(next_ra_on), jnp.real(next_rb_on)], axis=0)
-        next_rab_real = _mm_td_batched(x_mat, _mm_td_batched(next_rab_re_on, x_mat.T, fusable_small), fusable_small)
-        next_ra_real, next_rb_real = next_rab_real[0], next_rab_real[1]
-        next_p_pack = pack_real_density_jnp(next_ra_real + next_rb_real, iu, ju)
-    else:
-        next_ra_real = _mm_td(x_mat, _mm_td(jnp.real(next_ra_on), x_mat.T, fusable_small), fusable_small)
-        next_rb_real = rb_real
-        next_p_pack = pack_real_density_jnp(next_ra_real, iu, ju)
+        dip_after = _dipole_debye_td(next_p_pack, dip_packed, u_nuc, dip_factor, fusable_small)
+        write_dip = valid & (((istep - 1) % 10 == 0) if is_magnus_warmup else jnp.asarray(True))
+        e_tot_s = e1_l + e2_l + enuc_ens + exc_l
 
-    dip_after = _dipole_debye_td(next_p_pack, dip_packed, u_nuc, dip_factor, fusable_small)
-    write_dip = valid & (((istep - 1) % 10 == 0) if is_magnus_warmup else jnp.asarray(True))
-    e_tot_s = e1_l + e2_l + enuc_ens + exc_l
+        raw_new_state = (
+            next_ra_on, next_rb_on,
+            next_old_a, next_old_b,
+            next_p_pack, next_ra_real, next_rb_real,
+            nf1a_a, nf1b_a, nf1a_b, nf1b_b,
+            e2_l, exc_l,
+        )
+        new_state = jax.tree.map(lambda n, o: jnp.where(valid, n, o), raw_new_state, st)
+        out_row = (istep, t_fs, e_tot_s, e1_l, e2_l, exc_l, dip_after, write_dip)
+        return new_state, out_row
 
-    raw_new_state = (
-        next_ra_on, next_rb_on,
-        next_old_a, next_old_b,
-        next_p_pack, next_ra_real, next_rb_real,
-        nf1a_a, nf1b_a, nf1a_b, nf1b_b,
-        e2_l, exc_l,
-    )
-    new_state = jax.tree.map(lambda n, o: jnp.where(valid, n, o), raw_new_state, state)
-    out_row = (istep, t_fs, e_tot_s, e1_l, e2_l, exc_l, dip_after, write_dip)
-    return new_state, out_row
+    if skip_invalid:
+        def _skip_step(st: tuple[jax.Array, ...]) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+            z0 = jnp.asarray(0.0, dtype=jnp.float64)
+            return st, (istep, z0, z0, z0, z0, z0, jnp.zeros((3,), dtype=jnp.float64), jnp.asarray(False))
+
+        return jax.lax.cond(valid, _do_step, _skip_step, state)
+    return _do_step(state)
 
 
 def _magnus_step_core(
@@ -355,94 +368,105 @@ def _magnus_step_core(
     bias_v_ao: jax.Array,
     xc_fn: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]],
     xc_fn_mid: Callable[[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]],
+    skip_invalid: bool = False,
 ) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
     istep, valid = step_and_mask
-    (
-        rho_a_on, rho_b_on,
-        rho_old_a, rho_old_b,
-        p_pack, ra_real, rb_real,
-        f1a_a, f1b_a, f1a_b, f1b_b,
-        last_e2, last_exc,
-    ) = state
 
-    step_offset = 1 if fock_restart else 180
-    t_au = (istep - step_offset).astype(jnp.float64) * tdstep
-    t_fs = t_au * FS_PER_AU
-    dt_m = jnp.asarray(tdstep, dtype=jnp.float64)
+    def _do_step(st: tuple[jax.Array, ...]) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+        (
+            rho_a_on, rho_b_on,
+            rho_old_a, rho_old_b,
+            p_pack, ra_real, rb_real,
+            f1a_a, f1b_a, f1a_b, f1b_b,
+            last_e2, last_exc,
+        ) = st
 
-    if has_fields:
-        e_vec = eval_electric_field_jnp(field_spec, t_au)
-        has_e = jnp.max(jnp.abs(e_vec)) >= 1.0e-16
-        dip_cur = _dipole_debye_td(p_pack, dip_packed, u_nuc, dip_factor, fusable_small)
-        e_field = jnp.where(has_e, -jnp.sum(e_vec * dip_cur) / DEBYE_LIO + solv_shift, 0.0)
-        e1_m = e_field + jnp.sum(p_pack * h_tot)
-    else:
-        e1_m = jnp.sum(p_pack * h_tot)
+        step_offset = 1 if fock_restart else 180
+        t_au = (istep - step_offset).astype(jnp.float64) * tdstep
+        t_fs = t_au * FS_PER_AU
+        dt_m = jnp.asarray(tdstep, dtype=jnp.float64)
 
-    use_expm = nbch <= 16
-    if open_shell:
-        f3_ab = jnp.stack([1.75 * f1b_a - 0.75 * f1a_a, 1.75 * f1b_b - 0.75 * f1a_b], axis=0)
-        r_ab = jnp.stack([rho_a_on, rho_b_on], axis=0)
-        if use_expm:
-            rho4_ab = magnus_expm_cossin(f3_ab, r_ab, 0.5 * dt_m, 8, n_sq_pred, fusable_mm=fusable_small)
+        if has_fields:
+            e_vec = eval_electric_field_jnp(field_spec, t_au)
+            has_e = jnp.max(jnp.abs(e_vec)) >= 1.0e-16
+            dip_cur = _dipole_debye_td(p_pack, dip_packed, u_nuc, dip_factor, fusable_small)
+            e_field = jnp.where(has_e, -jnp.sum(e_vec * dip_cur) / DEBYE_LIO + solv_shift, 0.0)
+            e1_m = e_field + jnp.sum(p_pack * h_tot)
         else:
-            rho4_ab = magnus_bch_real_split_batched(f3_ab, r_ab, nbch_pred, 0.5 * dt_m)
-        p_pred_ab = _mm_td_batched(x_mat, _mm_td_batched(jnp.real(rho4_ab), x_mat.T, fusable_small), fusable_small)
-        pa_pred, pb_pred = p_pred_ab[0], p_pred_ab[1]
-        p_pred_pack = pack_real_density_jnp(pa_pred + pb_pred, iu, ju)
-    else:
-        f3_a = 1.75 * f1b_a - 0.75 * f1a_a
-        if use_expm:
-            rho4_a = magnus_expm_cossin(f3_a, rho_a_on, 0.5 * dt_m, 8, n_sq_pred, fusable_mm=fusable_small)
-        else:
-            rho4_a = magnus_bch_real_split(f3_a, rho_a_on, nbch_pred, 0.5 * dt_m, fusable_mm=fusable_small)
-        pa_pred = _mm_td(x_mat, _mm_td(jnp.real(rho4_a), x_mat.T, fusable_small), fusable_small)
-        pb_pred = rb_real
-        p_pred_pack = pack_real_density_jnp(pa_pred, iu, ju)
+            e1_m = jnp.sum(p_pack * h_tot)
 
-    _, _, _, fmid_a, fmid_b = _build_fock_on_td(
-        p_pred_pack, pa_pred, pb_pred, t_au,
-        open_shell=open_shell, need_exc_td=False, need_energies=False, has_fields=has_fields,
-        fusable_small=fusable_small, m=m,
-        x_mat=x_mat, dip_dense=dip_dense, dip_packed=dip_packed, u_nuc=u_nuc,
-        dip_factor=dip_factor, solv_shift=solv_shift, h_tot=h_tot, c_full=c_full,
-        coulomb=coulomb, iu=iu, ju=ju, field_spec=field_spec,
-        bias_active=bias_active, bias_shaped=bias_shaped, bias_tg=bias_tg, bias_tf=bias_tf,
-        bias_amp0=bias_amp0, bias_v_ao=bias_v_ao, xc_fn=xc_fn_mid,
-    )
-
-    if open_shell:
-        fmid_ab = jnp.stack([fmid_a, fmid_b], axis=0)
-        if use_expm:
-            new_rab_on = magnus_expm_cossin(fmid_ab, r_ab, dt_m, max(8, nbch), n_sq_corr, fusable_mm=fusable_small)
+        use_expm = nbch <= 16
+        if open_shell:
+            f3_ab = jnp.stack([1.75 * f1b_a - 0.75 * f1a_a, 1.75 * f1b_b - 0.75 * f1a_b], axis=0)
+            r_ab = jnp.stack([rho_a_on, rho_b_on], axis=0)
+            if use_expm:
+                rho4_ab = magnus_expm_cossin(f3_ab, r_ab, 0.5 * dt_m, 8, n_sq_pred, fusable_mm=fusable_small)
+            else:
+                rho4_ab = magnus_bch_real_split_batched(f3_ab, r_ab, nbch_pred, 0.5 * dt_m)
+            p_pred_ab = _mm_td_batched(x_mat, _mm_td_batched(jnp.real(rho4_ab), x_mat.T, fusable_small), fusable_small)
+            pa_pred, pb_pred = p_pred_ab[0], p_pred_ab[1]
+            p_pred_pack = pack_real_density_jnp(pa_pred + pb_pred, iu, ju)
         else:
-            new_rab_on = magnus_bch_real_split_batched(fmid_ab, r_ab, nbch, dt_m)
-        next_ra_on, next_rb_on = new_rab_on[0], new_rab_on[1]
-        next_rab_real = _mm_td_batched(x_mat, _mm_td_batched(jnp.real(new_rab_on), x_mat.T, fusable_small), fusable_small)
-        next_ra_real, next_rb_real = next_rab_real[0], next_rab_real[1]
-        next_p_pack = pack_real_density_jnp(next_ra_real + next_rb_real, iu, ju)
-    else:
-        if use_expm:
-            next_ra_on = magnus_expm_cossin(fmid_a, rho_a_on, dt_m, max(8, nbch), n_sq_corr, fusable_mm=fusable_small)
-        else:
-            next_ra_on = magnus_bch_real_split(fmid_a, rho_a_on, nbch, dt_m, fusable_mm=fusable_small)
-        next_rb_on = rho_b_on
-        next_ra_real = _mm_td(x_mat, _mm_td(jnp.real(next_ra_on), x_mat.T, fusable_small), fusable_small)
-        next_rb_real = rb_real
-        next_p_pack = pack_real_density_jnp(next_ra_real, iu, ju)
+            f3_a = 1.75 * f1b_a - 0.75 * f1a_a
+            if use_expm:
+                rho4_a = magnus_expm_cossin(f3_a, rho_a_on, 0.5 * dt_m, 8, n_sq_pred, fusable_mm=fusable_small)
+            else:
+                rho4_a = magnus_bch_real_split(f3_a, rho_a_on, nbch_pred, 0.5 * dt_m, fusable_mm=fusable_small)
+            pa_pred = _mm_td(x_mat, _mm_td(jnp.real(rho4_a), x_mat.T, fusable_small), fusable_small)
+            pb_pred = rb_real
+            p_pred_pack = pack_real_density_jnp(pa_pred, iu, ju)
 
-    dip_after = _dipole_debye_td(next_p_pack, dip_packed, u_nuc, dip_factor, fusable_small)
-    e_tot_s = e1_m + last_e2 + enuc_ens + last_exc
-    raw_new_state = (
-        next_ra_on, next_rb_on,
-        rho_old_a, rho_old_b,
-        next_p_pack, next_ra_real, next_rb_real,
-        f1b_a, fmid_a, f1b_b, fmid_b,
-        last_e2, last_exc,
-    )
-    new_state = jax.tree.map(lambda n, o: jnp.where(valid, n, o), raw_new_state, state)
-    out_row = (istep, t_fs, e_tot_s, e1_m, last_e2, last_exc, dip_after, valid)
-    return new_state, out_row
+        _, _, _, fmid_a, fmid_b = _build_fock_on_td(
+            p_pred_pack, pa_pred, pb_pred, t_au,
+            open_shell=open_shell, need_exc_td=False, need_energies=False, has_fields=has_fields,
+            fusable_small=fusable_small, m=m,
+            x_mat=x_mat, dip_dense=dip_dense, dip_packed=dip_packed, u_nuc=u_nuc,
+            dip_factor=dip_factor, solv_shift=solv_shift, h_tot=h_tot, c_full=c_full,
+            coulomb=coulomb, iu=iu, ju=ju, field_spec=field_spec,
+            bias_active=bias_active, bias_shaped=bias_shaped, bias_tg=bias_tg, bias_tf=bias_tf,
+            bias_amp0=bias_amp0, bias_v_ao=bias_v_ao, xc_fn=xc_fn_mid,
+        )
+
+        if open_shell:
+            fmid_ab = jnp.stack([fmid_a, fmid_b], axis=0)
+            if use_expm:
+                new_rab_on = magnus_expm_cossin(fmid_ab, r_ab, dt_m, max(8, nbch), n_sq_corr, fusable_mm=fusable_small)
+            else:
+                new_rab_on = magnus_bch_real_split_batched(fmid_ab, r_ab, nbch, dt_m)
+            next_ra_on, next_rb_on = new_rab_on[0], new_rab_on[1]
+            next_rab_real = _mm_td_batched(x_mat, _mm_td_batched(jnp.real(new_rab_on), x_mat.T, fusable_small), fusable_small)
+            next_ra_real, next_rb_real = next_rab_real[0], next_rab_real[1]
+            next_p_pack = pack_real_density_jnp(next_ra_real + next_rb_real, iu, ju)
+        else:
+            if use_expm:
+                next_ra_on = magnus_expm_cossin(fmid_a, rho_a_on, dt_m, max(8, nbch), n_sq_corr, fusable_mm=fusable_small)
+            else:
+                next_ra_on = magnus_bch_real_split(fmid_a, rho_a_on, nbch, dt_m, fusable_mm=fusable_small)
+            next_rb_on = rho_b_on
+            next_ra_real = _mm_td(x_mat, _mm_td(jnp.real(next_ra_on), x_mat.T, fusable_small), fusable_small)
+            next_rb_real = rb_real
+            next_p_pack = pack_real_density_jnp(next_ra_real, iu, ju)
+
+        dip_after = _dipole_debye_td(next_p_pack, dip_packed, u_nuc, dip_factor, fusable_small)
+        e_tot_s = e1_m + last_e2 + enuc_ens + last_exc
+        raw_new_state = (
+            next_ra_on, next_rb_on,
+            rho_old_a, rho_old_b,
+            next_p_pack, next_ra_real, next_rb_real,
+            f1b_a, fmid_a, f1b_b, fmid_b,
+            last_e2, last_exc,
+        )
+        new_state = jax.tree.map(lambda n, o: jnp.where(valid, n, o), raw_new_state, st)
+        out_row = (istep, t_fs, e_tot_s, e1_m, last_e2, last_exc, dip_after, valid)
+        return new_state, out_row
+
+    if skip_invalid:
+        def _skip_step(st: tuple[jax.Array, ...]) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+            z0 = jnp.asarray(0.0, dtype=jnp.float64)
+            return st, (istep, z0, z0, z0, z0, z0, jnp.zeros((3,), dtype=jnp.float64), jnp.asarray(False))
+
+        return jax.lax.cond(valid, _do_step, _skip_step, state)
+    return _do_step(state)
 
 
 def _eager_single_xc_fn(
@@ -816,8 +840,11 @@ def run_tddft(
     )
 
     movie_active = movie_writer is not None and movie_writer.movie_nfreq > 0
-    chunk_len = 1 if movie_active else TD_SCAN_CHUNK
     use_eager_single = xc_cache.mode == "eager_single"
+    # Large non-eager systems (e.g., Pallas/sparse XC at M > 64) take 10–150 ms/step,
+    # so use a compact chunk size + jax.lax.cond tail skipping to avoid wasting minutes
+    # executing masked dummy steps while keeping a single cached scan shape.
+    chunk_len = 1 if movie_active else (TD_SCAN_CHUNK if use_eager_single else TD_SCAN_CHUNK_LARGE)
 
     if not use_eager_single:
         def _fallback_xc_fn(ra_real: jax.Array, rb_real: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -843,6 +870,7 @@ def run_tddft(
                     field_spec=field_spec, bias_active=bias_spec.active, bias_shaped=bias_spec.is_shaped,
                     bias_tg=bias_spec.timegrow, bias_tf=bias_spec.timefall, bias_amp0=bias_spec.timeamp0,
                     bias_v_ao=bias_spec.v_bias_ao, xc_fn=_fallback_xc_fn,
+                    skip_invalid=True,
                 ),
                 carry,
                 (isteps, valid_mask),
@@ -863,6 +891,7 @@ def run_tddft(
                     field_spec=field_spec, bias_active=bias_spec.active, bias_shaped=bias_spec.is_shaped,
                     bias_tg=bias_spec.timegrow, bias_tf=bias_spec.timefall, bias_amp0=bias_spec.timeamp0,
                     bias_v_ao=bias_spec.v_bias_ao, xc_fn=_fallback_xc_fn, xc_fn_mid=_fallback_xc_fn,
+                    skip_invalid=True,
                 ),
                 carry,
                 (isteps, valid_mask),
