@@ -14,10 +14,14 @@ from lio_jax.xc import (
     build_onthefly_xc_data,
     build_pallas_sparse_data,
     evaluate_onthefly_xc_closed,
+    evaluate_onthefly_xc_closed_with_residual,
     evaluate_onthefly_xc_forces,
     evaluate_onthefly_xc_open,
+    evaluate_onthefly_xc_open_with_residual,
     evaluate_onthefly_xc_residual_closed,
+    evaluate_onthefly_xc_residual_closed_jit,
     evaluate_onthefly_xc_residual_open,
+    evaluate_onthefly_xc_residual_open_jit,
     evaluate_pallas_xc_closed,
     evaluate_pallas_xc_forces,
     evaluate_pallas_xc_open,
@@ -228,3 +232,88 @@ def test_pbe_ibp_fp32_matches_fp64(open_shell: bool) -> None:
         assert abs(float(e32 - e64)) < 5.0e-6
         assert float(jnp.max(jnp.abs(va32 - va64))) < 5.0e-6
         assert float(jnp.max(jnp.abs(vb32 - vb64))) < 5.0e-6
+
+
+@pytest.mark.skipif(jax.default_backend() != "gpu", reason="Pallas Triton GPU backend required")
+@pytest.mark.parametrize("open_shell", [False, True])
+def test_onthefly_cached_phi4_bf16_and_scf_incremental_jit(open_shell: bool) -> None:
+    """Cached `phi4_bf16` and single-pass SCF incremental residual JIT match exact FP32."""
+    from lio_jax.core.config import LioConfig, SystemGeometry
+    from lio_jax.scf import run_scf
+
+    iz = np.array([8, 1, 1], dtype=np.int32)
+    rqm = np.array([[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0]], dtype=np.float64) * ANG_TO_BOHR
+    cfg = LioConfig(
+        natom=3, nsol=0, charge=1 if open_shell else 0, nunp=1 if open_shell else 0,
+        open_shell=open_shell, igrid=2, igrid2=2, iexch=9,
+        basis_set="6-31G*", fitting_set="DGauss A2 DFT Coulomb Fitting",
+    )
+    geom = SystemGeometry(
+        iz=iz, rqm=rqm, rmm=np.zeros((0, 3)), pc_mm=np.zeros((0,)), geom_center=np.zeros(3),
+    )
+    ao_b, aux_b = load_basis_sets(iz, cfg.basis_set, cfg.fitting_set)
+    scf_res = run_scf(cfg, geom, ao_b, aux_b)
+    groups = build_dft_grid(iz, rqm, ao_b, igrid=0, gpu_float32_becke=True)
+    otf = build_onthefly_xc_data(groups, ao_b, rqm, normalize=True)
+
+    m = ao_b.num_functions
+    p0_a = jnp.asarray(scf_res.rho_a, dtype=jnp.float64)
+    p0_b = jnp.asarray(scf_res.rho_b, dtype=jnp.float64) if open_shell else None
+    assert scf_res.mo_a is not None
+    rng = np.random.default_rng(109)
+    da_np = scf_res.mo_a[:, 1:5] @ rng.normal(0.0, 1.5e-3, (4, m - 5)) @ scf_res.mo_a[:, 5:].T
+    da = jnp.asarray(da_np + da_np.T, dtype=jnp.float64)
+
+    if not open_shell:
+        ibp_c = get_pbe_ibp_fn(False, 0.0, 0.0, 0.0, use_float32=True)
+        e0_w, v0_w, resid_scf = evaluate_onthefly_xc_closed_with_residual(otf, ibp_c, p0_a)
+        assert resid_scf.phi4_bf16 is None
+        e1_ref, v1_ref = evaluate_onthefly_xc_closed(otf, ibp_c, p0_a + da)
+        assert v1_ref is not None
+        dv_ref = v1_ref - v0_w
+
+        # SCF zero-phi4-VRAM incremental BF16 path
+        e1_inc, v1_inc = evaluate_onthefly_xc_residual_closed_jit(
+            otf, ibp_c, resid_scf, p0_a + da, vxc0_a=v0_w, exc0=e0_w, need_energy=True, dot_prec="bf16",
+        )
+        assert float(jnp.linalg.norm((v1_inc - v0_w) - dv_ref) / jnp.linalg.norm(dv_ref)) < 1.5e-2
+        assert abs(float(e1_inc - e1_ref)) < 6.0e-5
+
+        # Cached phi4_bf16 path (active for compact igrid=0) matches on-the-fly BF16 tightly
+        resid_c = prepare_residual_xc_closed(otf, ibp_c, p0_a, cache_phi4_max_mb=192.0)
+        assert resid_c.phi4_bf16 is not None and resid_c.phi4_bf16.dtype == jnp.bfloat16
+        e1_c, v1_c = evaluate_onthefly_xc_residual_closed_jit(
+            otf, ibp_c, resid_c, p0_a + da, vxc0_a=v0_w, exc0=e0_w, need_energy=True, dot_prec="bf16",
+        )
+        assert float(jnp.linalg.norm((v1_c - v0_w) - dv_ref) / jnp.linalg.norm(dv_ref)) < 1.5e-2
+        assert float(jnp.linalg.norm(v1_c - v1_inc) / jnp.linalg.norm(dv_ref)) < 5.0e-3
+        assert abs(float(e1_c - e1_ref)) < 6.0e-5
+    else:
+        assert p0_b is not None and scf_res.mo_b is not None
+        db_np = scf_res.mo_b[:, 1:4] @ rng.normal(0.0, 1.5e-3, (3, m - 4)) @ scf_res.mo_b[:, 4:].T
+        db = jnp.asarray(db_np + db_np.T, dtype=jnp.float64)
+        ibp_o = get_pbe_ibp_fn(True, 0.0, 0.0, 0.0, use_float32=True)
+        e0_w, v0a_w, v0b_w, resid_scf = evaluate_onthefly_xc_open_with_residual(otf, ibp_o, p0_a, p0_b)
+        assert resid_scf.phi4_bf16 is None
+        e1_ref, v1a_ref, v1b_ref = evaluate_onthefly_xc_open(otf, ibp_o, p0_a + da, p0_b + db)
+        assert v1a_ref is not None and v1b_ref is not None
+        dva_ref, dvb_ref = v1a_ref - v0a_w, v1b_ref - v0b_w
+
+        e1_inc, v1a_inc, v1b_inc = evaluate_onthefly_xc_residual_open_jit(
+            otf, ibp_o, resid_scf, p0_a + da, p0_b + db,
+            vxc0_a=v0a_w, vxc0_b=v0b_w, exc0=e0_w, need_energy=True, dot_prec="bf16",
+        )
+        assert float(jnp.linalg.norm((v1a_inc - v0a_w) - dva_ref) / jnp.linalg.norm(dva_ref)) < 1.5e-2
+        assert float(jnp.linalg.norm((v1b_inc - v0b_w) - dvb_ref) / jnp.linalg.norm(dvb_ref)) < 1.5e-2
+        assert abs(float(e1_inc - e1_ref)) < 6.0e-5
+
+        resid_c = prepare_residual_xc_open(otf, ibp_o, p0_a, p0_b, cache_phi4_max_mb=192.0)
+        assert resid_c.phi4_bf16 is not None and resid_c.phi4_bf16.dtype == jnp.bfloat16
+        e1_c, v1a_c, v1b_c = evaluate_onthefly_xc_residual_open_jit(
+            otf, ibp_o, resid_c, p0_a + da, p0_b + db,
+            vxc0_a=v0a_w, vxc0_b=v0b_w, exc0=e0_w, need_energy=True, dot_prec="bf16",
+        )
+        assert float(jnp.linalg.norm((v1a_c - v0a_w) - dva_ref) / jnp.linalg.norm(dva_ref)) < 1.5e-2
+        assert float(jnp.linalg.norm((v1b_c - v0b_w) - dvb_ref) / jnp.linalg.norm(dvb_ref)) < 1.5e-2
+        assert float(jnp.linalg.norm(v1a_c - v1a_inc) / jnp.linalg.norm(dva_ref)) < 5.0e-3
+        assert abs(float(e1_c - e1_ref)) < 6.0e-5

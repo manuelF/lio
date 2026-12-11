@@ -34,10 +34,14 @@ __all__ = [
     "build_onthefly_xc_data",
     "can_use_onthefly_xc",
     "evaluate_onthefly_xc_closed",
+    "evaluate_onthefly_xc_closed_with_residual",
     "evaluate_onthefly_xc_forces",
     "evaluate_onthefly_xc_open",
+    "evaluate_onthefly_xc_open_with_residual",
     "evaluate_onthefly_xc_residual_closed",
+    "evaluate_onthefly_xc_residual_closed_jit",
     "evaluate_onthefly_xc_residual_open",
+    "evaluate_onthefly_xc_residual_open_jit",
     "prepare_residual_xc_closed",
     "prepare_residual_xc_open",
 ]
@@ -110,6 +114,7 @@ class ResidualXCState:
     dp0: jax.Array        # (n_spins, 4, tot_pts_pad) float32
     f4_0: jax.Array       # (n_spins, 4, tot_pts_pad) float32
     exc0_grid: jax.Array  # () float64 reference E_xc evaluated on this grid
+    phi4_bf16: jax.Array | None = None  # optional (4, n_ch, 32, 64) bfloat16 cache for compact grids
 
 
 def can_use_onthefly_xc(groups: list[GridGroup], use_float32: bool) -> bool:
@@ -493,8 +498,11 @@ def _run_eval_phi_32x64(
     cof_flat: jax.Array,
     pwr_flat: jax.Array,
     scl_flat: jax.Array,
+    *,
+    out_bf16: bool = False,
 ) -> jax.Array:
-    """Build transient 1-channel `phi (n_ch, 32, 64)` using zero-spill `32x32` sub-tiles."""
+    """Build transient 1-channel `phi (n_ch, 32, 64)` in `float32` or `bfloat16`."""
+    out_dt = jnp.bfloat16 if out_bf16 else jnp.float32
 
     def kernel(pts_r, cb_r, fo_r, mc_r, ctr_r, exp_r, cof_r, pwr_r, scl_r, phi_o):
         i0_c, i32_c, i64_c = jnp.int32(0), jnp.int32(32), jnp.int32(64)
@@ -511,6 +519,9 @@ def _run_eval_phi_32x64(
             f0 = fo + j * i64_c
             p_lo = _eval_phi_32(px, py, pz, f0, ctr_r, exp_r, cof_r, pwr_r, scl_r, max_prim)
             p_hi = _eval_phi_32(px, py, pz, f0 + i32_c, ctr_r, exp_r, cof_r, pwr_r, scl_r, max_prim)
+            if out_bf16:
+                p_lo = p_lo.astype(jnp.bfloat16)
+                p_hi = p_hi.astype(jnp.bfloat16)
             pltriton.store(phi_o.at[cb + j, pl.dslice(0, 32), pl.dslice(0, 32)], p_lo)
             pltriton.store(phi_o.at[cb + j, pl.dslice(0, 32), pl.dslice(32, 32)], p_hi)
             return None
@@ -519,10 +530,52 @@ def _run_eval_phi_32x64(
 
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((n_ch, 32, 64), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct((n_ch, 32, 64), out_dt),
         grid=(n_blks32,),
         compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
     )(pts_flat, b32_cb, b32_fo, b32_mc64, ctr_flat, exp_flat, cof_flat, pwr_flat, scl_flat)
+
+
+def _run_eval_phi4_bf16_32x64(data: OnTheFlyXCData) -> jax.Array:
+    """Precompute compact `(4, n_ch, 32, 64)` `bfloat16` `[phi, gx, gy, gz]` cache once."""
+    def kernel(pts_r, cb_r, fo_r, mc_r, ctr_r, exp_r, cof_r, pwr_r, scl_r, out_r):
+        i0_c, i1_c, i2_c, i3_c, i32_c, i64_c = (
+            jnp.int32(0), jnp.int32(1), jnp.int32(2), jnp.int32(3), jnp.int32(32), jnp.int32(64),
+        )
+        bid = pl.program_id(0)
+        pt0 = bid * i32_c
+        cb = pltriton.load(cb_r.at[bid])
+        fo = pltriton.load(fo_r.at[bid])
+        mc = pltriton.load(mc_r.at[bid])
+        px = pltriton.load(pts_r.at[pl.dslice(pt0, 32), 0])[:, None]
+        py = pltriton.load(pts_r.at[pl.dslice(pt0, 32), 1])[:, None]
+        pz = pltriton.load(pts_r.at[pl.dslice(pt0, 32), 2])[:, None]
+
+        def body(j, _):
+            f0 = fo + j * i64_c
+            p0, gx0, gy0, gz0 = _eval_phi4_32(px, py, pz, f0, ctr_r, exp_r, cof_r, pwr_r, scl_r, data.max_prim)
+            pltriton.store(out_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)], p0.astype(jnp.bfloat16))
+            pltriton.store(out_r.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)], gx0.astype(jnp.bfloat16))
+            pltriton.store(out_r.at[i2_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)], gy0.astype(jnp.bfloat16))
+            pltriton.store(out_r.at[i3_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)], gz0.astype(jnp.bfloat16))
+            p1, gx1, gy1, gz1 = _eval_phi4_32(px, py, pz, f0 + i32_c, ctr_r, exp_r, cof_r, pwr_r, scl_r, data.max_prim)
+            pltriton.store(out_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)], p1.astype(jnp.bfloat16))
+            pltriton.store(out_r.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)], gx1.astype(jnp.bfloat16))
+            pltriton.store(out_r.at[i2_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)], gy1.astype(jnp.bfloat16))
+            pltriton.store(out_r.at[i3_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)], gz1.astype(jnp.bfloat16))
+            return None
+
+        jax.lax.fori_loop(i0_c, mc, body, None)
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((4, data.n_ch, 32, 64), jnp.bfloat16),
+        grid=(data.n_blks32,),
+        compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
+    )(
+        data.pts_flat, data.b32_cb, data.b32_fo, data.b32_mc64,
+        data.ctr_flat, data.exp_flat, data.cof_flat, data.pwr_flat, data.scl_flat,
+    )
 
 
 def _run_gather_psub_32x64(
@@ -532,28 +585,33 @@ def _run_gather_psub_32x64(
     pt_fj: jax.Array,
     gidx_flat: jax.Array,
     p_pad: jax.Array,
+    *,
+    out_bf16: bool = False,
 ) -> jax.Array:
     """Gather per-group contiguous `P_sub (n_spins, n_ptiles, 32, 64)` once per call."""
     n_spins = 2 if is_open else 1
+    out_dt = jnp.bfloat16 if out_bf16 else jnp.float32
 
     def kernel(fi_r, fj_r, gi_r, p_r, po):
         i0_c, i1_c = jnp.int32(0), jnp.int32(1)
         tid = pl.program_id(0)
         gi = pltriton.load(gi_r.at[pl.dslice(pltriton.load(fi_r.at[tid]), 32)])
         gj = pltriton.load(gi_r.at[pl.dslice(pltriton.load(fj_r.at[tid]), 64)])
+        pa = pltriton.load(p_r.at[i0_c, gi[:, None], gj[None, :]])
         pltriton.store(
             po.at[i0_c, tid, pl.dslice(0, 32), pl.dslice(0, 64)],
-            pltriton.load(p_r.at[i0_c, gi[:, None], gj[None, :]]),
+            pa.astype(jnp.bfloat16) if out_bf16 else pa,
         )
         if is_open:
+            pb = pltriton.load(p_r.at[i1_c, gi[:, None], gj[None, :]])
             pltriton.store(
                 po.at[i1_c, tid, pl.dslice(0, 32), pl.dslice(0, 64)],
-                pltriton.load(p_r.at[i1_c, gi[:, None], gj[None, :]]),
+                pb.astype(jnp.bfloat16) if out_bf16 else pb,
             )
 
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((n_spins, n_ptiles, 32, 64), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct((n_spins, n_ptiles, 32, 64), out_dt),
         grid=(n_ptiles,),
         compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
     )(pt_fi, pt_fj, gidx_flat, p_pad)
@@ -578,6 +636,8 @@ def _run_k1_gemm_64x64(
     # Dual-spin fusion in BF16 keeps 4 TC accumulators register-resident; in FP32, splitting
     # spins on the grid avoids register spills while keeping adjacent tiles hot in L2.
     fuse_spins = is_open and (dot_prec != "highest")
+    out_bf16 = dot_prec == "bf16"
+    out_dt = jnp.bfloat16 if out_bf16 else jnp.float32
 
     def kernel(cb0_r, cb1_r, mc_r, pb_r, j_r, h1_r, ps_r, phi_r, g_in, g_out):
         i0_c, i1_c, i2_c = jnp.int32(0), jnp.int32(1), jnp.int32(2)
@@ -610,8 +670,15 @@ def _run_k1_gemm_64x64(
 
             z = jnp.zeros((32, 64), dtype=jnp.float32)
             a0, a1 = jax.lax.fori_loop(i0_c, mc, body_s, (z, z))
-            pltriton.store(g_out.at[spin, cb0 + j64, pl.dslice(0, 32), pl.dslice(0, 64)], a0)
-            pltriton.store(g_out.at[spin, cb1 + j64, pl.dslice(0, 32), pl.dslice(0, 64)], a1, mask=has1 > i0_c)
+            pltriton.store(
+                g_out.at[spin, cb0 + j64, pl.dslice(0, 32), pl.dslice(0, 64)],
+                a0.astype(jnp.bfloat16) if out_bf16 else a0,
+            )
+            pltriton.store(
+                g_out.at[spin, cb1 + j64, pl.dslice(0, 32), pl.dslice(0, 64)],
+                a1.astype(jnp.bfloat16) if out_bf16 else a1,
+                mask=has1 > i0_c,
+            )
         else:
             def body_d(l_idx, accs):
                 aa0, aa1, ab0, ab1 = accs
@@ -637,17 +704,17 @@ def _run_k1_gemm_64x64(
 
             z = jnp.zeros((32, 64), dtype=jnp.float32)
             aa0, aa1, ab0, ab1 = jax.lax.fori_loop(i0_c, mc, body_d, (z, z, z, z))
-            pltriton.store(g_out.at[i0_c, cb0 + j64, pl.dslice(0, 32), pl.dslice(0, 64)], aa0)
-            pltriton.store(g_out.at[i1_c, cb0 + j64, pl.dslice(0, 32), pl.dslice(0, 64)], ab0)
+            pltriton.store(g_out.at[i0_c, cb0 + j64, pl.dslice(0, 32), pl.dslice(0, 64)], aa0.astype(jnp.bfloat16) if out_bf16 else aa0)
+            pltriton.store(g_out.at[i1_c, cb0 + j64, pl.dslice(0, 32), pl.dslice(0, 64)], ab0.astype(jnp.bfloat16) if out_bf16 else ab0)
             m1 = has1 > i0_c
-            pltriton.store(g_out.at[i0_c, cb1 + j64, pl.dslice(0, 32), pl.dslice(0, 64)], aa1, mask=m1)
-            pltriton.store(g_out.at[i1_c, cb1 + j64, pl.dslice(0, 32), pl.dslice(0, 64)], ab1, mask=m1)
+            pltriton.store(g_out.at[i0_c, cb1 + j64, pl.dslice(0, 32), pl.dslice(0, 64)], aa1.astype(jnp.bfloat16) if out_bf16 else aa1, mask=m1)
+            pltriton.store(g_out.at[i1_c, cb1 + j64, pl.dslice(0, 32), pl.dslice(0, 64)], ab1.astype(jnp.bfloat16) if out_bf16 else ab1, mask=m1)
 
     grid: tuple[int, ...] = (n_k1,) if (fuse_spins or not is_open) else (n_k1, 2)
-    g_init = jnp.empty((n_spins, n_ch, 32, 64), dtype=jnp.float32)
+    g_init = jnp.empty((n_spins, n_ch, 32, 64), dtype=out_dt)
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((n_spins, n_ch, 32, 64), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct((n_spins, n_ch, 32, 64), out_dt),
         grid=grid,
         input_output_aliases={8: 0},
         compiler_params=pltriton.CompilerParams(num_warps=8, num_stages=3),
@@ -689,13 +756,13 @@ def _run_k1_reduce_32(
                 d0, d1, d2, d3 = accs
                 f0 = fo + j * i64_c
                 p0, gx0, gy0, gz0 = _eval_phi4_32(px, py, pz, f0, ctr_r, exp_r, cof_r, pwr_r, scl_r, max_prim)
-                g0 = pltriton.load(g_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)])
+                g0 = pltriton.load(g_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)]).astype(jnp.float32)
                 d0 = d0 + jnp.sum(p0 * g0, axis=1)
                 d1 = d1 + jnp.sum(gx0 * g0, axis=1)
                 d2 = d2 + jnp.sum(gy0 * g0, axis=1)
                 d3 = d3 + jnp.sum(gz0 * g0, axis=1)
                 p1, gx1, gy1, gz1 = _eval_phi4_32(px, py, pz, f0 + i32_c, ctr_r, exp_r, cof_r, pwr_r, scl_r, max_prim)
-                g1 = pltriton.load(g_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)])
+                g1 = pltriton.load(g_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)]).astype(jnp.float32)
                 return (
                     d0 + jnp.sum(p1 * g1, axis=1),
                     d1 + jnp.sum(gx1 * g1, axis=1),
@@ -714,8 +781,8 @@ def _run_k1_reduce_32(
                 da0, da1, da2, da3, db0, db1, db2, db3 = accs
                 f0 = fo + j * i64_c
                 p0, gx0, gy0, gz0 = _eval_phi4_32(px, py, pz, f0, ctr_r, exp_r, cof_r, pwr_r, scl_r, max_prim)
-                ga0 = pltriton.load(g_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)])
-                gb0 = pltriton.load(g_r.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)])
+                ga0 = pltriton.load(g_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)]).astype(jnp.float32)
+                gb0 = pltriton.load(g_r.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)]).astype(jnp.float32)
                 da0 = da0 + jnp.sum(p0 * ga0, axis=1)
                 da1 = da1 + jnp.sum(gx0 * ga0, axis=1)
                 da2 = da2 + jnp.sum(gy0 * ga0, axis=1)
@@ -726,8 +793,8 @@ def _run_k1_reduce_32(
                 db3 = db3 + jnp.sum(gz0 * gb0, axis=1)
 
                 p1, gx1, gy1, gz1 = _eval_phi4_32(px, py, pz, f0 + i32_c, ctr_r, exp_r, cof_r, pwr_r, scl_r, max_prim)
-                ga1 = pltriton.load(g_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)])
-                gb1 = pltriton.load(g_r.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)])
+                ga1 = pltriton.load(g_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)]).astype(jnp.float32)
+                gb1 = pltriton.load(g_r.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)]).astype(jnp.float32)
                 return (
                     da0 + jnp.sum(p1 * ga1, axis=1),
                     da1 + jnp.sum(gx1 * ga1, axis=1),
@@ -760,6 +827,134 @@ def _run_k1_reduce_32(
     )(pts_flat, b32_cb, b32_fo, b32_mc64, ctr_flat, exp_flat, cof_flat, pwr_flat, scl_flat, g_32x64)
 
 
+def _run_k1_reduce_cached_phi4_32(
+    is_open: bool,
+    tot_pts_pad: int,
+    n_blks32: int,
+    b32_cb: jax.Array,
+    b32_mc64: jax.Array,
+    phi4_bf16: jax.Array,
+    g_32x64: jax.Array,
+) -> jax.Array:
+    """Dual-spin `(phi, grad_phi) . G -> (n_spins, 4, P)` reading cached `bfloat16` `phi4`."""
+    n_spins = 2 if is_open else 1
+
+    def kernel(cb_r, mc_r, p4_r, g_r, dp_o):
+        i0_c, i1_c, i2_c, i3_c, i32_c = jnp.int32(0), jnp.int32(1), jnp.int32(2), jnp.int32(3), jnp.int32(32)
+        bid = pl.program_id(0)
+        pt0 = bid * i32_c
+        cb = pltriton.load(cb_r.at[bid])
+        mc = pltriton.load(mc_r.at[bid])
+        if not is_open:
+            def body_c(j, accs):
+                d0, d1, d2, d3 = accs
+                g = pltriton.load(g_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                p = pltriton.load(p4_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                gx = pltriton.load(p4_r.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                gy = pltriton.load(p4_r.at[i2_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                gz = pltriton.load(p4_r.at[i3_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                return (
+                    d0 + jnp.sum(p * g, axis=1),
+                    d1 + jnp.sum(gx * g, axis=1),
+                    d2 + jnp.sum(gy * g, axis=1),
+                    d3 + jnp.sum(gz * g, axis=1),
+                )
+
+            z = jnp.zeros((32,), dtype=jnp.float32)
+            d0, d1, d2, d3 = jax.lax.fori_loop(i0_c, mc, body_c, (z, z, z, z))
+            pltriton.store(dp_o.at[i0_c, i0_c, pl.dslice(pt0, 32)], d0)
+            pltriton.store(dp_o.at[i0_c, i1_c, pl.dslice(pt0, 32)], d1)
+            pltriton.store(dp_o.at[i0_c, i2_c, pl.dslice(pt0, 32)], d2)
+            pltriton.store(dp_o.at[i0_c, i3_c, pl.dslice(pt0, 32)], d3)
+        else:
+            def body_o(j, accs):
+                da0, da1, da2, da3, db0, db1, db2, db3 = accs
+                ga = pltriton.load(g_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                gb = pltriton.load(g_r.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                p = pltriton.load(p4_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                gx = pltriton.load(p4_r.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                gy = pltriton.load(p4_r.at[i2_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                gz = pltriton.load(p4_r.at[i3_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+                return (
+                    da0 + jnp.sum(p * ga, axis=1),
+                    da1 + jnp.sum(gx * ga, axis=1),
+                    da2 + jnp.sum(gy * ga, axis=1),
+                    da3 + jnp.sum(gz * ga, axis=1),
+                    db0 + jnp.sum(p * gb, axis=1),
+                    db1 + jnp.sum(gx * gb, axis=1),
+                    db2 + jnp.sum(gy * gb, axis=1),
+                    db3 + jnp.sum(gz * gb, axis=1),
+                )
+
+            z = jnp.zeros((32,), dtype=jnp.float32)
+            da0, da1, da2, da3, db0, db1, db2, db3 = jax.lax.fori_loop(i0_c, mc, body_o, (z, z, z, z, z, z, z, z))
+            pltriton.store(dp_o.at[i0_c, i0_c, pl.dslice(pt0, 32)], da0)
+            pltriton.store(dp_o.at[i0_c, i1_c, pl.dslice(pt0, 32)], da1)
+            pltriton.store(dp_o.at[i0_c, i2_c, pl.dslice(pt0, 32)], da2)
+            pltriton.store(dp_o.at[i0_c, i3_c, pl.dslice(pt0, 32)], da3)
+            pltriton.store(dp_o.at[i1_c, i0_c, pl.dslice(pt0, 32)], db0)
+            pltriton.store(dp_o.at[i1_c, i1_c, pl.dslice(pt0, 32)], db1)
+            pltriton.store(dp_o.at[i1_c, i2_c, pl.dslice(pt0, 32)], db2)
+            pltriton.store(dp_o.at[i1_c, i3_c, pl.dslice(pt0, 32)], db3)
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((n_spins, 4, tot_pts_pad), jnp.float32),
+        grid=(n_blks32,),
+        compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
+    )(b32_cb, b32_mc64, phi4_bf16, g_32x64)
+
+
+def _run_eval_psi_cached_phi4_32x64(
+    is_open: bool,
+    n_blks32: int,
+    n_ch: int,
+    b32_cb: jax.Array,
+    b32_mc64: jax.Array,
+    phi4_bf16: jax.Array,
+    f4_sp: jax.Array,
+) -> jax.Array:
+    """Dual-spin `Psi = f0*phi + f_g . grad_phi` in `bfloat16` from cached `phi4_bf16`."""
+    n_spins = 2 if is_open else 1
+
+    def kernel(cb_r, mc_r, p4_r, f4_r, psi_o):
+        i0_c, i1_c, i2_c, i3_c, i32_c = jnp.int32(0), jnp.int32(1), jnp.int32(2), jnp.int32(3), jnp.int32(32)
+        bid = pl.program_id(0)
+        pt0 = bid * i32_c
+        cb = pltriton.load(cb_r.at[bid])
+        mc = pltriton.load(mc_r.at[bid])
+        f0a = pltriton.load(f4_r.at[i0_c, i0_c, pl.dslice(pt0, 32)])[:, None]
+        fxa = pltriton.load(f4_r.at[i0_c, i1_c, pl.dslice(pt0, 32)])[:, None]
+        fya = pltriton.load(f4_r.at[i0_c, i2_c, pl.dslice(pt0, 32)])[:, None]
+        fza = pltriton.load(f4_r.at[i0_c, i3_c, pl.dslice(pt0, 32)])[:, None]
+        if is_open:
+            f0b = pltriton.load(f4_r.at[i1_c, i0_c, pl.dslice(pt0, 32)])[:, None]
+            fxb = pltriton.load(f4_r.at[i1_c, i1_c, pl.dslice(pt0, 32)])[:, None]
+            fyb = pltriton.load(f4_r.at[i1_c, i2_c, pl.dslice(pt0, 32)])[:, None]
+            fzb = pltriton.load(f4_r.at[i1_c, i3_c, pl.dslice(pt0, 32)])[:, None]
+
+        def body(j, _):
+            p = pltriton.load(p4_r.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+            gx = pltriton.load(p4_r.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+            gy = pltriton.load(p4_r.at[i2_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+            gz = pltriton.load(p4_r.at[i3_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)]).astype(jnp.float32)
+            pa = (f0a * p + fxa * gx + fya * gy + fza * gz).astype(jnp.bfloat16)
+            pltriton.store(psi_o.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)], pa)
+            if is_open:
+                pb = (f0b * p + fxb * gx + fyb * gy + fzb * gz).astype(jnp.bfloat16)
+                pltriton.store(psi_o.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 64)], pb)
+            return None
+
+        jax.lax.fori_loop(i0_c, mc, body, None)
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((n_spins, n_ch, 32, 64), jnp.bfloat16),
+        grid=(n_blks32,),
+        compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
+    )(b32_cb, b32_mc64, phi4_bf16, f4_sp)
+
+
 def _run_eval_psi_32x64(
     is_open: bool,
     max_prim: int,
@@ -775,9 +970,12 @@ def _run_eval_psi_32x64(
     pwr_flat: jax.Array,
     scl_flat: jax.Array,
     f4_sp: jax.Array,
+    *,
+    out_bf16: bool = False,
 ) -> jax.Array:
     """Dual-spin fused on-the-fly `Psi = f0*phi + fx*gx + fy*gy + fz*gz` (`(n_spins, n_ch, 32, 64)`)."""
     n_spins = 2 if is_open else 1
+    out_dt = jnp.bfloat16 if out_bf16 else jnp.float32
 
     def kernel(pts_r, cb_r, fo_r, mc_r, ctr_r, exp_r, cof_r, pwr_r, scl_r, f4_r, psi_o):
         i0_c, i1_c, i32_c, i64_c = jnp.int32(0), jnp.int32(1), jnp.int32(32), jnp.int32(64)
@@ -803,20 +1001,24 @@ def _run_eval_psi_32x64(
         def body(j, _):
             f0 = fo + j * i64_c
             p0, gx0, gy0, gz0 = _eval_phi4_32(px, py, pz, f0, ctr_r, exp_r, cof_r, pwr_r, scl_r, max_prim)
-            pltriton.store(psi_o.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)], f0a * p0 + fxa * gx0 + fya * gy0 + fza * gz0)
+            pa0 = f0a * p0 + fxa * gx0 + fya * gy0 + fza * gz0
+            pltriton.store(psi_o.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)], pa0.astype(jnp.bfloat16) if out_bf16 else pa0)
             if is_open:
-                pltriton.store(psi_o.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)], f0b * p0 + fxb * gx0 + fyb * gy0 + fzb * gz0)
+                pb0 = f0b * p0 + fxb * gx0 + fyb * gy0 + fzb * gz0
+                pltriton.store(psi_o.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(0, 32)], pb0.astype(jnp.bfloat16) if out_bf16 else pb0)
             p1, gx1, gy1, gz1 = _eval_phi4_32(px, py, pz, f0 + i32_c, ctr_r, exp_r, cof_r, pwr_r, scl_r, max_prim)
-            pltriton.store(psi_o.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)], f0a * p1 + fxa * gx1 + fya * gy1 + fza * gz1)
+            pa1 = f0a * p1 + fxa * gx1 + fya * gy1 + fza * gz1
+            pltriton.store(psi_o.at[i0_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)], pa1.astype(jnp.bfloat16) if out_bf16 else pa1)
             if is_open:
-                pltriton.store(psi_o.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)], f0b * p1 + fxb * gx1 + fyb * gy1 + fzb * gz1)
+                pb1 = f0b * p1 + fxb * gx1 + fyb * gy1 + fzb * gz1
+                pltriton.store(psi_o.at[i1_c, cb + j, pl.dslice(0, 32), pl.dslice(32, 32)], pb1.astype(jnp.bfloat16) if out_bf16 else pb1)
             return None
 
         jax.lax.fori_loop(i0_c, mc, body, None)
 
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((n_spins, n_ch, 32, 64), jnp.float32),
+        out_shape=jax.ShapeDtypeStruct((n_spins, n_ch, 32, 64), out_dt),
         grid=(n_blks32,),
         compiler_params=pltriton.CompilerParams(num_warps=4, num_stages=2),
     )(pts_flat, b32_cb, b32_fo, b32_mc64, ctr_flat, exp_flat, cof_flat, pwr_flat, scl_flat, f4_sp)
@@ -1003,25 +1205,39 @@ def _eval_k1_dp(
     is_open: bool,
     p_pad: jax.Array,
     dot_prec: str,
+    *,
+    phi4_bf16: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Compute transient `phi (n_ch, 32, 64)` and density/gradient moments `dp (n_spins, 4, P)`."""
-    phi = _run_eval_phi_32x64(
-        data.max_prim, data.n_blks32, data.n_ch,
-        data.pts_flat, data.b32_cb, data.b32_fo, data.b32_mc64,
-        data.ctr_flat, data.exp_flat, data.cof_flat, data.pwr_flat, data.scl_flat,
+    use_bf16_buf = dot_prec == "bf16"
+    if use_bf16_buf and (phi4_bf16 is not None):
+        phi = phi4_bf16[0]
+    else:
+        phi = _run_eval_phi_32x64(
+            data.max_prim, data.n_blks32, data.n_ch,
+            data.pts_flat, data.b32_cb, data.b32_fo, data.b32_mc64,
+            data.ctr_flat, data.exp_flat, data.cof_flat, data.pwr_flat, data.scl_flat,
+            out_bf16=use_bf16_buf,
+        )
+    psub = _run_gather_psub_32x64(
+        is_open, data.n_ptiles, data.pt_fi, data.pt_fj, data.gidx_flat, p_pad, out_bf16=use_bf16_buf,
     )
-    psub = _run_gather_psub_32x64(is_open, data.n_ptiles, data.pt_fi, data.pt_fj, data.gidx_flat, p_pad)
     g_mat = _run_k1_gemm_64x64(
         is_open, data.n_k1,
         data.k1_cb0, data.k1_cb1, data.k1_mc, data.k1_pbase, data.k1_j, data.k1_has1,
         psub, phi, dot_prec=dot_prec,
     )
-    dp = _run_k1_reduce_32(
-        is_open, data.max_prim, data.tot_pts_pad, data.n_blks32,
-        data.pts_flat, data.b32_cb, data.b32_fo, data.b32_mc64,
-        data.ctr_flat, data.exp_flat, data.cof_flat, data.pwr_flat, data.scl_flat,
-        g_mat,
-    )
+    if use_bf16_buf and (phi4_bf16 is not None):
+        dp = _run_k1_reduce_cached_phi4_32(
+            is_open, data.tot_pts_pad, data.n_blks32, data.b32_cb, data.b32_mc64, phi4_bf16, g_mat,
+        )
+    else:
+        dp = _run_k1_reduce_32(
+            is_open, data.max_prim, data.tot_pts_pad, data.n_blks32,
+            data.pts_flat, data.b32_cb, data.b32_fo, data.b32_mc64,
+            data.ctr_flat, data.exp_flat, data.cof_flat, data.pwr_flat, data.scl_flat,
+            g_mat,
+        )
     return phi, dp
 
 
@@ -1031,14 +1247,22 @@ def _eval_k2_vxc(
     phi: jax.Array,
     f4_sp: jax.Array,
     dot_prec: str,
+    *,
+    phi4_bf16: jax.Array | None = None,
 ) -> jax.Array:
-    """Build transient `psi` on the fly and assemble symmetric `V_xc (n_spins, M, M)`."""
-    psi = _run_eval_psi_32x64(
-        is_open, data.max_prim, data.n_blks32, data.n_ch,
-        data.pts_flat, data.b32_cb, data.b32_fo, data.b32_mc64,
-        data.ctr_flat, data.exp_flat, data.cof_flat, data.pwr_flat, data.scl_flat,
-        f4_sp,
-    )
+    """Build transient `psi` and assemble symmetric `V_xc (n_spins, M, M)`."""
+    use_bf16_buf = dot_prec == "bf16"
+    if use_bf16_buf and (phi4_bf16 is not None):
+        psi = _run_eval_psi_cached_phi4_32x64(
+            is_open, data.n_blks32, data.n_ch, data.b32_cb, data.b32_mc64, phi4_bf16, f4_sp,
+        )
+    else:
+        psi = _run_eval_psi_32x64(
+            is_open, data.max_prim, data.n_blks32, data.n_ch,
+            data.pts_flat, data.b32_cb, data.b32_fo, data.b32_mc64,
+            data.ctr_flat, data.exp_flat, data.cof_flat, data.pwr_flat, data.scl_flat,
+            f4_sp, out_bf16=use_bf16_buf,
+        )
     return _run_k2_fock_64x64x32(
         is_open, data.m, data.n_t64, phi, psi, data.gidx_flat,
         data.t_cb, data.t_ns, data.t_nm, data.t_ti, data.t_tj, data.t_fi, data.t_fj,
@@ -1208,16 +1432,27 @@ def evaluate_onthefly_xc_open(
     )
 
 
+def _maybe_cache_phi4_bf16(data: OnTheFlyXCData, cache_phi4_max_mb: float) -> jax.Array | None:
+    """Cache compact `(4, n_ch, 32, 64)` `bfloat16` basis values when within VRAM budget."""
+    phi4_bytes = data.n_ch * 32 * 64 * 4 * 2
+    if cache_phi4_max_mb > 0.0 and phi4_bytes <= int(cache_phi4_max_mb * 1.0e6):
+        return _run_eval_phi4_bf16_32x64(data)
+    return None
+
+
 def prepare_residual_xc_closed(
     data: OnTheFlyXCData,
     ibp_fn: _IBPClosedFn,
     p0_a: jax.Array,
+    *,
+    cache_phi4_max_mb: float = 192.0,
 ) -> ResidualXCState:
     """Precompute exact-FP32 `(dp0, f4_0, exc0_grid)` at `p0_a` for residual/dual-grid XC."""
     p0_64 = jnp.asarray(p0_a, dtype=jnp.float64)
     _, dp0 = _eval_k1_dp(data, False, _pad_density(data.m, p0_64, None), "highest")
     e0, f4_0 = _ibp_f4_closed(ibp_fn, data.w_flat, dp0, True)
-    return ResidualXCState(p0_a=p0_64, p0_b=None, dp0=dp0, f4_0=f4_0, exc0_grid=e0)
+    phi4_bf16 = _maybe_cache_phi4_bf16(data, cache_phi4_max_mb)
+    return ResidualXCState(p0_a=p0_64, p0_b=None, dp0=dp0, f4_0=f4_0, exc0_grid=e0, phi4_bf16=phi4_bf16)
 
 
 def prepare_residual_xc_open(
@@ -1225,13 +1460,16 @@ def prepare_residual_xc_open(
     ibp_fn: _IBPOpenFn,
     p0_a: jax.Array,
     p0_b: jax.Array,
+    *,
+    cache_phi4_max_mb: float = 192.0,
 ) -> ResidualXCState:
     """Precompute exact-FP32 `(dp0, f4_0, exc0_grid)` at `(p0_a, p0_b)` for residual/dual-grid XC."""
     pa_64 = jnp.asarray(p0_a, dtype=jnp.float64)
     pb_64 = jnp.asarray(p0_b, dtype=jnp.float64)
     _, dp0 = _eval_k1_dp(data, True, _pad_density(data.m, pa_64, pb_64), "highest")
     e0, f4_0 = _ibp_f4_open(ibp_fn, data.w_flat, dp0, True)
-    return ResidualXCState(p0_a=pa_64, p0_b=pb_64, dp0=dp0, f4_0=f4_0, exc0_grid=e0)
+    phi4_bf16 = _maybe_cache_phi4_bf16(data, cache_phi4_max_mb)
+    return ResidualXCState(p0_a=pa_64, p0_b=pb_64, dp0=dp0, f4_0=f4_0, exc0_grid=e0, phi4_bf16=phi4_bf16)
 
 
 def evaluate_onthefly_xc_residual_closed(
@@ -1250,9 +1488,15 @@ def evaluate_onthefly_xc_residual_closed(
     Safe to call directly inside `jax.lax.scan` / `jax.jit` (no nested JIT barriers).
     """
     dp_a = rho_a - resid.p0_a
-    phi, ddp = _eval_k1_dp(data, False, _pad_density(data.m, dp_a, None), dot_prec)
+    s_p = jnp.maximum(jnp.max(jnp.abs(dp_a)), jnp.float64(1.0e-30))
+    phi, ddp_s = _eval_k1_dp(
+        data, False, _pad_density(data.m, dp_a / s_p, None), dot_prec, phi4_bf16=resid.phi4_bf16,
+    )
+    ddp = ddp_s * s_p.astype(jnp.float32)
     e_cur, f4_cur = _ibp_f4_closed(ibp_fn, data.w_flat, resid.dp0 + ddp, need_energy)
-    dv = _eval_k2_vxc(data, False, phi, f4_cur - resid.f4_0, dot_prec)[0]
+    df4 = f4_cur - resid.f4_0
+    s_f = jnp.maximum(jnp.max(jnp.abs(df4)), jnp.float32(1.0e-30))
+    dv = _eval_k2_vxc(data, False, phi, df4 / s_f, dot_prec, phi4_bf16=resid.phi4_bf16)[0] * s_f.astype(jnp.float64)
     e_out = (exc0 + (e_cur - resid.exc0_grid)) if need_energy else jnp.asarray(0.0, dtype=jnp.float64)
     return e_out, vxc0_a + dv
 
@@ -1274,11 +1518,203 @@ def evaluate_onthefly_xc_residual_open(
     assert resid.p0_b is not None
     dp_a = rho_a - resid.p0_a
     dp_b = rho_b - resid.p0_b
-    phi, ddp = _eval_k1_dp(data, True, _pad_density(data.m, dp_a, dp_b), dot_prec)
+    s_p = jnp.maximum(jnp.maximum(jnp.max(jnp.abs(dp_a)), jnp.max(jnp.abs(dp_b))), jnp.float64(1.0e-30))
+    phi, ddp_s = _eval_k1_dp(
+        data, True, _pad_density(data.m, dp_a / s_p, dp_b / s_p), dot_prec, phi4_bf16=resid.phi4_bf16,
+    )
+    ddp = ddp_s * s_p.astype(jnp.float32)
     e_cur, f4_cur = _ibp_f4_open(ibp_fn, data.w_flat, resid.dp0 + ddp, need_energy)
-    dv = _eval_k2_vxc(data, True, phi, f4_cur - resid.f4_0, dot_prec)
+    df4 = f4_cur - resid.f4_0
+    s_f = jnp.maximum(jnp.max(jnp.abs(df4)), jnp.float32(1.0e-30))
+    dv = _eval_k2_vxc(data, True, phi, df4 / s_f, dot_prec, phi4_bf16=resid.phi4_bf16) * s_f.astype(jnp.float64)
     e_out = (exc0 + (e_cur - resid.exc0_grid)) if need_energy else jnp.asarray(0.0, dtype=jnp.float64)
     return e_out, vxc0_a + dv[0], vxc0_b + dv[1]
+
+
+@partial(jax.jit, static_argnames=("ibp_fn", "dot_prec", "m", "max_prim", "tot_pts_pad", "n_blks32", "n_ch", "n_ptiles", "n_k1", "n_t64"))
+def _eval_closed_with_resid_jit(
+    ibp_fn: _IBPClosedFn,
+    dot_prec: str,
+    m: int, max_prim: int, tot_pts_pad: int, n_blks32: int, n_ch: int, n_ptiles: int, n_k1: int, n_t64: int,
+    pts_flat: jax.Array, w_flat: jax.Array, gidx_flat: jax.Array,
+    ctr_flat: jax.Array, exp_flat: jax.Array, cof_flat: jax.Array, pwr_flat: jax.Array, scl_flat: jax.Array,
+    b32_cb: jax.Array, b32_fo: jax.Array, b32_mc64: jax.Array,
+    pt_fi: jax.Array, pt_fj: jax.Array,
+    k1_cb0: jax.Array, k1_cb1: jax.Array, k1_mc: jax.Array, k1_pbase: jax.Array, k1_j: jax.Array, k1_has1: jax.Array,
+    t_cb: jax.Array, t_ns: jax.Array, t_nm: jax.Array, t_ti: jax.Array, t_tj: jax.Array, t_fi: jax.Array, t_fj: jax.Array,
+    rho_a: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    data = OnTheFlyXCData(
+        m, max_prim, tot_pts_pad, n_blks32, n_ch, n_ptiles, n_k1, n_t64,
+        pts_flat, w_flat, gidx_flat, ctr_flat, exp_flat, cof_flat, pwr_flat, scl_flat,
+        b32_cb, b32_fo, b32_mc64, pt_fi, pt_fj,
+        k1_cb0, k1_cb1, k1_mc, k1_pbase, k1_j, k1_has1,
+        t_cb, t_ns, t_nm, t_ti, t_tj, t_fi, t_fj,
+    )
+    phi, dp = _eval_k1_dp(data, False, _pad_density(m, rho_a, None), dot_prec)
+    e_tot, f4_sp = _ibp_f4_closed(ibp_fn, w_flat, dp, True)
+    v_a = _eval_k2_vxc(data, False, phi, f4_sp, dot_prec)[0]
+    return e_tot, v_a, dp, f4_sp
+
+
+@partial(jax.jit, static_argnames=("ibp_fn", "dot_prec", "m", "max_prim", "tot_pts_pad", "n_blks32", "n_ch", "n_ptiles", "n_k1", "n_t64"))
+def _eval_open_with_resid_jit(
+    ibp_fn: _IBPOpenFn,
+    dot_prec: str,
+    m: int, max_prim: int, tot_pts_pad: int, n_blks32: int, n_ch: int, n_ptiles: int, n_k1: int, n_t64: int,
+    pts_flat: jax.Array, w_flat: jax.Array, gidx_flat: jax.Array,
+    ctr_flat: jax.Array, exp_flat: jax.Array, cof_flat: jax.Array, pwr_flat: jax.Array, scl_flat: jax.Array,
+    b32_cb: jax.Array, b32_fo: jax.Array, b32_mc64: jax.Array,
+    pt_fi: jax.Array, pt_fj: jax.Array,
+    k1_cb0: jax.Array, k1_cb1: jax.Array, k1_mc: jax.Array, k1_pbase: jax.Array, k1_j: jax.Array, k1_has1: jax.Array,
+    t_cb: jax.Array, t_ns: jax.Array, t_nm: jax.Array, t_ti: jax.Array, t_tj: jax.Array, t_fi: jax.Array, t_fj: jax.Array,
+    rho_a: jax.Array,
+    rho_b: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    data = OnTheFlyXCData(
+        m, max_prim, tot_pts_pad, n_blks32, n_ch, n_ptiles, n_k1, n_t64,
+        pts_flat, w_flat, gidx_flat, ctr_flat, exp_flat, cof_flat, pwr_flat, scl_flat,
+        b32_cb, b32_fo, b32_mc64, pt_fi, pt_fj,
+        k1_cb0, k1_cb1, k1_mc, k1_pbase, k1_j, k1_has1,
+        t_cb, t_ns, t_nm, t_ti, t_tj, t_fi, t_fj,
+    )
+    phi, dp = _eval_k1_dp(data, True, _pad_density(m, rho_a, rho_b), dot_prec)
+    e_tot, f4_sp = _ibp_f4_open(ibp_fn, w_flat, dp, True)
+    v_ab = _eval_k2_vxc(data, True, phi, f4_sp, dot_prec)
+    return e_tot, v_ab[0], v_ab[1], dp, f4_sp
+
+
+@partial(jax.jit, static_argnames=("ibp_fn", "need_energy", "dot_prec", "m", "max_prim", "tot_pts_pad", "n_blks32", "n_ch", "n_ptiles", "n_k1", "n_t64"))
+def _eval_resid_closed_jit(
+    ibp_fn: _IBPClosedFn,
+    need_energy: bool,
+    dot_prec: str,
+    m: int, max_prim: int, tot_pts_pad: int, n_blks32: int, n_ch: int, n_ptiles: int, n_k1: int, n_t64: int,
+    pts_flat: jax.Array, w_flat: jax.Array, gidx_flat: jax.Array,
+    ctr_flat: jax.Array, exp_flat: jax.Array, cof_flat: jax.Array, pwr_flat: jax.Array, scl_flat: jax.Array,
+    b32_cb: jax.Array, b32_fo: jax.Array, b32_mc64: jax.Array,
+    pt_fi: jax.Array, pt_fj: jax.Array,
+    k1_cb0: jax.Array, k1_cb1: jax.Array, k1_mc: jax.Array, k1_pbase: jax.Array, k1_j: jax.Array, k1_has1: jax.Array,
+    t_cb: jax.Array, t_ns: jax.Array, t_nm: jax.Array, t_ti: jax.Array, t_tj: jax.Array, t_fi: jax.Array, t_fj: jax.Array,
+    p0_a: jax.Array, dp0: jax.Array, f4_0: jax.Array, exc0_grid: jax.Array, phi4_bf16: jax.Array | None,
+    rho_a: jax.Array, vxc0_a: jax.Array, exc0: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    data = OnTheFlyXCData(
+        m, max_prim, tot_pts_pad, n_blks32, n_ch, n_ptiles, n_k1, n_t64,
+        pts_flat, w_flat, gidx_flat, ctr_flat, exp_flat, cof_flat, pwr_flat, scl_flat,
+        b32_cb, b32_fo, b32_mc64, pt_fi, pt_fj,
+        k1_cb0, k1_cb1, k1_mc, k1_pbase, k1_j, k1_has1,
+        t_cb, t_ns, t_nm, t_ti, t_tj, t_fi, t_fj,
+    )
+    resid = ResidualXCState(p0_a=p0_a, p0_b=None, dp0=dp0, f4_0=f4_0, exc0_grid=exc0_grid, phi4_bf16=phi4_bf16)
+    return evaluate_onthefly_xc_residual_closed(
+        data, ibp_fn, resid, rho_a, vxc0_a=vxc0_a, exc0=exc0, need_energy=need_energy, dot_prec=dot_prec,
+    )
+
+
+@partial(jax.jit, static_argnames=("ibp_fn", "need_energy", "dot_prec", "m", "max_prim", "tot_pts_pad", "n_blks32", "n_ch", "n_ptiles", "n_k1", "n_t64"))
+def _eval_resid_open_jit(
+    ibp_fn: _IBPOpenFn,
+    need_energy: bool,
+    dot_prec: str,
+    m: int, max_prim: int, tot_pts_pad: int, n_blks32: int, n_ch: int, n_ptiles: int, n_k1: int, n_t64: int,
+    pts_flat: jax.Array, w_flat: jax.Array, gidx_flat: jax.Array,
+    ctr_flat: jax.Array, exp_flat: jax.Array, cof_flat: jax.Array, pwr_flat: jax.Array, scl_flat: jax.Array,
+    b32_cb: jax.Array, b32_fo: jax.Array, b32_mc64: jax.Array,
+    pt_fi: jax.Array, pt_fj: jax.Array,
+    k1_cb0: jax.Array, k1_cb1: jax.Array, k1_mc: jax.Array, k1_pbase: jax.Array, k1_j: jax.Array, k1_has1: jax.Array,
+    t_cb: jax.Array, t_ns: jax.Array, t_nm: jax.Array, t_ti: jax.Array, t_tj: jax.Array, t_fi: jax.Array, t_fj: jax.Array,
+    p0_a: jax.Array, p0_b: jax.Array, dp0: jax.Array, f4_0: jax.Array, exc0_grid: jax.Array, phi4_bf16: jax.Array | None,
+    rho_a: jax.Array, rho_b: jax.Array, vxc0_a: jax.Array, vxc0_b: jax.Array, exc0: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    data = OnTheFlyXCData(
+        m, max_prim, tot_pts_pad, n_blks32, n_ch, n_ptiles, n_k1, n_t64,
+        pts_flat, w_flat, gidx_flat, ctr_flat, exp_flat, cof_flat, pwr_flat, scl_flat,
+        b32_cb, b32_fo, b32_mc64, pt_fi, pt_fj,
+        k1_cb0, k1_cb1, k1_mc, k1_pbase, k1_j, k1_has1,
+        t_cb, t_ns, t_nm, t_ti, t_tj, t_fi, t_fj,
+    )
+    resid = ResidualXCState(p0_a=p0_a, p0_b=p0_b, dp0=dp0, f4_0=f4_0, exc0_grid=exc0_grid, phi4_bf16=phi4_bf16)
+    return evaluate_onthefly_xc_residual_open(
+        data, ibp_fn, resid, rho_a, rho_b,
+        vxc0_a=vxc0_a, vxc0_b=vxc0_b, exc0=exc0, need_energy=need_energy, dot_prec=dot_prec,
+    )
+
+
+def evaluate_onthefly_xc_closed_with_residual(
+    data: OnTheFlyXCData,
+    ibp_fn: _IBPClosedFn,
+    rho_a: jax.Array,
+    *,
+    dot_prec: str = "highest",
+) -> tuple[jax.Array, jax.Array, ResidualXCState]:
+    """Evaluate closed-shell XC in one pass and capture its exact `ResidualXCState` anchor at zero extra cost."""
+    p0_64 = jnp.asarray(rho_a, dtype=jnp.float64)
+    e_tot, v_a, dp0, f4_0 = _eval_closed_with_resid_jit(
+        ibp_fn, dot_prec, *_unpack_dims(data), *_unpack_arrays(data), p0_64,
+    )
+    resid = ResidualXCState(p0_a=p0_64, p0_b=None, dp0=dp0, f4_0=f4_0, exc0_grid=e_tot, phi4_bf16=None)
+    return e_tot, v_a, resid
+
+
+def evaluate_onthefly_xc_open_with_residual(
+    data: OnTheFlyXCData,
+    ibp_fn: _IBPOpenFn,
+    rho_a: jax.Array,
+    rho_b: jax.Array,
+    *,
+    dot_prec: str = "highest",
+) -> tuple[jax.Array, jax.Array, jax.Array, ResidualXCState]:
+    """Evaluate open-shell XC in one pass and capture its exact `ResidualXCState` anchor at zero extra cost."""
+    pa_64 = jnp.asarray(rho_a, dtype=jnp.float64)
+    pb_64 = jnp.asarray(rho_b, dtype=jnp.float64)
+    e_tot, v_a, v_b, dp0, f4_0 = _eval_open_with_resid_jit(
+        ibp_fn, dot_prec, *_unpack_dims(data), *_unpack_arrays(data), pa_64, pb_64,
+    )
+    resid = ResidualXCState(p0_a=pa_64, p0_b=pb_64, dp0=dp0, f4_0=f4_0, exc0_grid=e_tot, phi4_bf16=None)
+    return e_tot, v_a, v_b, resid
+
+
+def evaluate_onthefly_xc_residual_closed_jit(
+    data: OnTheFlyXCData,
+    ibp_fn: _IBPClosedFn,
+    resid: ResidualXCState,
+    rho_a: jax.Array,
+    *,
+    vxc0_a: jax.Array,
+    exc0: jax.Array,
+    need_energy: bool = True,
+    dot_prec: str = "bf16",
+) -> tuple[jax.Array, jax.Array]:
+    """Single-dispatch JIT wrapper around :func:`evaluate_onthefly_xc_residual_closed` for SCF loops."""
+    return _eval_resid_closed_jit(
+        ibp_fn, need_energy, dot_prec, *_unpack_dims(data), *_unpack_arrays(data),
+        resid.p0_a, resid.dp0, resid.f4_0, resid.exc0_grid, resid.phi4_bf16,
+        jnp.asarray(rho_a, dtype=jnp.float64), vxc0_a, exc0,
+    )
+
+
+def evaluate_onthefly_xc_residual_open_jit(
+    data: OnTheFlyXCData,
+    ibp_fn: _IBPOpenFn,
+    resid: ResidualXCState,
+    rho_a: jax.Array,
+    rho_b: jax.Array,
+    *,
+    vxc0_a: jax.Array,
+    vxc0_b: jax.Array,
+    exc0: jax.Array,
+    need_energy: bool = True,
+    dot_prec: str = "bf16",
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Single-dispatch JIT wrapper around :func:`evaluate_onthefly_xc_residual_open` for SCF loops."""
+    assert resid.p0_b is not None
+    return _eval_resid_open_jit(
+        ibp_fn, need_energy, dot_prec, *_unpack_dims(data), *_unpack_arrays(data),
+        resid.p0_a, resid.p0_b, resid.dp0, resid.f4_0, resid.exc0_grid, resid.phi4_bf16,
+        jnp.asarray(rho_a, dtype=jnp.float64), jnp.asarray(rho_b, dtype=jnp.float64),
+        vxc0_a, vxc0_b, exc0,
+    )
 
 
 @partial(jax.jit, static_argnames=("ibp_closed_fn", "ibp_open_fn", "is_open", "m", "max_prim", "tot_pts_pad", "n_blks32", "n_ch", "n_ptiles", "n_k1", "n_t64"))

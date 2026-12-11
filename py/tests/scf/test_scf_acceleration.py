@@ -102,7 +102,12 @@ def test_gdm_geodesic_unitarity_and_gradient_parity() -> None:
     assert np.max(np.abs(np.asarray(co_pc.T @ f_on_j @ co_pc) - np.diag(np.asarray(eo)))) < 1.0e-12
     assert np.max(np.abs(np.asarray(cv_pc.T @ f_on_j @ cv_pc) - np.diag(np.asarray(ev)))) < 1.0e-12
 
-    # Geodesic unitarity at finite rotation angles
+    # Geodesic unitarity at both moderate (Taylor fast path, ||G||_1 <= 1) and large (eigh fallback, ||G||_1 > 1) angles
+    delta_small = rng.normal(0.0, 0.04, (n_occ, n_virt))
+    co_s, cv_s = gdm_geodesic_rotate_gpu(co_pc, cv_pc, jnp.asarray(delta_small, dtype=jnp.float64))
+    c_all_s = np.concatenate([np.asarray(co_s), np.asarray(cv_s)], axis=1)
+    assert np.max(np.abs(c_all_s.T @ c_all_s - np.eye(m_on))) < 1.0e-13
+
     delta = rng.normal(0.0, 0.4, (n_occ, n_virt))
     co_new, cv_new = gdm_geodesic_rotate_gpu(co_pc, cv_pc, jnp.asarray(delta, dtype=jnp.float64))
     c_all = np.concatenate([np.asarray(co_new), np.asarray(cv_new)], axis=1)
@@ -124,14 +129,15 @@ def test_bomd_extrapolation_and_mcweeny_metric_purification() -> None:
     iz = np.array([8, 1, 1], dtype=np.int32)
     r0 = np.array([[0.0, 0.0, 0.0], [0.76, 0.59, 0.0], [-0.76, 0.59, 0.0]], dtype=np.float64) * ANG_TO_BOHR
     ao_b, aux_b = load_basis_sets(iz, "6-31G*", "DGauss A2 DFT Coulomb Fitting")
-    cfg = LioConfig()
-    cfg.natom = 3; cfg.iexch = 9; cfg.igrid = 1; cfg.igrid2 = 1; cfg.nmax = 60; cfg.told = 1e-6; cfg.timers = 0
+    cfg = LioConfig(natom=3, iexch=9, igrid=1, igrid2=1, nmax=60, told=1e-6, timers=0)
     cfg.reconcile()
 
     # 1. Exact idempotency and Tr(PS) = N_elec after geometry displacement (both AO rho and covariant Q = P S)
     g0 = SystemGeometry(iz=iz, rqm=r0, rmm=np.zeros((0, 3)), pc_mm=np.zeros((0,)), geom_center=np.zeros(3))
     res0 = run_scf(cfg, g0, ao_b, aux_b, prefer_gpu_3c=True)
-    r1 = r0.copy(); r1[1, 0] += 0.03; r1[2, 1] -= 0.02
+    r1 = r0.copy()
+    r1[1, 0] += 0.03
+    r1[2, 1] -= 0.02
     s1, _, _ = compute_one_electron_integrals(ao_b, iz, r1, rmax=16.0, normalize=True)
     x1, y1 = build_orthogonalizer_cpu(s1, use_lowdin=False)
 
@@ -160,7 +166,7 @@ def test_bomd_extrapolation_and_mcweeny_metric_purification() -> None:
         if len(hist) >= 1:
             nu = min(len(hist), 4)
             ws = MD_DENSITY_EXTRAP_WEIGHTS[nu]
-            pred = sum(ws[k] * hist[-1 - k] for k in range(nu))
+            pred = sum((ws[k] * hist[-1 - k] for k in range(nu)), np.zeros_like(hist[-1]))
             irho = (pred, None)
         rw = run_scf(cfg, gf, ao_b, aux_b, init_rho_override=irho, prefer_gpu_3c=True)
         assert rw.converged
@@ -170,3 +176,121 @@ def test_bomd_extrapolation_and_mcweeny_metric_purification() -> None:
         if len(hist) > 4:
             hist.pop(0)
     assert float(np.mean(warm_iters[5:])) <= 0.65 * float(np.mean(cold_iters[5:]))
+
+
+def test_anchored_incremental_fon_diis_and_gdm_parity() -> None:
+    """Anchored FP32 residual `F_on` transform matches exact FP64 DIIS & GDM to < 1e-6 Ha."""
+    from lio_jax.scf.diag import fock_ao_to_on_anchored_f64
+    from lio_jax.scf.diis import (
+        diis_setup_occ_anchored_closed_gpu,
+        diis_setup_occ_anchored_open_gpu,
+        diis_setup_occ_closed_gpu,
+        diis_setup_occ_open_gpu,
+    )
+    from lio_jax.scf.gdm import (
+        gdm_fock_and_grad_anchored_closed_gpu,
+        gdm_fock_and_grad_anchored_open_gpu,
+        gdm_fock_and_grad_closed_gpu,
+        gdm_fock_and_grad_open_gpu,
+    )
+
+    rng = np.random.default_rng(707)
+    m, nco_a, nco_b = 48, 14, 12
+    a_tmp = rng.normal(0.0, 0.3, (m, m))
+    s_mat = a_tmp.T @ a_tmp + 2.0 * np.eye(m)
+    x_np, _ = build_orthogonalizer_cpu(s_mat, use_lowdin=True)
+    q_a, _ = np.linalg.qr(rng.normal(0.0, 1.0, (m, m)))
+    q_b, _ = np.linalg.qr(rng.normal(0.0, 1.0, (m, m)))
+
+    def _sym(scale: float) -> np.ndarray:
+        z = rng.normal(0.0, scale, (m, m))
+        return 0.5 * (z + z.T)
+
+    fa0 = _sym(1.5)
+    fb0 = _sym(1.5)
+    dfa_small = _sym(1.0e-3)
+    dfb_small = _sym(1.0e-3)
+    dfa_big = _sym(0.25)
+
+    x_j = jnp.asarray(x_np, dtype=jnp.float64)
+    fa0_j, fb0_j = jnp.asarray(fa0, dtype=jnp.float64), jnp.asarray(fb0, dtype=jnp.float64)
+    fa1_j, fb1_j = jnp.asarray(fa0 + dfa_small, dtype=jnp.float64), jnp.asarray(fb0 + dfb_small, dtype=jnp.float64)
+    fa_big_j = jnp.asarray(fa0 + dfa_big, dtype=jnp.float64)
+    fon_a0_j = jnp.asarray(0.5 * (x_np.T @ fa0 @ x_np + (x_np.T @ fa0 @ x_np).T), dtype=jnp.float64)
+    fon_b0_j = jnp.asarray(0.5 * (x_np.T @ fb0 @ x_np + (x_np.T @ fb0 @ x_np).T), dtype=jnp.float64)
+
+    # 1. Direct helper: small dF uses fast FP32 (< 1e-6), big dF auto-falls back to exact FP64 (< 1e-13)
+    fon_small, dfm_s = fock_ao_to_on_anchored_f64(fa1_j, x_j, fa0_j, fon_a0_j)
+    fon_ref_s = x_np.T @ (fa0 + dfa_small) @ x_np
+    assert float(jnp.max(jnp.abs(fon_small - fon_ref_s))) < 1.0e-6
+    assert float(dfm_s) < 1.0e-2
+
+    fon_big, dfm_b = fock_ao_to_on_anchored_f64(fa_big_j, x_j, fa0_j, fon_a0_j)
+    fon_ref_b = x_np.T @ (fa0 + dfa_big) @ x_np
+    assert float(jnp.max(jnp.abs(fon_big - fon_ref_b))) < 1.0e-12
+    assert float(dfm_b) > 5.0e-2
+
+    # 2. Closed- & open-shell DIIS parity
+    co_a = jnp.asarray(q_a[:, :nco_a], dtype=jnp.float64)
+    cv_a = jnp.asarray(q_a[:, nco_a:], dtype=jnp.float64)
+    co_b = jnp.asarray(q_b[:, :nco_b], dtype=jnp.float64)
+    cv_b = jnp.asarray(q_b[:, nco_b:], dtype=jnp.float64)
+    z0 = jnp.asarray(0.0, dtype=jnp.float64)
+    occ2 = jnp.asarray(2.0, dtype=jnp.float64)
+    head = jnp.asarray(0, dtype=jnp.int32)
+
+    fr_ref, er_ref, hp_ref = diis_setup_occ_closed_gpu(
+        fa1_j, co_a, occ2, x_j, head,
+        jnp.zeros((4, m, m), dtype=jnp.float64), jnp.zeros((4, m, m), dtype=jnp.float64),
+        z0, z0, z0, use_f32=False,
+    )
+    fr_anc, er_anc, hp_anc = diis_setup_occ_anchored_closed_gpu(
+        fa1_j, co_a, occ2, x_j, fa0_j, fon_a0_j, head,
+        jnp.zeros((4, m, m), dtype=jnp.float64), jnp.zeros((4, m, m), dtype=jnp.float64),
+        z0, z0, z0,
+    )
+    assert float(jnp.max(jnp.abs(fr_anc[0] - fr_ref[0]))) < 1.0e-6
+    assert float(jnp.max(jnp.abs(er_anc[0] - er_ref[0]))) < 1.0e-6
+    assert abs(float(hp_anc[3]) - float(hp_ref[3])) < 1.0e-6
+
+    fra_r, _, frb_r, _, hpo_r = diis_setup_occ_open_gpu(
+        fa1_j, fb1_j, co_a, co_b, x_j, head,
+        jnp.zeros((4, m, m), dtype=jnp.float64), jnp.zeros((4, m, m), dtype=jnp.float64),
+        jnp.zeros((4, m, m), dtype=jnp.float64), jnp.zeros((4, m, m), dtype=jnp.float64),
+        z0, z0, z0, use_f32=False,
+    )
+    fra_a, _, frb_a, _, hpo_a = diis_setup_occ_anchored_open_gpu(
+        fa1_j, fb1_j, co_a, co_b, x_j, fa0_j, fon_a0_j, fb0_j, fon_b0_j, head,
+        jnp.zeros((4, m, m), dtype=jnp.float64), jnp.zeros((4, m, m), dtype=jnp.float64),
+        jnp.zeros((4, m, m), dtype=jnp.float64), jnp.zeros((4, m, m), dtype=jnp.float64),
+        z0, z0, z0,
+    )
+    assert float(jnp.max(jnp.abs(fra_a[0] - fra_r[0]))) < 1.0e-6
+    assert float(jnp.max(jnp.abs(frb_a[0] - frb_r[0]))) < 1.0e-6
+    assert abs(float(hpo_a[3]) - float(hpo_r[3])) < 1.0e-6
+    assert abs(float(hpo_a[5]) - float(hpo_r[5])) < 1.0e-6
+
+    # 3. Closed- & open-shell GDM parity (exact symmetric f_ov + anchored F_on)
+    fon_gr, fov_gr, eo_gr, ev_gr, hpg_r = gdm_fock_and_grad_closed_gpu(
+        fa1_j, co_a, cv_a, x_j, occ2, z0, z0, z0,
+    )
+    fon_ga, fov_ga, eo_ga, ev_ga, hpg_a = gdm_fock_and_grad_anchored_closed_gpu(
+        fa1_j, co_a, cv_a, x_j, fa0_j, fon_a0_j, occ2, z0, z0, z0,
+    )
+    assert float(jnp.max(jnp.abs(fon_ga - fon_gr))) < 1.0e-6
+    assert float(jnp.max(jnp.abs(fov_ga - fov_gr))) < 1.0e-6
+    assert float(jnp.max(jnp.abs(eo_ga - eo_gr))) < 1.0e-6
+    assert float(jnp.max(jnp.abs(ev_ga - ev_gr))) < 1.0e-5
+    assert abs(float(hpg_a[3]) - float(hpg_r[3])) < 1.0e-6
+
+    fa_gr, fova_gr, _, _, fb_gr, fovb_gr, _, _, hpgo_r = gdm_fock_and_grad_open_gpu(
+        fa1_j, fb1_j, co_a, cv_a, co_b, cv_b, x_j, z0, z0, z0,
+    )
+    fa_ga, fova_ga, _, _, fb_ga, fovb_ga, _, _, hpgo_a = gdm_fock_and_grad_anchored_open_gpu(
+        fa1_j, fb1_j, co_a, cv_a, co_b, cv_b, x_j, fa0_j, fon_a0_j, fb0_j, fon_b0_j, z0, z0, z0,
+    )
+    assert float(jnp.max(jnp.abs(fa_ga - fa_gr))) < 1.0e-6
+    assert float(jnp.max(jnp.abs(fb_ga - fb_gr))) < 1.0e-6
+    assert float(jnp.max(jnp.abs(fova_ga - fova_gr))) < 1.0e-6
+    assert float(jnp.max(jnp.abs(fovb_ga - fovb_gr))) < 1.0e-6
+    assert abs(float(hpgo_a[3]) - float(hpgo_r[3])) < 1.0e-6

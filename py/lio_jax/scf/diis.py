@@ -14,6 +14,7 @@ from lio_jax.integrals.coulomb_ri import (
     compute_coulomb_rc,
     solve_g_metric,
 )
+from lio_jax.scf.diag import fock_ao_to_on_anchored_f64
 
 __all__ = [
     "coulomb_e1_e2_endpoints_gpu",
@@ -22,6 +23,7 @@ __all__ = [
     "damp_fock_to_on_open_gpu",
     "diis_commut_ao_host_gpu",
     "diis_commut_ao_impl",
+    "diis_commut_occ_anchored_impl",
     "diis_commut_occ_host_gpu",
     "diis_commut_occ_impl",
     "diis_dots_gpu",
@@ -29,6 +31,8 @@ __all__ = [
     "diis_extrapolate_fock_open_gpu",
     "diis_setup_ao_closed_gpu",
     "diis_setup_ao_open_gpu",
+    "diis_setup_occ_anchored_closed_gpu",
+    "diis_setup_occ_anchored_open_gpu",
     "diis_setup_occ_closed_gpu",
     "diis_setup_occ_open_gpu",
     "parabolic_line_search_11",
@@ -181,6 +185,24 @@ def diis_commut_occ_impl(
     return f_on, comm, jnp.max(jnp.abs(comm)), jnp.sqrt(jnp.sum(comm * comm) / float(m))
 
 
+def diis_commut_occ_anchored_impl(
+    f_ao: jax.Array,
+    c_on_occ: jax.Array,
+    occ_f: jax.Array,
+    x_mat: jax.Array,
+    f_ao_anchor: jax.Array,
+    f_on_anchor: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Late-SCF anchored FP32 `F_on` transform + exact FP64 occupied Pulay commutator."""
+    m = f_ao.shape[0]
+    f_on, df_max = fock_ao_to_on_anchored_f64(f_ao, x_mat, f_ao_anchor, f_on_anchor)
+    fc = tc_matmul_f64(f_on, c_on_occ)
+    fp = occ_f * tc_matmul_f64(fc, c_on_occ.T)
+    comm = fp - fp.T
+    comm = comm.at[jnp.diag_indices(m)].set(0.0)
+    return f_on, comm, jnp.max(jnp.abs(comm)), jnp.sqrt(jnp.sum(comm * comm) / float(m)), df_max
+
+
 def diis_commut_ao_impl(
     f_ao: jax.Array,
     rho_ao: jax.Array,
@@ -272,6 +294,32 @@ def diis_setup_occ_closed_gpu(
     return fock_ring_a, err_ring_a, host_pack
 
 
+@partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a"))
+def diis_setup_occ_anchored_closed_gpu(
+    f_ao_a: jax.Array,
+    c_on_occ_a: jax.Array,
+    occ_f: jax.Array,
+    x_mat: jax.Array,
+    f_ao_anchor_a: jax.Array,
+    f_on_anchor_a: jax.Array,
+    diis_head: jax.Array,
+    fock_ring_a: jax.Array,
+    err_ring_a: jax.Array,
+    e1_j: jax.Array,
+    e2_j: jax.Array,
+    exc_j: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Closed-shell DIIS setup with anchored FP32 residual `F_on` transform and exact FP64 commutator."""
+    f_on_a, comm_a, max_a, avg_a, df_max_a = diis_commut_occ_anchored_impl(
+        f_ao_a, c_on_occ_a, occ_f, x_mat, f_ao_anchor_a, f_on_anchor_a,
+    )
+    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a.astype(fock_ring_a.dtype))
+    err_ring_a = err_ring_a.at[diis_head].set(comm_a.astype(err_ring_a.dtype))
+    all_dots = -diis_dots_gpu(err_ring_a, comm_a)
+    host_pack = jnp.concatenate([jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, df_max_a]), all_dots])
+    return fock_ring_a, err_ring_a, host_pack
+
+
 @partial(jax.jit, static_argnames=("use_f32",), donate_argnames=("fock_ring_a", "err_ring_a"))
 def diis_setup_ao_closed_gpu(
     f_ao_a: jax.Array,
@@ -321,6 +369,47 @@ def diis_setup_occ_open_gpu(
     all_dots = -(diis_dots_gpu(err_ring_a, comm_a) + diis_dots_gpu(err_ring_b, comm_b))
     host_pack = jnp.concatenate([
         jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b]),
+        all_dots,
+    ])
+    return fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack
+
+
+@partial(jax.jit, donate_argnames=("fock_ring_a", "err_ring_a", "fock_ring_b", "err_ring_b"))
+def diis_setup_occ_anchored_open_gpu(
+    f_ao_a: jax.Array,
+    f_ao_b: jax.Array,
+    c_on_occ_a: jax.Array,
+    c_on_occ_b: jax.Array,
+    x_mat: jax.Array,
+    f_ao_anchor_a: jax.Array,
+    f_on_anchor_a: jax.Array,
+    f_ao_anchor_b: jax.Array,
+    f_on_anchor_b: jax.Array,
+    diis_head: jax.Array,
+    fock_ring_a: jax.Array,
+    err_ring_a: jax.Array,
+    fock_ring_b: jax.Array,
+    err_ring_b: jax.Array,
+    e1_j: jax.Array,
+    e2_j: jax.Array,
+    exc_j: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Open-shell DIIS setup with anchored FP32 residual `F_on` transform and exact FP64 commutator."""
+    one = jnp.asarray(1.0, dtype=jnp.float64)
+    f_on_a, comm_a, max_a, avg_a, df_max_a = diis_commut_occ_anchored_impl(
+        f_ao_a, c_on_occ_a, one, x_mat, f_ao_anchor_a, f_on_anchor_a,
+    )
+    f_on_b, comm_b, max_b, avg_b, df_max_b = diis_commut_occ_anchored_impl(
+        f_ao_b, c_on_occ_b, one, x_mat, f_ao_anchor_b, f_on_anchor_b,
+    )
+    fock_ring_a = fock_ring_a.at[diis_head].set(f_on_a.astype(fock_ring_a.dtype))
+    err_ring_a = err_ring_a.at[diis_head].set(comm_a.astype(err_ring_a.dtype))
+    fock_ring_b = fock_ring_b.at[diis_head].set(f_on_b.astype(fock_ring_b.dtype))
+    err_ring_b = err_ring_b.at[diis_head].set(comm_b.astype(err_ring_b.dtype))
+    all_dots = -(diis_dots_gpu(err_ring_a, comm_a) + diis_dots_gpu(err_ring_b, comm_b))
+    df_max_ab = jnp.maximum(df_max_a, df_max_b)
+    host_pack = jnp.concatenate([
+        jnp.stack([e1_j, e2_j, exc_j, max_a, avg_a, max_b, avg_b, df_max_ab]),
         all_dots,
     ])
     return fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack

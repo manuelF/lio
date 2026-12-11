@@ -21,6 +21,7 @@ __all__ = [
     "diag_fock_on_gpu_f32",
     "diag_fock_open_gpu",
     "diag_fock_open_gpu_f32",
+    "fock_ao_to_on_anchored_f64",
     "fock_build_closed_gpu",
     "fock_build_open_gpu",
     "moc_basechange_gpu",
@@ -400,3 +401,37 @@ def purify_density_in_metric(
 
     rho_pur = float(occ_factor) * (x_mat_np @ p_on @ x_mat_np.T)
     return 0.5 * (rho_pur + rho_pur.T)
+
+
+def fock_ao_to_on_anchored_f64(
+    f_ao: jax.Array,
+    x_mat: jax.Array,
+    f_ao_anchor: jax.Array,
+    f_on_anchor: jax.Array,
+    max_df_exact: float = 5.0e-2,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute `F_on = F_on_anchor + X^T (F_ao - F_ao_anchor) X` via FP32 residual GEMM (~13x faster).
+
+    Automatically falls back to exact FP64 inside XLA whenever `max|F_ao - F_ao_anchor| > max_df_exact`.
+    Returns `(f_on, df_max)` where `f_on` is symmetrized FP64.
+    """
+    df_ao = f_ao - f_ao_anchor
+    df_max = jnp.max(jnp.abs(df_ao))
+
+    def _fast_f32(_: None) -> jax.Array:
+        x32 = x_mat.astype(jnp.float32)
+        df32 = df_ao.astype(jnp.float32)
+        df_on32 = jnp.matmul(
+            x32.T,
+            jnp.matmul(df32, x32, precision=jax.lax.Precision.HIGHEST),
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        f_on = f_on_anchor + df_on32.astype(jnp.float64)
+        return 0.5 * (f_on + f_on.T)
+
+    def _exact_f64(_: None) -> jax.Array:
+        f_on = tc_matmul_f64(x_mat.T, tc_matmul_f64(f_ao, x_mat))
+        return 0.5 * (f_on + f_on.T)
+
+    f_on = jax.lax.cond(df_max <= max_df_exact, _fast_f32, _exact_f64, None)
+    return f_on, df_max

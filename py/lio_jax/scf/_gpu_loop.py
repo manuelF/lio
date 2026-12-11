@@ -49,6 +49,8 @@ from lio_jax.scf.diis import (
     diis_extrapolate_fock_open_gpu,
     diis_setup_ao_closed_gpu,
     diis_setup_ao_open_gpu,
+    diis_setup_occ_anchored_closed_gpu,
+    diis_setup_occ_anchored_open_gpu,
     diis_setup_occ_closed_gpu,
     diis_setup_occ_open_gpu,
     parabolic_line_search_11,
@@ -56,6 +58,8 @@ from lio_jax.scf.diis import (
 from lio_jax.scf.exchange import eval_hf_exchange_closed_gpu, eval_hf_exchange_open_gpu
 from lio_jax.scf.gdm import (
     gdm_eval_grad_diag_gpu,
+    gdm_fock_and_grad_anchored_closed_gpu,
+    gdm_fock_and_grad_anchored_open_gpu,
     gdm_fock_and_grad_closed_gpu,
     gdm_fock_and_grad_open_gpu,
     gdm_fock_to_on_gpu,
@@ -269,6 +273,15 @@ def run_scf_gpu_loop(
     k_inc_age = 0
     occ_f_j = jnp.asarray(1.0 if cfg.open_shell else 2.0, dtype=jnp.float64)
 
+    # Late-SCF anchored FP32 residual F_on transform (F_on = F_on_anchor + X^T dF X).
+    prev_diis_error = 1.0e10
+    fon_anchor_ao_a: jax.Array | None = None
+    fon_anchor_on_a: jax.Array | None = None
+    fon_anchor_ao_b: jax.Array | None = None
+    fon_anchor_on_b: jax.Array | None = None
+    fon_anchor_age = 0
+    fon_anchor_df_max = 1.0e10
+
     # Geometric Direct Minimization (L-BFGS orbital-rotation SOSCF) automatic fallback for stalled/oscillating DIIS
     gdm_eligible = (
         (conver_method != 1)
@@ -456,14 +469,39 @@ def run_scf_gpu_loop(
         diis_max_a = diis_avg_a = diis_max_b = diis_avg_b = None
         diis_error = 1.0e10
         gdm_precomputed: _GDMPrecomputed | None = None
+        use_anchored_fon = (
+            f64_eigh_latched
+            and (not use_cpu_eigh)
+            and (not use_host_diis_ring)
+            and (fon_anchor_ao_a is not None)
+            and (fon_anchor_on_a is not None)
+            and ((not cfg.open_shell) or (fon_anchor_ao_b is not None and fon_anchor_on_b is not None))
+            and (fon_anchor_age < 8)
+            and (fon_anchor_df_max < 2.0e-2)
+            and (prev_diis_error > 2.0e-5)
+        )
 
         if gdm_active:
             assert gdm_c_occ_a is not None and gdm_c_virt_a is not None
             if not cfg.open_shell:
-                f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j, hp_j = gdm_fock_and_grad_closed_gpu(
-                    f_ao_a, gdm_c_occ_a, gdm_c_virt_a, x_mat_j, occ_f_j, e1_j, e2_j, exc_iter_j
-                )
-                hp = np.asarray(hp_j, dtype=np.float64)
+                if use_anchored_fon and fon_anchor_ao_a is not None and fon_anchor_on_a is not None:
+                    f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j, hp_j = gdm_fock_and_grad_anchored_closed_gpu(
+                        f_ao_a, gdm_c_occ_a, gdm_c_virt_a, x_mat_j,
+                        fon_anchor_ao_a, fon_anchor_on_a, occ_f_j, e1_j, e2_j, exc_iter_j,
+                    )
+                    hp = np.asarray(hp_j, dtype=np.float64)
+                    fon_anchor_age += 1
+                    fon_anchor_df_max = float(hp[5])
+                else:
+                    f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j, hp_j = gdm_fock_and_grad_closed_gpu(
+                        f_ao_a, gdm_c_occ_a, gdm_c_virt_a, x_mat_j, occ_f_j, e1_j, e2_j, exc_iter_j
+                    )
+                    hp = np.asarray(hp_j, dtype=np.float64)
+                    if f64_eigh_latched and (not use_cpu_eigh) and (not use_host_diis_ring):
+                        fon_anchor_ao_a = f_ao_a
+                        fon_anchor_on_a = f_on_cur_a
+                        fon_anchor_age = 0
+                        fon_anchor_df_max = 0.0
                 e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a = (
                     float(hp[0]), float(hp[1]), float(hp[2]), float(hp[3]), float(hp[4]),
                 )
@@ -471,15 +509,42 @@ def run_scf_gpu_loop(
                 gdm_precomputed = (f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j, None, None, None, None)
             else:
                 assert gdm_c_occ_b is not None and gdm_c_virt_b is not None and f_ao_b is not None
-                (
-                    f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j,
-                    f_on_cur_b, g_fov_b_j, g_eo_b_j, g_ev_b_j,
-                    hp_j,
-                ) = gdm_fock_and_grad_open_gpu(
-                    f_ao_a, f_ao_b, gdm_c_occ_a, gdm_c_virt_a, gdm_c_occ_b, gdm_c_virt_b,
-                    x_mat_j, e1_j, e2_j, exc_iter_j,
-                )
-                hp = np.asarray(hp_j, dtype=np.float64)
+                if (
+                    use_anchored_fon
+                    and fon_anchor_ao_a is not None
+                    and fon_anchor_on_a is not None
+                    and fon_anchor_ao_b is not None
+                    and fon_anchor_on_b is not None
+                ):
+                    (
+                        f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j,
+                        f_on_cur_b, g_fov_b_j, g_eo_b_j, g_ev_b_j,
+                        hp_j,
+                    ) = gdm_fock_and_grad_anchored_open_gpu(
+                        f_ao_a, f_ao_b, gdm_c_occ_a, gdm_c_virt_a, gdm_c_occ_b, gdm_c_virt_b,
+                        x_mat_j, fon_anchor_ao_a, fon_anchor_on_a, fon_anchor_ao_b, fon_anchor_on_b,
+                        e1_j, e2_j, exc_iter_j,
+                    )
+                    hp = np.asarray(hp_j, dtype=np.float64)
+                    fon_anchor_age += 1
+                    fon_anchor_df_max = float(hp[7])
+                else:
+                    (
+                        f_on_cur_a, g_fov_a_j, g_eo_a_j, g_ev_a_j,
+                        f_on_cur_b, g_fov_b_j, g_eo_b_j, g_ev_b_j,
+                        hp_j,
+                    ) = gdm_fock_and_grad_open_gpu(
+                        f_ao_a, f_ao_b, gdm_c_occ_a, gdm_c_virt_a, gdm_c_occ_b, gdm_c_virt_b,
+                        x_mat_j, e1_j, e2_j, exc_iter_j,
+                    )
+                    hp = np.asarray(hp_j, dtype=np.float64)
+                    if f64_eigh_latched and (not use_cpu_eigh) and (not use_host_diis_ring):
+                        fon_anchor_ao_a = f_ao_a
+                        fon_anchor_on_a = f_on_cur_a
+                        fon_anchor_ao_b = f_ao_b
+                        fon_anchor_on_b = f_on_cur_b
+                        fon_anchor_age = 0
+                        fon_anchor_df_max = 0.0
                 e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a, diis_max_b, diis_avg_b = (
                     float(hp[0]), float(hp[1]), float(hp[2]),
                     float(hp[3]), float(hp[4]), float(hp[5]), float(hp[6]),
@@ -561,48 +626,95 @@ def run_scf_gpu_loop(
             elif not cfg.open_shell:
                 assert fock_ring_a is not None and err_ring_a is not None
                 if cur_c_on_occ_a is not None:
-                    fock_ring_a, err_ring_a, host_pack = diis_setup_occ_closed_gpu(
-                        f_ao_a, cur_c_on_occ_a, occ_f_j, x_mat_j, diis_head_j,
-                        fock_ring_a, err_ring_a, e1_j, e2_j, exc_iter_j,
-                        use_f32=early_f32_la,
-                    )
+                    if use_anchored_fon and fon_anchor_ao_a is not None and fon_anchor_on_a is not None:
+                        fock_ring_a, err_ring_a, host_pack = diis_setup_occ_anchored_closed_gpu(
+                            f_ao_a, cur_c_on_occ_a, occ_f_j, x_mat_j,
+                            fon_anchor_ao_a, fon_anchor_on_a, diis_head_j,
+                            fock_ring_a, err_ring_a, e1_j, e2_j, exc_iter_j,
+                        )
+                        hp = np.asarray(host_pack, dtype=np.float64)
+                        fon_anchor_age += 1
+                        fon_anchor_df_max = float(hp[5])
+                        all_dots = hp[6:]
+                    else:
+                        fock_ring_a, err_ring_a, host_pack = diis_setup_occ_closed_gpu(
+                            f_ao_a, cur_c_on_occ_a, occ_f_j, x_mat_j, diis_head_j,
+                            fock_ring_a, err_ring_a, e1_j, e2_j, exc_iter_j,
+                            use_f32=early_f32_la,
+                        )
+                        if f64_eigh_latched and (not use_cpu_eigh):
+                            fon_anchor_ao_a = f_ao_a
+                            fon_anchor_on_a = fock_ring_a[diis_head]
+                            fon_anchor_age = 0
+                            fon_anchor_df_max = 0.0
+                        hp = np.asarray(host_pack, dtype=np.float64)
+                        all_dots = hp[5:]
                 else:
                     fock_ring_a, err_ring_a, host_pack = diis_setup_ao_closed_gpu(
                         f_ao_a, rho_a_j, x_mat_j, y_mat_j, diis_head_j,
                         fock_ring_a, err_ring_a, e1_j, e2_j, exc_iter_j,
                         use_f32=early_f32_la,
                     )
-                hp = np.asarray(host_pack, dtype=np.float64)
+                    hp = np.asarray(host_pack, dtype=np.float64)
+                    all_dots = hp[5:]
                 e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a = (
                     float(hp[0]), float(hp[1]), float(hp[2]), float(hp[3]), float(hp[4]),
                 )
-                all_dots = hp[5:]
                 diis_error = diis_max_a
             else:
                 assert (
                     rho_b_j is not None
                     and f_ao_b is not None
+                    and fock_ring_a is not None
+                    and err_ring_a is not None
                     and fock_ring_b is not None
                     and err_ring_b is not None
                 )
                 if cur_c_on_occ_a is not None and cur_c_on_occ_b is not None:
-                    fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack = diis_setup_occ_open_gpu(
-                        f_ao_a, f_ao_b, cur_c_on_occ_a, cur_c_on_occ_b, x_mat_j, diis_head_j,
-                        fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, e1_j, e2_j, exc_iter_j,
-                        use_f32=early_f32_la,
-                    )
+                    if (
+                        use_anchored_fon
+                        and fon_anchor_ao_a is not None
+                        and fon_anchor_on_a is not None
+                        and fon_anchor_ao_b is not None
+                        and fon_anchor_on_b is not None
+                    ):
+                        fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack = diis_setup_occ_anchored_open_gpu(
+                            f_ao_a, f_ao_b, cur_c_on_occ_a, cur_c_on_occ_b, x_mat_j,
+                            fon_anchor_ao_a, fon_anchor_on_a, fon_anchor_ao_b, fon_anchor_on_b,
+                            diis_head_j, fock_ring_a, err_ring_a, fock_ring_b, err_ring_b,
+                            e1_j, e2_j, exc_iter_j,
+                        )
+                        hp = np.asarray(host_pack, dtype=np.float64)
+                        fon_anchor_age += 1
+                        fon_anchor_df_max = float(hp[7])
+                        all_dots = hp[8:]
+                    else:
+                        fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack = diis_setup_occ_open_gpu(
+                            f_ao_a, f_ao_b, cur_c_on_occ_a, cur_c_on_occ_b, x_mat_j, diis_head_j,
+                            fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, e1_j, e2_j, exc_iter_j,
+                            use_f32=early_f32_la,
+                        )
+                        if f64_eigh_latched and (not use_cpu_eigh):
+                            fon_anchor_ao_a = f_ao_a
+                            fon_anchor_on_a = fock_ring_a[diis_head]
+                            fon_anchor_ao_b = f_ao_b
+                            fon_anchor_on_b = fock_ring_b[diis_head]
+                            fon_anchor_age = 0
+                            fon_anchor_df_max = 0.0
+                        hp = np.asarray(host_pack, dtype=np.float64)
+                        all_dots = hp[7:]
                 else:
                     fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, host_pack = diis_setup_ao_open_gpu(
                         f_ao_a, f_ao_b, rho_a_j, rho_b_j, x_mat_j, y_mat_j, diis_head_j,
                         fock_ring_a, err_ring_a, fock_ring_b, err_ring_b, e1_j, e2_j, exc_iter_j,
                         use_f32=early_f32_la,
                     )
-                hp = np.asarray(host_pack, dtype=np.float64)
+                    hp = np.asarray(host_pack, dtype=np.float64)
+                    all_dots = hp[7:]
                 e1_iter, e2_val, exc_raw, diis_max_a, diis_avg_a, diis_max_b, diis_avg_b = (
                     float(hp[0]), float(hp[1]), float(hp[2]),
                     float(hp[3]), float(hp[4]), float(hp[5]), float(hp[6]),
                 )
-                all_dots = hp[7:]
                 diis_error = max(diis_max_a, diis_max_b)
 
             exc_iter = exc_raw if need_exc_iter else 0.0
@@ -1279,6 +1391,7 @@ def run_scf_gpu_loop(
         cur_c_on_occ_a = next_c_on_occ_a
         cur_c_on_occ_b = next_c_on_occ_b
         evieja = e_iter
+        prev_diis_error = diis_error
         tmr.pause("Rho update & check")
         rec.rho_check_s = time.perf_counter() - t_chk0
 
@@ -1354,6 +1467,9 @@ def run_scf_gpu_loop(
                 k_inc_full_state = None
                 k_inc_lr_state = None
                 k_inc_age = 0
+                fon_anchor_ao_a = fon_anchor_on_a = fon_anchor_ao_b = fon_anchor_on_b = None
+                fon_anchor_age = 0
+                fon_anchor_df_max = 1.0e10
                 slot_order.clear()
                 energy_hist.clear()
                 emat_win = np.zeros((0, 0), dtype=np.float64)
@@ -1384,6 +1500,9 @@ def run_scf_gpu_loop(
                 k_inc_full_state = None
                 k_inc_lr_state = None
                 k_inc_age = 0
+                fon_anchor_ao_a = fon_anchor_on_a = fon_anchor_ao_b = fon_anchor_on_b = None
+                fon_anchor_age = 0
+                fon_anchor_df_max = 1.0e10
                 slot_order.clear()
                 energy_hist.clear()
                 emat_win = np.zeros((0, 0), dtype=np.float64)
@@ -1434,6 +1553,9 @@ def run_scf_gpu_loop(
                             hf_beta=cfg.hf_beta,
                         )
                     f64_xc_latched = True
+                    fon_anchor_ao_a = fon_anchor_on_a = fon_anchor_ao_b = fon_anchor_on_b = None
+                    fon_anchor_age = 0
+                    fon_anchor_df_max = 1.0e10
                     slot_order.clear()
                     energy_hist.clear()
                     emat_win = np.zeros((0, 0), dtype=np.float64)
